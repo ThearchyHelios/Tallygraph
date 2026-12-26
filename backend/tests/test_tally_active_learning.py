@@ -662,3 +662,247 @@ async def test_different_explicit_periods_are_limited_not_a_same_scope_vote(app)
     assert not result["progress"]["conflicts"] and not result["question"]
     assert result["progress"]["status"] == "semantic"
     assert not result["progress"]["can_submit"] and not app.evaluations
+
+
+@pytest.mark.asyncio
+async def test_reply_recall_respects_authorization_of_previous_data(app):
+    asked = await app.run(state(BASE+EITHER), alternatives())
+    incoming = {"response": "采用第一项", "answer_kind": "decision", "issue_id": asked["progress"]["issue_id"]}
+    await app.run(asked, plan(variants=[option(quote=EITHER)]), incoming=incoming)
+    ctx = app.contexts[-1]
+    assert ctx["近期访谈"][-1]["提问"] == QUESTION
+    assert ctx["近期访谈"][-1]["编号"] == incoming["issue_id"]
+    asked["knowledge"]["shared_data"] = True
+    await app.run(asked, plan(variants=[option(quote=EITHER)]), incoming=incoming)
+    assert "近期访谈" not in app.contexts[-1] and "上次草案" not in app.contexts[-1]
+
+
+@pytest.mark.asyncio
+async def test_decision_distinguishes_two_operators_on_the_same_boundary(app):
+    start = await app.run(state(BASE+EITHER), alternatives())
+    reply = {"answer_kind": "decision", "issue_id": start["progress"]["issue_id"],
+             "response": "正式采用分母 score>5。"}
+    strict_rule = plan(variants=[option("gt", quote=EITHER)])
+    result = await app.run(start, strict_rule, incoming=reply)
+    assert result["knowledge"]["answers"][-1]["choice"] == 1
+    assert result["progress"]["can_submit"]
+
+
+def test_mentioning_an_excluded_code_does_not_choose_the_inclusion_branch():
+    from app.tally.host.learn_knowledge import choose
+
+    one, two = option(), option()
+    one["left"]["where"] = [[atom("flag", "eq", "A")]]
+    two["left"]["where"] = [[atom("flag", "eq", "B")]]
+    p = {"variants": [one, two]}
+    sources = Sources(state())
+    assert choose("分子排除 flag=A", p, ["left.flag"], sources) is None
+    assert choose("见过编码 A", p, ["left.flag"], sources) is None
+    assert choose("分子保留 flag=B", p, ["left.flag"], sources) == 1
+
+
+@pytest.mark.asyncio
+async def test_unlabelled_request_for_more_evidence_reopens_action_not_approval(app):
+    first = await app.run(state(BASE+EITHER), alternatives())
+    reply = {"response": "我需要更多证据才能决定，请先试算两者的影响。"}
+    result = await app.run(first, {"question": QUESTION}, incoming=reply)
+    assert result["progress"]["status"] == "trial" and not result["progress"]["can_submit"]
+    assert result["knowledge"]["answers"][-1]["state"] == "requested"
+    assert not result["question"] and len(app.evaluations) == 2
+    next_reply = {"response": "无需更多证据，我选择第二项", "answer_kind": "decision"}
+    from app.tally.host.learn_knowledge import requests_evidence
+    assert not requests_evidence(next_reply["response"])
+
+
+@pytest.mark.asyncio
+async def test_later_proposal_cannot_silently_answer_a_request_to_compare(app):
+    first = await app.run(state(BASE + EITHER), alternatives())
+    request = dict(issue_id=first["progress"]["issue_id"], answer_kind="need_evidence",
+                   response="请先说明两个方案的实际影响，我才能决定。")
+    one = plan(variants=[option("gt", quote=EITHER)])
+    second = await app.run(first, one, incoming=request)
+    assert not second["progress"]["can_submit"] and not second["question"]
+    assert len(second["trial"]["feedback"]["results"]) == 2
+    assert second["progress"]["issue_id"] == request["issue_id"]
+
+
+@pytest.mark.asyncio
+async def test_answerable_obligation_retains_its_identity_when_a_redraft_fails(app):
+    first = await app.run(state(BASE + EITHER), alternatives())
+    key = first["progress"]["issue_id"]
+    bad = alternatives()
+    for v in bad["variants"]:
+        v["population"] = None
+    held = await app.run(first, bad, bad, incoming=dict(answer_kind="fact", response="仍在核对资料。"))
+    assert not held["progress"]["can_submit"] and not held["question"]
+    assert held["progress"]["issue_id"] == key
+    single = plan(variants=[option("gt", EITHER)])
+    chosen = await app.run(held, single, incoming=dict(issue_id=key, answer_kind="decision", response="第二项"))
+    assert chosen["progress"]["can_submit"]
+    sample = dict(answer_kind="fact", response="抽样观测，分母输入 score=5。")
+    observation = await app.run(chosen, {"question": QUESTION}, single, incoming=sample)
+    assert not observation["question"] and not observation["progress"]["conflicts"]
+
+
+@pytest.mark.asyncio
+async def test_changing_slot_to_goal_does_not_reset_question_history(app):
+    q1 = {"question": QUESTION, "issues": [dict(slot="right.score", question=QUESTION, quote=EITHER)]}
+    first = await app.run(state(BASE + EITHER), q1)
+    assert first["question"]
+    text = "本指标在下限处是否计入？"
+    q2 = {"question": text, "issues": [dict(slot="goal", question=text, quote=EITHER)]}
+    second = await app.run(first, q2, q2, incoming=dict(response="目前没有更多材料。"))
+    assert not second["question"] and sum(len(i["asked"]) for i in second["knowledge"]["issues"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_trial_grant_after_counterexample_opens_only_the_failed_key(app):
+    text = ALL.replace("唯一键 node_id 和 seq。", "唯一键 node_id。可用 seq 作复合键的另一部分。")
+    bare = plan()
+    bare["fact"]["keys"] = bare["roster"]["keys"] = ["node_id"]
+    app.failures = ["duplicate_fact", "duplicate_fact"]
+    first = await app.run(state(text), bare)
+    assert not first["progress"]["can_submit"] and app.shared == [False]
+    assert "private-row" not in str(app.prompts)
+    done = await app.run(first, bare, plan(), share_trial=True,
+                         incoming=dict(answer_kind="need_evidence", response="请验证键对应。"))
+    assert done["progress"]["can_submit"] and app.shared == [False, True]
+    assert done["proposal"]["fact"]["keys"] == ["node_id", "seq"]
+
+
+@pytest.mark.parametrize("invert", [False, True])
+def test_enumeration_preserves_all_choice_values_and_the_other_mandatory_condition(invert):
+    from app.tally.host.learn_review import anchors, matches
+    text = "总体仅限 pool=H 或 K 且 flag=Y。" if not invert else "总体排除 pool=H 或 K 且 flag=Y。"
+    book = Sources(state(text))
+    needs = list(anchors(book))
+    condition, extra, connective = needs
+    assert condition.alternatives == ("K",)
+    assert not condition.disjunct and connective.value == "all" and extra.op == "eq"
+    member = dict(field="pool", op="not_in" if invert else "in", values=["H", "K"])
+    retain = atom("flag", "eq", "Y")
+
+    def agrees(*branches):
+        return all(matches(n, {}, {"population": branches}, book, {}) for n in needs)
+
+    assert agrees([member, retain])
+    assert not agrees([{**member, "values": ["H"]}, retain])
+    assert not agrees([{**member, "values": ["H", "K", "J"]}, retain])
+    assert not agrees([member], [retain])
+    assert not agrees([member, retain], [member])
+    assert not agrees([{**member, "op": "in" if invert else "not_in"}, retain])
+
+
+def test_distinct_predicate_disjunction_is_not_an_enumeration():
+    from app.tally.host.learn_review import anchors, matches
+    book = Sources(state("分子计入 pool=H 或 flag=Y。"))
+    needs = list(anchors(book))
+    assert needs[-1].value == "any"
+    predicates = [atom("pool", "eq", "H"), atom("flag", "eq", "Y")]
+    assert all(matches(n, {}, {"left": {"where": [[p] for p in predicates]}}, book, {}) for n in needs)
+    assert not matches(needs[-1], {}, {"left": {"where": [predicates]}}, book, {})
+
+
+@pytest.mark.asyncio
+async def test_six_rejected_replies_remain_individually_auditable(app):
+    from agentlab_harness.agent.structured import invocation_trace
+
+    result = await app.run(state(), *([{"tool": "unavailable", "args": {}}] * 6))
+    assert not result["question"] and result["progress"]["status"] == "budget"
+    assert [row["step"] for row in result["audit"]["steps"]] == list(range(1, 7))
+    assert all(row["action"] == "repair" for row in result["audit"]["steps"])
+    assert invocation_trace.get() is None
+
+
+@pytest.mark.asyncio
+async def test_retired_annotations_do_not_waive_current_conditions_or_authorize_new_literals(app):
+    annotation = "旧注释需排除 memo=H"
+    text = BASE + RULE.replace("pool=R。", "pool=R，" + annotation + "。")
+    normal = plan(variants=[option(quote="总体限定 pool=R")])
+    ok = await app.run(state(text), normal)
+    assert ok["progress"]["can_submit"] and ok["knowledge"]["restricted"]
+    for mistake in (None, {"all": [atom("pool", "eq", "R"), atom("memo", "ne", "H")]}):
+        bad = deepcopy(normal)
+        bad["variants"][0]["population"] = mistake
+        bad["basis"] = {"population.memo": annotation}
+        fail = await app.run(state(text), bad, bad)
+        assert not fail["progress"]["can_submit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operator,ok", [("ge", False), ("gt", True)])
+async def test_a_named_boundary_requires_an_independent_operator_match(app, operator, ok):
+    draft = alternatives()
+    label = "备选规则，不含端点"
+    draft["variants"][int(ok)]["meaning"] = label
+    initial = await app.run(state(BASE + EITHER), draft)
+    choice = plan(variants=[option(operator, quote=EITHER)])
+    answer = dict(issue_id=initial["progress"]["issue_id"], answer_kind="decision", response=label)
+    final = await app.run(initial, choice, choice, incoming=answer)
+    assert final["progress"]["can_submit"] is ok
+
+
+@pytest.mark.asyncio
+async def test_named_calls_are_scoped_to_one_authorized_action_per_step(app):
+    from agentlab_harness.agent.structured import accept_named_calls
+
+    result = await app.run(state(),
+                           {"retrieve": [{"query": "范围"}, {"query": "条件"}]},
+                           {"profile": {"columns": ["score"], "table": "T1"}, "question": "?"},
+                           {"tool": "profile", "args": {"columns": ["score"], "table": "T1"}, "extra": True},
+                           {"retrieve": [{"query": "分母"}]},
+                           {"profile": [{"columns": ["score"], "table": "T1"}]}, plan(), share_values=True)
+    assert result["progress"]["can_submit"] and app.reads == [("T1", ["score"])]
+    assert [x["action"] for x in result["audit"]["steps"]] == ["repair"]*3 + ["retrieve", "profile", "submit"]
+    assert result["audit"]["steps"][3]["envelope"] == "named"
+    assert not accept_named_calls.get()
+
+
+@pytest.mark.asyncio
+async def test_physical_mapping_needs_observations_before_trial(app):
+    mapping = "pool 和 memo 中按本批取值确定对应列。"
+    result = await app.run(state(ALL + mapping), plan())
+    assert result["progress"]["status"] == "permission"
+    assert not result["question"] and not app.evaluations
+    assert app.reads == [("T1", ["pool", "memo"])]
+
+
+@pytest.mark.parametrize("incomplete,second,permitted", [
+    (False, ["A"], True), (True, ["A"], False), (False, ["A", "B"], False)])
+@pytest.mark.asyncio
+async def test_mapping_requires_a_distinguishing_observation_across_columns(incomplete, second, permitted):
+    text = "flag 与 memo 中，实际同时包含 A 和 B 的那一列表示状态。"
+    material = state(text)
+    book = Sources(material)
+    summary = {"flag": {"common": [["A", 3], ["B", 1]], "distinct": 2},
+               "memo": {"common": [[v, 1] for v in second], "distinct": len(second) + int(incomplete)}}
+    session = SimpleNamespace(work={"probes": [dict(tool="profile", table="T1", status="observed",
+                                                     summary=summary)]}, turn=SimpleNamespace(share_values=True))
+    prop = active.learning.validate_proposal(plan(variants=[option(quote=text)]), material["tables"], text)["proposal"]
+    result = await active.Session.verify_mapping(session, book.parts[0], prop)
+    if permitted:
+        assert result is None
+    else:
+        assert result.status == "data"
+
+
+@pytest.mark.asyncio
+async def test_axis_dependency_does_not_extend_the_fact_key_or_relax_scope(app):
+    text = ALL + "每个对象的分组属性 memo 只有唯一归属。"
+    good = plan(axes={"memo": "组别"})
+    observed = await app.run(state(text), good)
+    assert observed["progress"]["can_submit"], observed["progress"]
+    bad = await app.run(state(text), plan(), plan())
+    assert not bad["progress"]["can_submit"]
+    assert any(x["slot"] == "axes.memo" for x in bad["knowledge"]["gaps"])
+
+
+@pytest.mark.asyncio
+async def test_explicit_policy_options_do_not_require_both_filters_in_each_variant(app):
+    source = BASE + "总体限定 pool=R。分子计数，排除 flag=X。分母计数。方案甲：分母仅计 score>=5。方案乙：分母仅计 score>5。"
+    proposed = plan(variants=[option("ge", "方案甲：分母仅计 score>=5"), option("gt", "方案乙：分母仅计 score>5")],
+                    question=QUESTION)
+    result = await app.run(state(source), proposed, proposed)
+    assert result["progress"]["status"] == "interview", result["progress"]
+    assert len(result["trial"]["feedback"]["results"]) == 2
+    assert not result["progress"]["can_submit"]

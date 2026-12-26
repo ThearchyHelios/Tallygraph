@@ -4,7 +4,7 @@ import { Raw, Table } from './common'
 const counters: Record<string, string> = {
   turns: '学习轮次', steps: '模型步骤', interviews: '访谈', reads: '读取', queries: '查询', rows: '读取行数',
   input_tokens: '输入词元', output_tokens: '输出词元', cache_hits: '缓存命中', model_ms: '模型用时（毫秒）',
-  seconds: '总用时（秒）', model_steps: '模型步骤', probes: '探查', trials: '试算', calls: '调用',
+  seconds: '总用时（秒）', model_steps: '模型步骤', probes: '探查读取', trials: '试算读取', calls: '调用', retrievals: '原文或目录检索',
 }
 const unknownFlags: Record<string, string> = {
   input_tokens: 'input_unknown', output_tokens: 'output_unknown', reads: 'read_unknown',

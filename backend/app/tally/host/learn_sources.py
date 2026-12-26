@@ -48,7 +48,9 @@ LIMIT = (r"仅(?!供|用于说明)|只(?:对|统计|算|计|取|纳入|含|保�
          r"必须|同时满足|符合.+才|除非|排除|禁止|不(?:计|算|含|得|应|纳入|包括|参与|适用)|剔除|除外|例外|"
          r"\b(?:only|must|exclude\w*|except|unless|without|not eligible)\b")
 NEGATIVE = r"排除|剔除|禁止|不(?:计|算|含|得|应|纳入|包括|参与|适用)|除外|\b(?:not|exclud\w*|except|without|omit\w*)\b"
-HISTORICAL = r"举例|示例|例如|旧版|历史(?:实现|口径|版本)|已废止|仅供参考|不适用本|另一个指标|其他指标|\b(?:example|historical rule|obsolete|unrelated)\b"
+HISTORICAL = (r"举例|示例|例如|旧(?:版|算法|说明|备注|注释|标注|实现|口径|代码|脚本|作法|做法)|历史(?:实现|口径|版本|注释|做法)"
+              r"|已废止|仅供参考|不适用本|另一个指标|其他指标|不(?:是|作|作为|构成|代表)(?:正式|现行|业务|有效|当前)*(?:规范|规则|依据|口径|决定)"
+              r"|\b(?:example|historical rule|obsolete|unrelated|legacy (?:implementation|note|comment))\b")
 MISSING = r"未知|尚无|不清楚|不确定|待补|未提供|缺少|缺失|暂无|无法确定|\b(?:missing|unknown|unsure)\b"
 
 
@@ -191,9 +193,12 @@ class Sources:
         if offset < 0 or len(query) > 400:
             raise agent.Repair("请输入非负位置，检索词不超过400字。")
         if catalog:
-            return self.columns_page(offset)
+            page = self.columns_page(offset)
+            self.calls.append({"type": "catalog", "offset": offset, "count": len(page["条目"]), "digest": digest(page)})
+            return page
         order = self.ranked(query) if query else range(len(self.parts))
         page = self.page([i for i in order if self.parts[i].end > offset], 1900, count=10)
-        self.calls.append({"query": query[:90], "offset": offset, "hits": [p[0] for p in page]})
+        self.calls.append({"type": "material", "query": digest(query), "offset": offset,
+                           "hits": [p[0] for p in page], "digest": digest(page)})
         return {"段落": page, "未读起点": self.unread(),
                 "顺读下一位置": page[-1][0] + len(page[-1][1]) if page else None}

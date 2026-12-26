@@ -110,7 +110,7 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
     {item.proposal.roster ? <details className="tg-details" open={!f}>
       <summary>手动核对指定期间</summary>
       <div className="tg-stack">
-        <p>留空按应报清单取最近一年内的范围。核对会更新本任务的试算记录，保留待决项。</p>
+        <p>留空时取实收和应报记录的完整日期范围。跨度超过 3660 天时须指定期间。核对会更新本任务的试算记录，保留待决项。</p>
         <div className="tg-dates">
           <Field label="试算起日"><input className="field" type="date" value={start} onChange={e => from(e.target.value)} /></Field>
           <Field label="截止日（不含）"><input className="field" type="date" value={end} onChange={e => until(e.target.value)} /></Field>

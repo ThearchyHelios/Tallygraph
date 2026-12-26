@@ -96,27 +96,6 @@ async def read_trial(s, p, links):
     return raw, receipts, meta["vector"]
 
 
-PROMPT = """
-你负责从原文和授权目录学习一个新业务量。先理解所求、总体、身份、时间、计算与例外。
-每轮只能有一个动作，直接给出 JSON，不得有前导说明、多个指令或虚构工具。已有原文且含义明确时直接交付候选。
-需要时可读取上下文或检查列值。只有原文支持多种口径时才给出不同计算候选并且必须追问最小差异。
-一个输出只给一套完整计算规则，不把规则中的子条件、分组方式、条件的反例或数据质量检查拆成额外候选。
-修订时只改最新业务决定涉及的部分，其他规则、身份、角色、名称、单位沿用已批准版本，调查假设不得作为正式依据。业务方明确裁决后只保留裁定的含义。已具备候选时不将可选展示方式或需要取数检查的事项作为未决条件。缺报永远交给系统独立核验，禁止当作零。区分一次性查询和长期规则。具体代码必须有资料或探查依据。
-最终对象字段如下，所有引用只用目录中的表标识和原列名。
-name 业务名称，unit 单位（百分数统一写 "%"），fact 和 roster 均为 {table:表标识,keys:[唯一键列],day:业务日期列}。
-roster 是独立逐日应报清单，与事实键位置对应，缺少时填 null 并说明。day 已计入身份，keys 中不要重复 day。
-axes 是字典 {可分析的分类列:业务角色名称}，不能用列表。variants 是数组，每项包含 meaning 业务含义、quote 连续原文引句、
-population 只表示业务资料明确规定的统计总体条件，不能从某项局部条件猜测总体。没有总体限制用 null。
-left 第一输入、right 分母输入或 null。每个输入 where 只写适用该项的条件。
-顶层 types 可声明事实列的业务类型 {列名:"number"或"text"或"code"或"boolean"或"date"}。日期和身份键由角色决定，不填。默认沿用物理类型。文本列需要数值运算时，仅按业务依据声明 number，不能确定则追问。布尔量不等于编码。输入为 {op:"sum"或"count",field:数值列或计数时null,where:局部条件}。
-条件用 {"all":[原子,原子]} 表示同时满足，用 {"any":[{"all":[原子]},{"all":[原子]}]} 表示选择，允许嵌套组合和 {"not":子条件}，禁止隐式逻辑，无限制用 null。每个原子 {field:列,op:eq/ne/gt/ge/lt/le/in/not_in/is_null/present之一,values:[原值]}。
-每个 variants 元素的五个字段平级，right 不可置于 left 内。结构为 {"meaning":"…","quote":"…","population":null,"left":{"op":"…","field":null,"where":null},"right":null}，条件为非空时在对应位置替换 null。
-总体和资格严格分层，population 已经限制过的条件不要写在 where，局部计入条件不能写进 population。quote 只摘原文的一段，不拼接。question 为需要业务确认的问题，无则空字符串。
-unresolved 是其他仍缺少的必要条件字符串数组。不可表达的条件必须在此列出。确实缺少必要信息无法建模时仅返回 {question:问题}。
-可选工具如下。
-"""
-
-
 def boolean(value):
     if value is None or value == []:
         return []
@@ -251,6 +230,31 @@ async def save(s, p, row, state, *, turn=None):
     return view(row)
 
 
+def _manual_progress(state):
+    """Reassess an eligible trial without deciding an outstanding business question."""
+    progress = state.get("progress")
+    if not progress or not (progress.get("can_submit") or progress.get("needs_window")
+                            or progress.get("retry_verified_basis")):
+        return
+    trial = state["trial"]
+    feedback = trial["feedback"]
+    results = feedback["results"]
+    vector = trial["vector"]
+    ok = (len(results) == 1 and feedback.get("period") and not state.get("question")
+          and not state["proposal"].get("unresolved") and not progress.get("open")
+          and "issue" not in results[0] and results[0].get("value") is not None
+          and results[0].get("proof", {}).get("complete") is True and vector
+          and all(v.get("snapshot") and v.get("sha") for v in vector.values()))
+    progress.update(can_submit=bool(ok), retry_verified_basis=not ok)
+    if ok:
+        progress.update(status="review", reason="指定期间试算核对完成，尚未审核。", needs_window=False,
+                        resume="请确认所选期间、业务规则与独立应报依据后送审。",
+                        impact="仅核对了所示期间，不能代替其他期间的完整性核验。")
+    else:
+        progress.update(status="data", reason="本次试算未完成核验，无法送审。",
+                        resume="请核对失败原因、试算期间及可固定的数据来源。")
+
+
 async def _advance(s, p, row, state, request, *, evaluate=None):
     from agentlab_harness.agent.structured import invocation_meter
     kind = "trial" if evaluate else ("begin" if row is None else "answer")
@@ -263,6 +267,7 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
         if evaluate:
             require(state.get("proposal"), "no_proposal", "请先补充业务材料。")
             state["trial"] = await evaluate(s, p, state, turn, request.period)
+            _manual_progress(state)
         else:
             from . import active_learning
             state = await active_learning.run(s, p, state, request.consent, turn)

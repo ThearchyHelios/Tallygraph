@@ -15,7 +15,7 @@ from importlib.resources import files
 import os
 from time import monotonic
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
 
@@ -99,6 +99,9 @@ def _usage(history):
         "turns": sum(u["kind"] != "trial" for u in history),
         "interviews": sum(u["interview"] for u in history),
         "reads": len(reads), "steps": len(models),
+        "probes": sum(r["kind"] == "probe" for r in reads),
+        "trials": sum(r["kind"] == "trial" for r in reads),
+        "retrievals": sum(u.get("retrievals", 0) for u in history),
         "output_tokens": sum(m.get("output_tokens") or 0 for m in models),
         "input_tokens": sum(m.get("input_tokens") or 0 for m in models),
         "output_unknown": sum(m.get("output_tokens") is None for m in models),
@@ -295,12 +298,18 @@ class Turn:
 
         tag = tag_for(key)
         item = dict(kind=kind, key=tag, status="reserved", at=utcnow().isoformat())
-        evidence_tag = tag
-        if kind == "trial" and key.get("period"):
-            # An automatic trial can also prove its resolved, explicit window.
-            # Never infer an unbounded window from a user-selected subperiod.
-            evidence_tag = next((r["key"] for u in [self.usage, *self.past] for r in u["reads"]
-                                 if r.get("resolved") == tag and r["status"] == "received"), tag)
+        evidence_tag, selected = tag, None
+        if kind == "trial":
+            # Default trials prove their resolved period, never the reverse.
+            # A single confirmed choice can point to an earlier complete pair.
+            for r in (r for u in [self.usage, *reversed(self.past)] for r in u["reads"]
+                      if r["status"] == "received"):
+                if r["key"] == tag or r.get("resolved") == tag:
+                    evidence_tag = r["key"]
+                    break
+                if tag in r.get("choices", {}):
+                    evidence_tag, selected = r["key"], r["choices"][tag]
+                    break
         cached = self.memo.get(evidence_tag)
         if self.pinned and cached is None:
             readers = [u["action"] for u in self.past if any(r["key"] == evidence_tag and r["status"] == "received"
@@ -311,10 +320,17 @@ class Turn:
             cached = next((e[evidence_tag] for e in items if evidence_tag in e), None)
         if cached is not None:
             require(cached["digest"] == digest(cached["value"]), "invalid_evidence", "原证据内容不一致。")
-            item.update(status="reused", source=cached["source"], digest=cached["digest"])
+            value = cached["value"]
+            if selected is not None:
+                from .trials import single_result
+                require(cached.get("choices", {}).get(tag) == selected, "invalid_evidence",
+                        "历史选择与当前试算依据不一致。")
+                value = single_result(value, selected)
+                item.update(option=selected, original=cached["digest"])
+            item.update(status="reused", source=cached["source"], digest=digest(value))
             self.usage["reads"].append(item)
             await self.persist()
-            return deepcopy(cached["value"])
+            return deepcopy(value)
         require(self.resources["remaining"]["reads"] > 0, "read_budget", "本任务取证额度耗尽。")
         if kind == "probe" and sum(r["kind"] == kind and r["status"] != "reused"
                                    for r in self.usage["reads"]) >= 3:
@@ -338,6 +354,15 @@ class Turn:
         if kind == "trial" and key.get("period") is None and period:
             item["resolved"] = tag_for({**key, "period": period})
         self.memo[tag] = dict(source=self.action_id, digest=item["digest"], value=deepcopy(value))
+        if kind == "trial" and self.pinned and key.get("choices") and period:
+            base = {k: v for k, v in key.items() if k != "choices"}
+            aliases = {}
+            for i, rule in key["choices"].items():
+                entry = value["feedback"]["results"][int(i)]
+                if entry.get("value") is not None and entry.get("proof", {}).get("complete") is True:
+                    aliases[tag_for({**base, "rule": rule})] = int(i)
+                    aliases[tag_for({**base, "rule": rule, "period": period})] = int(i)
+            item["choices"] = self.memo[tag]["choices"] = aliases
         await self.persist()
         return value
 
@@ -350,6 +375,7 @@ class Turn:
             self.usage["interview"] = True
         require(digest(state["materials"]) == self.input_hash, "lost_material", "学习时不得修改提供的材料。")
         if self.kind != "trial":
+            self.usage["retrievals"] = len(state.get("retrievals", ()))
             original = self.body.materials if self.fresh else self.body.response
             require(state["materials"].endswith(original), "lost_material", "未能核对本轮原始输入。")
             self.source_log.append(dict(action=self.action_id, revision=self.revision, actor=self.actor,
@@ -367,12 +393,17 @@ async def actions(s, p):
     from .access import manager
     manager(p)
     await validate_actor(s, p)
+    # The history window must never strand an unresolved operation. Reopening a
+    # different study, or a burst of later activity, cannot release its slot.
+    recent = (select(Action.id).where(Action.actor_id == identity(p))
+              .order_by(Action.created_at.desc(), Action.id.desc()).limit(100).subquery())
     rows = await s.execute(select(Action.id, Action.study_id, Action.revision, Action.status,
                                   Action.expires_at, Action.usage, TallyStudy.id.label("saved"))
                            .outerjoin(TallyStudy, (TallyStudy.id == Action.study_id)
                                       & (TallyStudy.actor_id == Action.actor_id))
-                           .where(Action.actor_id == identity(p))
-                           .order_by(Action.created_at.desc()).limit(100))
+                           .where(Action.actor_id == identity(p),
+                                  or_(Action.status.in_(("unknown", "active")), Action.id.in_(select(recent.c.id))))
+                           .order_by(Action.created_at.desc(), Action.id.desc()))
     return [{"action": r.id, "study": r.study_id, "revision": r.revision,
              "status": "unknown" if r.status == "active" and r.expires_at <= utcnow() else r.status,
              "saved_study": r.saved is not None, "counts": _usage([r.usage]), "usage": r.usage} for r in rows]

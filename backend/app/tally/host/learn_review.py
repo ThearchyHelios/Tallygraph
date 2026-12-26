@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..contracts import digest
 from ..tsm.predicates import INVERSE
@@ -129,6 +129,8 @@ class Need:
     choice: bool = False
     background: bool = False
     period: str = ""
+    alternatives: tuple[str, ...] = ()
+    disjunct: bool = False
 
     def cite(self, book):
         from .learn_sources import ref
@@ -151,6 +153,68 @@ _TYPE = re.compile(r"\s*(?:列|字段|类型|的数据类型)?\s*(?:是|为|属�
                    r"(?:类型|型|列|字段)?\s*", re.I)
 
 
+_LABEL = re.compile(r"^(?:(?:编[码号]|代码|字面值|枚举值|code|value)(?:\s*[:：]\s*|\s+|(?=[“‘\"'])))", re.I)
+_DECLARATION = re.compile(
+    r"(?:本表的?|该表的?|独立的?|逐日的?|联合的?|组合的?|复合的?|唯一的?|共同的?|统计的?|对应的?)*"
+    r"(?:应报(?:依据|表|清单|名册)|控制清单|业务键|标识(?:列|符)?|键(?:列)?|主键|身份|业务日|业务日期|日期列|分组列|分类列|分析轴|维度)\s*$")
+
+
+_DISJUNCTION = re.compile(r"或者?|以及其中之一|\bor\b", re.I)
+_CONNECTOR = re.compile(r"同时|并且|且|以及|并|与|\band\b|或者?|\bor\b", re.I)
+_LIST_SEP = re.compile(r"\s*(?:、|或者?|\bor\b)\s*", re.I)
+
+
+def _raw_value(value):
+    if value.group(1):
+        return value.group(1), value.end()
+    word = re.split(r"时|则|并且|且|才|或|以及|除外|的(?:记录|对象)|不计|计入", value.group(2))[0].removesuffix(".")
+    return word, len(word)
+
+
+def _enumerated(tail, start, columns):
+    """A value list is scoped to one atom. Never treat the next predicate as another literal."""
+    offset = start
+    values = []
+    while sep := _LIST_SEP.match(tail, offset):
+        right = tail[sep.end():]
+        if not (literal := VALUE.match(right)):
+            break
+        value, length = _raw_value(literal)
+        if (not value or not literal.group(1) and
+                (value in columns or OP.match(right[length:]) or re.search(UNCERTAIN, value, re.I))):
+            break
+        values.append(value)
+        offset = sep.end() + length
+    return tuple(values), offset
+
+
+def _joined(tests, spans, body):
+    """Only conjunctions/disjunctions *between predicates* govern branch coverage."""
+    operators = []
+    for left, right in zip(spans, spans[1:]):
+        words = _CONNECTOR.findall(body[left[1]:right[0]])
+        operators.append(words[-1] if words else "")
+    disjunction = any(_DISJUNCTION.fullmatch(op) for op in operators)
+    if disjunction:
+        tests = [replace(t, disjunct=True) for t in tests]
+    return tests, ("any" if disjunction else "all") if any(operators) else ""
+
+
+_ASSIGNMENT = re.compile(
+    r"(?:归属|所属|隶属|归入|归在|归到|分到|划入|划分|被分配|分配给|对应)(?:于|到|至|给|有)?\s*(?:单一|唯一|同一|一个|一类|一项|一组)"
+    r"|(?:归属|所属|类别|分类|分组|维度|角色|属性|标签|分区|取值).{0,10}(?:唯一|单一)"
+    r"|(?:唯一|单一).{0,12}(?:归属|所属|分类|分组|维度|角色|类别|属性|标签|分区|取值)"
+    r"|\b(?:belongs to|assigned to)\s+(?:one|a single)\b", re.I)
+_AXIS = re.compile(r"分组|分析轴|维度|切分|分层|分类|分段|\b(?:axis|dimension|group by)\b", re.I)
+_ALTERNATIVE = re.compile(r"^(?:(?:备选)?(?:方案|提议|主张|口径|解释|意见|选项|定义|方式|版本|建议|说法|分支)"
+                          r"\s*(?:[甲乙丙丁戊一二三四五\dA-E]|[（(].{1,4}[)）])[\s:：、.]"
+                          r"|(?:另)?一(?:种|方|派|说|项)(?:认为|要求|建议|主张|做法|意见|观点|口径|定义)|"
+                          r"(?:alternative|option|proposal)\s+[\da-z]\b)", re.I)
+_OPINION = re.compile(r"个人意见|个人建议|有人(?:提出|主张|建议|认为)|仅是建议|未经(?:批准|认可|确认)|"
+                      r"尚未(?:定案|授权|批准|认可|确认)|未获(?:批|认可|确认)|待拍板|尚无定论|未决")
+_KEY = re.compile(r"主键|业务键|唯一键|身份|标识|去重|联合键|(?:唯一|联合)确定|\b(?:key|identity)\b", re.I)
+
+
 def anchors(book: Sources):
     """Extract exact data constraints plus softer, unbound restrictions.
 
@@ -159,6 +223,8 @@ def anchors(book: Sources):
     """
     for part in book.parts:
         role = None
+        historical = False
+        alternate = bool(_ALTERNATIVE.search(part.body))
         for block in re.finditer(r"[^，,。；;\n！？?]+", part.body):
             body = block.group()
             local = roles(body)
@@ -167,9 +233,16 @@ def anchors(book: Sources):
                 role = explicit
             fields = book.fields(body)
             a, b = part.start + block.start(), part.start + block.end()
-            choice = bool(re.search(UNCERTAIN, body, re.I))
-            background = bool(re.search(HISTORICAL, body, re.I)) or (
-                part.background and not re.search(r"当前|现行|新规|本次|现在|\bcurrent\b", body, re.I))
+            choice = bool(re.search(UNCERTAIN, body, re.I) or _OPINION.search(body)
+                          or _ALTERNATIVE.search(body.strip()) or alternate and (explicit or fields))
+            assignment = _ASSIGNMENT.search(body) and not _KEY.search(body)
+            axis = _AXIS.search(body) and not explicit and not re.search(r"[<>=≠]|等于|排除|计入", body)
+            # A subsequent note cannot retroactively waive an earlier clause.
+            if re.search(HISTORICAL, body, re.I):
+                historical = True
+            elif re.search(r"当前|现行|新规|本次|现在|应按|正式规定|\bcurrent\b", body, re.I):
+                historical = False
+            background = historical
             optional = not choice and re.search(r"^(?:也可|可考虑|可供|备选|\s*optional\b)", body, re.I)
             period = re.search(r"(?<!\d)(?:19|20)\d{2}年", body)
 
@@ -191,7 +264,11 @@ def anchors(book: Sources):
                 yield need("scope", "scope")
             if "roster" in local and not re.search(r"无需|没有|缺少|暂无", body):
                 yield need("roster", "roster")
-            if "identity" in local and fields and not optional and not re.search(
+            if (axis and fields and len(fields) == 1 and not re.search(r"不(?:作|用|按|是|需要)|可选", body)
+                    and re.search(r"分组|分析轴|维度|切分|分层|按.+分类|group by|dimension", body, re.I)):
+                yield need("axes." + fields[0], "axis", fields[0])
+            key_declared = "identity" in local and not assignment
+            if key_declared and fields and not optional and not re.search(
                     r"重复|不唯一|冲突|\bduplicate", body, re.I):
                 for col in fields:
                     yield need("roster" if "roster" in local else "identity", "key", col)
@@ -204,7 +281,7 @@ def anchors(book: Sources):
                     yield need("roster" if "roster" in local else "time", "day", (candidates or fields)[0])
 
             matches = list(book.names.finditer(body))
-            tests = []
+            tests, spans = [], []
             for i, match in enumerate(matches):
                 field = match.group()
                 suffix = body[match.end():]
@@ -215,27 +292,44 @@ def anchors(book: Sources):
                     continue
                 operator = op.lastgroup
                 tail = suffix[op.end():]
+                # A copula linking columns to a semantic role is a binding
+                # declaration. An explicit comparison or quoted value is not.
+                if (op.group().strip().lower() in ("是", "为", "is") and _DECLARATION.fullmatch(tail)
+                        and not re.search(LIMIT, body, re.I)):
+                    continue
+                if (assignment or axis) and not explicit and op.group().strip() in ("属于", "是", "为"):
+                    continue
+                labelled = _LABEL.sub("", tail, count=1)
+                if labelled and VALUE.match(labelled):
+                    tail = labelled
                 value = VALUE.match(tail)
                 if operator in ("present", "is_null"):
                     raw = ""
                 elif value:
-                    raw = value.group(1) or value.group(2).removesuffix(".")
-                    if not value.group(1):
-                        raw = re.split(r"时|则|并且|且|才|或者|以及|除外|的(?:记录|对象)|不计|计入", raw)[0]
-                    if not raw or re.search(rf"{UNCERTAIN}|{MEASURE}|{ROLES['identity']}|{ROLES['time']}", raw, re.I):
+                    raw, used = _raw_value(value)
+                    if not raw or (not value.group(1) and re.search(
+                            rf"{UNCERTAIN}|{MEASURE}|{ROLES['identity']}|{ROLES['time']}", raw, re.I)):
                         continue
                 else:
                     continue
+                length = 0 if operator in ("present", "is_null") else used
+                more = ()
+                if operator in ("eq", "ne"):
+                    more, length = _enumerated(tail, length, book.columns)
                 # An explicit negation of a predicate applies to that
                 # occurrence. It does not change the entire population.
                 before = body[matches[i-1].end() if i else 0:match.start()]
                 if re.search(NEGATIVE, before, re.I) or re.search(
-                        r"^\s*(?:时|的记录)?(?:除外|不计|排除)", tail[value.end():] if value else ""):
+                        r"^\s*(?:时|的记录)?(?:除外|不计|排除)", tail[length:]):
                     operator = INVERSE[operator]
-                tests.append(need((role or "condition") + "." + field, "test", raw, operator))
+                spans.append((match.start(), len(body) - len(tail) + length))
+                tests.append(replace(need((role or "condition") + "." + field, "test", raw, operator),
+                                     alternatives=more))
+            tests, connective = _joined(tests, spans, body)
             yield from tests
-            if len(tests) > 1 and re.search(r"同时|并且|且|以及|\band\b|或|\bor\b", body, re.I):
-                yield need(role or "condition", "connective", "any" if re.search(r"或|\bor\b", body, re.I) else "all")
+            if connective:
+                yield replace(need(role or "condition", "connective", connective),
+                              alternatives=tuple(dict.fromkeys(t.field for t in tests)))
             if role != "population":
                 for op, marker in [("sum", SUM), ("count", COUNT)]:
                     if re.search(marker, body, re.I):
@@ -244,6 +338,8 @@ def anchors(book: Sources):
             limited = re.search(LIMIT, body, re.I) or (
                 explicit and (re.search(FILTER, body, re.I) or (role == "population" and fields)))
             if limited and not tests and not re.search(CLEAR, body, re.I):
+                if not explicit and (assignment or axis) and not re.search(NEGATIVE, body, re.I):
+                    continue
                 if re.fullmatch(r"\s*(?:例外|限制|条件|exceptions?)\s*[:：]?\s*", body, re.I):
                     continue
                 if not fields and not local and _PURPOSE.fullmatch(body):
@@ -272,7 +368,7 @@ def covers(test, need):
             str(v) == need.value for v in test["values"]))
     permitted = ("eq", "in") if need.op == "eq" else ("ne", "not_in")
     return test["op"] in permitted and any(
-        str(v) == need.value or (type(v) is bool and literal_in(v, need.value)) for v in test["values"])
+        str(v) in (need.value, *need.alternatives) or (type(v) is bool and literal_in(v, need.value)) for v in test["values"])
 
 
 def conflict_pairs(needs):
@@ -302,6 +398,8 @@ def conflict_pairs(needs):
 
 def matches(need, proposal, rule, book, basis):
     role, value = root(need.slot), need.value
+    if need.kind == "axis":
+        return value in proposal.get("axes", {})
     if need.kind == "ratio":
         return bool(rule.get("right"))
     if need.kind == "unit":
@@ -322,10 +420,20 @@ def matches(need, proposal, rule, book, basis):
     if need.kind == "test":
         # A mandatory atom accidentally placed on just one OR branch is
         # still an omission. Preserve the source's own disjunctions.
-        disjoint = re.search(r"或|\bor\b", body, re.I)
+        disjoint = need.disjunct
         for path, expr in terms(rule):
             if not expr or not slot_match(need.slot, path):
                 continue
+            if need.alternatives:
+                expected = {need.value, *need.alternatives}
+                accepted = ("in", "eq") if need.op == "eq" else ("not_in", "ne")
+                subsets = [{str(v) for t in branch if t["field"] == need.field and t["op"] in accepted
+                            for v in t["values"]} for branch in expr]
+                if (set.union(*subsets) == expected and (disjoint or all(subsets))
+                        and (need.op == "eq" or all(values == expected for values in subsets))):
+                    return True
+                continue
+
             def present(test):
                 if need.op == "eq" and len(test["values"]) > 1 and not disjoint:
                     return False
@@ -335,7 +443,7 @@ def matches(need, proposal, rule, book, basis):
                 return True
         return False
     if need.kind == "connective":
-        names = set(book.fields(body))
+        names = set(need.alternatives or book.fields(body))
         for path, expr in terms(rule):
             if not slot_match(need.slot, path):
                 continue
@@ -377,12 +485,27 @@ class Review:
         # "Background" is a limited use of evidence, not deletion. Strong
         # current declarations cannot be waived by supplying a plausible reason.
         live = []
+        # Descriptive measurements are not normative alternatives, even
+        # when the sample lies exactly on a selected comparison boundary.
+        observations = []
+        for answer in self.memory.answers:
+            if answer["state"] not in ("fact", "lead", "reported"):
+                continue
+            pointer = answer["ref"]
+            text = self.book.read(pointer)
+            if (re.search(r"样本|抽样|实测|观测|观察|实际数据|单条记录|本批数据|\b(?:sample|observed|measured)\b", text, re.I)
+                    and not re.search(r"应当|应按|必须|规范|约定|规定|条款|规则|口径|定义|\b(?:rule|policy|shall|must)\b", text, re.I)):
+                observations.append(pointer)
         for need in self.needs:
             loc = need.cite(self.book)
             why = next((reason for span, reason in aside if span[0] <= need.start and need.end <= span[1]), "")
             if self.memory.unusable(loc):
                 self.exempt.add(need)
                 self.restricted.append({"slot": need.slot, "ref": loc, "why": "答复未覆盖该项，不作为业务决定"})
+            elif (need.kind in ("test", "input", "connective", "restriction")
+                  and any(a < need.end and need.start < b for a, b, _ in observations)):
+                self.exempt.add(need)
+                self.restricted.append({"slot": need.slot, "ref": loc, "why": "样本观察，不作为业务规则"})
             elif self.memory.superseded(need):
                 self.exempt.add(need)
                 self.restricted.append({"slot": need.slot, "ref": loc, "why": "该位置有范围相同的修订，旧说法仅作历史依据"})
@@ -433,11 +556,15 @@ class Review:
             for need in self.needs:
                 if need in self.exempt or need.kind == "unclear":
                     continue
-                if matches(need, prop, rule, self.book, basis):
+                linked = self.memory.named_boundary(need)
+                if linked and matches(linked, prop, rule, self.book, basis):
+                    refs[linked.slot].extend((linked.cite(self.book), need.cite(self.book)))
+                elif matches(need, prop, rule, self.book, basis):
                     refs[need.slot].append(need.cite(self.book))
                 elif need not in self.conflicts and not need.choice:
                     self.gap(i, need.slot, {
                         "scope": "当前表达式不能证明适用期，应明确限用或待定",
+                        "axis": "分类、分组或维度列未纳入 axes",
                         "key": "身份键未逐项对应", "day": "时间角色不同", "ratio": "遗漏分母",
                         "unit": "单位不同", "input": "聚合方式或输入列不同", "roster": "缺少独立应报依据",
                         "connective": "条件的合取或析取未保留",
@@ -492,12 +619,16 @@ class Review:
                                 or re.search(rf"{FILTER}|{MEASURE}", part.body, re.I))
                     if not (direct or linked_here or relevant or self.memory.answer_part(part, slot)):
                         continue
-                    if part.background and not linked_here and not evidence:
+                    if part.background and not any(
+                            not n.background and n not in self.exempt and n.kind == "test" and
+                            part.start <= n.start < part.end and slot_match(n.slot, slot) and covers(test, n)
+                            for n in self.needs):
+                        # A model's basis pointer cannot promote historical behavior.
                         continue
                     anchor = self.book.reference(part)
                     if self.memory.unusable(anchor):
                         continue
-                    bindings = [n for n in self.needs if n.kind == "test" and n.value == str(value)
+                    bindings = [n for n in self.needs if n.kind == "test" and str(value) in (n.value, *n.alternatives)
                                 and part.start <= n.start < part.end]
                     if bindings and not any(slot_match(n.slot, slot) and covers(test, n)
                                             and (n not in self.exempt or self.memory.selected(slot, rule))

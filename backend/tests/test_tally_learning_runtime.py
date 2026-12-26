@@ -423,3 +423,87 @@ def test_types_and_document_purpose_are_not_row_filters():
     restriction = [n for n in anchors(book) if n.kind in ("test", "restriction")]
     assert [n.text(book) for n in restriction] == ["仅限辖区内对象", "仅统计 b 为“文本”", "a>=3"]
     assert [n.value for n in restriction] == ["", "文本", "3"]
+
+
+def test_unquoted_role_is_not_a_code_and_value_labels_are_not_literals():
+    from app.tally.host.learn_review import anchors
+    from app.tally.host.learn_sources import Sources
+
+    data = {"materials": 'k 和 stamp 为联合主键。k 与 stamp 是独立应报依据。'
+            'kind 是“联合主键”。排除 kind 等于代码 Q2 的记录。kind=编码。flag 为编码“不适用”。',
+            "tables": {"T1": {"columns": {"k": "TEXT", "stamp": "DATE", "kind": "TEXT", "flag": "TEXT"}}}}
+    items = list(anchors(Sources(data)))
+    assert {i.value for i in items if i.kind == "key"} >= {"k", "stamp"}
+    assert [(i.value, i.op) for i in items if i.kind == "test"] == [
+        ("联合主键", "eq"), ("Q2", "ne"), ("编码", "eq"), ("不适用", "eq")]
+
+
+@pytest.mark.parametrize("eligible", [True, False])
+def test_manual_window_never_clears_an_unrelated_block(eligible):
+    progress = {"can_submit": False, "needs_window": eligible, "open": [] if eligible else ["restriction"]}
+    result = dict(value="0", proof={"complete": True})
+    state = dict(progress=progress, proposal={"unresolved": []},
+                 trial=dict(feedback={"period": {"start": "2022-05-31", "end": "2022-06-01"}, "results": [result]},
+                            vector={"X": dict(snapshot="v", sha="hash")}))
+    learning._manual_progress(state)
+    assert progress["can_submit"] is eligible
+    result["proof"]["complete"] = False
+    learning._manual_progress(state)
+    assert progress["can_submit"] is False
+    result["proof"]["complete"] = True
+    learning._manual_progress(state)
+    assert progress["can_submit"] is eligible
+    state["question"] = "尚需决定"
+    learning._manual_progress(state)
+    assert progress["can_submit"] is False
+
+
+@pytest.mark.parametrize(("override", "expected"), [
+    ({}, 1), ({"projection": "other"}, 2), ({"period": {"start": "2025-01-03", "end": "2025-01-04"}}, 2),
+    ({"rule": "unproven"}, 2), ({"method": "changed"}, 2)])
+async def test_selected_option_can_cite_a_prior_read_without_transferring_other_alternatives(task, override, expected):
+    days = {"start": "2025-01-01", "end": "2025-01-03"}
+    calls = []
+    key = dict(period=None, rule="both", projection="p", method="m", choices={"0": "unproven", "1": "allowed"})
+
+    async def read():
+        calls.append(1)
+        if len(calls) == 1:
+            return {"feedback": {"period": days, "results": [
+                {"issue": {"code": "no_control"}}, {"value": "3", "proof": {"complete": True}}],
+                "examples": [{"key": ["x"]}], "comparisons": [{"status": "missing_evidence"}]}}
+        return {"feedback": {"results": []}}
+
+    async def evaluate(s, p, state, op, period):
+        return await op.evidence("trial", key, read)
+
+    await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=1), evaluate)
+    key = {**dict(period=days, rule="allowed", projection="p", method="m"), **override}
+    selected = await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=2), evaluate)
+    assert len(calls) == expected
+    if expected == 1:
+        assert selected["resources"]["used"]["cache_hits"] == 1
+        chosen = selected["trial"]["feedback"]
+        assert not chosen["examples"] and not chosen["comparisons"]
+        assert len(chosen["results"]) == 1 and chosen["results"][0]["value"] == "3"
+
+
+async def test_unresolved_receipt_cannot_be_pushed_out_of_the_recovery_window(task):
+    x = turn(task, request_id="old-request")
+    await x.reserve()
+    with pytest.raises(TimeoutError):
+        await x.invoke(Metered(fail=True), [])
+    await x.abort(TimeoutError())
+    for _ in range(103):
+        task.s.add(TallyLearningAction(actor_id=x.actor, study_id=new_id(), revision=1,
+                                      request_key=new_id(), intent=new_id(), kind="answer",
+                                      status="saved", expires_at=utcnow(),
+                                      usage=dict(models=[], reads=[], kind="answer", interview=False)))
+    task.s.add(TallyLearningAction(actor_id="other", study_id=new_id(), revision=1,
+                                  request_key=new_id(), intent=new_id(), kind="answer", status="unknown",
+                                  expires_at=utcnow(), usage=dict(models=[], reads=[], kind="answer", interview=False)))
+    await task.s.commit()
+    receipts = await learning_turn.actions(task.s, task.p)
+    assert len(receipts) == 101
+    assert [r["action"] for r in receipts if r["status"] == "unknown"] == [x.action_id]
+    assert receipts[-1]["counts"]["output_unknown"] == 1

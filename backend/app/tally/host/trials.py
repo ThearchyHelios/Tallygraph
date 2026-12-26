@@ -197,10 +197,39 @@ def _feedback(defs, old, results, witnesses, period):
             samples.add(key)
     examples = [{"key": list(key), "inclusion": [w.get(key) if w is not None else None for w in witnesses]}
                 for key in sorted(samples)]
-    return {"period": period.wire() if period else None, "results": results[:n], "different": len(changed),
+    comparable = any(pair["status"] in ("different", "same_observed") for pair in pairs)
+    return {"period": period.wire() if period else None, "results": results[:n],
+            "different": len(changed) if comparable else None,
             "prior": results[-1] if has_prior else None, "comparisons": pairs, "examples": examples,
             "previous_fields": {k: v.kind for k, v in old.program.domains.items()} if old else {},
             "changed_batch_or_mapping": bool(old and not has_prior)}
+
+
+def _trial_key(state, period, method, defs, links):
+    key = _key(state, period, method)
+    key["projection"] = digest({k: link.wire() for k, link in links.items()})
+    variants = state["proposal"]["variants"]
+    if len(variants) > 1 and not state.get("previous"):
+        # Only a whole tested alternative, with the very same read projection,
+        # may be reused. No narrowing of sources, domains or the trial period.
+        key["choices"] = {}
+        for i, (d, option) in enumerate(zip(defs, variants)):
+            projection = d.program.links()
+            if any(set(link.fields.values()) != set(links[k].fields.values())
+                   for k, link in projection.items()):
+                continue
+            selection = {**state, "proposal": {**state["proposal"], "variants": [option]}}
+            key["choices"][str(i)] = _key(selection, period, method)["rule"]
+    return key
+
+
+def single_result(value, index):
+    feedback = value["feedback"]
+    result = feedback["results"][index]
+    require(not feedback.get("prior") and result.get("proof", {}).get("complete") is True
+            and result.get("value") is not None, "invalid_evidence", "未能核实所选解释的完整试算。")
+    return {**value, "feedback": {**feedback, "results": [result], "comparisons": [],
+                                  "examples": [], "different": None}}
 
 
 async def evaluate(s, p, state, turn, period=None):
@@ -208,7 +237,7 @@ async def evaluate(s, p, state, turn, period=None):
     task = SimpleNamespace(id=turn.uid, revision=turn.revision, state=state)
     defs, links, old = await _plan(s, p, task)
     method = active("observation", True)["fingerprint"]
-    key = _key(state, period.wire() if period else None, method)
+    key = _trial_key(state, period.wire() if period else None, method, defs, links)
 
     async def read():
         raw, receipts, vector = await read_projection(s, p, links)
