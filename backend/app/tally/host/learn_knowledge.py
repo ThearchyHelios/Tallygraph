@@ -12,7 +12,9 @@ from .learn_claims import (
     Subjects, alternative_key, append_event, distinguishable, overlaps,
     publish, replay, same_subject, signature, statements,
 )
-from .learn_decision import affirmative, boundary, ordinal, parse, references, withdrawal
+from .learn_decision import (
+    affirmative, boundary, ordinal, parse, references, selector_span, withdrawal, withdrawal_owner,
+)
 from .learn_review import (
     INPUTS, MEASURE, SLOTS, UNCERTAIN, anchors, atom_key, candidates, covers, differing, effects, facets, guess,
     matches, report_matches, slot_match, terms,
@@ -590,25 +592,31 @@ class Knowledge:
         item.update(state="open", question="", reopened=self.rev, reason=reason)
         return answer
 
-    def withdrawal_target(self, text, record, explicit):
-        fields = set(self.book.fields(text))
-        previous = re.search(r"(?:上次|此前|刚才|之前|先前|原来|原有|原|前次)(?:的)?(?:选择|决定|确认|意见|答复|裁决|裁定)", text)
-        assertions = statements(text, self.book)
+    def withdrawal_target(self, piece, record, explicit):
+        """Check every provided reference against the still-active answer."""
+        speaker = withdrawal_owner(piece)
+        previous = ordinal(piece.payload, 5) if piece.act == "withdraw" else None
+        if not (explicit or piece.payload):
+            return None
         targets = []
         for item in self.issues:
             if item["state"] != "decided" or explicit and item["id"] != explicit:
                 continue
-            if not scoped(item["slot"], record["scope"], text, self.book):
+            if not scoped(item["slot"], record["scope"], piece.body, self.book):
                 continue
             paths = item["paths"] or [item["slot"]]
-            if not set(roles(text)).intersection(INPUTS) <= {root(p) for p in paths}:
+            if piece.side and piece.side not in {root(p) for p in paths}:
                 continue
-            if fields and not fields <= {p.partition(".")[2] for p in paths}:
+            answer = self.answer_for(item)
+            if not answer or answer["actor"] != self.turn.actor:
                 continue
-            if assertions and not all(any(signature(n) == signature(self.locate(loc))
-                                          for loc in item.get("support", []) if self.locate(loc)) for n in assertions):
+            if previous is not None and answer.get("choice") != previous:
                 continue
-            if not (explicit or previous or assertions):
+            if piece.act == "change" and not self.display(item):
+                continue
+            if speaker and not any((n := self.locate(p)) and re.match(
+                    r"^\s*" + re.escape(speaker) + r"\s*(?:建议|提议|主张|认为|称)", n.text(self.book))
+                    for p in item.get("support", ())):
                 continue
             targets.append(item)
         if len(targets) == 1:
@@ -847,7 +855,7 @@ class Knowledge:
         if kind in ("correction", "decision") and pieces:
             first = pieces[0]
             if withdrawal(first) and not re.search(r"[?？]", text):
-                item = self.withdrawal_target(first.body, record, explicit)
+                item = self.withdrawal_target(first, record, explicit)
                 if not item:
                     record["state"] = "unbound"
                     return
@@ -860,7 +868,7 @@ class Knowledge:
                 text = text[pieces[0].start:]
                 replacing = pieces[0].act in ("change", "choose")
             elif first.act == "change" and (kind == "decision" or not statements(text, self.book)):
-                item = self.withdrawal_target(text, record, explicit)
+                item = self.withdrawal_target(first, record, explicit)
                 replacing = True
             if not replacing and re.search(r"撤回|撤销|取消原决定|作废|收回", text):
                 record.update(state="partial", no_change=True, act="reference")
@@ -992,6 +1000,9 @@ class Knowledge:
                 index = index[0]  # Only the common effect on the addressed paths is used.
             else:
                 record.update(choice=index, named=display["variants"][index]["meaning"] == text.strip(" 。"))
+                if span := selector_span(text, index, len(display["variants"])):
+                    offset = record.get("basis", pointer)[0] if not replacing else pointer[1]-len(text)
+                    record["selector"] = ref(self.book.text, offset+span[0], offset+span[1])
             plans = effects(display)
             plan = plans[index]
             # With three options a third field change can hide the fact that
@@ -1055,6 +1066,22 @@ class Knowledge:
     def superseded(self, need):
         pointer = need.cite(self.book)
         for answer in self.answer_parts():
+            if (answer["state"] == "decision" and answer.get("selector")
+                    and overlaps(pointer, answer["selector"]) and need.kind in ("test", "structure")):
+                # Some ordinals are also input aliases. Their role in this
+                # reply was resolved separately, before checking the complete
+                # attached predicate against the original display. Discard
+                # only the extra parse introduced by this exact selector.
+                sides = {root(p) for p in answer["applies"]}
+                alias = set(roles(self.book.read(answer["selector"]))).intersection(INPUTS)
+                if alias - sides and (need.kind == "structure" or root(need.slot) in alias - sides):
+                    row = next((r for r in self.issues if r["id"] == answer["issue_id"]
+                                and r.get("answer") == answer["revision"] and r["state"] == "decided"), None)
+                    if row and any((n := self.locate(p)) and root(n.slot) in sides and n.kind == "test"
+                                   and (need.kind == "structure" or n.field == need.field and n.op == need.op
+                                        and n.value == need.value and n.alternatives == need.alternatives)
+                                   for p in row.get("support", ())):
+                        return True
             if answer["ref"][0] < need.end or not any(slot_match(need.slot, p) for p in answer["applies"]):
                 continue
             if answer["state"] == "correction":

@@ -6,10 +6,11 @@ Negative acts can constrain another explicit choice but never select a default.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass, replace
 
-from .learn_review import INPUTS, anchors, slot_match
+from .learn_claim_guard import exact_atom
+from .learn_review import INPUTS, anchors, slot_match, terms
 from .learn_sources import ROLES, Sources, clauses, prose, root
 
 
@@ -24,6 +25,7 @@ _REJECT = re.compile(r"(?:不|拒绝)(?:予以?)?(?:" + _CHOOSE.pattern + r")|�
 _RETRACT = re.compile(r"撤回|撤销|取消|收回|废止|作废")
 _PREVIOUS = re.compile(r"(?:上次|此前|刚才|之前|先前|原来|原有|原先|原|前次|之前做出)(?:的)?"
                        r"(?:选择|决定|确认|意见|答复|裁决|裁定|决议)")
+_OWNER = re.compile(r"([\w·]{1,32}?)的?" + _PREVIOUS.pattern)
 _OPTION = re.compile(r"(?:第\s*)?(?:方案|备选|候选|解释|口径|选项)?\s*([1-5一二三四五])"
                      r"(?:号|个|条|项|种)?(?:方案|备选|候选|解释|口径|选项)?"
                      r"(?:来)?(?:执行|计算|办理|处理)?")
@@ -33,7 +35,7 @@ _EXPLANATION = re.compile(r"(?:也?就是(?:说)?|也?即|具体(?:为|是)|含�
 _CONTEXT = re.compile(r"(?:经(?:过)?|通过)(?:讨论|审议|评议|核实|核对|复核)(?:后)?|"
                       r"(?:按|依照)(?:该|此|这个|这一|上述|以上)(?:意见|条件|规则|口径|建议|方案|解释)(?:执行|办理|处理)?|"
                       r"(?:今后|以后|继续)(?:沿用|执行)|无需(?:更多|补充)?(?:证据|资料)")
-_REASON = re.compile(r"(?:因为|由于|理由(?:是|为|如下)?[：:]?|原因(?:是|为|如下)?[：:]?|为了|这样(?:能|可))\S")
+_REASON = re.compile(r"(?:因为|由于|(?:理由|原因)(?:是|为|如下)?[：:]?|为了|这样(?:能|可))\s*(?=\S)")
 # A direct statement under answer_kind=decision may specify its own business
 # proposition. Account for the full governing phrase outside the operand.
 _GOVERNOR = re.compile(
@@ -73,8 +75,8 @@ def speech(piece):
     act = "statement"
     if _CONTEXT.fullmatch(raw):
         act = "context"
-    elif _REASON.match(raw):
-        act = "reason"
+    elif marker := _REASON.match(raw):
+        act, text = "reason", raw[marker.end():]
     elif marker := _EXPLANATION.match(raw):
         act, text = "explanation", raw[marker.end():]
     elif marker := _REJECT.match(text):
@@ -117,7 +119,7 @@ def ordinal(text, count):
 
 def affirmative(piece, needs):
     """Verify the full speech frame around a parsed business predicate."""
-    if piece.act not in ("statement", "choose", "change", "explanation") or not needs:
+    if piece.act not in ("statement", "choose", "change") or not needs:
         return False
     if any(n.choice or n.background or n.period for n in needs):
         return False
@@ -128,9 +130,10 @@ def affirmative(piece, needs):
         body = piece.body
         for need in sorted(tests, key=lambda n: n.span, reverse=True):
             body = body[:need.span[0]] + " " + body[need.span[1]:]
-        body = _EXPLANATION.sub("", body, count=1) if piece.act == "explanation" else body
         body = _consume(_ACTOR, body.strip())
         body = _consume(_CHOOSE, body)
+        if re.search(r"第[一二]项", body):
+            return False
         body = _ROLE.sub(" ", body)
         body = re.sub(r"(?:的(?:记录|对象))?(?:执行|计算|办理|处理|才计入|才纳入)?$", "", body.strip())
         return not _consume(_GOVERNOR, body)
@@ -144,7 +147,16 @@ def withdrawal(piece):
     if not piece.payload:
         return True
     return bool(_PREVIOUS.fullmatch(piece.payload) or _OPTION.fullmatch(piece.payload)
-                or re.fullmatch(r"[\w·]{1,32}?(?:的)?" + _PREVIOUS.pattern, piece.payload))
+                or _OWNER.fullmatch(piece.payload))
+
+
+def withdrawal_owner(piece):
+    if _PREVIOUS.fullmatch(piece.payload):
+        return ""
+    who = _OWNER.fullmatch(piece.payload)
+    if who and who[1] not in ("我", "本人", "我方", "我们"):
+        return who[1]
+    return ""
 
 
 def boundary(piece):
@@ -156,9 +168,6 @@ def boundary(piece):
 
 def boundary_indices(piece, options, paths, recorded, required):
     """Compare exact pre-interview endpoints, independently of model labels."""
-    from .learn_claim_guard import exact_atom
-    from .learn_review import terms
-
     by_end = {}
     for _, need in recorded:
         if (need.kind != "test" or need.op not in ("ge", "le", "gt", "lt") or not need.field
@@ -183,12 +192,49 @@ def boundary_indices(piece, options, paths, recorded, required):
     return set()
 
 
+def components(pieces):
+    """A parenthesis or colon can attach a qualification to an ordinal.
+
+    Keep both checks. In particular an ordinal cannot become a role in a
+    predicate, and the predicate cannot override the ordinal.
+    """
+    for piece in pieces:
+        number = _OPTION.match(piece.payload)
+        if not number or piece.act not in ("choose", "change", "statement"):
+            yield piece
+            continue
+        rest = piece.payload[number.end():].strip()
+        if not rest or rest[0] not in "（(：:":
+            yield piece
+            continue
+        if rest[0] in "（(" and rest[-1] not in "）)":
+            yield piece
+            continue
+        text = rest[1:-1] if rest[0] in "（(" else rest[1:]
+        if not text.strip():
+            yield piece
+            continue
+        yield replace(piece, payload=number[0], body=piece.body[:-len(rest)].strip())
+        for clause in parse(text):
+            yield replace(clause, act="explanation") if clause.act == "statement" else clause
+
+
+def selector_span(text, choice, count):
+    """Locate the original selector, independently of the role in its qualifier."""
+    for piece in parse(text):
+        if piece.act not in ("choose", "change", "statement"):
+            continue
+        number = _OPTION.match(piece.payload)
+        if number and ordinal(number[0], count) == choice:
+            start = piece.start + text[piece.start:piece.end].rfind(piece.payload)
+            return start, start+len(number[0])
+
+
 def references(text, options, paths, book, recorded):
     """Return independently constrained indices and predicates, or no mandate."""
     if re.search(r"[?？]", prose(text)):
         return
-    all_ids = set(range(len(options)))
-    allowed = all_ids.copy()
+    allowed = set(range(len(options)))
     explicit = directed = False
     rejected = set()
     requirements = []
@@ -203,17 +249,27 @@ def references(text, options, paths, book, recorded):
         allowed &= exact
         explicit = True
         pieces = []
-    for piece in pieces:
+    for piece in components(pieces):
         if piece.side and not any(root(k) == piece.side for k in paths):
             return
         if piece.act == "context":
             continue
-        if piece.act == "reason" and directed and not book.fields(piece.body):
-            continue
+        if piece.act in ("explanation", "reason"):
+            if not explicit and not requirements:
+                return
+            if (piece.act == "reason" and not piece.side and not book.fields(piece.body)
+                    and not _OPTION.fullmatch(piece.payload) and not re.search(_ENDPOINT, piece.payload)
+                    and not _CHOOSE.search(piece.payload) and not _REJECT.search(piece.payload)):
+                continue
+            plain = _EXPLANATION.sub("", piece.body, count=1) if piece.act == "explanation" else (
+                _REASON.sub("", piece.body, count=1))
+            piece = replace(piece, act="statement", body=plain)
         if piece.act == "withdraw":
             return
         target = piece.payload
         index = ordinal(target, len(options))
+        if index is not None and piece.act == "statement" and not piece.side and target != piece.body:
+            return
         by_name = {i for i, opt in enumerate(options) if opt["meaning"] in (piece.body, target)}
         if piece.act == "reject":
             if index is None and not by_name:
@@ -241,7 +297,7 @@ def references(text, options, paths, book, recorded):
         needs = [n for n in anchors(local) if n.kind in ("test", "input", "connective", "structure")]
         if not affirmative(piece, needs) or any(n.kind == "structure" for n in needs):
             return
-        if not any(slot_match(n.slot, k) for n in needs for k in paths):
+        if not all(any(slot_match(n.slot, k) for k in paths) for n in needs):
             return
         requirements.extend((need, local) for need in needs)
     if rejected and not directed:

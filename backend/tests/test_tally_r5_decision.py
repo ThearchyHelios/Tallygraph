@@ -190,3 +190,57 @@ def test_explanation_must_agree_with_the_source_and_display_at_review(domain, te
     saved = store(data, mem, review, proposal)
     _, later, _ = resume(saved, discover=True)
     assert later.issues[0]["answer"] == 2 and not later.pending()
+
+
+@pytest.mark.parametrize("domain", DOMAINS)
+@pytest.mark.parametrize("template,choice", [
+    ("说明：分母 {f}>{v}。", None),
+    ("复核第二项", None),
+    ("举例说明，分母 {f}>{v}。", None),
+    ("我选择第二项（分母 {f}>={v}）。", None),
+    ("我选择第二项（分母 {f}>{v}）。", 1),
+    ("我采用第一项：分母 {f}>={v}。", 0),
+    ("我选择第二项，因为分母 {f}>{v}。", 1),
+    ("我选择第二项，因为分母 {f}>={v}。", None),
+    ("我选择第一项，理由是第二项。", None),
+    ("我不选第二项，也就是分母 {f}>{v}。", None),
+    ("我反对第一项。", None),
+    ("我采用第二项，理由是边界不计入。", 1),
+    ("我采用第二项，理由是边界计入。", None),
+])
+def test_explanation_is_neither_an_independent_choice_nor_an_override(domain, template, choice):
+    data, key, prop = ask(*domain)
+    text = template.format(f=domain[1], v=domain[2])
+    _, mem, review = resume(data, text, issue=key, discover=True)
+    if choice is None:
+        assert mem.new["state"] != "decision"
+        assert mem.pending() and not mem.ledger["excluded"]
+    else:
+        assert mem.new.get("choice") == choice
+        assert not mem.protect(draft(prop["variants"][choice]))
+        assert mem.protect(draft(prop["variants"][1-choice]))
+        rule = prop["variants"][choice]
+        loc = mem.book.cite(rule["quote"])
+        assert not review.check({"proposal": draft(rule), "locations": [loc[:2]]}, {})
+
+
+@pytest.mark.parametrize("reply", ["撤回第二项", "撤回他人上次的决定", "撤回外部组先前的意见"])
+def test_retraction_object_must_match_the_previous_decision(reply):
+    data, key, prop = ask()
+    data, mem, rev = resume(data, "第一项", issue=key)
+    accepted = store(data, mem, rev, draft(prop["variants"][0]))
+    _, later, _ = resume(accepted, reply, issue=key, kind="correction", discover=True)
+    assert later.answers[0]["state"] == "decision"
+    assert later.ledger["excluded"][0]["current"]
+
+
+def test_interview_and_original_choice_survive_an_unrelated_relogin_and_implicit_reselection():
+    data, key, prop = ask()
+    data, mem, rev = resume(data, "第一项", issue=key)
+    accepted = store(data, mem, rev, draft(prop["variants"][0]))
+    restored = store(*resume(accepted))
+    _, later, _ = resume(restored, "我改选第二项。", kind="correction", discover=True)
+    assert later.new.get("choice") == 1
+    assert later.new["interview"] == later.answers[0]["interview"]
+    assert not later.protect(draft(prop["variants"][1]))
+    assert later.protect(draft(prop["variants"][0]))
