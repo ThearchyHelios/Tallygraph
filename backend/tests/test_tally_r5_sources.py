@@ -1,0 +1,167 @@
+"""Pair and identity controls with the exact same physical schemas."""
+from copy import deepcopy
+
+import pytest
+
+from app.tally.host import learn_evidence as evidence
+from app.tally.host.learn_review import anchors
+from app.tally.host.learn_sources import Sources
+
+
+def asset(name, **columns):
+    return dict(table=name, source_id="unit", snapshot_id="freeze", name="同批文件",
+                columns=columns or dict(biz="DATE", code="TEXT", serial="TEXT", mass="INTEGER"))
+
+
+def study(text):
+    grain = dict(day="biz", keys=["code", "serial"])
+    prop = dict(fact=dict(table="X1", **grain), roster=dict(table="X2", **deepcopy(grain)),
+                variants=[dict(meaning="按日计数", quote="逐日计数", population=[],
+                               left=dict(op="count", where=[], field=None), right=None)], axes={},
+                name="按日计数", unit="个", question="", unresolved=[])
+    return dict(materials=text, proposal=prop, tables={"X1": asset("detail"), "X2": asset("scheduled")})
+
+
+def bind(state):
+    book = Sources(state)
+    return evidence.source_binding(book, state["proposal"], lambda p: not p.background and not p.choice,
+                                   needs=anchors(book))
+
+
+ACTIVE = "X1 是本次实报明细。X2 是独立应报登记表。"
+
+
+@pytest.mark.parametrize("other", [
+    "上批 X3 是独立应报清单。", "当前抽样观察 X3 作为应报清单。",
+    "假设 X3 是独立应报清单。", "旧版 X3 是独立应报清单。", "X3 是另一份独立应报清单。",
+])
+def test_competing_role_must_have_applicable_authority(other):
+    state = study(ACTIVE + other)
+    state["tables"]["X3"] = asset("confounder")
+    error, proof = bind(state)
+    if other.startswith("X3"):
+        assert error and not proof
+    else:
+        assert not error
+        assert all("X3" not in Sources(state).read(p) for p in proof["references"])
+    state["proposal"]["roster"]["table"] = "X3"
+    assert bind(state)[0]
+
+
+@pytest.mark.parametrize("text", [
+    ACTIVE, "X2 为独立应报名册，X1 为实收记录。", "旧版 X2 仅供参考，现行 X2 是独立应报登记表。X1 是实际记录。",
+])
+def test_positive_role_evidence_is_local_and_order_independent(text):
+    state = study(text)
+    error, proof = bind(state)
+    assert not error and proof["pair"] == evidence.identity(state["proposal"])
+    refs = [Sources(state).read(p) for p in proof["references"]]
+    assert any("X1" in s for s in refs) and any("X2" in s and "旧版" not in s for s in refs)
+    state["proposal"]["fact"], state["proposal"]["roster"] = state["proposal"]["roster"], state["proposal"]["fact"]
+    assert bind(state)[0]
+
+
+@pytest.mark.parametrize("text", [
+    "X1 是实报明细。X2 是实报明细的镜像。",
+    "X1 记录实际交付。X2 从 X1 复制生成应报清单。",
+    "X1 记录实际交付。X2 是实报的汇总清单。",
+    "X1 记录实际交付。X2 只用于抽样核对。",
+    "X1 为实际记录。X2 的独立性待核。",
+    "X1 为实际明细。X2 的应报清单是一项假设。",
+    "X1 是实报明细。旧版 X2 是独立应报名册。",
+    "X1 是实报明细。X2 是其他指标的应报登记表。",
+    "X1 是实报明细。X2 记载管理员。",
+    "X1 是实报明细。X2 列数与明细相同。",
+    "X1 为实收。X2 为独立应报清单。X2 实际来自 X1 的镜像。",
+])
+def test_shape_cannot_supply_independence_or_an_unassigned_control(text):
+    state = study(text)
+    error, detail = bind(state)
+    assert error and not detail
+
+
+@pytest.mark.parametrize("change", ["version", "source", "projection", "copied"])
+def test_positive_document_does_not_cancel_projection_or_snapshot_conflicts(change):
+    state = study(ACTIVE)
+    assert not bind(state)[0]
+    roster = state["tables"]["X2"]
+    if change == "version":
+        roster["snapshot_id"] = "other"
+    if change == "source":
+        roster["source_id"] = "elsewhere"
+    if change == "projection":
+        state["tables"]["X1"]["columns"].pop("serial")
+    if change == "copied":
+        state["materials"] += "X2 是由 X1 复制出的派生表。"
+    assert bind(state)[0]
+
+
+@pytest.mark.parametrize("relation,expected", [
+    ("biz 对应 stamp。code 对应 person。serial 对应 trip。", True),
+    ("biz、code、serial 依次对应 stamp、person、trip。", True),
+    ("业务日 biz 对应 stamp。业务键 code 对应 person。业务键 serial 对应 trip。", True),
+    ("业务日 biz 对应 stamp。业务键 code 对应 trip。业务键 serial 对应 person。", False),
+    ("biz 与 stamp 是联合键。code 与 person 是联合键。serial 与 trip 是联合键。", False),
+    ("假设 biz 对应 stamp。code 对应 person。serial 对应 trip。", False),
+    ("biz 对应 stamp。code 对应 person。serial 对应 trip。code 对应 trip。", False),
+])
+def test_alias_joins_require_an_ordered_independent_mapping(relation, expected):
+    state = study(ACTIVE + relation)
+    state["tables"]["X2"]["columns"] = dict(stamp="DATE", person="TEXT", trip="TEXT")
+    state["proposal"]["roster"].update(day="stamp", keys=["person", "trip"])
+    error, proof = bind(state)
+    assert (not error) is expected, error
+    if expected:
+        assert any("对应" in Sources(state).read(p) for p in proof["references"])
+        state["proposal"]["roster"]["keys"].reverse()
+        assert bind(state)[0]
+
+
+GRAIN = "业务日 biz。联合身份 code 与 serial。"
+
+
+@pytest.mark.parametrize("change", ["none", "same_table_name", "unfixed", "wrong_grain", "no_fact", "no_grain"])
+def test_independent_uploaded_sources_require_their_own_roles_pins_and_grain(change):
+    state = study(ACTIVE + GRAIN)
+    x, y = state["tables"].values()
+    y.update(source_id="external", snapshot_id="other")
+    if change == "same_table_name":
+        y["table"] = x["table"]
+    elif change == "unfixed":
+        y["snapshot_id"] = None
+    elif change == "wrong_grain":
+        for side in ("fact", "roster"):
+            state["proposal"][side]["keys"] = ["code"]
+    elif change == "no_fact":
+        state["materials"] = "X2 为独立应报清单。" + GRAIN
+    elif change == "no_grain":
+        state["materials"] = ACTIVE
+    book = Sources(state)
+    assert not list(evidence.control_hypotheses(book, state["proposal"]["fact"], lambda part: True))
+    error, proof = bind(state)
+    if change in ("none", "same_table_name"):
+        assert not error and not proof["pending"]
+        assert set(proof["sources"]) == {"X1", "X2"}
+        assert {item["role"] for item in proof["roles"]} == {"fact", "roster"}
+        assert proof["control_projection"] == ["biz", "code", "serial"]
+    else:
+        assert error and not proof
+
+
+def test_only_an_explicit_pair_entitles_a_formal_claim_after_a_provisional_trial():
+    from types import SimpleNamespace
+
+    from app.tally.host.learn_claim_evidence import project_evidence
+    from app.tally.host.learn_knowledge import Knowledge
+    from app.tally.host.learn_review import Review
+
+    for text, missing in [("X2 为独立应报清单。", True), (ACTIVE, False)]:
+        state = dict(study(text + GRAIN), object="supply")
+        book = Sources(state)
+        memory = Knowledge(state, SimpleNamespace(uid="local", actor="user", revision=1, incoming={}), book)
+        review = Review(book, memory)
+        gap, relation = bind(state)
+        assert not gap and bool(relation["pending"]) == missing
+        memory.ledger["relation"] = relation
+        project_evidence(memory, state, review)
+        assert any(g["kind"] == "relation" for g in review.gaps) == missing

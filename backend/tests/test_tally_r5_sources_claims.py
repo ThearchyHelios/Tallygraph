@@ -30,3 +30,20 @@ def test_a_correction_binds_its_own_location_without_using_an_old_or_adjacent_op
     review.claims[0].pop("corrections")
     bind_claims(memory, proposal, review)
     assert not memory.ledger["bindings"]
+
+
+def test_projection_receipt_tracks_both_sides_but_ignores_an_unrelated_catalog_change():
+    from app.tally.host.learn_claim_evidence import dependencies, pin_evidence, stale
+
+    tables = {t: dict(table=t, snapshot_id="v1", columns={"k": "TEXT"}) for t in ("in", "out", "other")}
+    data = dict(object="track", materials="核对到场和登记。", tables=tables, zone="UTC")
+    memory = Knowledge(data, SimpleNamespace(uid="verify", actor="clerk", incoming={}, revision=1), Sources(data))
+    probe = dict(tool="check_correspondence", table="in", args=dict(other_table="out"), status="observed")
+    pin_evidence(memory, {"probes": [probe]})
+    pins = memory.ledger["probe_refs"][0]["pins"]
+    assert set(pins) == {"in", "out"}
+    tables["other"]["snapshot_id"] = "v2"
+    assert not stale(pins, dependencies(tables, "UTC"))
+    assert stale(pins, dependencies(tables, "Asia/Shanghai"))
+    tables["out"]["snapshot_id"] = "v3"
+    assert stale(pins, dependencies(tables, "UTC"))

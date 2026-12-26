@@ -33,7 +33,7 @@ def pin_evidence(memory, work):
             append_event(ledger, "trial", trial, dependencies=trial.get("effects", ()))
     probes = work.get("probes")
     if probes:
-        used = {p.get("table") for p in probes}
+        used = {table for p in probes for table in (p.get("table"), p.get("args", {}).get("other_table"))}
         record = {"revision": memory.rev, "source": memory.source, "receipt": digest(probes),
                   "pins": {key: v for key, v in memory.pins.items() if key in used}}
         ledger.setdefault("probe_refs", []).append(record)
@@ -110,6 +110,13 @@ def project_evidence(memory, work, review):
     old = ledger.get("bindings", {})
     prior_limits = ledger.get("restricted", [])
     if work.get("proposal"):
+        relation = ledger.get("relation") or {}
+        if relation.get("pending"):
+            review.gap(0, "roster", relation["pending"], relation["references"][0], "relation")
+        supplement = relation.get("supplement") or {}
+        period = (work.get("trial") or {}).get("feedback", {}).get("period")
+        if supplement.get("period") and supplement["period"] != period:
+            review.gap(0, "identity", "补键所依赖的反例与本次试算期间不一致。", supplement["option"], "relation")
         bind_claims(memory, work["proposal"], review)
     else:
         # A failed attempt has no live draft. Its still-valid premises survive.

@@ -11,7 +11,7 @@ from copy import deepcopy
 from ..contracts import digest
 from ..tsm.knowledge import Proposal
 from .learn_authority_coverage import check_coverage as check_coverage, coverage_basis as coverage_basis
-from .learn_sources import NON_RULE, OPTIONAL, clauses, mentions, prose, ref, roles
+from .learn_sources import OPTIONAL, mentions, prose, roles
 
 
 def relation_key(table):
@@ -27,49 +27,85 @@ def identity(proposal):
     return {k: deepcopy(proposal.get(k)) for k in ("fact", "roster")}
 
 
-_FACT_ROLE = re.compile(r"实际|事实|实收|实报|实到|实测|返回|已收")
-_CONTROL_ROLE = re.compile(r"独立|事前|预先|预定|应报|应有|应到")
-_REGISTER = re.compile(r"登记|名单|清单|名册|注册|应报|计划|台账|底册|清册")
+_FACT_ROLE = re.compile(r"实际|事实|实收|实报|实到|实测|返回|已收|明细|\b(?:actual|observed|facts?|returns?)\b", re.I)
+_CONTROL_ROLE = re.compile(r"独立|事前|预先|预定|应报|应有|应到|\b(?:independent|expected)\b", re.I)
+_REGISTER = re.compile(r"登记|名单|清单|名册|注册|应报|计划|台账|底册|清册|日程|\b(?:roster|register|schedule)\b", re.I)
+_INDEPENDENT = re.compile(r"独立|事前|预先|预定|预登记|\bindependent\b", re.I)
 _DISCLAIMER = re.compile(r"未提供|无独立|暂无|缺少|不再|并非|不是|不独立|非独立|不可|无法|不得|待确认")
+_DERIVATION = re.compile(r"镜像|副本|复印|复制|拷贝|派生|导出|翻制|汇总生成|\b(?:copy|mirror|derived|duplicate)\b", re.I)
+# Match a positive designation at the relation boundary. Incidental mentions,
+# predicate values and a field *about* a roster are not designations.
+_LINK = re.compile(r"^\s*(?:表格?|文件|数据集)?\s*(?:另|也)?(?:为|是|系|作(?:为)?|负责|记录|提供|用作|"
+                   r"用于|存放|记载|保存|承载|存储|来自|"
+                   r"\b(?:is|as|contains|records|provides)\b)?\s*"
+                   r"(?:(?:当前|现行|本次|本批|当期|正式|业务|另?一份|一张|当日|每日|逐日|一张表|"
+                   r"\b(?:an?|the|current)\b)\s*)*", re.I)
+_END = re.compile(r"(?:选用|使用|采用|取自|见|记在|记录在|来自|存放(?:在|于)|对应|依据|以|为|是|由|"
+                  r"\b(?:in|from|is|use)\b|[：:=])?\s*(?:表|文件)?\s*$", re.I)
 
 
-def _declarations(book, usable):
-    """Resolve active, individually named source spans independently of the model.
-
-    A table identifier inside a predicate value or a bare catalog listing does
-    not identify a source. Pair constraints below still have to prove direction.
-    """
+def _current(book, usable):
     for part in book.parts:
-        if not usable(part):
+        if part.background:
             continue
-        for section in clauses(part.body):
-            text = prose(section.group())
-            if _DISCLAIMER.search(text) or re.search(NON_RULE, text, re.I):
-                continue
-            names = named(text, book.tables)
-            if len(names) != 1:
-                continue
-            name, = names
-            metadata = book.tables[name]
-            rest = text
-            for identifier in (name, metadata.get("table"), metadata.get("name")):
-                if identifier and mentions(rest, identifier):
-                    rest = rest.replace(identifier, " ")
-            if not any(c.isalpha() for c in rest):
-                continue
-            pointer = ref(book.text, part.start + section.start(), part.start + section.end())
-            yield name, rest, pointer
+        for section in book.statements(part):
+            if (not section.background and not section.choice and usable(section)
+                    and book.authority(section.start, section.end)["active"]):
+                yield part, section
 
 
-def source_roles(book, usable):
-    """Locate role mentions once for both pre-trial searches and validation."""
-    actual, controls, references = set(), set(), []
-    cited = {}
-    for table, clause, pointer in _declarations(book, usable):
+def _designation(text, tag, meta):
+    """Classify the assertion about this named relation, independent of the projection."""
+    name = next(label for label in (tag, meta.get("table"), meta.get("name")) if label and mentions(text, label))
+    left, _, right = text.partition(name)
+    # A preceding property name can be the subject ("roster comes from …").
+    # Otherwise require an immediate role on the predicate side ("… supplies …").
+    noun = _LINK.sub("", right).strip()
+    subject = _END.sub("", left).strip()
+    if _DERIVATION.search(text):
+        return "derived"
+    for phrase in (noun, subject):
+        role = _LINK.sub("", phrase)
+        if _CONTROL_ROLE.match(role) and _REGISTER.search(role):
+            return "roster" if _INDEPENDENT.search(role) else "register"
+        if _REGISTER.match(role) and _INDEPENDENT.search(role):
+            return "roster"
+        if _FACT_ROLE.match(role) and not _REGISTER.search(role):
+            return "fact"
+        if re.match(r"日程|计划表|\bschedule\b", role, re.I):
+            return "schedule"
+    if re.match(r"\s*(?:也|另)?(?:记录|记载|采集|收集|存储)\s*\w", right):
+        return "record"
+    return None
+
+
+def _declarations(book, sections):
+    """Bind one current table declaration to its original subject and location."""
+    for _, part in sections:
+        text = prose(part.body)
+        if _DISCLAIMER.search(text):
+            continue
+        names = named(text, book.tables)
+        if len(names) > 1 and _DERIVATION.search(text):
+            for name in names:
+                yield name, "derived", book.reference(part)
+        if len(names) != 1:
+            continue
+        name, = names
+        role = _designation(text, name, book.tables[name])
+        if role:
+            yield name, role, book.reference(part)
+
+
+def _roles(declarations):
+    actual, controls, references, cited = set(), set(), [], {}
+    for table, role, pointer in declarations:
+        if role == "derived":
+            continue
         cited.setdefault(table, []).append(pointer)
-        if ("roster" in roles(clause) or "独立" in clause) and not _FACT_ROLE.search(clause):
+        if role == "roster":
             controls.add(table)
-        elif _FACT_ROLE.search(clause) and "roster" not in roles(clause):
+        elif role == "fact":
             actual.add(table)
         else:
             continue
@@ -77,24 +113,31 @@ def source_roles(book, usable):
     return actual, controls, references, cited
 
 
+def source_roles(book, usable):
+    """Locate named role and independence assertions before any physical comparison."""
+    return _roles(_declarations(book, _current(book, usable)))
+
+
 def control_hypotheses(book, fact, usable):
     """Hypotheses only, bounded by the existing same-snapshot correspondence tool."""
-    actual, controls, _, cited = source_roles(book, usable)
+    sections = list(_current(book, usable))
+    declarations = list(_declarations(book, sections))
+    actual, controls, _, cited = _roles(declarations)
     source = book.tables[fact["table"]]
     if actual and actual != {fact["table"]}:
         return
     columns = [fact["day"], *fact["keys"]]
+    derived = {name for name, kind, _ in declarations if kind == "derived"}
     for name, table in book.tables.items():
         if (name == fact["table"] or not table.get("snapshot_id") or controls and name not in controls
-                or len(cited) >= 2 and name not in cited
+                or name in derived or len(cited) >= 2 and name not in cited
                 or any(table.get(k) != source.get(k) for k in ("source_id", "snapshot_id"))
                 or not all(table["columns"].get(col) == source["columns"][col] for col in columns)):
             continue
-        for part in book.parts:
-            text = part.body
-            if (usable(part) and not _DISCLAIMER.search(text) and _CONTROL_ROLE.search(text)
-                    and _REGISTER.search(text)
-                    and (name in named(text, book.tables) or _FACT_ROLE.search(text))):
+        for _, part in sections:
+            text = prose(part.body)
+            if (not _DISCLAIMER.search(text) and _INDEPENDENT.search(text) and _REGISTER.search(text)
+                    and (name in controls and name in named(text, book.tables) or _FACT_ROLE.search(text))):
                 yield name, part
                 break
 
@@ -120,107 +163,167 @@ def _supplement(book, usable, proposal, fixed, exclusions):
         if all(before[k] and set(before[k]["keys"]) == fixed
                and before[k] == {**pair[k], "keys": pair[k]["keys"][:len(fixed)]}
                for k in pair):
-            return {"failed": item["effect"], "vector": item["ref"], "option": book.reference(evidence[0])}
+            return {"failed": item["effect"], "vector": item["ref"], "option": book.reference(evidence[0]),
+                    "period": item.get("period")}
 
 
-def _label_map(book, usable, a, b, fk, rk):
-    """Join two declarations on their actual ordered role labels, never on observed values."""
-    declarations, assignments = [], []
-    for part in book.parts:
-        if not usable(part) or _DISCLAIMER.search(part.body):
+_MAP = re.compile(r"(?:分别|依次|逐项|一一)?(?:对应(?:于|到)?|映射(?:到|至|为)?|等同于)|"
+                  r"↔|→|->|\b(?:maps? to|corresponds? to)\b", re.I)
+
+
+def _mapping(book, sections, a, b, fk, rk):
+    """Join explicit column pairs or two declarations of the same semantic labels.
+
+    One-to-one labels are directional. Equal counts, a sentence mentioning
+    two key columns, or physical column order cannot supply the missing link.
+    """
+    links, labeled, definitions, spans = [], [], [], set()
+    for part, section in sections:
+        text = prose(section.body)
+        if _DISCLAIMER.search(text):
             continue
-        tables = named(part.body, book.tables)
-        for section in clauses(part.body):
-            text = prose(section.group())
-            fields = list(book.fields(text))
-            if (not tables or tables == {a}) and set(fields) == set(fk) and "identity" in roles(text):
-                declarations.append((text, part))
-            if tables != {b} or set(fields) != set(rk):
-                continue
-            # Require an explicit one-to-one role assignment rather than
-            # assigning columns by physical order in the schema.
-            for operator in ("对应", " maps to ", " → ", " -> "):
-                left, link, right = text.partition(operator)
-                if not link or list(book.fields(left)) != fields or book.fields(right):
-                    continue
-                labels = [label.strip() for label in re.split(r"、|及|和|\band\b", right)]
-                if len(labels) == len(set(labels)) == len(fields) and all(labels):
-                    assignments.append((dict(zip(fields, labels)), part))
-    if len(assignments) != 1:
-        return []
-    labels, assignment = assignments[0]
-    matches = []
-    for text, part in declarations:
-        positions = [(m.group(), text[:m.start()].rstrip()) for m in book.names.finditer(text)]
-        if len(positions) != len(fk):
+        tables = named(text, book.tables) or named(prose(part.body), book.tables)
+        if tables - {a, b}:
             continue
-        related = {field: {name for name, label in labels.items() if prefix.endswith(label)}
-                   for field, prefix in positions}
-        if all(related.get(x) == {y} for x, y in zip(fk, rk)):
-            matches.append(part)
-    return [book.reference(p) for p in (*matches, assignment)] if len(matches) == 1 else []
+        fields = list(section.fields)
+        if (not tables or tables == {a}) and set(fields) == set(fk) and "identity" in section.roles:
+            definitions.append((text, section))
+        join = _MAP.search(text)
+        if not join or not fields:
+            continue
+        left, right = text[:join.start()], text[join.end():]
+        x, y = book.fields(left), book.fields(right)
+        if not x:
+            continue
+        if not y and tables == {b} and set(x) == set(rk):
+            labels = [label.strip() for label in re.split(r"、|及|和|\band\b", right)]
+            if len(labels) == len(set(labels)) == len(x) and all(labels):
+                labeled.append((dict(zip(labels, x)), section))
+            continue
+        if not y or not (set(x) | set(y)) & (set(fk) | set(rk)):
+            continue
+        # Require the correspondence operator to belong to the fields.
+        # An intervening assertion (or a negation) is not a positive link.
+        if not re.fullmatch(r"\s*(?:列|字段)?\s*", left.rpartition(x[-1])[2]):
+            continue
+        if len(x) != len(y) or len(x) > 1 and not re.search(r"分别|依次|逐项|一一|\brespectively\b", text, re.I):
+            return None
+        if named(left, book.tables) == {b} or (not set(x) <= set(fk) and set(y) <= set(fk)):
+            x, y = y, x
+        if not (set(x) & set(fk) or set(y) & set(rk)):
+            continue
+        links.extend((col, other, section) for col, other in zip(x, y))
+        spans.add((section.start, section.end))
+    for assignment, statement in labeled:
+        for sentence, definition in definitions:
+            positions = [(m[0], sentence[:m.start()].rstrip()) for m in book.names.finditer(sentence)]
+            pairs = [(name, target) for name, prefix in positions for label, target in assignment.items()
+                     if prefix.endswith(label)]
+            if len(pairs) == len(fk) and {name for name, _ in pairs} == set(fk):
+                for name, target in pairs:
+                    links.extend(((name, target, definition), (name, target, statement)))
+    if labeled and not links:
+        return None
+    expected = set(zip(fk, rk))
+    supplied = {(x, y) for x, y, _ in links}
+    if supplied - expected or any(x != y and (x, y) not in supplied for x, y in expected):
+        return None
+    return [book.reference(s) for s in dict.fromkeys(section for _, _, section in links)], spans
+
+
+def _direction(book, sections, declarations, a, b, cols, fk, rk, cross_source):
+    actual, controls, references, cited = _roles(declarations)
+    if any(role == "derived" and name in {a, b} for name, role, _ in declarations):
+        return
+    if actual - {a} or controls - {b}:
+        return
+    if cross_source and (actual != {a} or controls != {b}):
+        return
+    # A directed record/schedule declaration can be corroborated by an
+    # independently cited measurement. A count over shared keys cannot.
+    records = {name for name, role, _ in declarations if role == "record"}
+    schedules = {name for name, role, _ in declarations if role == "schedule"}
+    measures = cols - set(fk)
+    located = {field for _, s in sections for field in s.fields if field in measures}
+    owners = {k for k, t in book.tables.items() if (set(fk) | located) <= t["columns"].keys()}
+    projected = bool(located) and (owners & cited.keys() if len(cited) >= 2 else owners) == {a}
+    pending = ""
+    if not actual and not (projected and (not records or records == {a})):
+        # A fixed, named control can still be used for a trial of the
+        # sole possible direction. Preserve the missing assertion as a gap.
+        if controls != {b} or owners - {b} != {a} or records - {a}:
+            return
+        pending = "待核实事实来源，独立清单本身不能证明另一张表的用途。"
+    if not controls and not (schedules == {b} and records == {a} and projected):
+        # For an unnamed role, require the original measurement and a
+        # separately described registry. A matching shape alone is insufficient.
+        independence = [book.reference(s) for _, s in sections if _INDEPENDENT.search(s.body)
+                        and _REGISTER.search(s.body) and not _DISCLAIMER.search(s.body)
+                        and not named(prose(s.body), book.tables)]
+        choices = {key for key, t in book.tables.items() if key != a and set(rk) <= t["columns"].keys()}
+        if not projected or choices != {b} or any(role == "register" and name != b
+                                                    for name, role, _ in declarations):
+            return
+        if not independence:
+            # An explicitly typed grain may be published with role-labelled
+            # tables. Require both labels and independent documentary operands.
+            labels = [str(book.tables[name].get("table", "")).replace("_", " ") for name in (a, b)]
+            grain = {field for _, s in sections if {"time", "identity"} & set(s.roles) for field in s.fields}
+            if not (_FACT_ROLE.search(labels[0]) and "roster" in roles(labels[1]) and set(fk) <= grain):
+                return
+        references.extend(independence)
+    for name in (a, b):
+        references.extend(p for p in cited.get(name, ()) if p not in references)
+    return references, pending
 
 
 def source_binding(book, proposal, usable, *, needs=(), exclusions=()):
-    """Check the direction and order of the entire pair before using *its* evidence.
-
-    Enumerate only visible table pairs, not arbitrary column permutations. A competing
-    assignment remains possible until the document or the required projection excludes it.
-    """
+    """Check source purposes, ordered roles and the full required projection."""
     catalog = book.tables
     fact, control = proposal["fact"], proposal.get("roster")
     if not control:
         return None, {}
     a, b = fact["table"], control["table"]
     fk, rk = [fact["day"], *fact["keys"]], [control["day"], *control["keys"]]
-    if relation_key(catalog[a]) == relation_key(catalog[b]):
-        return "事实与清单指向同一来源，无法独立核对。", {}
+    if a not in catalog or b not in catalog or relation_key(catalog[a]) == relation_key(catalog[b]):
+        return "事实与清单未能定位为两个不同的获准来源。", {}
     if len(fk) != len(rk) or len(set(fk)) != len(fk) or len(set(rk)) != len(rk):
         return "双方日期与身份位置未一一对应。", {}
     cols = set(fk) | set(proposal.get("axes", {}))
     for variant in Proposal.model_validate(proposal).variants:
         cols |= variant.columns()
-    eligible = {(x, y) for x, tx in catalog.items() for y, ty in catalog.items()
-                if relation_key(tx) != relation_key(ty)
-                and cols <= tx["columns"].keys() and set(rk) <= ty["columns"].keys()}
-    actual, controls, references, cited = source_roles(book, usable)
-    # Presence in an authorised catalog alone cannot compete with two
-    # separately located source declarations. Neither the ordering of those
-    # declarations nor a same-type column selects the fact side.
-    if len(cited) >= 2:
-        eligible = {(x, y) for x, y in eligible if x in cited and y in cited}
-        for name in (a, b):
-            references.extend(p for p in cited.get(name, ()) if p not in references)
-    mappings, declarations = set(), set()
-    for part in book.parts:
-        if not usable(part):
-            continue
-        for clause in re.split("[，,]", part.body):
-            tables = named(clause, catalog)
-            fields = book.fields(clause)
-            if len(fields) == 2 and len(tables) != 1 and "identity" in roles(clause):
-                mappings.add(frozenset(fields))
-            if tables and fields:
-                declarations.update((t, f) for t in tables for f in fields)
-    for role, used in enumerate((cols, set(rk))):
-        for field in used:
-            declared = {table for table, name in declarations if name == field}
-            if declared and field not in set(fk) & set(rk):
-                eligible = {pair for pair in eligible if pair[role] in declared}
-    if actual:
-        eligible = {pair for pair in eligible if pair[0] in actual}
-    if controls:
-        eligible = {pair for pair in eligible if pair[1] in controls}
-    if eligible != {(a, b)} or len(controls) > 1:
-        return "原件与目录未能唯一支持当前事实和独立清单的方向。请核对来源角色与字段对应。", {}
-    # A bijection on *some* columns is not a declaration of the grain.
-    # Do not accept a simultaneous switch or extension of both sides' keys
-    # when the source already identifies the grain. Track those dependencies
-    # independently from equality of the observed two-sided projection.
-    requirements = [n for n in needs if n.kind in ("key", "day") and not (n.background or n.choice)]
+    if not (cols <= catalog[a]["columns"].keys() and set(rk) <= catalog[b]["columns"].keys()):
+        return "试算投影超出当前指定来源的可见列。", {}
+    cross = catalog[a].get("source_id") != catalog[b].get("source_id")
+    snapshots = [catalog[k].get("snapshot_id") for k in (a, b)]
+    if (cross and not all(snapshots)) or (not cross and catalog[a].get("source_id") and snapshots[0] != snapshots[1]):
+        return "事实与清单缺少可核对的同版快照，不能借用其他批次的证据。", {}
+    sections = list(_current(book, usable))
+    declarations = list(_declarations(book, sections))
+    direction = _direction(book, sections, declarations, a, b, cols, fk, rk, cross)
+    if not direction:
+        return "原件与目录未能唯一支持当前事实和独立清单的方向。请核对来源角色、独立性与字段对应。", {}
+    references, pending = direction
+    mapping = _mapping(book, sections, a, b, fk, rk)
+    if not mapping:
+        return "当前键序、日期或角色配对缺少独立对应依据，须核对异名列间的关系。", {}
+    links, mapping_spans = mapping
+    references.extend(p for p in links if p not in references)
+    # A bijection on some columns is not a declaration of the grain.
+    # Check both sides against the original, excluding explicit alignment
+    # clauses that name columns from both relations.
+    requirements = [n for n in needs if n.kind in ("key", "day") and not (n.background or n.choice)
+                    and (n.start, n.end) not in mapping_spans and book.authority(n.start, n.end)["active"]]
     supplement = None
-    for index, link in enumerate((fact, control)):
-        here = [n for n in requirements if (n.slot == "roster") == bool(index)]
+    sides = {name: [] for name in (a, b)}
+    for n in requirements:
+        source = named(prose(n.text(book)), catalog)
+        if source and not source & {a, b}:
+            continue
+        side = b if source == {b} or (not source and n.slot == "roster") else a
+        sides[side].append(n)
+    for name, link in ((a, fact), (b, control)):
+        here = sides[name]
         keys = {n.value for n in here if n.kind == "key"} - {link["day"]}
         dates = {n.value for n in here if n.kind == "day"}
         if keys and keys != set(link["keys"]):
@@ -231,15 +334,12 @@ def source_binding(book, proposal, usable, *, needs=(), exclusions=()):
             where = n.cite(book)
             if where not in references:
                 references.append(where)
-    links = _label_map(book, usable, a, b, fk, rk) if fk != rk else []
-    references.extend(p for p in links if p not in references)
-    for x, y in zip(fk, rk):
-        if x == y or links:
-            continue
-        if x in rk or y in fk or frozenset((x, y)) not in mappings:
-            return "当前键序、日期或角色配对缺少独立对应依据，须核对异名列间的关系。", {}
+    if cross and not (links or set(fk) <= {n.value for n in requirements}):
+        return "不同来源须分别指明日期、身份与逐项对应依据，再按本版完整向量试算。", {}
     return None, dict(pair=identity(proposal), sources={k: digest(catalog[k]) for k in (a, b)},
-                      references=references, projection=sorted(cols), supplement=supplement)
+                      references=references, projection=sorted(cols), supplement=supplement,
+                      control_projection=rk, pending=pending,
+                      roles=[dict(table=k, role=role, ref=loc) for k, role, loc in declarations if k in (a, b)])
 
 
 _DATE = re.compile(r"(?<!\d)\d{4}-\d\d-\d\d(?!\d)")
