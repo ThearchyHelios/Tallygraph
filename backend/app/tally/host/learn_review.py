@@ -13,7 +13,7 @@ from ..contracts import Refusal, digest
 from ..tsm import predicates
 from ..tsm.predicates import INVERSE
 from .learn_logic import equivalent as equivalent, relation
-from .learn_logic_text import Formula, assemble, operand
+from .learn_logic_text import Formula, assemble, operand, quantified
 from .learn_sources import (
     CHOICE, CURRENT, HISTORICAL, HYPOTHETICAL, LIMIT, MISSING, NEGATIVE, NON_RULE, OBSERVED, OPTIONAL,
     QUOTED, RETIRED, ROLES, Sources, clauses, mentions, prose, ref, related, roles, root,
@@ -222,7 +222,7 @@ def _enumerated(tail, start, columns):
         if not (literal := VALUE.match(right)):
             break
         value, length = _raw_value(literal)
-        if not literal[1] and (not value or re.match(r"同时|还须|且|并且|以及|非\s*[(（]|\bnot\b", right, re.I)
+        if not literal[1] and (not value or re.match(r"同时|还须|且|并且|以及|非(?:\s|[(（])|\bnot\b", right, re.I)
                                or value in columns or OP.match(right[length:]) or re.search(UNCERTAIN, value, re.I)):
             break
         values.append(value)
@@ -268,6 +268,24 @@ _PREFIX = re.compile(
 _LABELLED = re.compile(r"^(?:其中|这里|所谓)?(?P<label>.{1,32}?)(?:指的是|对应|指|是|为|[：:])\s*(?:在|该)?$")
 
 
+def _statements(book, part):
+    """Keep the declaration's own citation and authority in a mixed paragraph."""
+    return book.statements(part) if hasattr(book, "statements") else (part,)
+
+
+def _active(book, part):
+    if hasattr(book, "authority"):
+        return book.authority(part.start, part.end)["active"]
+    return not part.background
+
+
+def _definitions(book, paragraph):
+    for part in _statements(book, paragraph):
+        if _active(book, part):
+            for block in clauses(part.body):
+                yield part, block
+
+
 def code_references(book):
     """Index explicit prefix definitions, then join them to independent occurrences.
 
@@ -276,15 +294,14 @@ def code_references(book):
     """
     definitions = defaultdict(dict)
     uses = []
-    for part in book.parts:
+    for paragraph in book.parts:
         role = None
-        for block in clauses(part.body):
+        for part, block in _definitions(book, paragraph):
             body = block.group()
             local = roles(body)
             if local:
                 role = next((k for k in INPUTS if k in local), None)
-            if (re.search(rf"{NON_RULE}|{CHOICE}|可能|猜测|建议|认为|比如", prose(body), re.I)
-                    or part.background and not re.search("当前|现行|本次|现在", body)):
+            if re.search(rf"{NON_RULE}|{CHOICE}|可能|猜测|建议|认为|比如", prose(body), re.I):
                 continue
             for name in book.names.finditer(body):
                 field = name.group()
@@ -335,10 +352,10 @@ _RECORD = re.compile(
 
 def declared_codes(book):
     """Documented label-to-value pairs are hints, never additional row filters."""
-    for part in book.parts:
-        if part.background or part.choice:
-            continue
-        for clause in clauses(part.body):
+    for paragraph in book.parts:
+        for part, clause in _definitions(book, paragraph):
+            if part.choice:
+                continue
             statement = _RECORD.fullmatch(clause.group())
             if not statement or re.search(rf"{HISTORICAL}|{UNCERTAIN}|建议|猜测|可能|不应", clause.group()):
                 continue
@@ -359,11 +376,9 @@ def predicate_links(book):
     """
     declarations = defaultdict(list)
     uses = []
-    for part in book.parts:
-        if part.background:
-            continue
+    for paragraph in book.parts:
         role = None
-        for block in clauses(part.body):
+        for part, block in _definitions(book, paragraph):
             body = block.group().strip()
             local = roles(body)
             if local:
@@ -445,8 +460,25 @@ def _listed(text):
 def _sections(part, book):
     """A new input heading after an operand starts an independent obligation."""
     blocks = list(clauses(part.body))
-    for sequence, block in enumerate(blocks):
-        visible = prose(block.group())
+    sequence = 0
+    while sequence < len(blocks):
+        block = blocks[sequence]
+        sequence += 1
+        # Commas in a quantified list are connectors. Never extend the list
+        # into another heading, assertion or a different source authority.
+        first = book.names.search(prose(block.group()))
+        if first and quantified(block.group()[:first.start()]):
+            while sequence < len(blocks):
+                next_block = blocks[sequence]
+                more = prose(next_block.group()).lstrip(" \t(（")
+                if not book.names.match(more) or _HEAD.search(more):
+                    break
+                if (hasattr(book, "authority") and
+                        book.authority(part.start+block.start(), part.start+next_block.end())["kind"] == "unknown"):
+                    break
+                sequence += 1
+        body = part.body[block.start():blocks[sequence-1].end()]
+        visible = prose(body)
         start = 0
         last = None
         for heading in _HEAD.finditer(visible):
@@ -454,14 +486,17 @@ def _sections(part, book):
             if last and last != heading.lastgroup and (
                     book.fields(before) or re.search(rf"{COUNT}|{SUM}|{CLEAR}", before, re.I)):
                 end = re.sub(r"(?:且|同时|并且|以及|而|\band\b)\s*$", "", before, flags=re.I)
-                yield block.start()+start, block.group()[start:start+len(end)], ""
+                yield block.start()+start, body[start:start+len(end)], ""
                 start = heading.start()
             last = heading.lastgroup
-        following = blocks[sequence+1][0] if sequence+1 < len(blocks) else ""
-        yield block.start()+start, block.group()[start:], prose(following)
+        following = blocks[sequence][0] if sequence < len(blocks) else ""
+        yield block.start()+start, body[start:], prose(following)
 
 
-def _force(visible, following, previous):
+def _force(visible, following, previous, book=None, start=0):
+    if hasattr(book, "authority"):
+        status = book.authority(start, start + len(visible))
+        return "rule" if status["active"] else status["kind"]
     # A bare trailing qualification applies to the preceding assertion. A
     # new historical example with its own operands never waives that assertion.
     if re.fullmatch(rf"\s*(?:以上|上述|此项|该条|这)?(?:仅|只)?(?:为|是|属)?(?:{NON_RULE})\s*", following, re.I):
@@ -514,8 +549,9 @@ def anchors(book: Sources, *, links=None):
             a, b = part.start + offset, part.start + offset + len(body)
             choice = bool(re.search(UNCERTAIN, visible, re.I) or _OPINION.search(visible) or _ATTRIBUTION.search(visible.strip())
                           or _ALTERNATIVE.search(visible.strip()) or alternate and (explicit or fields))
-            force = _force(visible, following, force)
-            background = force != "rule"
+            force = _force(visible, following, force, book, a)
+            choice |= force == "unresolved"
+            background = force not in ("rule", "unresolved")
             # Mutual exclusion constrains competing explanations, not individual data rows.
             if _EXCLUSIVE.fullmatch(body) and not fields:
                 yield Need("goal", "exclusive", a, b, choice=choice, background=background, force=force)
@@ -578,7 +614,7 @@ def anchors(book: Sources, *, links=None):
                 suffix = body[match.end():]
                 if not explicit and (head := _LABELLED.fullmatch(body[:match.start()])):
                     label = head["label"].strip(" “”‘’\"'")
-                    if (part.start, label, field) in declarations:
+                    if (a, label, field) in declarations or (part.start, label, field) in declarations:
                         # This operand was already indexed at its independent
                         # use. Retain its definition as a second citation.
                         continue
@@ -1019,7 +1055,7 @@ class Review:
         # by independent sources. A mere column mention is not a question.
         policy = any(not part.background and re.search(
             r"有权|无权|须由|需由|决定权|裁定|裁决|签发|尚无|未定|尚未|未给出|未附|无正式|没有正式|待确认",
-            part.body) for part in self.book.parts)
+            part.body) for paragraph in self.book.parts for part in _statements(self.book, paragraph))
         fields = {n.field for n in choices}
         cue = guess(question, self.book, "")
         if cue and not slot_match(slot, cue) and root(cue) in INPUTS:
@@ -1109,8 +1145,12 @@ class Review:
                        or roles(body) or mentions(body, prop["name"]) or self.memory.decision_at(loc))
         in_scope = [n for n in self.needs if n.start < loc[1] and n.end > loc[0]]
         stale = bool(in_scope) and all(n.background for n in in_scope)
-        if (not informative or self.memory.unusable(loc) or stale
-                or re.search(NON_RULE, prose(body), re.I) and not in_scope):
+        if hasattr(self.book, "authority"):
+            kind = self.book.authority(*loc[:2])["kind"]
+            stale |= kind not in ("rule", "unresolved", "unknown")
+        elif not in_scope:
+            stale = bool(re.search(NON_RULE, prose(body), re.I))
+        if not informative or self.memory.unusable(loc) or stale:
             self.gap(i, "goal", "引文不能支持本次业务主张", loc)
         if prop["unit"] and not refs.get("unit") and not mentions(self.book.text, prop["unit"]) and not (
                 prop["unit"] == "%" and re.search(RATIO, self.book.text, re.I)):

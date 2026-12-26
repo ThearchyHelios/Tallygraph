@@ -15,12 +15,19 @@ from .learn_sources import NEGATIVE, prose
 
 _GLUE = re.compile(
     r"(?P<invalid>除非|否则|异或|当且仅当|\b(?:unless|xor|iff)\b)"
-    rf"|(?P<neg>并非|并不是|不满足|不符合|非(?!空)|!(?!=)|{NEGATIVE})"
+    r"|(?P<neg>并非|并不是|不满足|不符合|非(?!空)|!(?!=)|\bnot\b)"
+    rf"|(?P<exclude>{NEGATIVE})"
     r"|(?P<any>或者?|以及其中之一|\bor\b|\|\||∨)"
     r"|(?P<all>同时|并且|且|以及|并|与|和|\band\b|&&|∧)"
     r"|(?P<open>[(（])|(?P<close>[)）])", re.I)
 _QUANTIFIER = re.compile(r"(?P<any>任(?:意)?一|至少一|\bany of\b)|(?P<all>同时满足|全部满足|\ball of\b)", re.I)
-_SUBJECT = re.compile(rf"\s*(?:的(?:记录|对象|行|项)|时)(?:均|全部|一律)?\s*(?:{NEGATIVE})")
+_SUBJECT = re.compile(r"(?:的(?:记录|对象|行|项)|者|时|均|全部|一律)\s*$")
+_BREAK = re.compile(r"但(?:是)?|\bbut\b", re.I)
+_CARDINALITY = re.compile(r"(?:至少|任意?|恰好|至多)\s*(?:[两二三四五六七八九十]|[2-9]\d*)\s*(?:个|条|项)")
+
+
+def quantified(text):
+    return bool(_QUANTIFIER.search(text))
 
 
 @dataclass(frozen=True)
@@ -44,17 +51,21 @@ def operand(need):
 
 
 def _tokens(tests, body, start):
-    """Negation is prefix on a leaf or group, or postfixed to a completed one."""
+    """Lex only *between* occurrences. Preserve predicate verbs until their
+    object is known. A logical NOT and an instruction to remove rows do not
+    in general have the same extent.
+    """
     head = body[:tests[0].span[0]-start]
     tail = body[tests[-1].span[1]-start:]
     quantifier = _QUANTIFIER.search(head)
+    if _CARDINALITY.search(head):
+        raise ValueError
     # A predicate qualifying the subject of an exclusion is one operand.
     # A negation inside that subject stays local to its own term.
     paired = re.search(r"(?<!排)除(?:了)?\s*$", head) and re.match(r"\s*(?:之|以)?外", tail)
     if paired:
         yield "neg"
         yield "open"
-    scoped = False
     end = 0
     for i in range(len(tests)+1):
         a, b = tests[i].span if i < len(tests) else (start+len(body),)*2
@@ -66,58 +77,107 @@ def _tokens(tests, body, start):
             # be a grouping of operands (e.g. the host's revision marker).
             gap = re.sub(r"[(（][^()（）]+[)）]", "", gap)
         middle = 0 < i < len(tests)
-        tokens = [m.lastgroup for m in _GLUE.finditer(gap)]
+        tokens = []
+        operators = list(_GLUE.finditer(gap))
+        for j, match in enumerate(operators):
+            kind = match.lastgroup
+            if (not i and kind == "exclude" and tests[0].alternatives and not gap[match.end():].strip()
+                    and not _SUBJECT.match(tail.lstrip())):
+                # Direct object of the verb is an explicit value list. It
+                # terminates at the next predicate, just like a bracketed set.
+                kind = "neg"
+            if kind == "exclude" and i:
+                if not middle or any(m.lastgroup in ("all", "any", "close") for m in operators[j+1:]):
+                    kind = "whole" if _SUBJECT.search(gap[:match.start()]) else "post"
+                elif _BREAK.search(gap[:match.start()]) or match[0].lower() == "except":
+                    tokens.append("break")
+            tokens.append(kind)
         if not i:
             # Roles and headings before a predicate are not operands.
             tokens = [k for k in tokens if k not in ("all", "any")]
-            if quantifier and tokens and tokens[-1] == "neg":
-                tokens.append("open")
-                scoped = True
-        if middle and not any(k in ("all", "any") for k in tokens):
+            if quantifier and tokens and tokens[-1] == "neg" and quantifier.start() > 0:
+                tokens[-1] = "exclude"
+        if middle and not any(k in ("all", "any", "break") for k in tokens):
             if quantifier and re.fullmatch(r"\s*[、,，]\s*", gap):
                 tokens.append(quantifier.lastgroup)
-            elif "neg" in tokens:
+            elif "exclude" in tokens or "neg" in tokens:
                 tokens.insert(0, "all")
             else:
                 raise ValueError
-        joined = False
-        for k in tokens:
-            if k == "neg" and i and (i == len(tests) or "all" in tokens or "any" in tokens):
-                # Suffixes before the next binary connector bind on the left.
-                if not middle or not joined:
-                    k = "whole" if not middle and _SUBJECT.match(tail) else "post"
-            if k in ("all", "any"):
-                joined = True
-            yield k
+        yield from tokens
         if i < len(tests):
             yield i
         end = b-start
-    if paired or scoped:
+    if paired:
         yield "close"
 
 
-def _parse(tokens, atoms):
-    """Move postfix exclusions to the start of their operand. Use the same
-    grammar as TSE queries, including refusal of ambiguous mixed scopes.
+def _phrase(items):
+    """Resolve exclusions within one pair of brackets, never across a sibling.
+
+    A completed subject ('...的记录') and a row-removal verb each govern a
+    predicate. An explicit exception separates two predicates. Ordinary
+    conjunction and disjunction still have no implicit relative precedence.
     """
-    syntax, opens = [], []
-    start = 0
-    for token in tokens:
-        if token == "whole":
-            syntax = ["not", "open", *syntax, "close"]
-            continue
-        if token == "post":
-            syntax.insert(start, "not")
-            continue
-        if token == "open":
-            opens.append(len(syntax))
-        if token == "close":
-            if not opens:
-                raise ValueError
-            start = opens.pop()
-        if type(token) is int:
+    parts = [[]]
+    for token in items:
+        if token == "break":
+            parts.append([])
+        elif token == "exclude" and parts[-1] and parts[-1][-1] == "all":
+            parts[-1].pop()
+            parts.append([token])
+        else:
+            parts[-1].append(token)
+    result = []
+    for part in parts:
+        if not part:
+            raise ValueError
+        if result:
+            result.append("and")
+        whole = part[-1] == "whole"
+        if whole:
+            part.pop()
+        if part and part[0] == "exclude" and not (len(part) > 1 and isinstance(part[1], list)):
+            whole = not whole
+            part.pop(0)
+        syntax = []
+        start = 0
+        for token in part:
+            if token == "post":
+                if not syntax or not (type(syntax[-1]) is int or syntax[-1] == "close"):
+                    raise ValueError
+                syntax.insert(start, "not")
+                continue
             start = len(syntax)
-        syntax.append({"neg": "not", "all": "and", "any": "or"}.get(token, token))
+            if isinstance(token, list):
+                syntax.extend(["open", *token, "close"])
+            else:
+                syntax.append({"neg": "not", "exclude": "not", "all": "and", "any": "or"}.get(token, token))
+        if whole:
+            result.extend(["not", "open", *syntax, "close"])
+        elif len(parts) > 1:
+            result.extend(["open", *syntax, "close"])
+        else:
+            result.extend(syntax)
+    return result
+
+
+def _parse(tokens, atoms):
+    """Group explicit subexpressions first. TSE parses every resulting path."""
+    stack = [[]]
+    for token in tokens:
+        if token == "open":
+            stack.append([])
+        elif token == "close":
+            if len(stack) == 1:
+                raise ValueError
+            group = _phrase(stack.pop())
+            stack[-1].append(group)
+        else:
+            stack[-1].append(token)
+    if len(stack) != 1:
+        raise ValueError
+    syntax = _phrase(stack[0])
 
     paths = {}
 
