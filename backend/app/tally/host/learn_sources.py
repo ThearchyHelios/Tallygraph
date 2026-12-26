@@ -202,3 +202,38 @@ class Sources:
                            "hits": [p[0] for p in page], "digest": digest(page)})
         return {"段落": page, "未读起点": self.unread(),
                 "顺读下一位置": page[-1][0] + len(page[-1][1]) if page else None}
+
+
+_CONTAINMENT = re.compile(
+    r"(?:同时(?:含有|包含|出现)|均(?:有|出现)|\bcontains? all\b)\s*"
+    r"(?P<list>[^，。；;！？?\n]{1,160}?)(?=的(?:那|该|一|[^\s,，]{0,4}列)|才是|[，。；;！？?\n]|$)", re.I)
+
+
+def column_evidence(part, summary):
+    """Check a stated list against each entire column, independently of row-level tests.
+
+    Never reconstruct the expected set from what happened to be observed.
+    A positive witness may be present in a short profile. A negative witness
+    requires a fully enumerated domain. No inference from an ambiguous list.
+    """
+    if any(f not in summary for f in part.fields):
+        return None
+    match = _CONTAINMENT.search(part.body)
+    if not match:
+        return None
+    tokens = [v.strip(" \t“”‘’\"'") for v in re.split(r"、|,|以及|并且|和|与|及|\band\b", match["list"], flags=re.I)]
+    if not 2 <= len(tokens) <= 8 or len(set(tokens)) != len(tokens) or not all(
+            re.fullmatch(r"[-\w.+/%]{1,45}", v) for v in tokens):
+        return {"状态": "列选择依据未能逐项定位", "可定位": None}
+    rows = []
+    for field in part.fields:
+        stats = summary[field]
+        seen = {v for v, n in stats["common"] if v is not None and n > 0}
+        full = stats["distinct"] == len(stats["common"])
+        present = [v for v in tokens if v in seen]
+        rows.append([field, present, full, "满足" if len(present) == len(tokens) else "不满足" if full else "未知"])
+    proven = [name for name, _, _, state in rows if state == "满足"]
+    unique = len(proven) == 1 and all(row[-1] != "未知" for row in rows)
+    return {"条件": tokens, "列/已见/完整/判断": rows, "可定位": proven[0] if unique else None,
+            "用途": "这是按材料逐列核实的映射依据。使用唯一定位列建模，不把列之间的选择写成逐行条件。"
+            if unique else "当前证据不能唯一定位。缺席不能代替反证。"}

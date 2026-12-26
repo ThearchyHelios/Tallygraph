@@ -974,3 +974,130 @@ def test_an_opinion_cannot_waive_an_adjacent_mandatory_comparison():
 
     needs = list(anchors(Sources(state("一人认为 score 至少 4，同时正式规定 amount>3。"))))
     assert [(n.field, n.choice) for n in needs if n.kind == "test"] == [("score", True), ("amount", False)]
+
+
+@pytest.mark.parametrize(("one", "two", "extra", "expected"), [
+    (["A", "B"], ["A"], 0, "flag"), (["A", "B"], ["A"], 1, None),
+    (["A"], ["D"], 0, None), (["A", "B"], ["B", "A"], 0, None),
+    (["AA", "B"], ["A", "B"], 0, "memo")])
+def test_mapping_evidence_starts_with_the_declared_set_and_never_infers_it_from_observations(
+        one, two, extra, expected):
+    from app.tally.host.learn_sources import column_evidence
+
+    book = Sources(state("实际同时出现 A 和 B 的列才可以在 flag 与 memo 中选用。"))
+    probe = {key: dict(common=[[v, 1] for v in values], distinct=len(values)+(extra if key == "memo" else 0))
+             for key, values in (("flag", one), ("memo", two))}
+    result = column_evidence(book.parts[0], probe)
+    assert result["条件"] == ["A", "B"]
+    assert result["可定位"] == expected
+    assert column_evidence(book.parts[0], {"flag": probe["flag"]}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, quota, outcome", [
+    ("分母的资格规则应如何认定？", 1, "interview"),
+    ("分母的资格规则应如何认定？", 0, "budget"),
+    ("分子是否要排除 flag=X？", 1, "semantic"),
+    ("请确认一下", 1, "semantic")])
+async def test_unexecutable_policy_choice_is_a_question_only_when_authority_is_actually_missing(
+        app, prompt, quota, outcome):
+    declaration = "总体限定 pool=R。分子计数，排除 flag=X。分母计数。"
+    text = BASE + declaration + "分母仅纳入有效对象。分母资格定义尚未确认。"
+    v = option(quote=declaration)
+    v["right"]["where"] = None
+    incomplete = plan(variants=[v], question=prompt)
+    result = await app.run(state(text), incomplete, incomplete, interviews_left=quota)
+    assert result["progress"]["status"] == outcome, result["progress"]
+    assert bool(result["question"]) is (outcome == "interview")
+    assert not result.get("proposal") and not app.evaluations
+    assert not result["progress"]["can_submit"]
+
+
+@pytest.mark.asyncio
+async def test_missing_explicit_comparison_is_not_a_licence_to_interview(app):
+    text = ALL + "分母的业务依据仍待确认。"
+    missing = option()
+    missing["right"]["where"] = None
+    incomplete = plan(variants=[missing], question="分母是否需要限制 score？")
+    result = await app.run(state(text), incomplete, incomplete)
+    assert not result["question"] and not app.evaluations
+    assert result["knowledge"]["gaps"]
+
+
+@pytest.mark.asyncio
+async def test_absent_selection_is_not_permission_to_combine_suggested_rules(app):
+    text = ALL + "成员建议分母同时限制 amount>=6，其他人尚未确认。"
+    draft = plan()
+    draft["variants"][0]["right"]["where"] = {"all": [atom("score", "ge", 5), atom("amount", "ge", 6)]}
+    result = await app.run(state(text), draft, draft)
+    assert not result["progress"]["can_submit"]
+    assert not result["question"] and result["progress"]["open"]
+
+
+def test_reference_index_supports_qualified_codes_and_scopes_explicit_punctuation_names():
+    from app.tally.host.learn_review import code_references
+
+    for label, prefix in [("星号", "*"), ("横线", "横线"), ("“星号”", "星号"), ("+", "+")]:
+        text = f"分母只计 flag 高优且有效的记录。另有说明，高优是 flag 栏中以{label}开头的完整编码。"
+        use, part, observed = next(code_references(Sources(state(text))))
+        assert (use.slot, use.value, use.op, observed) == ("right.flag", "高优", "eq", prefix)
+    assert not list(code_references(Sources(state(text.replace("高优是", "不确定高优是")))))
+
+
+@pytest.mark.parametrize("limit, op, value", [("严格大于九次", "gt", "9"), ("低于二十一", "lt", "21"),
+                                                ("不少于八", "ge", "8"), ("为七", "eq", "七")])
+def test_textual_comparisons_preserve_operator_and_codes(limit, op, value):
+    from app.tally.host.learn_review import anchors
+
+    needs = [n for n in anchors(Sources(state("score " + limit + "才有效。"))) if n.kind == "test"]
+    assert [(n.value, n.op) for n in needs] == [(value, op)]
+
+
+def test_literal_delimiters_and_the_following_noun_do_not_extend_unquoted_values():
+    from app.tally.host.learn_review import anchors
+    for word, expected in (("真", "真"), ("“真的词”", "真的词")):
+        text = f"只计 pool 为西或东、同时 flag 为{word}的数据。"
+        items = [n for n in anchors(Sources(state(text))) if n.kind in ("test", "connective")]
+        assert [n.value for n in items] == ["西", expected, "all"]
+        assert items[0].alternatives == ("东",)
+
+
+@pytest.mark.asyncio
+async def test_choice_by_source_attribution_and_explicit_withdrawal(app):
+    common = "总体限定 pool=R。分子计数，排除 flag=X。分母计数。"
+    one, two = "甲组建议分母按 score>=5", "乙组主张分母按 amount>=5"
+    text = BASE + common + one + "；" + two + "。二者择一，不得混合。"
+    first, second = option(quote=one), option(quote=two)
+    second["right"]["where"]["field"] = "amount"
+    second["meaning"] = "改按数量"
+    draft = plan(variants=[first, second], question="分母应按 score 还是 amount 限定？")
+    result = await app.run(state(text), draft)
+    answer = dict(issue_id=result["progress"]["issue_id"], response="采纳乙组的意见", answer_kind="decision")
+    chosen = plan(variants=[dict(second, quote=answer["response"])])
+    accepted = await app.run(result, chosen, chosen, incoming=answer)
+    assert accepted["progress"]["can_submit"], accepted["progress"]
+    assert accepted["knowledge"]["answers"][-1]["choice"] == 1
+    reopened = await app.run(accepted, draft, draft, incoming=dict(answer_kind="correction", response="撤回前次决定。"))
+    assert reopened["question"] == draft["question"], reopened["progress"]
+    assert not reopened["progress"]["can_submit"]
+    assert not any(n.get("current") for n in reopened["knowledge"]["excluded"])
+    for reply in ["采纳未知组的意见", "采纳乙组的意见，分母按 score>=5", "不赞成乙组的意见"]:
+        attempt = plan(variants=[dict(second, quote=reply)])
+        rejected = await app.run(result, attempt, attempt, incoming={**answer, "response": reply})
+        assert rejected["knowledge"]["answers"][-1]["state"] != "decision"
+        assert not rejected["progress"]["can_submit"]
+
+
+@pytest.mark.asyncio
+async def test_a_named_qualification_requires_the_actual_predicate_not_a_column_disclaimer(app):
+    text = (BASE + "总体限定 pool=R。分子计数，排除 flag=X。分母只纳入合格的对象。"
+            "目录字段含 score 和 flag，不含合格标志位。score 严格大于五次才合格。")
+    for op, good in (("gt", True), ("ge", False)):
+        x = option(op, quote="分母只纳入合格的对象")
+        result = await app.run(state(text), plan(variants=[x]), plan(variants=[x]))
+        assert result["progress"]["can_submit"] is good, result["progress"]
+    assert len(app.evaluations) == 1
+    text = text.replace("目录字段含", "计入记录有")
+    x = option("gt", quote="分母只纳入合格的对象")
+    blocked = await app.run(state(text), plan(variants=[x]), plan(variants=[x]))
+    assert not blocked["progress"]["can_submit"] and blocked["knowledge"]["gaps"]

@@ -69,7 +69,12 @@ NUMBER = re.compile(r"(?:第\s*|(?:选择?|方案|候选|解释|口径)\s*)([一
                     r"(?:号|个|条|项|种|方案|解释|口径|候选)?(?![\d.])")
 
 
-def choose(response, proposal, paths, book):
+_REFERENCE = re.compile(
+    r"(?:^|[，,。；;\s])(?:我|我们|本次|确认|决定|正式|明确)*(?:采纳|采用|同意|选择|支持|赞成|按)"
+    r"\s*([^，,。；;\n]{1,24}?)\s*的?(?:意见|建议|主张|提议|说法)(?=$|[，,。；;\s])")
+
+
+def choose(response, proposal, paths, book, *, recorded=()):
     """Resolve a choice from the *displayed* alternatives, not their trial values."""
     if (not proposal or len(proposal["variants"]) < 2
             or re.search(r"拒绝|否决|不选|不采用|不接受|撤回|放弃|不是第|\b(?:reject|decline)\b", response, re.I)):
@@ -85,6 +90,21 @@ def choose(response, proposal, paths, book):
     clauses = {s.strip() for s in re.split(r"[，,。；;：:\n]", explanation)}
     clauses.add(response.strip(" 。"))
     named = {k for k, v in enumerate(options) if v["meaning"] in clauses}
+    speakers = {m[1].strip() for m in _REFERENCE.finditer(response)}
+    if speakers:
+        if len(speakers) != 1 or re.search(r"拒绝|不赞成|不采纳|不同意|反对|并非", response):
+            return None
+        speaker = re.escape(next(iter(speakers)))
+        claims = [n for _, n in recorded if n.choice and n.kind == "test"
+                  and any(slot_match(n.slot, k) for k in paths)
+                  and re.match(r"^\s*" + speaker + r"\s*(?:建议|提议|主张|认为|称)", n.text(book))]
+        # Only statements available before the question count. Repeated
+        # speakers with incompatible positions cannot identify one option.
+        indicated = {i for i, rule in enumerate(options)
+                     if claims and all(matches(n, proposal, rule, book, {}) for n in claims)}
+        if len(indicated) != 1 or named and named != indicated:
+            return None
+        named = indicated
     if len(named) > 1:
         return None
     reply = Sources({"materials": explanation, "tables": book.tables})
@@ -333,7 +353,7 @@ class Knowledge:
         variants = self.last["variants"]
         support = []
         for loc, need in self.sources(item):
-            if need.slot not in paths:
+            if not any(slot_match(need.slot, path) for path in paths):
                 continue
             hits = [matches(need, self.last, v, self.book, {}) for v in variants]
             if hits[index] and not all(hits):
@@ -376,6 +396,31 @@ class Knowledge:
             if item and live(item):
                 item.update(state="limited", reason="答复有额外适用范围，不能扩为长期定义")
             return
+        if (kind in ("correction", "decision") and re.search(r"撤回|撤销|作废|取消原决定", text)
+                and not re.search(r"是否|[?？]|不(?:得|可|能|予)?(?:撤回|撤销|作废)|未撤", text)):
+            decided = [i for i in self.issues if i["state"] == "decided" and (not target or target == i["id"])]
+            if len(decided) != 1 or not scoped(decided[0]["slot"], scope, text, self.book):
+                record["state"] = "unbound"
+                return
+            decision = decided[0]
+            prior = next(a for a in self.answers if a["revision"] == decision["answer"])
+            fields = self.book.fields(text)
+            applies = prior["applies"]
+            aligned = any(path.partition(".")[2] in fields for path in applies)
+            previous = re.search(r"(?:上次|此前|刚才|之前|先前|原来|原有|原|前次)(?:的)?(?:选择|决定|确认|意见|答复|裁决)", text)
+            if not target and not (aligned or (previous and not fields)):
+                record["state"] = "unbound"
+                return
+            prior["state"] = "withdrawn"
+            record.update(state="withdrawal", issue_id=decision["id"], applies=list(applies))
+            self.changed.update(applies)
+            for proof in self.ledger["excluded"]:
+                if proof["kind"] == "decision" and proof["ref"] == prior["ref"]:
+                    proof["current"] = False
+            for field in ("selected", "answer", "decision_end", "support", "polar"):
+                decision.pop(field, None)
+            decision.update(state="open", question="", reopened=self.rev, reason="已撤回前次决定，需重新核对候选。")
+            return
         if kind == "correction" or (self.base and not item and kind == "unspecified"):
             cue = guess(text, self.book, "")
             slot = scope if root(scope) in SLOTS else guess(scope, self.book, "") or cue
@@ -404,7 +449,7 @@ class Knowledge:
             return
         required = polarity(text)
         choice_reply = (self.last and item.get("options") and not re.search(UNDECIDED, text, re.I)
-                        and not re.search(r"[?？]", text) and (NUMBER.search(text) or any(
+                        and not re.search(r"[?？]", text) and (NUMBER.search(text) or _REFERENCE.search(text) or any(
                             v["meaning"] == text.strip(" 。") for v in self.last["variants"])))
         if kind == "decision" and item["kind"] == "decision" and (
                 required is not None or choice_reply or answer_signal(text, item["slot"], self.book)):
@@ -423,7 +468,7 @@ class Knowledge:
                 else:
                     paths = []
             elif item.get("options"):
-                index = choose(text, self.last, paths, self.book)
+                index = choose(text, self.last, paths, self.book, recorded=self.sources(item))
             elif ordinal(text, 5) is not None or NUMBER.search(text):
                 paths = []
             elif (root(item["slot"]) in INPUTS and "." in item["slot"]
@@ -474,7 +519,7 @@ class Knowledge:
 
     def unusable(self, pointer):
         return any(a["ref"][0] < pointer[1] and a["ref"][1] > pointer[0] and
-                   a["state"] in ("unbound", "out_of_scope", "requested", "limited", "conflict", "partial")
+                   a["state"] in ("unbound", "out_of_scope", "requested", "limited", "conflict", "partial", "withdrawn", "withdrawal")
                    for a in self.answers)
 
     def answer_part(self, part, slot):

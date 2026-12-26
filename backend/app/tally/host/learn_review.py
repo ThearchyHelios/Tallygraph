@@ -29,7 +29,7 @@ COMPARISONS = {
     "lt": r"<|低于|小于|少于|less than", "present": r"非空|不为空|is not null",
     "is_null": r"为空|缺值|is null", "eq": r"==?|＝|等于|为|是|属于|equals?|is",
 }
-OP = re.compile(r"\s*(?:" + "|".join(f"(?P<{k}>{v})" for k, v in COMPARISONS.items()) + r")\s*", re.I)
+OP = re.compile(r"\s*(?:严格(?=[<>大高低小]))?(?:" + "|".join(f"(?P<{k}>{v})" for k, v in COMPARISONS.items()) + r")\s*", re.I)
 VALUE = re.compile(r"""(?:[“'‘"]([^"’”'“‘]+)["’”']|([+-]?[A-Za-z0-9_.%/-]+|[\u4e00-\u9fff]{1,24}))""")
 UNIT = re.compile(r"(?:单位|(?i:\bunit\b))\s*(?:[：:=]|是|为|用|按|(?i:is))?\s*[“「\"']?([^\s，。；、：:\"”'」,;!?）)]+)")
 UNCERTAIN = rf"{CHOICE}|{MISSING}|待核|未明确|说法不一|冲突|矛盾"
@@ -168,7 +168,30 @@ def _raw_value(value):
     if value.group(1):
         return value.group(1), value.end()
     word = re.split(r"时|则|并且|且|才|或|以及|除外|的(?:记录|对象)|不计|计入", value.group(2))[0].removesuffix(".")
+    # An unquoted adjectival value may qualify a noun. Preserve quoted
+    # identifiers literally, including those containing the same particle.
+    if "的" in word:
+        head, _, noun = word.partition("的")
+        if head and noun:
+            word = head
     return word, len(word)
+
+
+_NUMERAL = re.compile(r"([一二两三四五六七八九]?十[一二三四五六七八九]?|[零〇一二两三四五六七八九])"
+                      r"(?!(?:[第点零〇一二两三四五六七八九十百千万亿]|分之|成|倍))")
+_DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")} | {"两": 2, "〇": 0}
+
+
+def scalar(word):
+    """Small, exact comparison numerals only. No scale, currency or unit conversion."""
+    match = _NUMERAL.match(word)
+    if not match:
+        return word
+    span = match.group()
+    if "十" in span:
+        tens, ones = span.split("十")
+        return str(_DIGITS.get(tens, 1)*10 + _DIGITS.get(ones, 0))
+    return str(_DIGITS[span])
 
 
 def _enumerated(tail, start, columns):
@@ -222,41 +245,69 @@ _GRAIN = re.compile(r"(?:每|同一?|相同|逐)[^,，。;；]{1,46}(?:为|是|�
 _KEY = re.compile(r"主键|业务键|唯一键|身份|标识|去重|联合键|(?:唯一|联合)确定|\b(?:key|identity)\b", re.I)
 
 
-def code_references(book):
-    """A source designates a single whole code by prefix and uses it in a separate condition.
+# Language-level punctuation in prose is not a code normalization rule.
+# Only an explicit unquoted prefix description can invoke this vocabulary.
+_PUNCTUATION = {
+    "井号": "#", "井字": "#", "星号": "*", "问号": "?", "叹号": "!", "感叹号": "!",
+    "等号": "=", "加号": "+", "正号": "+", "减号": "-", "负号": "-", "短横": "-", "连字符": "-",
+    "句点": ".", "冒号": ":", "斜线": "/", "斜杠": "/", "反斜杠": "\\", "竖线": "|",
+    "美元符": "$", "美元号": "$", "百分号": "%", "波浪号": "~", "下划线": "_", "艾特": "@",
+    "小于号": "<", "大于号": ">", "脱字符": "^", "插入号": "^", "与号": "&",
+}
+_CLAUSE = re.compile(r"[^，,。；;！？?\n]+")
+_PREFIX = re.compile(
+    r"^\s*(?:栏|列|字段)?(?:中|内)?\s*(?:以|前缀为)\s*"
+    r'''(?:[“‘"'](?P<literal>[^”’"']{1,36})[”’"']|(?P<name>\S{1,36}?))'''
+    r"\s*(?:开头|起始|打头)(?=.*(?:完整|唯一|那个|原值))")
+_LABELLED = re.compile(r"^(?:其中|这里|所谓)?(?P<label>.{1,32}?)(?:指的是|对应|指|是|为|[：:])\s*(?:在|该)?$")
 
-    No authorization follows from the observed values alone. A profile
-    must cover this column and the whole value domain in the same snapshot.
+
+def code_references(book):
+    """Index explicit prefix definitions, then join them to independent occurrences.
+
+    Only a complete profile with one matching code may resolve an alias.
+    A profile cannot invent a business predicate.
     """
+    definitions = defaultdict(dict)
+    clauses = []
     for part in book.parts:
-        if part.choice or part.background or len(part.fields) != 1:
-            continue
-        field = part.fields[0]
-        clause = re.split("[，,。；;]", part.body)[0]
-        match = re.search(
-            r"^(?P<label>[^，,。：:；;]{1,32}?)(?:指的是|对应|指|是|为|[：:])\s*(?:在|该)?"
-            + re.escape(field) + r"\s*(?:栏|列|字段)?(?:中|内)?\s*(?:以|前缀为)\s*[“‘\"']?"
-            r"(?P<prefix>[\w./+-]{1,36}?)[”’\"']?\s*(?:开头|起始|打头)"
-            r"(?=.*(?:完整|唯一|那个|原值))", clause)
-        if not match or re.search(r"不得|不应|不是|可能|猜测|建议|认为|比如", clause):
-            continue
-        label = match["label"].strip(" “”“‘’\"'")
-        if not label:
-            continue
-        for use in book.parts:
-            if use == part or use.background or use.choice or field not in use.fields:
+        role = None
+        for block in _CLAUSE.finditer(part.body):
+            body = block.group()
+            local = roles(body)
+            if local:
+                role = next((k for k in INPUTS if k in local), None)
+            if (re.search(rf"{HISTORICAL}|{CHOICE}|可能|猜测|建议|认为|比如", body, re.I)
+                    or part.background and not re.search("当前|现行|本次|现在", body)):
                 continue
-            for block in re.finditer(r"[^，,。；;！？?\n]+", use.body):
-                body = block.group()
-                hit = re.search(re.escape(field) + r"\s*(?:列|栏)?\s*(?:为|是|等于|=)?\s*[“‘\"']?"
-                                + re.escape(label) + r"(?![a-zA-Z0-9_])", body)
-                if not hit or re.search(r"建议|认为|举例|猜测", body):
+            for name in book.names.finditer(body):
+                field = name.group()
+                key = _LABELLED.fullmatch(body[:name.start()])
+                spec = _PREFIX.match(body[name.end():]) if key else None
+                if not spec:
+                    clauses.append((part, role or "condition", block, name))
                     continue
-                role = next((k for k in INPUTS if k in roles(body)), "condition")
-                negative = re.search(NEGATIVE, body[:hit.start()], re.I)
-                use_ref = Need(role + "." + field, "test", use.start + block.start(), use.start + block.end(),
-                               label, "ne" if negative else "eq")
-                yield use_ref, part, match["prefix"]
+                label = key["label"].strip(" “”“‘’\"'")
+                if not label or label.endswith(("不", "并非", "不是", "不应", "不得")):
+                    continue
+                prefix = spec["literal"] or _PUNCTUATION.get(spec["name"], spec["name"])
+                definitions[field].setdefault(label, []).append((part, prefix))
+    for part, role, block, name in clauses:
+        field = name.group()
+        if field not in definitions:
+            continue
+        body = block.group()
+        tail = re.sub(r"^\s*(?:列|栏)?\s*(?:为|是|等于|=)?\s*[“‘\"']?", "", body[name.end():])
+        for label in sorted(definitions[field], key=len, reverse=True):
+            if not tail.startswith(label) or not re.match(
+                    r'''^[”’"']?\s*(?:$|且|并|与|才|时|的|、|或者?|者|则|计入|计数|均|条件)''', tail[len(label):]):
+                continue
+            negative = re.search(NEGATIVE, body[:name.start()], re.I)
+            use = Need(role + "." + field, "test", part.start + block.start(), part.start + block.end(),
+                       label, "ne" if negative else "eq")
+            for declaration, prefix in definitions[field][label]:
+                yield use, declaration, prefix
+            break
 
 
 def exclusive_groups(needs):
@@ -375,6 +426,8 @@ def anchors(book: Sources):
                     raw = ""
                 elif value:
                     raw, used = _raw_value(value)
+                    if operator in ("lt", "le", "gt", "ge") and not value.group(1):
+                        raw = scalar(raw)
                     if not raw or (not value.group(1) and re.search(
                             rf"{UNCERTAIN}|{MEASURE}|{ROLES['identity']}|{ROLES['time']}", raw, re.I)):
                         continue
@@ -412,6 +465,15 @@ def anchors(book: Sources):
                     continue
                 if not fields and not local and _PURPOSE.fullmatch(body):
                     continue
+                # A schema declaration can explicitly say no ready-made
+                # indicator column exists. This does not exempt a row exclusion.
+                if (not explicit and not fields and re.fullmatch(r"\s*(?:不含|未含|没有|不提供)"
+                        r"[^的且或，。]{1,18}(?:字段|列|标记|标志位)\s*", body)):
+                    head = part.body[:block.start()]
+                    if (book.fields(head) and re.search(r"字段|表中|目录|列出|列有|只有|仅有|有.+和|表含|有.+、", head)
+                            and not re.search(r"记录|仅计|只计|计入|纳入|排除|筛选", head)):
+                        yield need("types", "absent_column")
+                        continue
                 # A statement solely about the control or the identity is
                 # not itself a membership predicate.
                 if not explicit and set(local).intersection({"identity", "roster", "time", "unit", "axes"}):
@@ -579,6 +641,10 @@ class Review:
         for need in self.needs:
             loc = need.cite(self.book)
             why = next((reason for span, reason in aside if span[0] <= need.start and need.end <= span[1]), "")
+            if need.kind == "absent_column":
+                self.exempt.add(need)
+                self.restricted.append({"slot": need.slot, "ref": loc, "why": "列清单描述，不作为资格依据"})
+                continue
             if need.kind == "exclusive":
                 continue
             if self.memory.unusable(loc):
@@ -617,10 +683,43 @@ class Review:
                         self.conflicts.append(need)
                         self.memory.conflict(need.slot, prior["ref"], need.cite(self.book))
 
-    def gap(self, index, slot, message, loc):
-        item = {"variant": index, "slot": slot, "problem": message, "ref": loc}
+    def gap(self, index, slot, message, loc, kind="support"):
+        item = {"variant": index, "slot": slot, "problem": message, "ref": loc, "kind": kind}
         if item not in self.gaps:
             self.gaps.append(item)
+
+    def defined_by(self, need):
+        """Find an independently located definition of a named eligibility class."""
+        if need.kind != "restriction" or need.field or need.op:
+            return None
+        match = re.search(r"(?:只|仅)(?:纳入|统计|计入|计|保留|包括)([^的且或，。]{1,20})的", need.text(self.book))
+        if not match:
+            return None
+        name = re.escape(match[1].strip())
+        definitions = [n for n in self.needs if n.kind == "test" and not n.choice and n not in self.exempt
+                       and not n.background and slot_match(need.slot, n.slot) and re.search(
+                           rf"(?:才(?:是|算作|算|视作|视为)?\s*{name}(?:$|的|[。；])|^{name}(?:要求|定义为|指))",
+                           n.text(self.book))]
+        return definitions[0] if len(definitions) == 1 else None
+
+    def pending_policy(self, question):
+        """Do not infer interview eligibility from a syntactically valid question.
+
+        A statement with no executable criterion can name a required class
+        while explicitly leaving its definition undecided. This is distinct
+        from dropping a binding, operator, exception, or an available value.
+        """
+        slot = guess(question, self.book, "")
+        if not slot or not self.gaps or not re.search(r"资格|口径|定义|裁决|认定|应否|规范|规则|policy", question, re.I):
+            return False
+        if any(g["kind"] != "restriction" or "." in g["slot"] or not slot_match(g["slot"], slot)
+               for g in self.gaps):
+            return False
+        current = [n for n in self.needs if n not in self.exempt and slot_match(n.slot, slot)]
+        if any(n.kind in ("test", "connective") or n.kind == "restriction" and n.field for n in current):
+            return False
+        return any(n.choice and re.search(r"未定|尚未|未决|待确认|待裁决|尚无定论|未明确|待定|undecided",
+                                         n.text(self.book), re.I) for n in current)
 
     def check(self, answer, basis):
         prop, locations = answer["proposal"], answer["locations"]
@@ -638,7 +737,7 @@ class Review:
             for need in self.needs:
                 if need in self.exempt or need.kind in ("unclear", "exclusive"):
                     continue
-                linked = self.memory.named_boundary(need)
+                linked = self.memory.named_boundary(need) or self.defined_by(need)
                 if linked and matches(linked, prop, rule, self.book, basis):
                     refs[linked.slot].extend((linked.cite(self.book), need.cite(self.book)))
                 elif matches(need, prop, rule, self.book, basis):
@@ -650,13 +749,14 @@ class Review:
                         "key": "身份键未逐项对应", "day": "时间角色不同", "ratio": "遗漏分母",
                         "unit": "单位不同", "input": "聚合方式或输入列不同", "roster": "缺少独立应报依据",
                         "connective": "条件的合取或析取未保留",
-                    }.get(need.kind, "限制、取值、否定或所在输入未对应"), need.cite(self.book))
+                    }.get(need.kind, "限制、取值、否定或所在输入未对应"), need.cite(self.book), need.kind)
             for marker, options in self.groups:
                 if any(n in self.exempt for n in options):
                     continue
                 matches_option = [n for n in options if matches(n, prop, rule, self.book, basis)]
                 if len(matches_option) != 1:
-                    self.gap(i, options[0].slot, "互斥提议须各自保留一项，不得合并或全部忽略", marker.cite(self.book))
+                    self.gap(i, options[0].slot, "互斥提议须恰好符合一项。按原句核对各列与原值，不得合并或用释义替换原值",
+                             marker.cite(self.book), "exclusive")
             for slot in {n.slot for n in self.conflicts}:
                 if slot not in refs and not any(k == slot for k, _ in candidates(rule)):
                     self.gap(i, slot, "存在冲突，不能从所有解释中略去该位置", loc)
@@ -695,6 +795,10 @@ class Review:
             # membership, a nearby unrelated number, and observed frequency
             # are insufficient to define a condition.
             for value in test["values"] or [None]:
+                if any(n.kind == "test" and n not in self.exempt and slot_match(n.slot, slot)
+                       and n.value == str(value) and n.op in ("lt", "le", "gt", "ge") and n.op == test["op"]
+                       and n.cite(self.book) in refs.get(n.slot, ()) for n in self.needs):
+                    continue
                 mapping = [n for n in self.mapped if slot_match(n.slot, slot) and covers(test, n)
                            and n.value == value and matches(n, prop, rule, self.book, basis)]
                 if mapping:
