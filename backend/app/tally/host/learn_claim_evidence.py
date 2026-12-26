@@ -22,12 +22,11 @@ def stale(pins, current):
 def pin_evidence(memory, work):
     """Bind physical counterexamples to the tables actually used by the trial."""
     ledger = memory.ledger
-    proposal = work.get("proposal")
-    tables = {proposal[k]["table"] for k in ("fact", "roster") if proposal and proposal.get(k)}
-    pins = {key: value for key, value in memory.pins.items() if key in tables}
     for proof in ledger["excluded"]:
         if proof["kind"] == "counterexample" and proof["revision"] == memory.rev:
-            proof.setdefault("pins", pins)
+            observed = proof.get("pair") or work.get("proposal")
+            tables = {observed[k]["table"] for k in ("fact", "roster") if observed and observed.get(k)}
+            proof.setdefault("pins", {key: value for key, value in memory.pins.items() if key in tables})
     for trial in ledger["trials"]:
         if trial["revision"] == memory.rev:
             # A failed trial and a subsequent repair retain separate traces.

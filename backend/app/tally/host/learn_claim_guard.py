@@ -70,8 +70,7 @@ def edit_for(prior, path, need, *, bound=()):
 def equivalent(left, right):
     if projection(left, set()) == projection(right, set()):
         return True
-    prove = getattr(learn_review, "equivalent", None)
-    return bool(prove and prove(left, right))
+    return learn_review.equivalent(left, right)
 
 
 def substitute(expr, change, replacement):

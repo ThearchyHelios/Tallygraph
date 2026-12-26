@@ -294,3 +294,10 @@ def test_gap_explains_the_direction_at_the_affected_input(actual, word):
     gap, = checked.gaps
     assert gap["slot"] == "left.mass" and gap["variant"] == 0
     assert word in gap["problem"] and "mass>=4" in checked.book.read(gap["ref"])
+
+
+def test_a_new_reduction_does_not_inherit_the_population_heading():
+    text = "总体只计 mode=C，计数只纳入 zone=A。"
+    assert not review(text, [[A]], pop=[[C]]).gaps
+    assert review(text, [], pop=[[C, A]]).gaps
+    assert review(text, [[A]], pop=[[C]], right=[]).gaps

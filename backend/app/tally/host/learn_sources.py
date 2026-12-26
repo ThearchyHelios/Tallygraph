@@ -44,13 +44,14 @@ ROLES = {
     "population": r"统计总体|总体|整体(?=只|仅|范围|限定|条件)|全局|适用对象|共同范围|统计范围|所有输入|两项均|\b(?:population|universe|both inputs)\b",
     "left": r"分子|第一项|第一输入|左(?:项|侧输入)|\b(?:numerator|left input)\b",
     "right": r"分母|第二项|第二输入|右(?:项|侧输入)|\b(?:denominator|right input)\b",
-    "identity": r"唯一|标识|身份|主键|业务键|去重|粒度|每.+?一条|\b(?:unique|identity|key|grain)\b",
+    "identity": r"唯一|标识|身份|主键|业务键|复合键|去重|粒度|每.+?一条|\b(?:unique|identity|key|grain)\b",
     "roster": r"应报|清单|覆盖依据|\b(?:roster|expected)\b",
     "time": r"业务日|日期|归期|时点|日历|时区|\b(?:time|day|date|calendar)\b",
     "unit": r"单位|百分|%|％|\b(?:unit|percent)\b",
     "axes": r"分组|分析轴|分类|维度|\b(?:group by|dimension)\b",
     "scope": r"适用范围|生效|失效|适用期|有效期|\b(?:effective|scope)\b",
 }
+OPTIONAL = re.compile(r"^(?:也可|可考虑|可供|可用|备选|\s*optional\b)", re.I)
 CHOICE = r"是否|还是|哪(?:种|个|一|项)|二选一|未定|待(?:定|确认|裁决)|可选|有争议|\b(?:either|whether|versus|undecided)\b"
 LIMIT = (r"仅(?!供|用于说明)|只(?:对|统计|算|计|取|纳入|含|保留|包括)|须满足|满足.+才|"
          r"必须|同时满足|符合.+才|除非|排除|禁止|不(?:计|算|含|得|应|纳入|包括|参与|适用)|剔除|除外|例外|"

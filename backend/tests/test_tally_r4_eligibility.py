@@ -214,3 +214,56 @@ def test_no_skipped_review_for_a_new_independent_obligation():
     gate.certify(row.state, row)
     assert not gate.current(row)
     assert not learning.view(row)["progress"]["can_submit"]
+
+
+@pytest.mark.parametrize("claim,expected", [
+    ("本批 N8 已移除？", True), ("本批 N8 已新增？", False),
+    ("本批 N9 已移除？", False), ("本批 N9 已新增？", True),
+])
+def test_identity_before_action_is_not_discarded(claim, expected):
+    notice = "已签署：移除 2033-06-17 N8，新增 N9。"
+    moves = [dict(key=["2033-06-17", "N8"], present=False), dict(key=["2033-06-17", "N9"], present=True)]
+    assert proof.matches_notice(claim, notice, moves, host._MOVES, host._DAY_INDEX, host._NEGATED_ACTION) is expected
+
+
+def test_control_mirror_cannot_change_the_declared_grain():
+    from app.tally.host.learn_review import anchors
+    state = task().state
+    state["materials"] += "联合身份 rack 和 entry。业务日 stamp。"
+    for table in state["tables"].values():
+        table["columns"]["secondary"] = "TEXT"
+    proposal, book = state["proposal"], Sources(state)
+    def relation():
+        return proof.source_binding(book, proposal, lambda part: True, needs=anchors(book))
+
+    error, proved = relation()
+    assert not error and len(proved["references"]) >= 3
+    for keys in (["rack", "secondary"], ["rack", "entry", "secondary"]):
+        for role in ("fact", "roster"):
+            proposal[role]["keys"] = list(keys)
+        assert relation()[0]
+
+
+@pytest.mark.parametrize("fault", ["absent", "other", "stale", "different_day", "different_key", "none"])
+def test_a_repair_requires_the_actual_refuted_prefix_and_authorized_extension(fault):
+    from app.tally.host.learn_review import anchors
+    state = task().state
+    state["materials"] += "业务日 stamp。唯一身份 rack。"
+    if fault != "absent":
+        state["materials"] += "可考虑 entry 共同标识。"
+    proposal, book = state["proposal"], Sources(state)
+    prior = proof.identity(proposal)
+    for role in prior:
+        prior[role]["keys"] = ["rack"]
+    if fault == "other":
+        prior["fact"]["table"] = "T3"
+    if fault == "different_day":
+        prior["roster"]["day"] = "old"
+    if fault == "different_key":
+        prior["fact"]["keys"] = ["entry"]
+    entry = dict(pair=prior, kind="counterexample", current=fault != "stale", effect="x", ref="snapshot")
+    error, bound = proof.source_binding(book, proposal, lambda p: True, needs=anchors(book), exclusions=[entry])
+    if fault != "none":
+        assert error and not bound
+    else:
+        assert not error and bound["supplement"]["failed"] == "x"

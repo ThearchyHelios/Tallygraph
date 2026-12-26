@@ -784,7 +784,9 @@ class Session:
         prop = answer.get("proposal")
         question = answer.get("question", "")
         if prop and prop.get("roster"):
-            gap, relation = learn_evidence.source_binding(self.book, prop, self.usable)
+            current = (n for n in self.review.needs if n not in self.review.exempt)
+            gap, relation = learn_evidence.source_binding(
+                self.book, prop, self.usable, needs=current, exclusions=self.memory.ledger["excluded"])
             if gap:
                 for i, loc in enumerate(answer["locations"]):
                     self.review.gap(i, "roster", gap, loc, "relation")
@@ -956,7 +958,7 @@ class Session:
             if witnessed:
                 self.memory.exclude("counterexample", trace["effects"][i], trace["vector"],
                                     "当前来源和期间存在重复键，反驳该映射的唯一性",
-                                    period=trace["period"], identity=plans[i]["identity"])
+                                    period=trace["period"], identity=plans[i]["identity"], pair=learn_evidence.identity(prop))
         if issues:
             trace["status"] = "failed"
             code = issues[0]
@@ -1172,13 +1174,15 @@ class Session:
         # charging another interview or redisplaying the old request as new.
         live_questions = [r for r in memory.pending() if r["asked"]]
         target = issue or (live_questions[0] if len(live_questions) == 1 else None)
+        member = memory.ledger.get("pending_membership")
         work["progress"] = {
             "needs_window": bool(needs_window),
             "status": stop.status, "reason": stop.reason, "impact": impact, "resume": stop.resume,
             "issue_id": target["id"] if target else "", "actions": memory.actions,
             "facts": memory.summary(),
             "open": [f"{r['slot']} · {r['question'] or r['reason']}" for r in memory.pending()]
-                    + [g["slot"] + " · " + g["problem"] for g in self.review.gaps[:8]],
+                    + [g["slot"] + " · " + g["problem"] for g in self.review.gaps[:8]]
+                    + (["待核对象 · " + member["claim"]] if member else []),
             "conflicts": [f"{r['slot']} · {r['reason']}" for r in memory.pending() if r.get("conflicts")],
         }
         # Provisional in-memory result. Persistence binds the method, actual revision, period and pins.

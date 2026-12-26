@@ -15,7 +15,7 @@ from ..tsm.predicates import INVERSE
 from .learn_logic import equivalent as equivalent, relation
 from .learn_logic_text import Formula, assemble, operand
 from .learn_sources import (
-    CHOICE, CURRENT, HISTORICAL, HYPOTHETICAL, LIMIT, MISSING, NEGATIVE, NON_RULE, OBSERVED,
+    CHOICE, CURRENT, HISTORICAL, HYPOTHETICAL, LIMIT, MISSING, NEGATIVE, NON_RULE, OBSERVED, OPTIONAL,
     QUOTED, RETIRED, ROLES, Sources, clauses, mentions, prose, ref, related, roles, root,
 )
 
@@ -506,6 +506,10 @@ def anchors(book: Sources, *, links=None):
             explicit = next((k for k in INPUTS if k in local), None)
             if explicit or any(k in local for k in ("time", "roster", "identity", "unit", "scope")):
                 role = explicit
+            elif role == "population" and re.match(rf"\s*(?:{SUM}|{COUNT})", visible, re.I):
+                # A new reduction is a component, not a continuation of the
+                # population heading. Resolve only a unique input later.
+                role = None
             fields = book.fields(visible)
             a, b = part.start + offset, part.start + offset + len(body)
             choice = bool(re.search(UNCERTAIN, visible, re.I) or _OPINION.search(visible) or _ATTRIBUTION.search(visible.strip())
@@ -518,7 +522,7 @@ def anchors(book: Sources, *, links=None):
                 continue
             assignment = _ASSIGNMENT.search(visible) and not _KEY.search(visible)
             axis = _AXIS.search(visible) and not explicit and not re.search(r"[<>=≠]|等于|排除|计入", visible)
-            optional = not choice and re.search(r"^(?:也可|可考虑|可供|备选|\s*optional\b)", body, re.I)
+            optional = not choice and OPTIONAL.match(body)
             period = re.search(r"(?<!\d)(?:19|20)\d{2}年", visible)
 
             def need(slot, kind, value="", op=""):

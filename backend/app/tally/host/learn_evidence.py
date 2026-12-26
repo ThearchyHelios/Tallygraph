@@ -10,7 +10,7 @@ from copy import deepcopy
 
 from ..contracts import digest
 from ..tsm.knowledge import Proposal
-from .learn_sources import mentions, roles
+from .learn_sources import OPTIONAL, mentions, roles
 
 
 def relation_key(table):
@@ -73,7 +73,31 @@ def control_hypotheses(book, fact, usable):
                 break
 
 
-def source_binding(book, proposal, usable):
+def _supplement(book, usable, proposal, fixed, exclusions):
+    """Permit a proposed extension only for a refuted, physically identical prefix.
+
+    The source of the new key must separately allow it. It has no observation
+    of its own until the ordinary two-sided trial runs on this exact new pair.
+    """
+    pair = identity(proposal)
+    extra = set(pair["fact"]["keys"]) - fixed
+    if not extra or pair["roster"]["keys"] != pair["fact"]["keys"]:
+        return
+    evidence = [p for p in book.parts if usable(p) and OPTIONAL.match(p.body) and "identity" in p.roles
+                and not p.limit and set(p.fields) == extra and not _DISCLAIMER.search(p.body)]
+    if len(evidence) != 1:
+        return
+    for item in reversed(exclusions):
+        before = item.get("pair")
+        if item.get("kind") != "counterexample" or not item.get("current") or not before:
+            continue
+        if all(before[k] and set(before[k]["keys"]) == fixed
+               and before[k] == {**pair[k], "keys": pair[k]["keys"][:len(fixed)]}
+               for k in pair):
+            return {"failed": item["effect"], "vector": item["ref"], "option": book.reference(evidence[0])}
+
+
+def source_binding(book, proposal, usable, *, needs=(), exclusions=()):
     """Check the direction and order of the entire pair before using *its* evidence.
 
     Enumerate only visible table pairs, not arbitrary column permutations. A competing
@@ -118,12 +142,31 @@ def source_binding(book, proposal, usable):
         eligible = {pair for pair in eligible if pair[1] in controls}
     if eligible != {(a, b)} or len(controls) > 1:
         return "原件与目录未能唯一支持当前事实和独立清单的方向。请核对来源角色与字段对应。", {}
+    # A bijection on *some* columns is not a declaration of the grain.
+    # Do not accept a simultaneous switch or extension of both sides' keys
+    # when the source already identifies the grain. Track those dependencies
+    # independently from equality of the observed two-sided projection.
+    requirements = [n for n in needs if n.kind in ("key", "day") and not (n.background or n.choice)]
+    supplement = None
+    for index, link in enumerate((fact, control)):
+        here = [n for n in requirements if (n.slot == "roster") == bool(index)]
+        keys = {n.value for n in here if n.kind == "key"} - {link["day"]}
+        dates = {n.value for n in here if n.kind == "day"}
+        if keys and keys != set(link["keys"]):
+            supplement = _supplement(book, usable, proposal, keys, exclusions)
+        if (keys and keys != set(link["keys"]) and not supplement) or (dates and dates != {link["day"]}):
+            return "当前日期或联合身份与原件声明的粒度不一致，不能以两侧同时改键证明对应。", {}
+        for n in here:
+            where = n.cite(book)
+            if where not in references:
+                references.append(where)
     for x, y in zip(fk, rk):
-        if x != y and (x in catalog[b]["columns"] or y in catalog[a]["columns"]):
-            if frozenset((x, y)) not in mappings or (x in rk and y in fk):
-                return "两表存在相同候选列，当前键序、日期或角色配对缺少独立对应依据。", {}
+        if x == y:
+            continue
+        if x in rk or y in fk or frozenset((x, y)) not in mappings:
+            return "当前键序、日期或角色配对缺少独立对应依据，须核对异名列间的关系。", {}
     return None, dict(pair=identity(proposal), sources={k: digest(catalog[k]) for k in (a, b)},
-                      references=references, projection=sorted(cols))
+                      references=references, projection=sorted(cols), supplement=supplement)
 
 
 _DATE = re.compile(r"(?<!\d)\d{4}-\d\d-\d\d(?!\d)")
@@ -155,12 +198,18 @@ def matches_notice(claim, notice, observations, moves, ordinal, negated):
         if not (literals(claim) or any(mentions(claim, k) for k in keys)):
             return True
         requested = [None]
+    # A key can also precede its verb. Never let a leading object be
+    # discarded or interpreted as the target of an unrelated operation.
+    prefix = claim[:requested[0].start()] if requested[0] else ""
+    leading = {k for k in keys if mentions(prefix, k)}
+    if leading and len(requested) != 1:
+        return False
     for i, move in enumerate(requested):
         if move and negated.search(claim[:move.start()]):
             return False
         end = requested[i+1].start() if i+1 < len(requested) else None
         clause = claim[move.end() if move else 0:end]
-        observed = {k for k in keys if mentions(clause, k)}
+        observed = leading | {k for k in keys if mentions(clause, k)}
         tokens = literals(clause)
         if tokens - observed:
             return False
