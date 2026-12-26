@@ -1,14 +1,19 @@
 """Source checks exercise the public review path with normalized TSM proposals."""
 from copy import deepcopy
+from itertools import product
 import json
 from types import SimpleNamespace
 
 import pytest
 
+from app.tally.contracts import Refusal
 from app.tally.host.learn_knowledge import Knowledge
+from app.tally.host.learn_logic import relation
 from app.tally.host.learn_review import Review
 from app.tally.host.learn_sources import Sources
-from app.tally.tsm.knowledge import Proposal
+from app.tally.tse import qualified
+from app.tally.tsm import predicates
+from app.tally.tsm.knowledge import Proposal, Test as Predicate
 
 
 def atom(name, op, *values):
@@ -194,3 +199,41 @@ def test_correction_replaces_only_the_authorized_disjunct_after_serialization(ca
     assert [r["path"] for r in refs][1] == ["any", 0, "all", 1]
     for bad in ([[new, c.B], [c.NC, c.A]], [[new, c.A]], [[c.A, new], [c.B, c.NC, new]]):
         assert revise(bad)[0].gaps
+
+
+def test_independent_rank_truth_including_unknown_and_off_diagonal_witnesses(case):
+    """Use 0 < 1 < 2 for False, Unknown, True, independent of TSM logic."""
+    c = case
+    text = f"分子只计非（{c.a} 或 ({c.b} 且非 {c.c})）。"
+    correct = [[c.NA, c.NB], [c.C, c.NA]]
+    review, _ = check(c, text, correct)
+    assert not review.gaps
+    source = next(n.logic for n in review.needs if n.kind == "test").groups()
+    domains = {k: predicates.domain(v) for k, v in c.tables["facts"]["columns"].items()}
+    probes = list(product(range(3), repeat=3))
+    rows = [{c.x: ("other", None, c.A["values"][0])[a], c.y: ("other", None, c.B["values"][0])[b],
+             c.z: (c.k-1, None, c.k)[v]} for a, b, v in probes]
+    reference = [2 - max(a, min(b, 2-v)) for a, b, v in probes]
+
+    def trial(expr):
+        tests = [[Predicate.model_validate(t) for t in branch] for branch in expr]
+        results = []
+        for row in rows:
+            try:
+                results.append(2 if qualified.matches(tests, row, domains) else 0)
+            except Refusal as exc:
+                assert exc.code == "unknown_membership"
+                results.append(1)
+        return results
+
+    assert trial(source) == reference
+    for expr, verdict in [(correct, "equal"), ([[c.NA]], "wider"), ([[c.NA, c.NB, c.C]], "narrower"),
+                          ([[c.A, c.NB], [c.A, c.C]], "different"),
+                          ([row + [atom(c.x, "present")] for row in correct], "unknown")]:
+        observed = trial(expr)
+        gain = any(y == 2 and x != y for x, y in zip(reference, observed))
+        loss = any(x == 2 and y != x for x, y in zip(reference, observed))
+        independent = ("different" if gain and loss else "wider" if gain else "narrower" if loss else
+                       "equal" if observed == reference else "unknown")
+        assert independent == verdict == relation(source, expr, domains)
+        assert (not check(c, text, expr)[0].gaps) == (verdict == "equal")
