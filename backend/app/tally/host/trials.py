@@ -12,7 +12,7 @@ from ..editions import active
 from ..tse import calendar, qualified, reader
 from ..tsm.binding import Calendar
 from ..tsm.graph import compile_rule
-from . import governance, learning
+from . import governance, learn_eligibility, learning
 from .access import authorize, validate_actor
 from .learning_checks import read_projection
 
@@ -291,29 +291,36 @@ def model_feedback(trial, *, share: bool) -> dict:
             results.append(item)
         else:
             results.append({"status": "computed"})
-    pairs = [[pair["a"], pair["b"], pair["status"], pair.get("value")]
-             for pair in feedback.get("comparisons", [])
-             if type(pair.get("a")) is int and (type(pair.get("b")) is int or pair.get("b") == "prior")
-             and pair.get("status") in ("same_observed", "different", "missing_evidence", "incomparable")
-             and pair.get("value") in ("same", "different", None)]
-    return {"results": results, "comparisons": pairs, "logic": "unknown"}
+    pairs, counts = [], []
+    allowed = ("different", "added", "removed", "population_changed", "eligibility_changed", "values_changed")
+    for pair in feedback.get("comparisons", []):
+        if (type(pair.get("a")) is int and (type(pair.get("b")) is int or pair.get("b") == "prior")
+                and pair.get("status") in ("same_observed", "different", "missing_evidence", "incomparable")
+                and pair.get("value") in ("same", "different", None)):
+            pairs.append([pair["a"], pair["b"], pair["status"], pair.get("value")])
+            counts.append({k: pair[k] for k in allowed if type(pair.get(k)) is int and pair[k] >= 0})
+    return {"results": results, "comparisons": pairs, "counts": counts, "logic": "unknown"}
 
 
 async def decide(s, p, uid, body, *, preview=False):
     task = await learning.study(s, p, uid, body.revision)
     state = task.state
     trial = state.get("trial")
-    require(trial and state.get("proposal") and trial.get("rule") == digest(state["proposal"]),
-            "trial_missing", "请先试算当前候选。")
-    require(trial.get("method") == active("observation", True)["fingerprint"], "trial_method", "求值方法已更新，请重新试算。")
-    require(not state["proposal"]["unresolved"] and
-            ("progress" not in state or (state["progress"] or {}).get("can_submit") is True),
-            "pending_knowledge", "请先在访谈中解决仍待确认的关键条件。")
-    if "progress" in state or "binding" in trial:
-        require(trial.get("binding") == _binding(task, trial), "trial_changed", "当前任务、材料或试算依据已有变化，请重新试算。")
+    # Old, unbound records may still be inspected. They confer no right
+    # to create a new draft and cannot inherit an R4 approval receipt.
+    legacy = preview and "progress" not in state and trial and "binding" not in trial
+    if legacy:
+        require(learn_eligibility.verified(state) and trial["rule"] == digest(state["proposal"])
+                and trial["method"] == active("observation", True)["fingerprint"],
+                "trial_changed", "请核对原试算依据。")
+    else:
+        reason = learn_eligibility.blocked(state, task=task)
+        messages = {"trial_missing": "请先试算当前候选。", "trial_method": "求值方法已更新，请重新试算。",
+                    "trial_changed": "任务、来源或试算已改变。", "trial_failed": "该候选尚无完整同版试算。",
+                    "pending_knowledge": "仍有待核条件，不能送审。"}
+        require(not reason, reason, messages.get(reason, "请核对本版试算。"))
     results = trial["feedback"]["results"]
-    require(body.index < len(results) and "value" in results[body.index]
-            and results[body.index]["proof"]["complete"], "trial_failed", "该候选尚无通过完整性核验的试算。")
+    require(body.index == 0, "trial_failed", "须先解决当前候选选择。")
     vector = trial["vector"]
     require(body.independent and vector and all(x.get("snapshot") and x.get("sha") for x in vector.values()), "no_control",
             "请确认独立应报依据与同批次快照，正式发布要求可固定版本。")
@@ -323,7 +330,9 @@ async def decide(s, p, uid, body, *, preview=False):
     current = await reader.describe_sources(s, links, p)
     await validate_actor(s, p)
     require(current["vector"] == vector, "trial_changed", "来源、快照或可见范围已变化，请重新核对。", status=409)
-    evidence = {"method": trial["method"], "choice": body.index, "basis": body.basis, "material": digest(state["materials"]),
+    if not preview or "knowledge" in state or "review_basis" in state:
+        require(learn_eligibility.current(task), "pending_knowledge", "本版依据失效或历史记录不完整，请重新核对。")
+    evidence = {"review_basis": state.get("review_basis"), "method": trial["method"], "choice": body.index, "basis": body.basis, "material": digest(state["materials"]),
                 "pins": {k: digest([v["snapshot"], v["sha"], v["source"]]) for k, v in vector.items()},
                 "location": state["locations"][body.index], "feedback": trial["feedback"],
                 "receipts": digest(trial["receipts"]), "actor": p.username or "工作区"}

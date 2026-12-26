@@ -16,6 +16,14 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+QUOTED = re.compile(r"""“[^”\n]*”|‘[^’\n]*’|"[^"\n]*"|'[^'\n]*'|「[^」\n]*」""")
+
+
+def prose(text):
+    """Shield quoted values from punctuation, role and operator scanners."""
+    return QUOTED.sub(lambda m: " " * len(m[0]), text)
+
+
 def mentions(text, token):
     """Keep codes opaque. In particular 1 is not evidence of 11, nor A of AA."""
     word = str(token)
@@ -34,8 +42,8 @@ def mentions(text, token):
 # of business vocabulary, bindings, default values or approval.
 ROLES = {
     "population": r"统计总体|总体|整体(?=只|仅|范围|限定|条件)|全局|适用对象|共同范围|统计范围|所有输入|两项均|\b(?:population|universe|both inputs)\b",
-    "left": r"分子|第一项|第一输入|\bnumerator\b",
-    "right": r"分母|第二项|第二输入|\bdenominator\b",
+    "left": r"分子|第一项|第一输入|左(?:项|侧输入)|\b(?:numerator|left input)\b",
+    "right": r"分母|第二项|第二输入|右(?:项|侧输入)|\b(?:denominator|right input)\b",
     "identity": r"唯一|标识|身份|主键|业务键|去重|粒度|每.+?一条|\b(?:unique|identity|key|grain)\b",
     "roster": r"应报|清单|覆盖依据|\b(?:roster|expected)\b",
     "time": r"业务日|日期|归期|时点|日历|时区|\b(?:time|day|date|calendar)\b",
@@ -48,14 +56,43 @@ LIMIT = (r"仅(?!供|用于说明)|只(?:对|统计|算|计|取|纳入|含|保�
          r"必须|同时满足|符合.+才|除非|排除|禁止|不(?:计|算|含|得|应|纳入|包括|参与|适用)|剔除|除外|例外|"
          r"\b(?:only|must|exclude\w*|except|unless|without|not eligible)\b")
 NEGATIVE = r"排除|剔除|禁止|不(?:计|算|含|得|应|纳入|包括|参与|适用)|除外|\b(?:not|exclud\w*|except|without|omit\w*)\b"
-HISTORICAL = (r"举例|示例|例如|旧(?:版|算法|说明|备注|注释|标注|实现|口径|代码|脚本|作法|做法)|历史(?:实现|口径|版本|注释|做法)"
+HISTORICAL = (r"举例|示例|例如|旧(?:版|算法|说明|备注|注释|标注|实现|口径|代码|脚本|作法|做法|规则|规定)|历史(?:实现|口径|版本|注释|做法|规则|记录)"
               r"|(?:原有|旧|原)[^，,。；;\n]{1,22}(?:批注|注解|注记|备注|的注|附注|遗留说明)\s*[:：]|已废止|仅供参考|不适用本|另一个指标|其他指标|不(?:是|作|作为|构成|代表)(?:正式|现行|业务|有效|当前)*(?:规范|规则|依据|口径|决定)"
               r"|\b(?:example|historical rule|obsolete|unrelated|legacy (?:implementation|note|comment))\b")
+HYPOTHETICAL = (r"假设|假定|假如|草案|设想|拟议|猜测|推测|仅(?:供|作|用于)(?:讨论|模拟|演示|假设|测试)|"
+                r"\b(?:hypothetical|hypothesis|suppose|assuming|draft|illustration)\b")
+RETIRED = (r"(?<![未没不])(?:已(?:经)?(?:被)?(?:作废|撤回|撤销|否决|失效|废止)|不再适用|未经授权)|"
+           r"\b(?:withdrawn|revoked|superseded)\b")
+OBSERVED = r"样本|抽样|实测|观测|观察到|实际数据|单条记录|\b(?:sample|observed|measured)\b"
+CURRENT = r"当前|现行|新规|本次|现在|应按|正式(?:规定|生效|采用)|\bcurrent\b"
+NON_RULE = rf"{HISTORICAL}|{HYPOTHETICAL}|{RETIRED}"
 MISSING = r"未知|尚无|不清楚|不确定|待补|未提供|缺少|缺失|暂无|无法确定|\b(?:missing|unknown|unsure)\b"
 
 
 def roles(text):
     return [key for key, pattern in ROLES.items() if re.search(pattern, text, re.I)]
+
+
+def clauses(text):
+    """Offset-preserving clauses. A separator inside a group is data/syntax."""
+    visible = prose(text)
+    start = depth = 0
+    for match in re.finditer(r"[()（）\[\]{}，,。；;！？?\n]", visible):
+        mark = match[0]
+        if mark in "(（[{":
+            depth += 1
+        elif mark in ")）]}":
+            depth = max(0, depth-1)
+        elif not depth and not (mark in "，," and re.match(
+                r"\s*(?:或者?|\bor\b)", visible[match.end():], re.I)):
+            if start < match.start():
+                yield _BLOCK.match(text, start, match.start())
+            start = match.end()
+    if start < len(text):
+        yield _BLOCK.match(text, start)
+
+
+_BLOCK = re.compile(r".+", re.S)
 
 
 def root(slot):
@@ -80,6 +117,7 @@ class Part:
     choice: bool
     limit: bool
     background: bool
+    context: str = ""
 
     def wire(self):
         return [self.start, self.body]
@@ -105,15 +143,24 @@ class Sources:
         self.calls = []
         # Punctuation is a candidate boundary, not an obligation. Do not split
         # decimal constants, identifiers or quoted codes on ASCII dots.
-        boundary = r".{1,539}?(?:[。；;！？?\n]+|!(?!=)|\.(?=\s)|$)|.{1,540}"
-        for hit in re.finditer(boundary, self.text, re.S):
-            body = hit.group().strip()
+        boundary = r".{1,539}?(?:[。；;！？?\n]+|!(?!=|\s*[(（])|\.(?=\s)|$)|.{1,540}"
+        context = ""
+        for hit in re.finditer(boundary, prose(self.text), re.S):
+            raw = self.text[hit.start():hit.end()]
+            body = raw.strip()
             if not body:
                 continue
-            start = hit.start() + hit.group().index(body)
-            self.parts.append(Part(start, start + len(body), body, self.fields(body), tuple(roles(body)),
-                                   bool(re.search(CHOICE, body, re.I)), bool(re.search(LIMIT, body, re.I)),
-                                   bool(re.search(HISTORICAL, body, re.I))))
+            start = hit.start() + raw.index(body)
+            visible = hit.group()
+            if re.search(CURRENT, visible, re.I):
+                context = ""
+            self.parts.append(Part(start, start + len(body), body, self.fields(visible), tuple(roles(visible)),
+                                   bool(re.search(CHOICE, visible, re.I)), bool(re.search(LIMIT, visible, re.I)),
+                                   bool(context or re.search(NON_RULE, visible, re.I)), context))
+            # Bind an explicit non-rule heading only to the next statement.
+            # A note in running text cannot weaken the following paragraph.
+            context = visible if (body.endswith(("：", ":")) and not self.parts[-1].fields
+                                  and re.search(NON_RULE, visible, re.I)) else ""
         self.rank = BM25([part.body for part in self.parts])
         self.catalog = [[key, col, kind] for key, t in self.tables.items() for col, kind in t["columns"].items()]
 

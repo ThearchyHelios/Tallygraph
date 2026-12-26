@@ -1,0 +1,230 @@
+"""Claim identity and the append-only part of the study ledger.
+
+Positions describe where an assertion has an effect. Its identity comes from
+the assertions at that position, their scope, or the alternatives actually
+compared. An unresolved question with no such binding remains independent.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+
+from ..contracts import digest, require
+from .learn_review import INPUTS, anchors, atom_key, differing, exclusive_groups, slot_match
+from .learn_sources import Sources, roles, root
+
+
+KINDS = ("test", "input", "unit", "day", "key", "axis", "connective")
+
+
+def overlaps(left, right):
+    return left[0] < right[1] and right[0] < left[1]
+
+
+def signature(n):
+    return digest([n.slot, n.kind, n.op, n.value, sorted(n.alternatives), n.period, n.disjunct])
+
+
+def statements(text, book):
+    if not text:
+        return []
+    local = Sources({"materials": text, "tables": book.tables})
+    return [n for n in anchors(local) if n.kind in KINDS and not n.background]
+
+
+def alternative_key(options, paths):
+    """Ignore order for deduplication, retain it separately for ordinal replies."""
+    if not options:
+        return ""
+    projection = sorted({digest({path: plan.get(path) for path in paths}) for plan in options})
+    return digest([sorted(paths), projection]) if len(projection) > 1 else ""
+
+
+class Subjects:
+    def __init__(self, book):
+        self.book = book
+        self.needs = [n for n in anchors(book) if not n.background]
+        self.by_ref = {}
+        for n in self.needs:
+            self.by_ref.setdefault(tuple(n.cite(book)), []).append(n)
+        self.groups = {}
+        for _, options in exclusive_groups(self.needs):
+            refs = [n.cite(book) for n in options]
+            for n in options:
+                self.groups[tuple(n.cite(book))] = (options[0].slot, refs)
+
+    def at(self, reference):
+        return self.by_ref.get(tuple(reference), ())
+
+    def incidence(self, need, plans, paths):
+        for path in paths:
+            if not slot_match(path, need.slot):
+                continue
+            if need.kind == "test" and need.field and not need.alternatives:
+                # Compare the simple assertion and each grounded pair of bounds.
+                # A field facet contains the set of atoms, including common ones.
+                own = source_keys(need)
+                peers = {key for n in self.needs if n.kind == "test" and n.field == need.field
+                         and slot_match(path, n.slot) and not n.alternatives for key in source_keys(n)}
+                keys = {digest(sorted({x, y}))[:24] for x in own for y in peers}
+            elif need.kind == "input":
+                keys = {digest([need.op, need.value or None])[:24]}
+            else:
+                continue
+            result = [v.get(path) in keys for v in plans]
+            if any(result) and not all(result):
+                return result
+        return ()
+
+    def choice_key(self, options, paths):
+        # Factor out the predicates held constant across *all* alternatives.
+        # Do this only when the source independently identifies each variant.
+        if not options:
+            return ""
+        branches = [set() for _ in options]
+        for n in self.needs:
+            if n.choice:
+                for group, included in zip(branches, self.incidence(n, options, paths)):
+                    if included:
+                        group.add(signature(n))
+        alternatives = sorted({digest(sorted(g)) for g in branches})
+        if all(branches) and len(alternatives) == len(options):
+            return digest([paths, alternatives])
+        return ""
+
+    def source(self, slot, pointer):
+        """Collapse parser companions (ratio, unclear) of one source assertion."""
+        if linked := self.groups.get(tuple(pointer)):
+            return linked
+        tests = {n.slot for n in self.at(pointer) if n.kind == "test" and n.choice
+                 and (slot == "goal" or slot_match(n.slot, slot))}
+        return (next(iter(tests)) if len(tests) == 1 else slot), [pointer]
+
+    def focus(self, slot, question, paths):
+        """A shared draft is not a joint decision. Keep explicit alternatives together."""
+        if len(paths) < 2:
+            return paths
+        fields = self.book.fields(question)
+        roles_asked = set(INPUTS).intersection(roles(question))
+        for _, refs in self.groups.values():
+            group = {n.slot for p in refs for n in self.at(p) if n.kind == "test"}
+            if slot in group and group <= set(paths) and all(p.partition(".")[2] in fields for p in group):
+                return sorted(group)
+        specific = [p for p in paths if (not fields or p.partition(".")[2] in fields)
+                    and (not roles_asked or root(p) in roles_asked)]
+        if len(specific) == 1:
+            return specific
+        return [slot] if slot in paths else []
+
+    def describe(self, slot, question, refs, paths, options):
+        asked = [n for n in statements(question, self.book)
+                 if any(slot_match(n.slot, p) for p in paths or (slot,))]
+        claims = sorted({signature(n) for n in asked})
+        cited = [n for n in self.needs if n.kind in KINDS and n.choice
+                 and any(overlaps(n.cite(self.book), r) for r in refs)]
+        if not refs and claims:
+            cited = [n for n in self.needs if n.choice and signature(n) in claims]
+            refs = [n.cite(self.book) for n in cited]
+        terms = sorted({signature(n) for n in cited if slot_match(n.slot, slot)})
+        alternatives = {(n.slot, n.kind, n.value, n.period) for n in cited if slot_match(n.slot, slot)}
+        return {"assertions": claims, "premises": terms, "offer": alternative_key(options, paths),
+                "boundary": len(terms) >= 2 and len(alternatives) == 1,
+                "choice_key": self.choice_key(options, paths),
+                "periods": sorted({n.period for n in [*asked, *cited] if n.period})}, refs
+
+
+def same_subject(row, slot, kind, question, subject, refs, paths):
+    """Require an affirmative link. A path match can only reject a link."""
+    if kind != row["kind"] and "unknown" not in (kind, row["kind"]):
+        return False
+    old = row.get("subject", {})
+    shared = any(overlaps(r, p) for r in row["refs"] for p in refs)
+    if old.get("periods") and subject["periods"] and old["periods"] != subject["periods"]:
+        return False
+    if old.get("offer") and subject["offer"]:
+        return old["offer"] == subject["offer"] or bool(
+            old.get("choice_key") and old["choice_key"] == subject["choice_key"])
+    if not slot_match(slot, row["slot"]) and not (
+            shared and "goal" in (slot, row["slot"]) or slot in row["paths"]):
+        return False
+    if paths and row["paths"] and set(paths) != set(row["paths"]):
+        return False
+    left, right = old.get("assertions"), subject["assertions"]
+    if left and right:
+        return left == right and (shared or not refs or not row["refs"])
+    if shared:
+        premises = old.get("premises") or subject["premises"]
+        if premises and (left or right) and not set(left or right).intersection(premises):
+            return False
+        # A common quotation alone cannot identify two substantive questions.
+        return (not question or not row["question"] or question == row["question"]
+                or bool(premises and (left or right)) or row.get("needs_policy", False)
+                or old.get("boundary") and subject["boundary"] and premises == subject["premises"])
+    if question and question in (row["question"], *row.get("aliases", ())) and not (refs and row["refs"]):
+        return True
+    if not question and not refs and not row["question"] and not row["refs"]:
+        return bool(subject["offer"] and subject["offer"] == old.get("offer"))
+    return False
+
+
+def distinguishable(plans, paths):
+    return bool(paths and all(path in differing(plans) for path in paths) and alternative_key(plans, paths))
+
+
+def append_event(ledger, kind, value, *, dependencies=()):
+    events = ledger.setdefault("events", [])
+    event = dict(kind=kind, revision=ledger["revision"], source=ledger["source"],
+                 scope=ledger["scope"], previous=events[-1]["id"] if events else None,
+                 dependencies=list(dependencies), value=deepcopy(value))
+    event["id"] = digest(event)
+    events.append(event)
+    return event
+
+
+def replay(ledger):
+    """Validate history, then derive mutable views from immutable transitions."""
+    current = {key: {} for key in ("issues", "answers", "excluded")}
+    previous = None
+    require(not ledger.get("events") or "head" in ledger, "knowledge_history", "学习记录缺少事件版本。")
+    bindings = {}
+    for event in ledger.get("events", []):
+        key = event["kind"]
+        require(event["previous"] == previous and event["scope"] == ledger["scope"]
+                and event["id"] == digest({k: v for k, v in event.items() if k != "id"}),
+                "knowledge_history", "学习事件或引用顺序不一致，请恢复原任务。")
+        previous = event["id"]
+        if key == "bindings":
+            for uid in event["value"]["removed"]:
+                bindings.pop(uid, None)
+            bindings.update({b["id"]: b for b in event["value"]["added"]})
+        if key == "restricted":
+            ledger["restricted"] = deepcopy(event["value"])
+        if key in current:
+            record = event["value"]
+            index = record["revision"] if key == "answers" else record["id"]
+            current[key][index] = record
+    if "head" in ledger:
+        require(ledger["head"] == previous, "knowledge_history", "学习事件缺失，请恢复原任务。")
+        ledger["bindings"] = deepcopy(bindings)
+        for key, records in current.items():
+            ledger[key] = deepcopy(list(records.values()))
+    return current
+
+
+def publish(ledger, before):
+    """Only accepted work is published. Intermediate model attempts are disposable."""
+    for key in ("answers", "issues", "excluded"):
+        for index, row in enumerate(ledger[key]):
+            if key == "excluded":
+                row.setdefault("id", digest([row["revision"], index, row["effect"], row["ref"]]))
+            uid = row["revision"] if key == "answers" else row["id"]
+            if before[key].get(uid) != row:
+                links = [row[k] for k in ("interview", "issue_id", "answer") if row.get(k)]
+                append_event(ledger, key, row, dependencies=links)
+    ledger["head"] = ledger["events"][-1]["id"] if ledger.get("events") else None
+
+
+def source_keys(need):
+    values = [need.value]
+    if need.value.isascii() and need.value.isdigit() and len(need.value) <= 16:
+        values.append(int(need.value))
+    return {atom_key(dict(field=need.field, op=need.op, values=[v] if need.value else [])) for v in values}

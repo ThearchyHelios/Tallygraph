@@ -1,7 +1,7 @@
 """Recover an approved rule without relying on a private modeling transcript."""
 from __future__ import annotations
 
-from ..contracts import Contract, Member, require
+from ..contracts import Contract, Member, digest, require
 from ..tse.request import Request
 from ..tsm.graph import Scoped
 from . import learning, probing, records, service
@@ -60,7 +60,11 @@ async def fork(s, p, uid, body):
         state.update(proposal={**{k: v for k, v in base.items() if k != "rule"},
                                "variants": [base["rule"]], "unresolved": [], "question": ""},
                      locations=[list(location)], probes=[], audit={"inherited": uid},
-                     question="已沿用原批准定义。请试算新批次后复核是否需要调整。")
+                     question="", source_log=[dict(kind="release", release=uid, digest=digest(material),
+                                                   base=digest(base), fingerprint=rel.row.fingerprint,
+                                                   start=0, end=len(material), revision=1, actor=identity(p))],
+                     progress=dict(status="trial", reason="已沿用原批准定义，当前批次仍需试算。",
+                                   resume="请核对当前批次和原映射。", needs_window=True, can_submit=False))
     return await learning.save(s, p, None, state)
 
 

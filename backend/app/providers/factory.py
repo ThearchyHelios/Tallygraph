@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 
 # A metered invocation may not silently reissue a second, differently configured request.
 single_dispatch = ContextVar("provider_single_dispatch", default=False)
+# Hosts that have already obtained consent by provider ID can require an
+# exact, private instance. Generic callers keep the ordinary name resolver.
+model_resolver = ContextVar("provider_model_resolver", default=None)
 
 
 class ModelSpec(BaseModel):
@@ -220,7 +223,7 @@ def _resolve_key(provider: Provider) -> str | None:
     return None
 
 
-def build_chat_model(provider: Provider, spec: ModelSpec) -> BaseChatModel:
+def build_chat_model(provider: Provider, spec: ModelSpec, *, binding=None) -> BaseChatModel:
     """把一条 provider 记录 + 节点配置变成可调用的 LangChain 模型。
 
     这里最要紧的是按模型能力裁剪参数：Claude 4.6 之后的模型收到 temperature
@@ -250,6 +253,11 @@ def build_chat_model(provider: Provider, spec: ModelSpec) -> BaseChatModel:
     api_key = _resolve_key(provider)
     base_url = provider.base_url or None
     extra = dict(provider.extra or {})
+    if binding is not None:
+        # No LangChain reply cache or automatic streaming. Both can bypass
+        # the caller's single, metered request/response boundary.
+        kwargs.update(cache=False, disable_streaming=True, max_retries=0)
+        base_url = binding.base_url
 
     if provider.kind == "anthropic":
         from langchain_anthropic import ChatAnthropic
@@ -332,7 +340,14 @@ def build_chat_model(provider: Provider, spec: ModelSpec) -> BaseChatModel:
             kwargs["model_kwargs"] = model_kwargs
 
         chat = ChatAnthropic(**kwargs)
-        if bearer:
+        if binding is not None:
+            import anthropic
+
+            chat._async_client = anthropic.AsyncAnthropic(
+                base_url=base_url, api_key=None if bearer else api_key, auth_token=api_key if bearer else None,
+                max_retries=0, timeout=kwargs["timeout"], http_client=binding.client,
+                default_headers=kwargs.get("default_headers"))
+        elif bearer:
             # 网关只认 Authorization: Bearer，且多带一个 x-api-key 就会 401。
             # ChatAnthropic 的 default_headers 是 dict[str,str]，塞不进 SDK 的 Omit 哨兵，
             # 所以直接换掉底层 client —— anthropic SDK 原生支持 auth_token，
@@ -363,6 +378,8 @@ def build_chat_model(provider: Provider, spec: ModelSpec) -> BaseChatModel:
         kwargs["base_url"] = base_url
     if extra.get("headers"):
         kwargs["default_headers"] = extra["headers"]
+    if binding is not None:
+        kwargs.update(http_async_client=binding.client, openai_proxy=None)
     # 流式调用要服务方在流尾补一块用量（stream_options.include_usage）。ChatOpenAI 只在没填 base_url 时默认开，
     # 兼容接口都填了 base_url，于是一次运行上百次调用记成 0 token、0 美元——llm.end 读的 usage_metadata
     # 就来自这一块。不认 stream_options 的服务由 ReasoningAwareChatOpenAI 去掉它重发，不让调用失败
@@ -418,6 +435,15 @@ def _merge_reasoning_hint(kwargs: dict[str, Any], hint: dict[str, Any]) -> dict[
     return out
 
 
+class MeteredInputs:
+    """No SDK payload for an empty, metered diagnostic."""
+
+    def _get_request_payload(self, input_: Any, **kwargs: Any) -> dict:
+        if single_dispatch.get() and not input_:
+            raise ValueError("A metered request requires a bounded input.")
+        return super()._get_request_payload(input_, **kwargs)
+
+
 def _reasoning_aware_openai() -> type:
     """ChatOpenAI 的子类，保留供应商的思考内容并支持安全降级思考控制参数。
 
@@ -439,7 +465,7 @@ def _reasoning_aware_openai() -> type:
     from langchain_openai import ChatOpenAI
     from pydantic import PrivateAttr
 
-    class ReasoningAwareChatOpenAI(ChatOpenAI):  # type: ignore[misc]
+    class ReasoningAwareChatOpenAI(MeteredInputs, ChatOpenAI):  # type: ignore[misc]
         _reasoning_hint: dict[str, Any] = PrivateAttr(default_factory=dict)
 
         def _get_request_payload(
@@ -526,6 +552,12 @@ def _reasoning_aware_openai() -> type:
             """流式调用；服务方不认思考控制参数或 stream_options 时去掉它重发一次，之后这个接口+模型不再带它。
 
             只在还没收到任何一块时重发：拒绝都发生在请求刚发出去的时候，重发不会重复输出。"""
+            if single_dispatch.get():
+                async for chunk in super()._astream(
+                    messages, stop, run_manager, **_merge_reasoning_hint(kwargs, self._reasoning_hint)
+                ):
+                    yield chunk
+                return
             usage = not self._use_responses_api({**kwargs, **self.model_kwargs}) \
                 and self._should_stream_usage(kwargs.get("stream_usage"), **kwargs)
             endpoint = _endpoint_key(self)
@@ -828,6 +860,8 @@ async def get_chat_model(session: AsyncSession, spec: ModelSpec) -> tuple[BaseCh
     只有没点名接入、而一个启用的接入都没有时才回退到演示模型，保证一张图在没配 key 的机器上也能执行完。
     点名的接入不存在或已停用、按模型名找到的接入已停用、接入缺 key 这些都抛 ProviderNotConfigured，
     由调用方照实报给人（节点失败、核查记缺口……），不换成演示模型。"""
+    if resolver := model_resolver.get():
+        return await resolver(session, spec)
     provider = await resolve_provider(session, spec.provider, spec.model)
     if provider is None:
         return MockChatModel(model_name="mock-fast"), "mock-fast"

@@ -12,7 +12,7 @@ from langchain_core.tools import tool
 from pydantic import Field, ValidationError
 
 from ..contracts import Contract, Period, Refusal, digest
-from . import agent, learning, trials
+from . import agent, learn_eligibility, learn_evidence, learning, trials
 from .learn_knowledge import NONBINDING, Knowledge, proposal_input
 from .learn_review import (
     FILTER, MEASURE, SLOTS, Review, candidates, code_references, declared_codes, differing, effects, guess, slot_match,
@@ -204,6 +204,30 @@ def problem(code, issue=None):
     return Stop(status, reason + f"（{code}）", resume, issue)
 
 
+def prior_feedback(state, memory, turn):
+    """A receipt may inform the next decision only at the same approved destination."""
+    from types import SimpleNamespace
+    prior = state.get("resources") or {}
+    trial = state.get("trial") or {}
+    consent = getattr(turn, "consent", None)
+    if not (turn.share_trial and prior.get("share_trial") and prior.get("destination")
+            and prior["destination"] == getattr(consent, "destination", None)
+            and prior.get("scope") == getattr(turn, "vector", None)
+            and trial.get("feedback", {}).get("comparisons") and state.get("proposal")
+            and trial.get("rule") == digest(state["proposal"]) and memory.last
+            and state.get("knowledge", {}).get("source") == memory.source
+            and (not memory.ledger.get("shared_data") or turn.share_values)):
+        return
+    size, stamp = state["knowledge"]["material"]
+    material = state["materials"][:size]
+    if stamp != digest(material):
+        return
+    previous = SimpleNamespace(id=turn.uid, revision=turn.revision - 1, state={**state, "materials": material})
+    if (trial.get("binding") == trials._binding(previous, trial)
+            and trial["method"] == trials.active("observation", True)["fingerprint"]):
+        return trials.model_feedback(trial, share=True)
+
+
 def public_context(state, memory, turn, steps):
     book = memory.book
     current = turn.incoming.get("response", "")
@@ -215,6 +239,9 @@ def public_context(state, memory, turn, steps):
         snapshot["原草案"] = "过长，请按依据位置检索，未涉部分不可更改。"
     ctx.update(snapshot, 步数上限=steps, 剩余访谈=turn.interviews_left, 时区=state.get("zone"),
                允许模型读取探查值=turn.share_values, 允许模型读取试算摘要=turn.share_trial)
+    if summary := prior_feedback(state, memory, turn):
+        memory.ledger["shared_data"] = True
+        ctx["原候选试算差异（仅原版，不能裁决规范）"] = summary
     if state.get("base"):
         if len(encode(state["base"])) < 5200:
             ctx["已批准版本"] = state["base"]
@@ -236,7 +263,7 @@ class Session:
         self.s, self.p, self.turn = s, p, turn
         self.work = {k: v for k, v in state.items() if k not in {
             "proposal", "question", "locations", "factored_day", "trial", "probes", "audit", "progress",
-            "knowledge", "resources"}}
+            "knowledge", "resources", "review_basis"}}
         self.work.update(probes=[], audit={}, question="", previous=state.get("previous"))
         self.book = Sources(self.work)
         self.memory = Knowledge(state, turn, self.book)
@@ -253,6 +280,7 @@ class Session:
         self.membership = None
         self.observed = None
         self.control_link = None
+        self.relation = None
         self.mapping_checks = [part for part in self.book.parts
                                if not part.background and len(part.fields) > 1
                                and re.search(r"哪一?列|那一?列|列名|区分列|字段映射|对应列|which column", part.body, re.I)
@@ -265,30 +293,28 @@ class Session:
         self.attempts.add(key)
         raise agent.Repair(message[:475])
 
-    def question(self, question, *, hint=None, paths=(), refs=()):
+    def question(self, question, *, hint=None, paths=(), refs=(), options=()):
         memory = self.memory
         if not question.strip():
             return None
         cue = guess(question, self.book, "")
-        missing = memory.pending()
         if paths:
             slot = next((p for p in paths if cue and slot_match(cue, p)), paths[0])
-            for _, options in self.review.groups:
-                if all(any(slot_match(n.slot, path) for path in paths) for n in options):
-                    slot = options[0].slot
+            for _, group in self.review.groups:
+                if all(any(slot_match(n.slot, path) for path in paths) for n in group):
+                    slot = group[0].slot
                     break
         elif hint:
             slot = hint.slot
         else:
-            slot = cue or (missing[0]["slot"] if len(missing) == 1 else "goal")
-        # Re-labelling the same cited obligation as a generic goal does
-        # not create a second business decision. Distinct explicit roles
-        # in one passage may still need separate decisions.
-        if slot == "goal":
-            hits = [i for i in memory.issues if i["asked"] and any(
-                a[0] < b[1] and b[0] < a[1] for a in refs for b in i["refs"])]
-            if len(hits) == 1:
-                slot = hits[0]["slot"]
+            slot = cue or "goal"
+        if slot == "goal" and refs:
+            # A generic label cannot manufacture a second occurrence. Identify
+            # an explicit unique choice inside the *cited* span, not a lone pending row.
+            alternatives = {n.slot for n in self.review.needs if n.choice and n not in self.review.exempt
+                            and any(r[0] <= n.start and n.end <= r[1] for r in refs)}
+            if len(alternatives) == 1:
+                slot, = alternatives
         kind = hint.kind if hint else "unknown"
         if re.search(OBSERVATION, question, re.I):
             kind = "fact"
@@ -300,7 +326,7 @@ class Session:
         elif paths or (kind == "unknown" and re.search(NORM, question, re.I)):
             kind = "decision"
         row = memory.issue(slot, kind, question, refs=refs, paths=paths,
-                           impact=hint.impact if hint else "")
+                           impact=hint.impact if hint else "", options=options)
         return row
 
     def basis_for(self, notes, prop):
@@ -527,6 +553,8 @@ class Session:
         if pending is None or not self.turn.share_values:
             raise agent.Repair("本轮没有完整可核的联合域。请提交原文支持的草案或保留缺口。")
         draft, change, width, domain = pending
+        if (self.relation or {}).get("pair") != learn_evidence.identity(draft):
+            raise agent.Repair("核验所用两表或键映射已经改变，请按当前列和版本重新取证。")
         moves = list(_MOVES.finditer(change.body))
         if (not isinstance(observations, list) or not moves or len(observations) != len(moves)
                 or not self.signed_change(change)):
@@ -557,10 +585,15 @@ class Session:
             checked.add(key)
         answer = deepcopy(draft)
         claim, = answer["unresolved"]
+        if (not learn_evidence.matches_notice(claim, change.body, observations, _MOVES, _DAY_INDEX, _NEGATED_ACTION)
+                or learn_evidence.named(claim, self.book.tables) - {answer["fact"]["table"], answer["roster"]["table"]}):
+            raise agent.Repair("待核对象、操作方向、版本或业务日不能与本次变更一一对应。保留原待核事项。")
         answer["unresolved"] = []
         self.memory.ledger.setdefault("adjustments", []).append(dict(
             kind="membership", scope="snapshot", window=window, revision=self.turn.revision, claim=claim, ref=self.book.reference(change),
-            observations=observations, probes=digest(self.work["probes"]), before=digest(draft), after=digest(answer)))
+            observations=observations, probes=digest(self.work["probes"]), before=digest(draft), after=digest(answer),
+            relation=learn_evidence.identity(answer), source=self.memory.source, domain=digest(sorted(domain))))
+        self.memory.ledger.pop("pending_membership", None)
         self.observed = window
         self.memory.actions.append("已核对签发说明中的增删对象和本版完整联合键域。未裁决效力或改变业务规则。")
         self.membership = None
@@ -661,6 +694,9 @@ class Session:
                 and len(changes) == 1
                 and (snapshot or not re.search(
                     r"如何|何时|何种|是否应|能否|生效|效力|有效|授权|批准|口径|规则|认定|裁决|适用期|定义", claims[0]))):
+            self.memory.ledger["pending_membership"] = dict(
+                claim=claims[0], source=self.memory.source, ref=self.book.reference(change),
+                pair=learn_evidence.identity(prop), revision=self.turn.revision)
             self.membership = (deepcopy(draft), change, len(columns), {tuple(k) for k, _ in summary["common"]})
             return self.repair(action,
                 '仅核对本版数据是否落实，不决定规范效力。同版两表一一对应。按签发说明顺序核对每条增删。无需再查或重交规则，'
@@ -688,6 +724,10 @@ class Session:
             item["needs_policy"] = True
             return item
 
+    def usable(self, part):
+        return (not part.choice and not part.background and not NONBINDING.search(part.body)
+                and not self.memory.unusable(self.book.reference(part)))
+
     async def missing_control(self, prop):
         """Look for a testable control hypothesis, never nominate independence from shape."""
         stopped = Stop("material", "尚未建立独立逐日应报依据。", "补充独立清单或标明对应关系。",
@@ -695,31 +735,7 @@ class Session:
         if self.repairing or ("control",) in self.attempts:
             return self.failed or stopped
         fact = prop["fact"]
-        tables = self.book.tables
-        source = tables[fact["table"]]
-        columns = [fact["day"], *fact["keys"]]
-        eligible = []
-        for name, table in tables.items():
-            if name == fact["table"] or not table.get("snapshot_id"):
-                continue
-            if any(table.get(k) != source.get(k) for k in ("source_id", "snapshot_id")):
-                continue
-            if not all(table["columns"].get(col) == source["columns"][col] for col in columns):
-                continue
-            for part in self.book.parts:
-                text = part.body
-                if (part.choice or NONBINDING.search(text) or self.memory.unusable(self.book.reference(part))
-                        or re.search(r"未提供|无独立|暂无|缺少|不再|并非|不是|不独立|非独立|不可|无法|不得|待确认", text)):
-                    continue
-                if (not re.search(r"独立|事前|预先|预定|应报|应有|应到", text)
-                        or not re.search(r"登记|名单|清单|名册|注册|应报|计划|台账|底册|清册", text)):
-                    continue
-                # A named source, or an explicit contrast of expected vs actual,
-                # is required even when just one other table is available.
-                if (mentions(text, table["table"]) or mentions(text, name)
-                        or re.search(r"实际|事实|实收|实报|实到|实测|返回|已收", text)):
-                    eligible.append((name, part))
-                    break
+        eligible = list(learn_evidence.control_hypotheses(self.book, fact, self.usable))
         if len(eligible) != 1:
             return stopped
         other, part = eligible[0]
@@ -762,11 +778,19 @@ class Session:
             obj = proposal_input(self.memory.last)
         if set(obj) == {"membership"}:
             obj = self.verify_membership(obj["membership"])
-        else:
-            self.membership = None
+        elif self.membership:
+            raise agent.Repair("尚有具体对象的在场性待核实。按原文和完整联合键域提交 membership，不能静默撤项。")
         answer, basis = self.parse(obj)
         prop = answer.get("proposal")
         question = answer.get("question", "")
+        if prop and prop.get("roster"):
+            gap, relation = learn_evidence.source_binding(self.book, prop, self.usable)
+            if gap:
+                for i, loc in enumerate(answer["locations"]):
+                    self.review.gap(i, "roster", gap, loc, "relation")
+                return self.repair(("relation", digest(learn_evidence.identity(prop))), gap,
+                                   Stop("semantic", gap, "在适用原件中指出两个来源及其逐列对应。"))
+            self.relation = relation
         # A choice of physical columns defined by actual distributions is
         # a precondition for a trial, not another per-row condition. Reuse
         # scoped probes even if the model requested them by itself.
@@ -781,6 +805,12 @@ class Session:
             if not row:
                 raise agent.Repair("请给完整候选，或指出确实影响本次计算的必要缺口。")
             return await self.next_action(row, proposal=False)
+        pending = self.memory.ledger.get("pending_membership")
+        if pending and pending["claim"] not in prop["unresolved"]:
+            if self.memory.unusable(pending["ref"]):
+                return Stop("material", "待核变更的签发依据已失效。", "核对替代文件及其作用范围。")
+            prop["unresolved"].append(pending["claim"])
+            obj = {**obj, "unresolved": list(prop["unresolved"])}
         queries = [question, *prop.get("unresolved", []), *(i["question"] for i in self.memory.pending())]
         if stop := await self.check_amendment(prop, queries, obj):
             return stop
@@ -794,8 +824,6 @@ class Session:
             # normalisation used when the incomplete proposal was recorded.
             if stop := await self.verify_literals(prop):
                 return stop
-        plans = effects(prop)
-        paths = differing(plans) if len(plans) > 1 else []
         if self.repairing:
             changed = self.lost_conditions(prop)
             if changed:
@@ -817,7 +845,7 @@ class Session:
             if any(g["kind"] == "exclusive" for g in gaps):
                 detail.insert(0, "先核对互斥条件，以材料的列和值为准。必要时用画像区分原值与释义：" +
                               encode([[n.field, n.op, n.value] for _, group in self.review.groups for n in group])[:195])
-            if len(plans) > 1 and len({g["variant"] for g in gaps}) < len(plans):
+            if len(prop["variants"]) > 1 and len({g["variant"] for g in gaps}) < len(prop["variants"]):
                 detail.insert(0, "已定位到候选间的覆盖差异。核对原文哪些条件对所有候选都成立，"
                               "不得把总体或不带必要条件的中间值当成另一种解释。")
             reason = "；".join(detail)
@@ -841,9 +869,12 @@ class Session:
 
         self.memory.document_basis(prop, self.review)
         self.memory.check_reports(prop)
+        plans = effects(prop)
+        paths = differing(plans) if len(plans) > 1 else []
+        row = self.question(question, paths=paths, options=plans if paths else ())
         for text in prop.get("unresolved", []):
-            self.question(text)
-        row = self.question(question, paths=paths, refs=[])
+            if text != question:
+                self.question(text)
         if paths and row:
             row["options"] = len(set(digest(plan) for plan in plans))
         self.stage = answer
@@ -970,6 +1001,14 @@ class Session:
         return (repeated and row["state"] != "evidence_requested", priority, -(size * (size - 1) // 2),
                 not row["question"], row["since"])
 
+    def probe_order(self, item):
+        col = item["slot"].partition(".")[2]
+        fields = {col} if col else set(self.book.fields(item.get("question", "")))
+        sources = [k for k, t in self.book.tables.items() if fields and fields <= t["columns"].keys()]
+        seen = any(p.get("table") in sources and p.get("tool") == "profile" and p.get("status") == "observed"
+                   and fields <= (p.get("summary") or {}).keys() for p in self.work["probes"])
+        return len(sources) != 1, seen, item["slot"], tuple(sorted(fields)), item["id"]
+
     async def fetch(self, row, *, mapping=None):
         query = mapping.body if mapping else row["question"] or self.memory.goal
         result = await self.book.retrieve(query[:200])
@@ -998,8 +1037,8 @@ class Session:
             return problem("probe_unavailable", row)
         args = {"table": matches[0], "columns": fields}
         key = ("profile", digest(args))
-        seen = any(probe.get("table") == matches[0] and
-                   set(fields) <= set(probe.get("columns") or probe.get("summary") or [])
+        seen = any(probe.get("table") == matches[0] and probe.get("tool") == "profile"
+                   and probe.get("status") == "observed" and set(fields) <= (probe.get("summary") or {}).keys()
                    for probe in self.work["probes"])
         if seen and not self.turn.share_values:
             return Stop("permission", "已有查证记录，值未获准反馈。", "补充原始映射依据或授权分享探查摘要。", row)
@@ -1031,12 +1070,21 @@ class Session:
                 return Stop("review", "当前候选已完成试算，尚未审核。", "核对应报独立性、绑定和业务含义后，由负责人选择并送审。")
             return self.repair("answered", "这项已有答案或没有可区分的差异。沿用已确认决定，交完整候选。",
                                Stop("stalled", "已有依据，未得到新候选。", "按原决定恢复建模，勿重复确认。", row))
+        # A missing document or a stalled probe is not a veto over
+        # independent evidence which is already authorised and addressable.
+        blocked = []
+        for target in sorted((i for i in pending if i["kind"] == "fact"
+                              or (not proposal and i["state"] == "evidence_requested")),
+                             key=self.probe_order):
+            result = await self.fetch(target)
+            if result:
+                blocked.append(result)
+        if blocked:
+            return blocked[0]
         item = row if row and row in pending and row.get("needs_policy") and self.order(pending[0])[1] > 0 else pending[0]
         if item["state"] == "evidence_requested":
             if proposal:
                 return Stop("trial", "已按取证请求试算，业务决定仍待确认。", "查看试算证据后明确该项选择。", item)
-            return await self.fetch(item)
-        if item["kind"] == "fact":
             return await self.fetch(item)
         if item["kind"] == "material":
             return Stop("material", "该项缺少独立材料。", "补充该位置的授权原件或独立映射。", item)
@@ -1075,8 +1123,7 @@ class Session:
         if (not explicit and not item["refs"] and item["since"] == self.turn.revision
                 and any(x["asked"] for x in pending if x != item)):
             return Stop("stalled", "没有新的原文依据可以另开访谈。", "优先补充原待决项的依据。", item)
-        if (item["kind"] != "decision" or not consequential or not (explicit or re.search(NORM, question, re.I))
-                or root(slot) == "axes" and not explicit):
+        if item["kind"] != "decision" or not consequential or not explicit:
             return self.repair(("gap", slot), "尚未定位需要负责人裁决的业务差异。先利用资料、目录与探查工具，"
                                "给出可试算候选或有原文依据、能改变计算的必要缺口。" + encode(passages["段落"][:1])[:180],
                                Stop("material", "尚未定位足以区分业务解释的依据。", "补充所求量、计算依据或适用范围。", item))
@@ -1089,13 +1136,20 @@ class Session:
         work, memory = self.work, self.memory
         if self.stage:
             work.update({k: v for k, v in self.stage.items() if k != "question"})
+        # Never invalidate a committed observation on account of a rejected model attempt.
+        if self.relation and work.get("proposal") and self.relation["pair"] == learn_evidence.identity(work["proposal"]):
+            prior = memory.ledger.get("relation")
+            if prior and (prior["pair"] != self.relation["pair"] or prior["sources"] != self.relation["sources"]):
+                memory.actions.append("身份或来源方向已变更，按新投影重新核对相关证据。")
+                memory.ledger.setdefault("invalidations", []).append(
+                    dict(revision=self.turn.revision, dependency=digest(prior), replacement=digest(self.relation)))
+            memory.ledger["relation"] = self.relation
         if self.observed and not self.observed["verified"]:
             memory.issue("time", "material", reason="序日对应的观察窗口尚未通过本版试算核验")
         issue = stop.issue
         if stop.status == "interview":
             work["question"] = issue["question"]
-            issue["asked"].append({"revision": self.turn.revision, "question": issue["question"]})
-            issue.update(state="asked")
+            memory.asked(issue, issue["question"])
             memory.actions.append("已就必要的业务差异发起一次访谈。")
         memory.save(work, self.review)
         if self.work["probes"]:
@@ -1126,9 +1180,9 @@ class Session:
             "open": [f"{r['slot']} · {r['question'] or r['reason']}" for r in memory.pending()]
                     + [g["slot"] + " · " + g["problem"] for g in self.review.gaps[:8]],
             "conflicts": [f"{r['slot']} · {r['reason']}" for r in memory.pending() if r.get("conflicts")],
-            "can_submit": bool(stop.status == "review" and work.get("trial") and not memory.pending()
-                               and not self.review.gaps and not work["proposal"].get("unresolved")),
         }
+        # Provisional in-memory result. Persistence binds the method, actual revision, period and pins.
+        work["progress"]["can_submit"] = (stop.status == "review" and learn_eligibility.verified(work, complete=False))
         return work
 
 

@@ -172,6 +172,7 @@ async def get_draft(uid: str, s: Session, p: Actor) -> Json:
     manager(p)
     row = await s.get(TallyDraft, uid)
     require(row, "missing_draft", "草案不存在。", status=404)
+    await governance.approval_copy(s, p, row)
     return await draft_view(s, row)
 
 

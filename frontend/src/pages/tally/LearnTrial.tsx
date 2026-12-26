@@ -90,8 +90,10 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
   const [start, from] = useState(''), [end, until] = useState('')
   const path = '/learning/' + item.id
   const f = item.trial?.feedback
-  const canSubmit = !item.proposal.unresolved.length &&
-    (!Object.hasOwn(item, 'progress') || item.progress?.can_submit === true)
+  // Only the Host grants eligibility. Reject an incomplete or contradictory response.
+  const canSubmit = item.progress?.can_submit === true && item.progress.status === 'review' &&
+    !item.progress.open?.length && !item.progress.conflicts?.length && !item.question &&
+    !item.proposal.question && !item.proposal.unresolved.length && item.proposal.variants.length === 1
   const sources: Data[] = Object.values(item.trial?.vector || {})
   const fixed = sources.length > 0 && sources.every(v => v.snapshot && v.sha)
   const invalid = !!start !== !!end || (!!start && start >= end)
@@ -123,7 +125,7 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
     </details> : <p className="tg-warn">须先取得独立应报清单，才能核对覆盖范围。</p>}
     {f && !blocked && !uncertain && (!canSubmit ? <p className="tg-warn">仍有待处理的问题。请按上方进度继续学习，手动试算不会解除限制。</p> :
       !fixed ? <p className="tg-warn">送审前请使用可固定版本的只读来源。</p> :
-      f.results.some((r: Data) => r.value != null && r.proof?.complete) &&
+      f.results.length === 1 && !f.results[0].issue && f.results[0].value != null && f.results[0].proof?.complete === true &&
         <Decision item={item} run={run} review={review} />)}
   </section>
 }

@@ -18,7 +18,7 @@ from ..tse import reader
 from ..tsm.binding import Calendar, FactBinding, Table, TableRef
 from ..tsm.knowledge import Proposal
 from ..tsm import graph, predicates
-from . import agent, learning_turn
+from . import agent, learn_eligibility, learning_turn
 from .access import current_sources, identity, manager, validate_actor
 
 
@@ -172,12 +172,22 @@ async def study(s, p, uid, revision=None):
     require(row and row.actor_id == identity(p), "study_missing", "找不到可访问的建模任务。", status=404)
     require(revision is None or row.revision == revision, "stale_study", "任务已有更新，请刷新。", status=409)
     await learning_turn.scope(s, p, row.state)
+    row.in_flight = await learn_eligibility.in_flight(s, uid)
     return row
 
 
 def view(row):
     result = {"id": row.id, "revision": row.revision, **row.state}
     result.setdefault("resources", {"history": "unknown"})
+    if result.get("progress"):
+        progress = dict(result["progress"], can_submit=learn_eligibility.current(row))
+        if getattr(row, "in_flight", False):
+            progress.update(status="error", reason="另有操作进行中或结果未明。",
+                            resume="核对操作记录，待操作结束或明确恢复后继续。")
+        elif not progress["can_submit"] and progress.get("status") == "review":
+            progress.update(status="data", reason="旧稿或当前试算缺少可复核的同版送审依据。",
+                            resume="保留原记录，核实来源并重新学习后再送审。")
+        result["progress"] = progress
     return result
 
 
@@ -227,6 +237,7 @@ async def save(s, p, row, state, *, turn=None):
         require(res.rowcount == 1, "stale_study", "任务已有更新，请刷新。", status=409)
     await s.commit()
     await s.refresh(row)
+    row.in_flight = await learn_eligibility.in_flight(s, row.id)
     return view(row)
 
 
@@ -236,16 +247,8 @@ def _manual_progress(state):
     if not progress or not (progress.get("can_submit") or progress.get("needs_window")
                             or progress.get("retry_verified_basis")):
         return
-    trial = state["trial"]
-    feedback = trial["feedback"]
-    results = feedback["results"]
-    vector = trial["vector"]
-    ok = (len(results) == 1 and feedback.get("period") and not state.get("question")
-          and not state["proposal"].get("unresolved") and not progress.get("open")
-          and "issue" not in results[0] and results[0].get("value") is not None
-          and results[0].get("proof", {}).get("complete") is True and vector
-          and all(v.get("snapshot") and v.get("sha") for v in vector.values()))
-    progress.update(can_submit=bool(ok), retry_verified_basis=not ok)
+    ok = learn_eligibility.verified(state)
+    progress.update(can_submit=ok, retry_verified_basis=not ok)
     if ok:
         progress.update(status="review", reason="指定期间试算核对完成，尚未审核。", needs_window=False,
                         resume="请确认所选期间、业务规则与独立应报依据后送审。",
@@ -259,19 +262,31 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
     from agentlab_harness.agent.structured import invocation_meter
     kind = "trial" if evaluate else ("begin" if row is None else "answer")
     turn = learning_turn.Turn(s, p, state, row, request, kind)
-    replay = await turn.reserve()
+    async with learn_eligibility.reservation(row.id if row is not None else None):
+        replay = await turn.reserve()
     if replay:
         return replay
     token = invocation_meter.set(turn.invoke)
     try:
         if evaluate:
             require(state.get("proposal"), "no_proposal", "请先补充业务材料。")
+            allowed = learn_eligibility.trial_permission(state)
             state["trial"] = await evaluate(s, p, state, turn, request.period)
-            _manual_progress(state)
+            if allowed:
+                _manual_progress(state)
+            elif state.get("progress"):
+                status = state["progress"]
+                status.update(can_submit=False, needs_window=False, retry_verified_basis=False)
+                if status.get("status") == "review":
+                    status.update(status="material", reason="原任务缺少可绑定的审核依据。",
+                                  resume="请从当前原文重新核对业务主张及来源。")
         else:
             from . import active_learning
-            state = await active_learning.run(s, p, state, request.consent, turn)
+            with turn.model_scope():
+                state = await active_learning.run(s, p, state, request.consent, turn)
         state = await turn.finish(state)
+        from types import SimpleNamespace
+        learn_eligibility.certify(state, SimpleNamespace(id=turn.uid, revision=turn.revision, state=state))
         return await save(s, p, row, state, turn=turn)
     except BaseException as exc:
         await turn.abort(exc)

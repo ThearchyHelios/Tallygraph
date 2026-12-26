@@ -20,8 +20,8 @@ from ..tse.reader import describe_sources, describe_tables
 from ..tsm.binding import Definition, Tables
 from ..tsm.importer import signature
 from ..tsm import graph
-from . import native
-from .access import Release, definition, event, manager, signer
+from . import learn_eligibility, native
+from .access import Release, definition, event, manager, signer, validate_actor
 
 
 def family(d: Definition) -> str:
@@ -116,7 +116,7 @@ async def impact(s: AsyncSession, d: Definition, p: Principal) -> Json:
             "contracts": checked, "definition_hash": digest(d.wire())}
 
 
-async def _current_learning(s, d):
+async def _current_learning(s, d, *, pending=False):
     """Tie a *pending* learned draft to the study actually submitted, never to a newer answer.
 
     A published definition is immutable. Historical read/replay paths do not
@@ -132,17 +132,52 @@ async def _current_learning(s, d):
     state = task.state
     trial = state.get("trial") or {}
     evidence = program.evidence
-    require(trial and trial["rule"] == digest(state.get("proposal"))
+    require(trial and trial.get("rule") == digest(state.get("proposal"))
             and digest(state["materials"]) == evidence.get("material")
             and trial.get("method") == evidence.get("method")
             and digest(trial.get("receipts")) == evidence.get("receipts")
             and trial.get("feedback") == evidence.get("feedback")
-            and ("progress" not in state or state["progress"].get("can_submit") is True),
+            and learn_eligibility.settled(state),
             "stale_learning", "试算、业务决定或审核条件已失效。", status=409)
+    if not pending and "review_basis" not in evidence:
+        return  # historical link inspection only, never a pending approval
+    require(not await learn_eligibility.in_flight(s, task.id),
+            "busy_study", "学习操作尚未结束或结果不明，请先核对操作记录。", status=409)
+    require(learn_eligibility.current(task) and evidence.get("review_basis") == state["review_basis"]
+            and evidence.get("choice") == 0 and evidence.get("location") == state["locations"][0]
+            and evidence.get("previous") == state.get("previous")
+            and evidence.get("pins") == {k: digest([v["snapshot"], v["sha"], v["source"]])
+                                         for k, v in trial["vector"].items()},
+            "stale_learning", "当前审批副本与已核对的学习记录不符。", status=409)
+    # A matching receipt alone cannot validate a substituted executable rule.
+    inherited = {}
+    owner = evidence["actor"]
+    if state.get("previous"):
+        from ..tsm.identity import inherit
+        previous = await s.get(TallyRelease, state["previous"])
+        require(previous and digest(previous.manifest) == previous.fingerprint,
+                "stale_learning", "无法核对原发布依据。", status=409)
+        if not state.get("knowledge"):
+            require(state["source_log"][0].get("fingerprint") == previous.fingerprint,
+                    "stale_learning", "原发布与批次更新依据不符。", status=409)
+        old = graph.decode(previous.manifest["definition"])
+        owner = old.model.owner
+        inherited = inherit(old.program, trial["feedback"]["results"][0]["types"], evidence.get("continuity"))
+    compiled = graph.compile_rule(task, 0, owner, review=evidence, readers=d.binding.readers, inherited=inherited)
+    if state.get("zone"):
+        from ..tsm.binding import Calendar
+        compiled.binding.calendar = Calendar(zone=state["zone"])
+    require(compiled.wire() == d.wire(), "stale_learning", "审批内容与原候选的实际执行条件不符。", status=409)
 
 
 async def submit(s: AsyncSession, d: Definition, p: Principal, *, expected: str | None) -> TallyDraft:
-    await _current_learning(s, d)
+    uid = d.program.study if isinstance(d, graph.Scoped) else None
+    async with learn_eligibility.reservation(uid):
+        return await _submit(s, d, p, expected)
+
+
+async def _submit(s, d, p, expected):
+    await _current_learning(s, d, pending=True)
     report = await impact(s, d, p)
     require(report["previous"] == expected, "stale_head", "当前生效版本已改变，请重新预览影响。", status=409)
     old = (await s.get(TallyRelease, expected)).manifest if expected else {}
@@ -163,6 +198,21 @@ async def submit(s: AsyncSession, d: Definition, p: Principal, *, expected: str 
     return row
 
 
+async def approval_copy(s, p, row):
+    """A draft contains examples and pinned mappings not present in the list of drafts.
+
+    Use existing approval roles and source contracts. Looking up the draft is not
+    permission to read the private study, a withdrawn source or a newer snapshot.
+    """
+    manager(p)
+    await validate_actor(s, p)
+    require(row.fingerprint == digest(row.definition), "draft_changed", "审批副本与送审原件不符。", status=409)
+    if "program" in row.definition:
+        d = graph.decode(row.definition)
+        current = await validate_bindings(s, d, p, publishing=False)
+        require(current == row.impact.get("contracts"), "binding_changed", "无法核实审批副本的来源范围。", status=403)
+
+
 async def reviews(s: AsyncSession, draft_id: str) -> Json:
     events = await s.scalars(select(TallyEvent).where(TallyEvent.subject_id == draft_id)
                              .order_by(TallyEvent.created_at, TallyEvent.id))
@@ -174,35 +224,48 @@ async def review(s: AsyncSession, p: Principal, draft_id: str, *, step: Literal[
                  reason: str, fingerprint: str) -> Json:
     manager(p, admin=step == "binding")
     async with lock("tally-review:" + draft_id):
-        row = await s.get(TallyDraft, draft_id)
+        row = await s.get(TallyDraft, draft_id, populate_existing=True, with_for_update=True)
         require(row and row.fingerprint == fingerprint == digest(row.definition), "draft_changed",
                 "草案不存在或审核内容不一致。", status=409)
-        history = await reviews(s, draft_id)
-        require(not {"published", "reject", step} & history.keys(), "review_closed", "该审核步骤已经完成。", status=409)
-        if step != "reject":
-            await _current_learning(s, graph.decode(row.definition))
-        if step == "binding":
-            current = await validate_bindings(s, graph.decode(row.definition), p)
-            require(current == row.impact["contracts"], "binding_changed", "来源环境已改变，请重新审阅。", status=409)
-        s.add(event(p, row.id, step, reason, definition=fingerprint, contracts=digest(row.impact["contracts"])))
-        await s.commit()
-        return await reviews(s, row.id)
+        uid = row.definition.get("program", {}).get("study") if step != "reject" else None
+        async with learn_eligibility.reservation(uid):
+            return await _review(s, p, row, step, reason, fingerprint)
+
+
+async def _review(s, p, row, step, reason, fingerprint):
+    history = await reviews(s, row.id)
+    require(not {"published", "reject", step} & history.keys(), "review_closed", "该审核步骤已经完成。", status=409)
+    if step != "reject":
+        await _current_learning(s, graph.decode(row.definition), pending=True)
+    if step == "model" and "program" in row.definition:
+        await approval_copy(s, p, row)
+    if step == "binding":
+        await validate_actor(s, p)
+        current = await validate_bindings(s, graph.decode(row.definition), p)
+        require(current == row.impact["contracts"], "binding_changed", "来源环境已改变，请重新审阅。", status=409)
+    s.add(event(p, row.id, step, reason, definition=fingerprint, contracts=digest(row.impact["contracts"])))
+    await s.commit()
+    return await reviews(s, row.id)
 
 
 async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
     manager(p, admin=True)
     draft = await s.get(TallyDraft, draft_id)
     require(draft, "draft_missing", "未找到此草案。", status=404)
-    async with lock("tally-release:" + draft.family), lock("tally-review:" + draft_id), pin_lock():
+    uid = draft.definition.get("program", {}).get("study")
+    async with (lock("tally-release:" + draft.family), lock("tally-review:" + draft_id),
+                learn_eligibility.reservation(uid), pin_lock()):
+        draft = await s.get(TallyDraft, draft_id, populate_existing=True, with_for_update=True)
         history = await reviews(s, draft_id)
         require({"model", "binding"} <= history.keys() and not {"reject", "published"} & history.keys(),
                 "unapproved", "请先分别确认业务定义与本地绑定。", status=409)
         d = graph.decode(draft.definition)
-        await _current_learning(s, d)
+        await _current_learning(s, d, pending=True)
         head = await s.get(TallyHead, draft.family, populate_existing=True)
         require((head.release_id if head else None) == draft.previous_id
                 and (head.generation if head else 0) == draft.impact["generation"],
                 "stale_approval", "审批期间生效版本发生变化，请重新审阅。", status=409)
+        await validate_actor(s, p)
         checked = await validate_bindings(s, d, p)
         require(checked == draft.impact["contracts"] and digest(draft.definition) == draft.fingerprint
                 and all(h["details"] == {"definition": draft.fingerprint, "contracts": digest(checked)}

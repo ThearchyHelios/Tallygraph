@@ -17,6 +17,9 @@ from . import AgentProfile, _extract_msg_text
 
 # An optional, request-local host reservation. No model or tool can install it.
 invocation_meter: ContextVar[Callable | None] = ContextVar("structured_invocation_meter", default=None)
+# Optional host receipt for the disposition of a returned step. No arguments,
+# diagnostic text or user data are copied into the operating meter.
+invocation_decision: ContextVar[Callable | None] = ContextVar("structured_invocation_decision", default=None)
 # The caller may retain the action trace even when the public error carries
 # only the last two diagnostic entries. This does not expose model responses.
 invocation_trace: ContextVar[list | None] = ContextVar("structured_invocation_trace", default=None)
@@ -123,6 +126,7 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
         text = _extract_msg_text(response).strip()
         if text.startswith("```") and text.endswith("```"):
             text = text.split("\n", 1)[-1][:-3].strip()
+        disposition = "refused"
         try:
             if accept_named_calls.get() and not text.startswith("<tool_call>"):
                 obj = json.loads(text, object_pairs_hook=_distinct_object)
@@ -138,6 +142,7 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
             if "tool" not in obj:
                 result = await finish(obj)
                 event["action"] = "submit"
+                disposition = "submit"
                 return result
             name, args = obj.get("tool"), obj.get("args")
             if not isinstance(name, str) or name not in available or not isinstance(args, dict):
@@ -154,6 +159,7 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
             value = await run_bounded(tool.ainvoke(parsed.model_dump()), limit_of(tool, name, args), name)
             seen.add(key)
             feedback = {"tool": name, "result": value}
+            disposition = "tool"
         except (ValidationError, Repair, json.JSONDecodeError) as exc:
             if isinstance(exc, ValidationError):
                 message = " | ".join(str(x["loc"]) + " " + x["msg"] for x in exc.errors()[:6])
@@ -163,7 +169,11 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
             else:
                 message = str(exc)
             event.update(action="repair", reason=message[:480])
+            disposition = "repair"
             feedback = {"rejected": message[:480], "next": "这是系统校验提示，不是用户提供的业务要求。自行修正格式，不得向用户追问格式或校验错误。保留原问题的全部业务限制。"}
+        finally:
+            if observe := invocation_decision.get():
+                observe(disposition)
         if accept_named_calls.get():
             left = profile.max_steps - step - 1
             feedback["剩余模型步骤"] = left

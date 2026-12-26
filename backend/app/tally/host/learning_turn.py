@@ -7,26 +7,29 @@ each effect survives a subsequent rollback of the study and its audit event.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import timedelta
-from functools import lru_cache
+from functools import lru_cache, wraps
 from hashlib import sha256
 from importlib.resources import files
 import os
 from time import monotonic
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
 
 from app.db.base import new_id, utcnow
 from app.db.models import DataSource, Provider, SourceSnapshot
-from app.providers.factory import single_dispatch
+from app.providers.factory import MeteredInputs, model_resolver, single_dispatch
 from app.db.models_tally import TallyLearningAction as Action, TallyStudy
 
 from ..contracts import Refusal, digest, require
 from . import agent
-from .access import identity, validate_actor
+from .access import identity, manager, validate_actor
+from .learn_guard_models import Binding, account, endpoint, known_cost, token_count
+from .learn_guard_reads import ReadMeter, current_read
 
 
 @lru_cache(maxsize=1)
@@ -87,32 +90,75 @@ async def check_destination(s, consent):
     if consent is None:
         return
     row = await s.get(Provider, consent.provider, populate_existing=True)
-    require(consent.approved and row and row.enabled and row.kind != "mock" and row.default_model
+    require(consent.approved is True and row and row.id == consent.provider and row.enabled
+            and row.default_model and row.default_model.strip() == row.default_model
             and agent.destination(row) == consent.destination,
             "consent", "请重新核对模型、目标地址和本轮的资料授权。")
+    endpoint(row)
+    return row
 
 
 def _usage(history):
     models = [m for u in history for m in u["models"]]
+    charged = [m for m in models if m.get("dispatched", True) or m["status"] == "reserved"]
+    inputs = [token_count(m.get("input_tokens")) for m in charged]
+    outputs = [token_count(m.get("output_tokens")) for m in charged]
     reads = [r for u in history for r in u["reads"] if r["status"] != "reused"]
+    queries = [q for r in reads for q in r.get("queries", ())]
+    legacy = sum(r.get("receipts", 0) for r in reads if "queries" not in r)
     return {
         "turns": sum(u["kind"] != "trial" for u in history),
+        "retries": sum(u.get("attempt", 1) > 1 for u in history),
         "interviews": sum(u["interview"] for u in history),
         "reads": len(reads), "steps": len(models),
         "probes": sum(r["kind"] == "probe" for r in reads),
         "trials": sum(r["kind"] == "trial" for r in reads),
         "retrievals": sum(u.get("retrievals", 0) for u in history),
-        "output_tokens": sum(m.get("output_tokens") or 0 for m in models),
-        "input_tokens": sum(m.get("input_tokens") or 0 for m in models),
-        "output_unknown": sum(m.get("output_tokens") is None for m in models),
-        "input_unknown": sum(m.get("input_tokens") is None for m in models),
-        "read_unknown": sum(r["status"] in {"reserved", "refused"} for r in reads),
-        "queries": sum(r.get("receipts", 0) for r in reads),
+        "model_dispatches": sum(m.get("dispatched") is True for m in models),
+        "model_returns": sum(m.get("returned", m["status"] == "received") for m in models),
+        "model_adopted": sum(m.get("adopted", False) for m in models),
+        "model_refused": sum(m["status"] == "refused" for m in models),
+        "model_truncated": sum(m.get("truncated") is True for m in models),
+        "model_unknown": sum(m["status"] in {"reserved", "unknown"} for m in models),
+        "output_tokens": sum(n for n in outputs if n is not None),
+        "input_tokens": sum(n for n in inputs if n is not None),
+        "output_unknown": outputs.count(None),
+        "input_unknown": inputs.count(None),
+        "denied": sum(len(u.get("denied", ())) for u in history),
+        "read_dispatches": sum(r.get("dispatched") is True for r in reads),
+        "read_complete": sum(r.get("complete") is True for r in reads),
+        "read_adopted": sum(r.get("adopted") is True for r in reads),
+        "read_refused": sum(r["status"] == "refused" for r in reads),
+        "read_unknown": sum(r["status"] in {"reserved", "unknown"}
+                            or (r["status"] == "refused" and "dispatched" not in r) for r in reads),
+        "queries": legacy + sum(q["status"] in {"dispatched", "received", "refused"} for q in queries),
+        "query_refused": sum(q["status"] == "refused" for q in queries),
+        "query_unknown": sum(q["status"] in {"reserved", "dispatched"} for q in queries),
+        "receipts": sum(r.get("receipts", 0) for r in reads),
         "rows": sum(r.get("rows", 0) for r in reads),
+        "truncated": sum(bool(r.get("truncated")) for r in reads),
+        "adopted_rows": sum(r.get("rows", 0) for r in reads if r.get("adopted")),
         "cache_hits": sum(r["status"] == "reused" for u in history for r in u["reads"]),
         "model_ms": sum(m.get("ms", 0) for m in models),
-        "cost_unknown": sum(m.get("cost") is None for m in models),
+        "cost_unknown": sum(not known_cost(m.get("cost")) for m in charged),
     }
+
+
+def _exclusive(method):
+    """One AsyncSession and one budget per turn, including concurrent tool tasks."""
+    @wraps(method)
+    async def run(self, *args, **kwargs):
+        require(not self.busy, "busy_study", "本次操作正在执行，请勿并行派发。", status=409)
+        self.busy = True
+        try:
+            return await method(self, *args, **kwargs)
+        finally:
+            self.busy = False
+    return run
+
+
+def _failure(exc):
+    return exc.code if isinstance(exc, Refusal) else type(exc).__name__
 
 
 class Turn:
@@ -122,7 +168,9 @@ class Turn:
         self.uid = new_id() if self.fresh else row.id
         self.actor = identity(p)
         self.revision = 1 if self.fresh else body.revision + 1
-        self.consent = getattr(body, "consent", None)
+        self.consent = deepcopy(getattr(body, "consent", None))
+        self.binding = None
+        self.busy = False
         self.share_trial = getattr(body, "share_trial", False)
         self.share_values = getattr(body, "share_values", False)
         self.incoming = ({k: getattr(body, k) for k in ("response", "answer_kind", "issue_id", "scope")}
@@ -141,10 +189,52 @@ class Turn:
         self.input_hash = digest(state["materials"])
 
     async def check(self):
+        require(self.consent == getattr(self.body, "consent", None)
+                and self.share_values is self.usage["share_values"]
+                and self.share_trial is self.usage["share_trial"]
+                and self.share_values is getattr(self.body, "share_values", False)
+                and self.share_trial is getattr(self.body, "share_trial", False),
+                "consent", "本轮授权已变更，请重新核对。", status=403)
         actual, _ = await scope(self.s, self.p, self.state)
         require(actual == self.vector, "scope_changed", "授权或来源版本已经变化，请重新核对。", status=403)
-        await check_destination(self.s, self.consent)
+        row = await check_destination(self.s, self.consent)
+        if row:
+            require(agent.destination(row) == self.usage["destination"] and row.id == self.usage["provider"]
+                    and digest(endpoint(row)) == self.usage["base"], "consent", "模型授权已经变化。")
+        if self.record is not None:
+            active = await self.s.scalar(select(Action.id).where(
+                Action.id == self.action_id, Action.actor_id == self.actor, Action.slot == self.slot,
+                Action.status == "active", Action.expires_at > utcnow()))
+            require(active, "expired_turn", "当前学习操作已失效。", status=409)
         require(utcnow() < self.deadline, "time_exhausted", "学习时间预算耗尽，请核对当前进度。", status=409)
+        return row
+
+    def settled(self):
+        require(not any(x["status"] in {"reserved", "unknown"}
+                        for x in self.usage["models"] + self.usage["reads"]),
+                "outcome_unknown", "仍有未确认的外部调用，请核对操作记录。", status=409)
+
+    @contextmanager
+    def model_scope(self):
+        from agentlab_harness.agent.structured import invocation_decision
+        from langsmith import tracing_context
+
+        require(self.consent and self.binding is None, "consent", "无法建立模型授权。")
+        self.binding = Binding(self)
+        token = model_resolver.set(self.binding.resolve)
+        observer = invocation_decision.set(self.decision)
+        try:
+            # A model grant does not include transferring prompts or tool
+            # results to an independently configured tracing service.
+            with tracing_context(enabled=False):
+                yield
+        finally:
+            invocation_decision.reset(observer)
+            model_resolver.reset(token)
+
+    def decision(self, action):
+        item = self.usage["models"][-1]
+        item.update(decision=action, adopted=action in ("submit", "tool"))
 
     @property
     def resources(self):
@@ -157,11 +247,15 @@ class Turn:
                     destination=self.usage["destination"], share_values=self.share_values,
                     share_trial=self.share_trial)
 
+    @_exclusive
     async def reserve(self):
         from .learning import study, view
         s = self.s
+        manager(self.p)
+        require(self.record is None, "already_dispatched", "操作已登记，请勿重复派发。", status=409)
         self.vector, self.pinned = await scope(s, self.p, self.state)
-        await check_destination(s, self.consent)
+        if row := await check_destination(s, self.consent):
+            self.usage.update(provider=row.id, base=digest(endpoint(row)), model=row.default_model)
         uid = None if self.fresh else self.uid
         body = self.body.wire()
         for name in ("request_id", "acknowledge_action"):
@@ -178,13 +272,15 @@ class Turn:
         if self.fresh:
             # Two clients can independently create request IDs for the same first submission.
             # Keep the initial slot until its outcome is known, even if the process crashes.
-            prior = await s.scalar(select(Action).where(
-                Action.actor_id == self.actor, Action.intent == intent, Action.kind == "begin")
-                .order_by(Action.created_at.desc()).limit(1).execution_options(populate_existing=True))
+            starts = select(Action.id, Action.status, Action.study_id).where(
+                Action.actor_id == self.actor, Action.intent == intent, Action.kind == "begin"
+            ).order_by(Action.created_at.desc(), Action.id.desc()).limit(1)
+            prior = (await s.execute(starts)).first()
             if prior and prior.status != "saved":
                 self.uid = prior.study_id
         else:
-            actual = await s.scalar(select(TallyStudy.revision).where(TallyStudy.id == self.uid))
+            actual = await s.scalar(select(TallyStudy.revision).where(
+                TallyStudy.id == self.uid, TallyStudy.actor_id == self.actor))
             require(actual == self.revision - 1, "stale_study", "任务已有更新，请刷新。", status=409)
 
         now = utcnow()
@@ -194,11 +290,13 @@ class Turn:
             "known" if self.fresh or self.state.get("origin") == "revision" else "unknown")
         self.since = history[0].usage["since"] if history else now.timestamp()
         self.caps = limits()
+        self.past = []
         for previous in history:
             self.past.append(previous.usage)
             for k in self.caps:
                 self.caps[k] = min(self.caps[k], previous.usage["limits"][k])
-        self.usage.update(limits=self.caps, since=self.since, history=self.history, scope=self.vector)
+        self.usage.update(limits=self.caps, since=self.since, history=self.history, scope=self.vector,
+                          attempt=1 + sum(a.revision == self.revision for a in history))
         self.deadline = now + timedelta(seconds=self.since + self.caps["seconds"] - now.timestamp())
         await self.check()
         used = _usage(self.past)
@@ -223,12 +321,26 @@ class Turn:
             require(res.rowcount == 1, "busy_study", "操作状态已改变，请刷新。", status=409)
         self.usage["action"] = new_id()
         self.usage["acknowledged"] = acknowledged
+        self.slot = slot
         self.record = Action(id=self.usage["action"], actor_id=self.actor, study_id=self.uid,
                              revision=self.revision, request_key=key, intent=intent, slot=slot,
                              kind=self.kind, status="active", usage=deepcopy(self.usage),
                              expires_at=now + timedelta(seconds=260))
         s.add(self.record)
         try:
+            # The unique slot serializes current operations. An earlier writer
+            # may already have released it since we took our budget snapshot.
+            # Check after INSERT, while we own the slot and before any effect.
+            await s.flush()
+            n = await s.scalar(select(func.count(Action.id)).where(
+                Action.study_id == self.uid, Action.actor_id == self.actor))
+            changed = n != len(history) + 1
+            if self.fresh:
+                latest = await s.scalar(starts.where(Action.id != self.record.id))
+                changed |= latest != (prior.id if prior else None)
+            if changed:
+                await s.rollback()
+                raise Refusal("busy_study", "操作记录已有更新，请刷新后核对剩余额度。", status=409)
             await s.commit()
         except IntegrityError:
             await s.rollback()
@@ -244,7 +356,9 @@ class Turn:
         if release:
             data["slot"] = None
         res = await self.s.execute(update(Action).where(
-            Action.id == self.action_id, Action.status == "active").values(**data)
+            Action.id == self.action_id, Action.actor_id == self.actor, Action.slot == self.slot,
+            Action.expires_at > utcnow() if status in ("active", "saved") else True,
+            Action.status == "active").values(**data)
             .execution_options(synchronize_session=False))
         require(res.rowcount == 1, "expired_turn", "当前学习操作已失效。", status=409)
         if commit:
@@ -254,50 +368,82 @@ class Turn:
         # The last durable reservation is authoritative even if the DB is still unavailable.
         await self.s.rollback()
         self.usage["interview"] = False
-        self.usage["failure"] = exc.code if isinstance(exc, Refusal) else type(exc).__name__
-        uncertain = any(x["status"] == "reserved" for x in self.usage["models"] + self.usage["reads"])
-        await self.persist("unknown" if uncertain else "failed", release=not uncertain)
+        self.usage["failure"] = _failure(exc)
+        uncertain = any(x["status"] in {"reserved", "unknown"} for x in self.usage["models"] + self.usage["reads"])
+        try:
+            await self.persist("unknown" if uncertain else "failed", release=not uncertain)
+        finally:
+            if self.binding:
+                await self.binding.close()
         if isinstance(exc, Refusal):
             exc.details.update(action=self.action_id, outcome="unknown" if uncertain else "failed")
 
+    @_exclusive
     async def invoke(self, model, messages):
+        self.settled()
         await self.check()
         remaining = self.resources["remaining"]
         require(self.steps_left and remaining["steps"] and remaining["output_tokens"] >= 3200,
                 "step_budget", "学习模型预算耗尽。")
         self.steps_left -= 1
-        item = {"status": "reserved", "at": utcnow().isoformat(),
-                "input": digest([m.content for m in messages])}
+        item = {"status": "reserved", "at": utcnow().isoformat(), "dispatched": False,
+                "adopted": False, "input": digest([m.content for m in messages])}
         self.usage["models"].append(item)
         await self.persist()
         started = monotonic()
-        async with asyncio.timeout(max(0, (self.deadline - utcnow()).total_seconds())):
-            token = single_dispatch.set(True)
-            try:
-                value = await model.ainvoke(messages)
-            finally:
-                single_dispatch.reset(token)
-                item["ms"] = round((monotonic() - started) * 1000)
-        usage = value.usage_metadata or {}
-        item.update(status="received", input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens"),
-                    reasoning=(usage.get("output_token_details") or {}).get("reasoning"))
-        price = (getattr(value, "response_metadata", None) or {}).get("response_cost")
-        if isinstance(price, (float, int)) and price >= 0:
-            item["cost"] = price
-        await self.persist()
-        require(0 <= (item["output_tokens"] or 0) <= 3200, "model_budget", "模型返回用量超限。")
-        await self.check()
+        token = single_dispatch.set(True)
+        try:
+            await self.check()
+            async with asyncio.timeout(max(0, (self.deadline - utcnow()).total_seconds())):
+                if self.binding:
+                    value = await self.binding.invoke(model, messages, item)
+                else:
+                    # Preserve direct, data-free meter exercises. Never pass a
+                    # prompt or a Harness invocation to an unbound instance.
+                    from agentlab_harness.agent.structured import invocation_meter
+                    from langchain_core.language_models.chat_models import BaseChatModel
+                    require(type(messages) is list and not messages and invocation_meter.get() is None
+                            and (not isinstance(model, BaseChatModel) or isinstance(model, MeteredInputs)),
+                            "consent", "模型未绑定本次授权。")
+                    item["dispatched"] = True
+                    value = await model.ainvoke(messages)
+            item["returned"] = True
+            account(item, value)
+            item.update(complete=True, status="received")
+            await self.check()
+        except BaseException as exc:
+            uncertain = item["dispatched"] and not item.get("returned")
+            item.update(status="unknown" if uncertain else "refused", code=_failure(exc))
+            item.setdefault("complete", None if uncertain else False)
+            raise
+        finally:
+            single_dispatch.reset(token)
+            item["ms"] = round((monotonic() - started) * 1000)
+            await self.persist()
         return value
 
+    @_exclusive
+    async def denied(self, name, args, code):
+        self.usage.setdefault("denied", []).append(dict(tool=name, key=digest(args), code=code,
+                                                         dispatched=False, at=utcnow().isoformat()))
+        await self.persist()
+
+    @_exclusive
     async def evidence(self, kind, key, read):
+        self.settled()
         await self.check()
+        require(kind in ("probe", "trial"), "permission", "取证用途无效。", status=403)
+        if kind == "probe" and ("tool" in key or self.binding):
+            require(self.share_values is True, "permission", "未授权探查实际取值。", status=403)
         # Local proofs are never themselves consent for model transfer.
         # Caller supplies a canonical projection/condition, method and time range.
         def tag_for(data):
-            return digest([implementation(), self.actor, self.uid, self.vector, kind, data])
+            grant = self.share_values if kind == "probe" else None
+            return digest([implementation(), self.actor, self.uid, self.vector, kind, grant, data])
 
         tag = tag_for(key)
-        item = dict(kind=kind, key=tag, status="reserved", at=utcnow().isoformat())
+        item = dict(kind=kind, key=tag, status="reserved", at=utcnow().isoformat(),
+                    adopted=False, dispatched=False)
         evidence_tag, selected = tag, None
         if kind == "trial":
             # Default trials prove their resolved period, never the reverse.
@@ -310,16 +456,8 @@ class Turn:
                 if tag in r.get("choices", {}):
                     evidence_tag, selected = r["key"], r["choices"][tag]
                     break
-        cached = self.memo.get(evidence_tag)
-        if self.pinned and cached is None:
-            readers = [u["action"] for u in self.past if any(r["key"] == evidence_tag and r["status"] == "received"
-                                                               for r in u["reads"])]
-            items = await self.s.scalars(select(Action.evidence).where(
-                Action.actor_id == self.actor, Action.study_id == self.uid,
-                Action.id.in_(readers), Action.status == "saved").order_by(Action.created_at.desc())) if readers else ()
-            cached = next((e[evidence_tag] for e in items if evidence_tag in e), None)
+        cached = await self.cached(evidence_tag)
         if cached is not None:
-            require(cached["digest"] == digest(cached["value"]), "invalid_evidence", "原证据内容不一致。")
             value = cached["value"]
             if selected is not None:
                 from .trials import single_result
@@ -327,7 +465,8 @@ class Turn:
                         "历史选择与当前试算依据不一致。")
                 value = single_result(value, selected)
                 item.update(option=selected, original=cached["digest"])
-            item.update(status="reused", source=cached["source"], digest=digest(value))
+            await self.check()
+            item.update(status="reused", source=cached["source"], digest=digest(value), adopted=True, complete=True)
             self.usage["reads"].append(item)
             await self.persist()
             return deepcopy(value)
@@ -338,18 +477,29 @@ class Turn:
         self.usage["reads"].append(item)
         await self.persist()
         started = monotonic()
+        meter = ReadMeter(self, item)
+        token = current_read.set(meter)
         try:
+            await self.check()
             async with asyncio.timeout(max(0, (self.deadline - utcnow()).total_seconds())):
                 value = await read()
-        except Refusal as exc:
-            item.update(status="refused", code=exc.code)
-            await self.persist()
+            meter.verify(value)
+            item.update(digest=digest(value))
+            await self.check()
+            item.update(status="received", adopted=True)
+        except BaseException as exc:
+            # A refused summary may already have read multiple sources.
+            # Dispatched queries without a returned result remain uncertain.
+            unknown = meter.pending or ("queries" not in item and "receipts" not in item
+                                        and not isinstance(exc, Refusal))
+            item.update(status="unknown" if unknown else "refused", code=_failure(exc))
+            item.setdefault("complete", None if unknown else False)
             raise
-        await self.check()
-        receipts = value.get("receipts") or []
-        item.update(status="received", ms=round((monotonic() - started) * 1000),
-                    digest=digest(value), receipts=len(receipts),
-                    rows=sum(r.get("row_count", r.get("rows", 0)) for r in receipts))
+        finally:
+            current_read.reset(token)
+            item["ms"] = round((monotonic() - started) * 1000)
+            if not item["adopted"]:
+                await self.persist()
         period = (value.get("feedback") or {}).get("period")
         if kind == "trial" and key.get("period") is None and period:
             item["resolved"] = tag_for({**key, "period": period})
@@ -366,10 +516,31 @@ class Turn:
         await self.persist()
         return value
 
+    async def cached(self, tag):
+        reads = {u["action"]: r for u in [*self.past, self.usage] for r in u["reads"]
+                 if r.get("key") == tag and r["status"] == "received" and r.get("adopted") and r.get("complete")}
+        source = self.action_id
+        cached = self.memo.get(tag)
+        if self.pinned and cached is None and reads:
+            row = (await self.s.execute(select(Action.id, Action.evidence).where(
+                Action.actor_id == self.actor, Action.study_id == self.uid, Action.id.in_(reads),
+                Action.status == "saved").order_by(Action.created_at.desc()).limit(1))).first()
+            if row:
+                source, evidence = row
+                cached = evidence.get(tag)
+                require(cached, "invalid_evidence", "未找到对应的原始证据。")
+        if cached is not None:
+            require(source in reads and cached.get("source") == source
+                    and reads[source]["digest"] == cached.get("digest") == digest(cached.get("value")),
+                    "invalid_evidence", "原始证据与取证回执不一致。")
+        return cached
+
+    @_exclusive
     async def finish(self, state):
+        if self.binding:
+            await self.binding.close()
         await self.check()
-        require(not any(x["status"] == "reserved" for x in self.usage["models"] + self.usage["reads"]),
-                "outcome_unknown", "仍有未确认的外部调用，请核对操作记录。", status=409)
+        self.settled()
         if self.kind != "trial" and state["progress"]["status"] == "interview":
             require(self.interviews_left > 0 and state["question"], "interview_budget", "无法继续访谈。")
             self.usage["interview"] = True
@@ -390,7 +561,6 @@ class Turn:
 
 async def actions(s, p):
     """Owner-only operational receipts. No evidence values or model inputs."""
-    from .access import manager
     manager(p)
     await validate_actor(s, p)
     # The history window must never strand an unresolved operation. Reopening a

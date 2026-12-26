@@ -6,11 +6,17 @@ from copy import deepcopy
 from functools import cached_property
 
 from ..contracts import digest, require
+from .learn_claim_evidence import dependencies, project_evidence, stale
+from .learn_claim_guard import atoms, contrast, edit_for, exact_atom, family, protected, satisfies
+from .learn_claims import (
+    Subjects, alternative_key, append_event, distinguishable, overlaps,
+    publish, replay, same_subject, signature, statements,
+)
 from .learn_review import (
     INPUTS, MEASURE, SLOTS, UNCERTAIN, anchors, candidates, covers, differing, effects, facets, guess,
-    matches, projection, slot_match, terms,
+    matches, report_matches, slot_match, terms,
 )
-from .learn_sources import HISTORICAL, LIMIT, MISSING, Sources, mentions, ref, roles, root
+from .learn_sources import HISTORICAL, LIMIT, MISSING, ROLES, Sources, ref, roles, root
 
 IMPACT = {
     "identity": "改变同一业务日内哪些记录代表同一对象。", "time": "改变记录所属业务日和可比期间。",
@@ -152,10 +158,15 @@ def holds(need, required, proposal, rule, book):
         return False
     if need.kind != "test":
         return required and matches(need, proposal, rule, book, {})
-    expr = dict(terms(rule))[root(need.slot)]
+    expr = dict(terms(rule)).get(root(need.slot))
+    if expr is None:
+        return False
     if not required:
         # Rejecting an optional filter is not an instruction to invert it.
-        return not any(t["field"] == need.field for branch in expr for t in branch)
+        rejected = {need.value, *need.alternatives}
+        return not any(t["field"] == need.field and (
+            not t["values"] or rejected.intersection(str(x) for x in t["values"]))
+            for branch in expr for t in branch)
     return bool(expr) and all(any(t["field"] == need.field and len(t["values"]) <= 1 and covers(t, need)
                                   for t in branch) for branch in expr)
 
@@ -164,8 +175,14 @@ def scoped(slot, scope, response, book):
     """A free-text scope cannot expand the affected position."""
     if not scope or scope in ("task", "本任务", "当前任务", "本次", "本定义", "本次任务"):
         return True
-    cue = scope if root(scope) in SLOTS else guess(scope, book, "")
-    return bool(cue and slot_match(slot, cue))
+    if root(scope) in SLOTS:
+        return slot_match(slot, scope) and ("." not in scope or scope.partition(".")[2] in book.columns)
+    cue = guess(scope, book, "")
+    if not cue or not slot_match(slot, cue) or root(cue) not in ROLES:
+        return False
+    field = cue.partition(".")[2]
+    return bool(re.fullmatch(r"(?:本任务|本定义|当前任务)?(?:的)?(?:" + ROLES[root(cue)] + r")\s*"
+                             + re.escape(field), scope, re.I))
 
 
 def requests_evidence(text):
@@ -220,6 +237,7 @@ class Knowledge:
             self.last = state.get("proposal") or prev.pop("held", None) or self.last
         self.ledger = prev or {"version": 1, "scope": scope, "issues": [], "answers": [], "trials": [],
                                "restricted": [], "excluded": [], "claims": [], "shared_data": bool(state.get("probes"))}
+        self.before = replay(self.ledger)
         self.issues = self.ledger["issues"]
         self.answers = self.ledger["answers"]
         for start, end in self.ledger.get("seen", []):
@@ -230,16 +248,16 @@ class Knowledge:
         if goal:
             self.ledger.setdefault("goal_ref", book.reference(goal))
         self.source = digest([state["tables"], state.get("zone")])
+        self.pins = dependencies(state["tables"], state.get("zone"))
         if prev and prev.get("source") != self.source:
             self.actions.append("来源批次或目录已变更，重新核验数据证据。")
             for proof in self.ledger["excluded"]:
-                if proof["kind"] == "counterexample":
+                if proof["kind"] == "counterexample" and stale(proof.get("pins"), self.pins):
                     proof["current"] = False
             for item in self.issues:
-                if item["state"] == "evidenced" and item.get("data"):
+                if item["state"] == "evidenced" and item.get("data") and stale(item.get("pins"), self.pins):
                     item.update(state="open", reason="来源已变更", reopened=self.rev)
         self.ledger.update(material=[len(book.text), digest(book.text)], revision=self.rev, source=self.source)
-        self.changed = set()
         if self.carry and not prev and not self.base:
             # Legacy questions have no attestation of actual interview or actor.
             self.issue(guess(self.carry, book), "decision", self.carry, reason="旧版待核，未推断访谈历史")
@@ -250,39 +268,152 @@ class Knowledge:
                 slot = guess(turn.incoming["response"], self.book)
                 self.issue(slot, "unknown", reason="尚无法把本次补充限定在对应位置或范围", refs=[self.new["ref"]])
 
-    def issue(self, slot, kind, question="", *, reason="", refs=(), impact="", paths=()):
-        # One obligation per semantic occurrence. Labels, spelling changes and
-        # variant order never create another interview.
-        found = [i for i in self.issues if slot_match(slot, i["slot"])
-                 or any(slot_match(slot, p) for p in i.get("paths", []))]
-        exact = [i for i in found if slot == i["slot"]]
-        row = next(iter(exact or found), None)
+    @cached_property
+    def subjects(self):
+        return Subjects(self.book)
+
+    def issue(self, slot, kind, question="", *, reason="", refs=(), impact="", paths=(), options=()):
+        """Find the obligation, independently of the latest proposal's ordering."""
+        return self._issue(slot, kind, question, reason=reason, refs=refs, impact=impact, paths=paths, options=options)
+
+    def _issue(self, slot, kind, question="", *, reason="", refs=(), impact="", paths=(), options=(), assertion=None):
+        paths = sorted(set(paths or (differing(options) if options else ())))
+        if options and question and len(paths) > 1:
+            focused = self.subjects.focus(slot, question, paths)
+            for other in sorted(set(paths) - set(focused)):
+                self.issue(other, kind, paths=[other], options=options, reason="另有未访谈的业务差异")
+            if not focused:
+                return self.issue(slot, "unknown", reason="问题未定位单项业务差异", refs=refs)
+            paths = focused
+        refs = [list(p) for p in refs if self.book.read(p)]
+        subject, refs = self.subjects.describe(slot, question, refs, paths, options)
+        if assertion:
+            subject.update(assertions=[assertion], premises=[assertion])
+        found = [i for i in self.issues if same_subject(i, slot, kind, question, subject, refs, paths)]
+        if not found and paths and not refs and kind == "decision":
+            found = self.option_rows(paths, subject, options)
+        if not found and question and not refs and self.new and self.new.get("conflicting"):
+            found = [r for r in self.pending() if r.get("reopened") == self.rev and r.get("conflicts")
+                     and slot_match(slot, r["slot"]) and self.new["ref"][0] < r["conflicts"][-1][1][1]]
+        identity = digest([self.ledger["scope"], slot, kind, subject, refs, paths,
+                           "" if subject["offer"] else question or reason])
+        exact = [i for i in self.issues if i.get("origin") == identity]
+        row = found[0] if len(found) == 1 else next(iter(exact), None)
         if row is None:
-            row = {"id": "i_" + digest([self.ledger["scope"], slot])[:16], "slot": slot, "kind": kind,
+            row = {"id": "i_" + identity[:20], "origin": identity, "subject": subject, "slot": slot, "kind": kind,
                    "state": "open", "since": self.rev, "question": "", "asked": [], "refs": [],
                    "impact": impact or IMPACT[root(slot)], "reason": reason, "paths": []}
             self.issues.append(row)
         if live(row):
             if question and (not row["asked"] or row.get("reopened") == self.rev):
                 row["question"] = question[:700]
+            elif question and question != row["question"] and question not in row.get("aliases", ()):
+                row.setdefault("aliases", []).append(question)
             if reason:
                 row["reason"] = reason[:180]
             if impact:
                 row["impact"] = impact[:180]
             if row["kind"] == "unknown":
                 row["kind"] = kind
-            if row["kind"] != "decision" and kind == "decision" and not row["asked"]:
-                row["kind"] = kind
             for pointer in refs:
                 if pointer not in row["refs"]:
                     row["refs"].append(pointer)
-            for path in paths:
-                if path not in row["paths"]:
-                    row["paths"].append(path)
+            row.setdefault("subject", {}).update({k: v for k, v in subject.items() if v})
+            if paths and (not row["asked"] or row.get("reopened") == self.rev):
+                row["paths"] = paths
+                if options:
+                    row["order"] = [digest(v) for v in options]
+                    row["options"] = len(set(row["order"]))
         return row
 
+    def option_rows(self, paths, subject, options):
+        """Attach displayed contrasts to independently located source choices."""
+        result = []
+        for row in self.issues:
+            prior = row.get("subject", {})
+            if (row["kind"] != "decision" or not row["refs"] or prior.get("offer") and subject["offer"]
+                    or not any(slot_match(row["slot"], p) for p in paths)):
+                continue
+            needs = [n for n in self.subjects.needs if n.choice and n.kind in ("test", "input")
+                     and any(overlaps(n.cite(self.book), p) for p in row["refs"])
+                     and any(slot_match(n.slot, p) for p in paths)]
+            if options:
+                # No inverse lookup of a hash or interpretation of a model label.
+                # Only compare independently reconstructed, exact source effects.
+                if any(self.subjects.incidence(n, options, paths) for n in needs):
+                    result.append(row)
+            elif not subject["assertions"] and len({signature(n) for n in needs}) >= 2:
+                # Compatibility with callers passing only paths. No ordinal
+                # will be usable until the matching display is sealed at save.
+                result.append(row)
+        return result
+
+    def asked(self, item, question):
+        """The sole interview transition. No charge or event for a proposed question."""
+        require(any(row is item for row in self.issues) and live(item) and question.strip()
+                and (not item["asked"] or item.get("reopened", 0) > item["asked"][-1]["revision"])
+                and not any(q["revision"] == self.rev for row in self.issues for q in row["asked"]),
+                "interview_target", "访谈目标不存在、已确认或本项已经询问。")
+        item["asked"].append({"revision": self.rev, "question": question})
+        item.update(state="asked", question=question)
+        self._record_interview(item)
+
+    def _record_interview(self, item):
+        q = item["asked"][-1]
+        event = append_event(self.ledger, "asked", {
+            **q, "issue_id": item["id"], "slot": item["slot"], "actor": self.turn.actor,
+            "paths": item["paths"] or [item["slot"]], "refs": item["refs"],
+            "end": len(self.book.text), "order": item.get("order", []),
+            "subject": item.get("subject", {}), "options": item.get("options", 0),
+        }, dependencies=[item["id"]])
+        item["interview"] = event["id"]
+
+    def interview(self, item):
+        if not item or not item.get("interview"):
+            return None
+        event = next((e for e in self.ledger["events"] if e["id"] == item["interview"]), None)
+        if (event and event["kind"] == "asked" and event["value"]["issue_id"] == item["id"]
+                and event["revision"] >= item.get("reopened", 0)):
+            return event["value"]
+
+    def display(self, item):
+        return next((e["value"] for e in self.ledger.get("events", ()) if e["kind"] == "options"
+                     and e["dependencies"] == [item.get("interview")]), None)
+
+    def seal_question(self, work):
+        for row in self.issues:
+            if not row["asked"] or row["asked"][-1]["revision"] != self.rev:
+                continue
+            # Legacy Session.result sets the original two fields directly.
+            # A proposal alone, a pending row or a prior unlogged question
+            # cannot manufacture an interview.
+            if not self.interview(row) and work.get("question") == row["asked"][-1]["question"]:
+                self._record_interview(row)
+            asked = self.interview(row)
+            prop = work.get("proposal")
+            if not asked or not asked["options"] or not prop:
+                continue
+            plans = effects(prop)
+            if (len(plans) != asked["options"] or not distinguishable(plans, asked["paths"])
+                    or asked["order"] and asked["order"] != [digest(v) for v in plans]
+                    or not asked["order"] and prop.get("question") != asked["question"]):
+                continue
+            append_event(self.ledger, "options", prop, dependencies=[row["interview"]])
+            row["subject"].update(offer=alternative_key(plans, asked["paths"]),
+                                  choice_key=self.subjects.choice_key(plans, asked["paths"]))
+
     def conflict(self, slot, old, new):
-        row = self.issue(slot, "decision", refs=[old, new])
+        prior = next((a for a in self.answers if a["ref"] == old and a["state"] in ("decision", "conflict")), None)
+        row = next((r for r in self.issues if prior and r.get("answer") == prior["revision"]), None)
+        if row:
+            affected = [n for n in self.subjects.needs if n.kind == "test" and n.cite(self.book) == new]
+            basis = [self.locate(p) for p in row.get("support", [])]
+            if affected and basis and not any(
+                    old_need and slot_match(old_need.slot, n.slot) and family(old_need.op) == family(n.op)
+                    and old_need.period == n.period for old_need in basis for n in affected):
+                return None
+        else:
+            row = self.issue(slot, "decision", refs=[old, new])
         pair = [old, new]
         known = row.setdefault("conflicts", [])
         if pair not in known:
@@ -290,6 +421,8 @@ class Knowledge:
                 self.book.read(p[1]) for p in known}
             known.append(pair)
             if fresh and (live(row) or new[0] >= row.get("decision_end", 0)):
+                if row["state"] == "decided":
+                    self.revoke(row, "原决定收到矛盾依据", "conflict")
                 row.update(state="conflict", reason="同一适用位置有相互冲突的原文", reopened=self.rev,
                            kind="decision")
                 row["refs"] = [list(p) for p in dict.fromkeys(map(tuple, row["refs"] + pair))]
@@ -305,14 +438,19 @@ class Knowledge:
                 r"是否|还是|未定|待裁决|有争议|待确认", part):
             return
         kind = "fact" if root(slot) in ("identity", "time", "roster", "types") and re.search(MISSING, part) else "decision"
-        self.issue(slot, kind, reason="原文未确定适用解释", refs=[pointer])
+        slot, refs = self.subjects.source(slot, pointer)
+        terms = {signature(n) for n in self.subjects.at(pointer) if n.choice and n.kind == "test"}
+        if terms and terms <= {term for row in self.issues if row["kind"] == kind and pointer in row["refs"]
+                               for term in row.get("subject", {}).get("assertions", [])}:
+            return
+        self.issue(slot, kind, reason="原文未确定适用解释", refs=refs)
 
     @cached_property
     def obligations(self):
         # Index only the authorized material. Two comparisons in one clause
         # share offsets but have different occurrence numbers.
         out = {}
-        for need in anchors(self.book):
+        for need in self.subjects.needs:
             if need.background or need.kind not in ("test", "input", "unit", "day", "key"):
                 continue
             out.setdefault(need.start, []).append(need)
@@ -327,13 +465,17 @@ class Knowledge:
     def sources(self, item):
         # Evidence available when the interview actually occurred. A later
         # observation may not retroactively supply a missing premise.
-        asked = item["asked"][-1]["revision"]
-        end = next((a["ref"][0] for a in self.answers if a["revision"] > asked), 0)
+        asked = self.interview(item)
+        if not asked:
+            return
+        end = asked["end"]
         for start, group in self.obligations.items():
             if start >= end:
                 break
             for index, need in enumerate(group):
                 pointer = need.cite(self.book)
+                if asked["refs"] and not any(overlaps(pointer, p) for p in asked["refs"]):
+                    continue
                 if need.end <= end and not self.unusable(pointer) and not any(
                         a["ref"][0] < need.end and a["ref"][1] > need.start
                         and a["state"] in ("fact", "lead") for a in self.answers):
@@ -365,23 +507,116 @@ class Knowledge:
     def choice_support(self, item, paths, index):
         # Use original predicates to describe the business choice, never
         # candidate labels, quoted model output, results or observed literals.
-        variants = self.last["variants"]
+        display = self.display(item)
+        variants = display["variants"]
         support = []
         for loc, need in self.sources(item):
             if not any(slot_match(need.slot, path) for path in paths):
                 continue
-            hits = [matches(need, self.last, v, self.book, {}) for v in variants]
+            hits = [matches(need, display, v, self.book, {}) for v in variants]
             if hits[index] and not all(hits):
                 support.append(loc)
                 if len(support) == 12:
                     break
         return support
 
+    def revoke(self, item, reason, state):
+        """Remove the current authority, keeping the original answer event."""
+        answer = next(a for a in self.answers if a["revision"] == item["answer"])
+        answer.update(state=state, until=self.rev)
+        for proof in self.ledger["excluded"]:
+            if proof["kind"] == "decision" and proof["ref"] == answer["ref"]:
+                proof.update(current=False, until=self.rev)
+        for key in ("selected", "answer", "decision_end", "support", "polar", "contrast", "options", "order"):
+            item.pop(key, None)
+        item.update(state="open", question="", reopened=self.rev, reason=reason)
+        return answer
+
+    def withdraw(self, text, record, explicit):
+        fields = set(self.book.fields(text))
+        previous = re.search(r"(?:上次|此前|刚才|之前|先前|原来|原有|原|前次)(?:的)?(?:选择|决定|确认|意见|答复|裁决|裁定)", text)
+        assertions = statements(text, self.book)
+        targets = []
+        for item in self.issues:
+            if item["state"] != "decided" or explicit and item["id"] != explicit:
+                continue
+            if not scoped(item["slot"], record["scope"], text, self.book):
+                continue
+            paths = item["paths"] or [item["slot"]]
+            if not set(roles(text)).intersection(INPUTS) <= {root(p) for p in paths}:
+                continue
+            if fields and not fields <= {p.partition(".")[2] for p in paths}:
+                continue
+            if assertions and not all(any(signature(n) == signature(self.locate(loc))
+                                          for loc in item.get("support", []) if self.locate(loc)) for n in assertions):
+                continue
+            if not (explicit or previous or assertions):
+                continue
+            targets.append(item)
+        if len(targets) != 1:
+            record["state"] = "unbound"
+            return
+        item, = targets
+        prior = self.revoke(item, "已撤回前次决定，需重新核对候选。", "withdrawn")
+        record.update(state="withdrawal", issue_id=item["id"], applies=list(prior["applies"]),
+                      withdraws=prior["revision"], interview=item["interview"])
+
+    def correct(self, text, record, explicit):
+        record["state"] = "partial"
+        if NONBINDING.search(text) or re.search(UNDECIDED, text, re.I):
+            return
+        entries = [n for n in statements(text, self.book) if not n.choice]
+        if len(entries) != 1:
+            return
+        n, = entries
+        scope = record["scope"]
+        slot = n.slot
+        if root(slot) == "condition" and root(scope) in INPUTS:
+            slot = root(scope) + "." + n.field
+        if not scoped(slot, scope, text, self.book) or not answer_signal(text, slot, self.book):
+            return
+        candidates_for_edit = [i for i in self.issues if i["state"] in ("decided", "evidenced")
+                               and (not explicit or i["id"] == explicit)
+                               and any(p == slot for p in i["paths"] or [i["slot"]])]
+        if explicit and not candidates_for_edit:
+            return
+        if n.kind == "test":
+            if root(slot) not in INPUTS:
+                return
+            bound = [key for row in candidates_for_edit if explicit
+                     for key in row.get("contrast", {}).get(slot, {}).get("required", [])]
+            edit = edit_for(self.last, slot, n, bound=bound)
+            if not edit:
+                return
+            if edit.get("unchanged"):
+                record.update(state="confirmation", applies=[slot])
+                return
+            candidates_for_edit = [row for row in candidates_for_edit if
+                                   set(edit["replace"]).intersection(row.get("contrast", {}).get(slot, {}).get("required", []))
+                                   or any(need and need.kind == "test" and any(exact_atom(t, need) for t in edit["prior"])
+                                          for need in (self.locate(k) for k in row.get("support", [])))]
+            record["edit"] = edit
+        elif n.kind not in ("input", "unit", "day", "key"):
+            return
+        if len(candidates_for_edit) > 1 or explicit and not candidates_for_edit:
+            return
+        if candidates_for_edit:
+            row, = candidates_for_edit
+            if row.get("document"):
+                return
+            prior = self.revoke(row, "有明确修订，须重新核对此项", "superseded")
+            row.update(state="revised", report=self.rev)
+            record.update(replaces=prior["revision"], issue_id=row["id"])
+        else:
+            record["issue_id"] = ""
+        record.update(state="correction", applies=[slot])
+
     def receive(self, incoming, latest):
         text = incoming["response"]
         kind = incoming.get("answer_kind") or "unspecified"
         scope = incoming.get("scope") or ""
-        target = incoming.get("issue_id") or latest or ""
+        explicit = incoming.get("issue_id")
+        target = explicit or latest or ""
         require(text and self.book.text.endswith(text), "answer_location", "本轮答复无法在追加资料中定位。")
         pointer = ref(self.book.text, len(self.book.text)-len(text), len(self.book.text))
         record = {"revision": self.rev, "actor": self.turn.actor, "kind": kind, "scope": scope, "issue_id": target,
@@ -389,164 +624,170 @@ class Knowledge:
         self.answers.append(record)
         self.new = record
         item = next((i for i in self.issues if i["id"] == target), None)
-        if (incoming.get("issue_id") and not item) or (item and not scoped(item["slot"], scope, text, self.book)):
+        if explicit and not item:
             record["state"] = "out_of_scope"
             return
+        if re.search(NARROW, scope + " " + text, re.I) or any(
+                n.period or n.kind == "scope" for n in self.subjects.needs if overlaps(n.cite(self.book), pointer)):
+            record["state"] = "limited"
+            if item and live(item):
+                item.update(state="limited", reason="答复有额外适用范围，不能扩为长期定义")
+            return
+        if kind in ("fact", "correction", "decision") and self.withdraw_document(text, record, item if explicit else None):
+            return
+        if (kind in ("correction", "decision") and re.search(r"撤回|撤销|作废|取消原决定", text)
+                and not re.search(r"是否|[?？]|不(?:得|可|能|予)?(?:撤回|撤销|作废)|未撤", text)):
+            self.withdraw(text, record, explicit)
+            return
+        if kind == "correction" or (self.base and not item and kind == "unspecified"):
+            self.correct(text, record, explicit)
+            return
+        if item and not scoped(item["slot"], scope, text, self.book):
+            record["state"] = "out_of_scope"
+            return
+        asked = self.interview(item)
+        if asked:
+            record["interview"] = item["interview"]
         if kind == "need_evidence" or (item and live(item) and kind in ("unspecified", "decision")
                                        and requests_evidence(text)):
             record["state"] = "requested"
             if item and live(item):
                 item.update(state="evidence_requested", reason="需要独立证据后再决定")
             return
-        if kind in ("fact", "correction", "decision") and self.withdraw_document(text, record, item):
-            return
-        if kind == "decision" and NONBINDING.search(text) and not re.search(r"撤回|撤销|作废|取消原决定", text):
-            record["state"] = "partial"
-            if item and live(item):
-                item.update(state="partial", reason="仅有示例、失效或待定的说明，不能作为本次选择")
-            return
-        if item and kind == "decision" and re.search(UNDECIDED, text, re.I):
-            parts = [part for part in re.finditer(r"[^，,。；;\n]+", text)
-                     if slot_match(guess(part.group(), self.book, ""), item["slot"])
-                     and answer_signal(part.group(), item["slot"], self.book)]
-            if len(parts) == 1:
-                piece = parts[0]
-                record.update(partial=True, basis=ref(self.book.text, pointer[0]+piece.start(), pointer[0]+piece.end()))
-                text = piece.group()
-        if re.search(NARROW, scope + " " + text, re.I):
-            record["state"] = "limited"
-            if item and live(item):
-                item.update(state="limited", reason="答复有额外适用范围，不能扩为长期定义")
-            return
-        if (kind in ("correction", "decision") and re.search(r"撤回|撤销|作废|取消原决定", text)
-                and not re.search(r"是否|[?？]|不(?:得|可|能|予)?(?:撤回|撤销|作废)|未撤", text)):
-            decided = [i for i in self.issues if i["state"] == "decided" and (not target or target == i["id"])]
-            if len(decided) != 1 or not scoped(decided[0]["slot"], scope, text, self.book):
-                record["state"] = "unbound"
-                return
-            decision = decided[0]
-            prior = next(a for a in self.answers if a["revision"] == decision["answer"])
-            fields = self.book.fields(text)
-            applies = prior["applies"]
-            aligned = any(path.partition(".")[2] in fields for path in applies)
-            previous = re.search(r"(?:上次|此前|刚才|之前|先前|原来|原有|原|前次)(?:的)?(?:选择|决定|确认|意见|答复|裁决|裁定)", text)
-            if not target and not (aligned or (previous and not fields)):
-                record["state"] = "unbound"
-                return
-            prior["state"] = "withdrawn"
-            record.update(state="withdrawal", issue_id=decision["id"], applies=list(applies))
-            self.changed.update(applies)
-            for proof in self.ledger["excluded"]:
-                if proof["kind"] == "decision" and proof["ref"] == prior["ref"]:
-                    proof["current"] = False
-            for field in ("selected", "answer", "decision_end", "support", "polar"):
-                decision.pop(field, None)
-            decision.update(state="open", question="", reopened=self.rev, reason="已撤回前次决定，需重新核对候选。")
-            return
-        if kind == "correction" or (self.base and not item and kind == "unspecified"):
-            cue = guess(text, self.book, "")
-            slot = scope if root(scope) in SLOTS else guess(scope, self.book, "") or cue
-            if cue and slot_match(slot, cue) and "." in cue:
-                slot = cue
-            if not slot and item:
-                slot = item["slot"]
-            if slot and answer_signal(text, slot, self.book):
-                record.update(state="correction", applies=[slot])
-                self.changed.add(slot)
-                for changed in self.issues:
-                    if slot_match(changed["slot"], slot):
-                        changed.update(state="revised", reopened=self.rev, reason="有明确修订，须重新核对该位置")
-                        changed.pop("selected", None)
-                        changed.pop("polar", None)
-                        changed.pop("support", None)
-                for proof in self.ledger["excluded"]:
-                    if proof["kind"] == "decision" and any(slot in a["applies"] and a["ref"] == proof["ref"]
-                                                           for a in self.answers):
-                        proof["current"] = False
-            else:
-                record["state"] = "partial"
-            return
-        if not item or not live(item) or (not item["asked"] and kind != "fact"):
+        if not item or not live(item) or (not asked and kind != "fact"):
             record["state"] = "lead" if kind in ("fact", "unspecified") else "unbound"
             return
-        required = polarity(text)
-        choice_reply = (self.last and item.get("options") and not re.search(UNDECIDED, text, re.I)
-                        and not re.search(r"[?？]", text) and (NUMBER.search(text) or _REFERENCE.search(text) or any(
-                            v["meaning"] == text.strip(" 。") for v in self.last["variants"])))
-        if kind == "decision" and item["kind"] == "decision" and (
-                required is not None or choice_reply or answer_signal(text, item["slot"], self.book)):
-            paths = item["paths"] or [item["slot"]]
-            index = None
-            if required is not None:
-                support = self.polar_support(item, required)
-                if support and len(paths) == 1:
-                    need = self.locate(support)
-                    paths = [need.slot]
-                    if item.get("options") and self.last:
-                        hits = [i for i, v in enumerate(self.last["variants"])
-                                if holds(need, required, self.last, v, self.book)]
-                        if len(hits) == 1:
-                            index = hits[0]
-                else:
-                    paths = []
-            elif item.get("options"):
-                index = choose(text, self.last, paths, self.book, recorded=self.sources(item))
-            elif ordinal(text, 5) is not None or NUMBER.search(text):
-                paths = []
-            elif (root(item["slot"]) in INPUTS and "." in item["slot"]
-                  and any(n.kind == "test" and n.slot == item["slot"] for _, n in self.sources(item))):
-                # A vague assent to a field restriction is neither a new
-                # specification nor an ordinal into a displayed option set.
-                reply = Sources({"materials": text, "tables": self.book.tables})
-                if not any(n.kind == "test" and not n.choice and not n.background
-                           and slot_match(n.slot, item["slot"]) for n in anchors(reply)):
-                    paths = []
-            if len(paths) > 1 and index is None:
-                # A free-form answer to a multi-position question cannot
-                # silently bind its siblings.
-                paths = [p for p in paths if p.partition(".")[2] and mentions(text, p.partition(".")[2])]
-            if not paths or (item.get("options") and index is None):
-                record.update(state="partial", applies=paths)
-                item.update(state="partial", reason="答复未唯一确定待选解释")
+        if kind == "fact" and item["kind"] in ("fact", "material") and not NONBINDING.search(text):
+            evidence = [n for n in statements(text, self.book) if not n.choice and slot_match(n.slot, item["slot"])]
+            if self.report_target(item, evidence) and answer_signal(text, item["slot"], self.book):
+                record.update(state="fact", applies=[item["slot"]])
+                item.update(state="reported", report=self.rev, reason="已有事实线索，须与候选对应")
                 return
-            item.pop("polar", None)
-            item.pop("selected", None)
-            item.pop("support", None)
-            if index is not None:
-                record["choice"] = index
-                record["named"] = self.last["variants"][index]["meaning"] == text.strip(" 。")
-                plans = effects(self.last)
-                plan = plans[index]
-                selected = item["selected"] = {k: plan.get(k) for k in paths}
-                item["support"] = self.choice_support(item, paths, index)
-                for j, other in enumerate(plans):
-                    if j != index:
-                        # A third variant can make a field differ across the
-                        # group while these two differ only by AND versus OR.
-                        if all(other.get(k) == v for k, v in selected.items()):
-                            selected.update({k: plan.get(k) for k in differing([plan, other])})
-                        self.exclude("decision", digest(other), pointer, "本任务选择了另一个解释")
-            else:
-                self.changed.update(paths)
-            if required is not None:
-                item.update(polar=required, support=[support])
-            record.update(state="decision", applies=paths)
-            item.update(state="decided", decision_end=pointer[1], answer=self.rev, reason="本任务业务决定，仍需正式审核")
-        elif kind == "fact" and item["kind"] in ("fact", "material") and answer_signal(text, item["slot"], self.book):
-            record.update(state="fact", applies=[item["slot"]])
-            item.update(state="reported", reason="已有事实线索，须与候选对应")
-        else:
+        if kind != "decision" or item["kind"] != "decision":
             record["state"] = "lead" if kind in ("fact", "unspecified") else "partial"
             item.update(state="partial", reason="已收到补充，尚未形成该项业务决定")
+            return
+        record.update(state="partial")
+        item.update(state="partial", reason="答复未唯一确定待选解释")
+        if re.search(UNDECIDED, text, re.I):
+            # A deferment must itself be locatable outside the decided part.
+            parts = list(re.finditer(r"[^，,。；;\n]+", text))
+            affirmative = [p for p in parts if answer_signal(p.group(), item["slot"], self.book)]
+            if len(affirmative) != 1:
+                return
+            piece, = affirmative
+            for part in parts:
+                if part != piece:
+                    if not re.search(UNDECIDED, part.group(), re.I) or re.search(HISTORICAL, part.group(), re.I):
+                        return
+                    other = guess(part.group(), self.book, "")
+                    if not other or slot_match(other, item["slot"]):
+                        deferred = {signature(n) for n in statements(part.group(), self.book)}
+                        siblings = [r for r in self.pending() if r is not item and
+                                    deferred.intersection(r.get("subject", {}).get("premises", []))]
+                        positive = {signature(n) for n in statements(piece.group(), self.book)}
+                        compound = set(asked["subject"].get("assertions", ()))
+                        if (not deferred or positive.intersection(deferred)
+                                or len(siblings) != 1 and not (positive and positive | deferred <= compound)):
+                            return
+            record.update(partial=True, basis=ref(self.book.text, pointer[0]+piece.start(), pointer[0]+piece.end()))
+            text = piece.group()
+        if NONBINDING.search(text) or re.search(r"[?？]", text):
+            return
+        paths = list(asked["paths"])
+        display = self.display(item)
+        required = polarity(text)
+        index = None
+        if required is not None:
+            support = self.polar_support(item, required)
+            if not support or len(paths) != 1:
+                return
+            need = self.locate(support)
+            paths = [need.slot]
+            if display:
+                hits = [i for i, v in enumerate(display["variants"])
+                        if holds(need, required, display, v, self.book)]
+                if len(hits) == 1:
+                    index = hits[0]
+        elif display:
+            index = choose(text, display, paths, self.book, recorded=self.sources(item))
+        elif not asked["options"]:
+            if ordinal(text, 5) is not None or NUMBER.search(text):
+                return
+            direct = [n for n in statements(text, self.book) if not n.choice and
+                      any(slot_match(n.slot, p) for p in paths)]
+            if len(direct) != 1 or not answer_signal(text, direct[0].slot, self.book):
+                return
+            need, = direct
+            asked_terms = asked["subject"].get("assertions") or asked["subject"].get("premises", [])
+            if asked_terms and signature(need) not in asked_terms:
+                return
+            support = next((loc for loc, n in self.sources(item) if signature(n) == signature(need)), None)
+            if (not support and not asked_terms) or root(need.slot) == "condition":
+                return
+            if support:
+                required = True
+            paths = [need.slot]
+            # An explicit reply to one part of a compound question cannot
+            # erase the other independently located predicates.
+            if len(asked["subject"].get("assertions", ())) > 1:
+                remainders = {}
+                for other in statements(asked["question"], self.book):
+                    if other.kind != "test" or signature(other) == signature(need):
+                        continue
+                    remaining = [loc[0] for loc, n in self.sources(item) if signature(n) == signature(other)]
+                    if not remaining or not support:
+                        return
+                    remainders[signature(other)] = other.slot, remaining
+                if remainders:
+                    record.update(partial=True, assertion=signature(need))
+                    item["refs"] = [support[0]]
+                    item["subject"].update(assertions=[signature(need)], premises=[signature(need)])
+                    for key, (slot, remaining) in remainders.items():
+                        self._issue(slot, "decision", refs=remaining, paths=[slot], assertion=key,
+                                    reason="原提问中此项尚未答复")
+        if asked["options"] and index is None:
+            return
+        if index is not None:
+            record.update(choice=index, named=display["variants"][index]["meaning"] == text.strip(" 。"))
+            plans = effects(display)
+            plan = plans[index]
+            # With three options a third field change can hide the fact that
+            # the other two differ only in how the same atoms are connected.
+            for other in plans:
+                if other != plan and all(plan.get(k) == other.get(k) for k in paths):
+                    paths.extend(p for p in differing([plan, other]) if p.endswith(".$logic")
+                                 and any(root(p) == root(k) for k in paths))
+            item["selected"] = {k: plan.get(k) for k in paths}
+            item["contrast"] = contrast(display, paths, index)
+            item["support"] = self.choice_support(item, paths, index)
+            for other in plans:
+                if any(plan.get(p) != other.get(p) for p in paths):
+                    self.exclude("decision", digest(other), pointer, "本任务选择了另一个解释",
+                                 issue_id=item["id"], interview=item["interview"], paths=paths)
+        if required is not None:
+            item.update(polar=required, support=[support])
+            if self.last and not display and need.kind == "test":
+                # A yes/no response can add or remove this exact predicate.
+                # It cannot replace another code on the same field.
+                prior = {key for rule in self.last["variants"] for key, t in atoms(rule, need.slot).items()
+                         if exact_atom(t, need)}
+                if bool(prior) != required:
+                    record["edit"] = {"path": need.slot, "replace": sorted(prior),
+                                      "remove": not required, "support": support}
+        record.update(state="decision", applies=paths)
+        item.update(state="decided", decision_end=pointer[1], answer=self.rev, reason="本任务业务决定，仍需正式审核")
 
     def unusable(self, pointer):
-        return any(a["ref"][0] < pointer[1] and a["ref"][1] > pointer[0] and
-                   a["state"] in ("unbound", "out_of_scope", "requested", "limited", "conflict", "partial", "withdrawn", "withdrawal")
-                   for a in self.answers)
+        return any(overlaps(a["ref"], pointer) and (
+            a["state"] in ("unbound", "out_of_scope", "requested", "limited", "conflict", "partial",
+                           "withdrawn", "withdrawal", "superseded", "confirmation")
+            or "basis" in a and not overlaps(a["basis"], pointer)) for a in self.answers)
 
     def answer_part(self, part, slot):
-        return any(a["ref"][0] < part.end and a["ref"][1] > part.start and
-                   any(slot_match(slot, path) for path in a["applies"]) for a in self.answers)
+        return any(a["state"] in ("decision", "correction", "fact")
+                   and overlaps(a.get("basis", a["ref"]), (part.start, part.end))
+                   and any(slot_match(slot, path) for path in a["applies"]) for a in self.answers)
 
     def named_boundary(self, need):
         """A boundary qualifier in a label must agree with independent source evidence."""
@@ -570,15 +811,40 @@ class Knowledge:
         return None
 
     def superseded(self, need):
-        if any(i["state"] == "decided" and i.get("polar") and self.locate(i["support"][0]) == need
-               for i in self.issues):
-            return False
-        return any(a["state"] in ("correction", "decision") and a["ref"][0] >= need.end and
-                   any(slot_match(need.slot, k) for k in a["applies"])
-                   and (need.kind == "unclear" or need.choice or a["state"] == "correction"
-                        or any(need.cite(self.book) in p for issue in self.issues
-                               for p in issue.get("conflicts", [])))
-                   for a in self.answers)
+        pointer = need.cite(self.book)
+        for answer in self.answers:
+            if answer["ref"][0] < need.end or not any(slot_match(need.slot, p) for p in answer["applies"]):
+                continue
+            if answer["state"] == "correction":
+                if need.kind == "test":
+                    if root(need.slot) == "condition" and self.last:
+                        roles_bound = {p for v in self.last["variants"] for p, t in candidates(v)
+                                       if exact_atom(t, need)}
+                        if roles_bound != set(answer["applies"]):
+                            continue
+                    if any(exact_atom(test, need) for test in answer.get("edit", {}).get("prior", [])):
+                        return True
+                elif need.kind in ("unit", "day", "key", "input") and need.slot in answer["applies"]:
+                    return True
+            if answer["state"] != "decision":
+                continue
+            item = next((i for i in self.issues if i.get("answer") == answer["revision"]
+                         and i["state"] == "decided"), None)
+            if not item:
+                continue
+            if item.get("polar") and self.locate(item["support"][0]) == need:
+                continue
+            asked = self.interview(item)
+            if not asked or not any(overlaps(pointer, p) for p in asked["refs"]):
+                continue
+            if any(pointer in pair for pair in item.get("conflicts", [])):
+                return True
+            if answer.get("assertion") and not any(overlaps(pointer, p) for p in item["refs"]):
+                continue
+            claims = item["subject"].get("assertions") or asked["subject"].get("premises")
+            if need.kind == "unclear" or need.choice and (not claims or signature(need) in claims):
+                return True
+        return False
 
     def decision_at(self, pointer):
         return any(a["state"] in ("decision", "correction") and a["ref"][0] <= pointer[0]
@@ -602,39 +868,60 @@ class Knowledge:
         return [r for r in self.issues if live(r)]
 
     def protect(self, proposal, repair_paths=()):
-        """Preserve unrelated siblings, local logic, and previous explicit choices."""
+        """Preserve the chosen alternatives, unaffected siblings and branch context."""
         plans = effects(proposal)
         errors = []
+        restore = {}
         for row in self.issues:
             if row["state"] == "decided":
-                if any(plan.get(path) != value for path, value in row.get("selected", {}).items() for plan in plans):
+                if not all(satisfies(row, p, v) for p, v in zip(plans, proposal["variants"])):
                     errors.append(row["slot"])
                 if "polar" in row:
                     need = self.locate(row["support"][0])
                     if not all(holds(need, row["polar"], proposal, v, self.book) for v in proposal["variants"]):
                         errors.append(row["slot"])
-        if not self.last:
-            return errors
-        previous = effects(self.last)
-        # Changes are attached to the affected occurrence, never to a new
-        # free-text paraphrase of a question. Recheck every untouched branch.
-        # Selecting a complete alternative grants no editing rights. Scoped
-        # changes and witnessed repairs cannot authorize a parent aggregation.
-        allowed = self.changed.union(repair_paths)
-        allowed.update(row["slot"] for row in self.pending() if row["state"] in ("reported", "revised"))
-        if not proposal.get("roster") and self.last.get("roster"):
-            errors.append("roster")
-        for new_rule, plan in zip(proposal["variants"], plans):
-            alternatives = []
-            for old_rule, prior in zip(self.last["variants"], previous):
-                diff = [path for path in differing([prior, plan]) if path not in allowed
-                        and not (root(path) in ("types", "axes") and root(path) in allowed)]
-                for (side, old), (_, new) in zip(terms(old_rule), terms(new_rule)):
-                    removed = {k.partition(".")[2] for k in allowed if root(k) == side}
-                    if projection(old, removed) != projection(new, removed):
-                        diff.append(side)
-                alternatives.append(diff)
-            errors += min(alternatives, key=len)
+            # Selecting from the originally shown alternatives remains possible
+            # after an intermediate draft containing only one of them.
+            display = self.display(row)
+            if display and (live(row) or row.get("answer") == self.rev):
+                paths = row["paths"]
+                for path, change in contrast(display, paths, 0).items():
+                    restore[path] = {**change, "allowed": [
+                        sorted(set(atoms(v, path)).intersection(change["atoms"])) for v in display["variants"]]}
+        allowed = set(repair_paths)
+        changes = []
+        for answer in self.answers:
+            if answer["state"] not in ("correction", "decision", "fact") or answer.get("applied"):
+                continue
+            if answer["state"] == "decision" and not answer.get("edit"):
+                continue
+            text = self.book.read(answer.get("basis", answer["ref"]))
+            for path in answer["applies"]:
+                support = answer.get("edit", {}).get("support")
+                needs = ([self.locate(support)] if support else
+                         [n for n in statements(text, self.book) if not n.choice and slot_match(n.slot, path)])
+                if not needs or not all(needs):
+                    errors.append(path)
+                    continue
+                for need in needs:
+                    local = Sources({"materials": text, "tables": self.book.tables})
+                    if (not self.last or need.kind != "test") and not all(
+                            matches(need, proposal, rule, local, {}) for rule in proposal["variants"]):
+                        errors.append(path)
+                    if need.kind == "key":
+                        actual = proposal.get("roster" if root(path) == "roster" else "fact")
+                        if not actual or actual["keys"] != [n.value for n in needs if n.kind == "key"]:
+                            errors.append(path)
+                    if need.kind == "test":
+                        edit = answer.get("edit") or edit_for(self.last, path, need)
+                        if not edit:
+                            errors.append(path)
+                        elif not edit.get("unchanged"):
+                            changes.append((edit, need))
+                    else:
+                        allowed.add(path)
+        if self.last:
+            errors += protected(self.last, proposal, allowed, changes, restore)
         return sorted(set(errors))
 
     def withdraw_document(self, text, record, item):
@@ -643,7 +930,8 @@ class Knowledge:
                 rf"{NARROW}|是否|[?？]|(?:不|未|没有|并未|无需)(?:得|可|能|予|会|被|曾|再)?(?:{VOID})",
                 record["scope"] + " " + text, re.I):
             return False
-        linked = [row for row in self.issues if row.get("document") and row["state"] == "evidenced"]
+        linked = [row for row in self.issues if row.get("document") and row["state"] == "evidenced"
+                  and scoped(row["slot"], record["scope"], text, self.book)]
         cited = {row["answer"] for row in linked if row is item or (
             not item and row["document"].get("category") and row["document"]["category"] in text)}
         # A reference to the last document without naming its subject is
@@ -656,7 +944,7 @@ class Knowledge:
         rev = next(iter(cited))
         prior = next(a for a in self.answers if a["revision"] == rev)
         prior["state"] = "withdrawn"
-        record.update(state="withdrawal", applies=prior["applies"])
+        record.update(state="withdrawal", applies=prior["applies"], withdraws=rev)
         for row in linked:
             if row["answer"] == rev:
                 row["document"]["verification"] = "withdrawn"
@@ -709,65 +997,85 @@ class Knowledge:
             return
         assigned = next((x for x in self.pending() if x["id"] == a["issue_id"] and x.get("needs_policy")
                          and required.cite(self.book) in x["refs"] and slot_match(x["slot"], definition.slot)), None)
+        if not assigned:
+            return
+        # An anonymous suggestion may be another parser view of this missing
+        # definition. Link only the competing boundary in the delegated class.
+        # Never close a separately asked question just because the field matches.
+        mandate = list(next(iter(authority)))
         for row in self.pending():
-            if row["kind"] != "decision" or row.get("conflicts") or row.get("options"):
-                continue
-            slot = row["slot"]
-            located = slot_match(slot, definition.slot) and slot_match(slot, required.slot)
-            named = name in row["question"] or any(name in self.book.read(p) for p in row["refs"])
-            # Discovery can also hold an anonymous goal for exactly the
-            # same source clause. A different open goal must remain open.
-            if slot == "goal" and not row["question"] and row["refs"] and assigned:
-                named = named or all(p in assigned["refs"] and definition.field in self.book.fields(self.book.read(p))
-                                     for p in row["refs"])
-            if not ((located and (named or slot.partition(".")[2] == definition.field)) or
-                    (slot == "goal" and named)):
-                continue
-            evidence = {"authority": list(next(iter(authority))), "statement": definition.cite(self.book),
+            if row is not assigned:
+                if (row["kind"] != "decision" or row["asked"] or row["question"] or row.get("needs_policy")
+                        or row.get("conflicts") or row.get("options") or not row["refs"]):
+                    continue
+                suggestions = [n for n in review.needs if n.kind == "test" and n.choice
+                               and n.cite(self.book) in row["refs"]]
+                if not suggestions or not all(
+                        mandate[0] <= n.start < len(earlier) and slot_match(n.slot, required.slot)
+                        and n.field == definition.field and n.value == definition.value
+                        and family(n.op) == family(definition.op) and n.period == definition.period
+                        for n in suggestions):
+                    continue
+            evidence = {"authority": mandate, "statement": definition.cite(self.book),
                         "requirement": required.cite(self.book), "category": name, "verification": "pending_review"}
             row.update(state="evidenced", reason="收到与原定职责和资格对应的签发材料，待核原件及权限。",
                        document=evidence, answer=self.rev)
-            a["applies"] = sorted(applicable)
-            self.actions.append("已按原文核对补件中的资格定义。签发身份和文书真实性仍须审核。")
+        a["applies"] = sorted(applicable)
+        self.actions.append("已按原文核对补件中的资格定义。签发身份和文书真实性仍须审核。")
 
     def check_reports(self, proposal):
-        """A recorded fact can close only its own verifiable occurrence."""
+        """Check the pending assertion, its exact report and every executable occurrence."""
         for row in self.pending():
-            if row["state"] not in ("reported", "revised") or not self.new:
+            if row["state"] not in ("reported", "revised"):
+                continue
+            answer = next((a for a in self.answers if a["revision"] == row.get("report")
+                           and a["issue_id"] == row["id"] and a["state"] in ("fact", "correction")), None)
+            if not answer or not self.book.read(answer["ref"]):
                 continue
             slot = row["slot"]
-            if not any(slot_match(slot, target) for target in self.new["applies"]):
+            text = self.book.read(answer["ref"])
+            source = Sources({"materials": text, "tables": self.book.tables})
+            needs = [n for n in statements(text, self.book) if slot_match(n.slot, slot)]
+            if not needs or any(n.choice or n.background or n.period for n in needs):
                 continue
-            answer = self.book.read(self.new["ref"])
-            fields = self.book.fields(answer)
-            link = proposal.get("roster" if root(slot) == "roster" else "fact")
+            if row["state"] == "reported" and not self.report_target(row, needs):
+                continue
+            if any(not report_matches(n, proposal, v, source) for n in needs for v in proposal["variants"]):
+                continue
             if root(slot) in ("identity", "time", "roster"):
-                if not link or not fields or not set(fields) <= {*link["keys"], link["day"]}:
+                link = proposal.get("roster" if root(slot) == "roster" else "fact")
+                if not link or any(n.kind not in ("day", "key") for n in needs):
                     continue
-            elif not all(any(slot_match(slot, p) and (t["field"] in fields or any(
-                    mentions(answer, v) for v in t["values"])) for p, t in candidates(rule))
-                         for rule in proposal["variants"]):
-                continue
-            row.update(state="evidenced", reason="补充内容已与该位置核对，未作审批", answer=self.rev)
+                if any(n.kind == "key" and n.value not in link["keys"] or n.kind == "day" and n.value != link["day"]
+                       for n in needs):
+                    continue
+            row.update(state="evidenced", reason="补充内容已与该项主张核对，未作审批", answer=answer["revision"])
+
+    @staticmethod
+    def report_target(item, needs):
+        claims = item.get("subject", {}).get("assertions", [])
+        return bool(needs and all(not n.choice and not n.period and
+                                  (not claims or signature(n) in claims) for n in needs))
 
     def save(self, work, review):
         if work.get("proposal"):
+            for answer in self.answers:
+                if answer["state"] in ("correction", "fact", "decision"):
+                    answer.setdefault("applied", self.rev)
             self.ledger.pop("held", None)
-            self.ledger["claims"] = [dict(row, revision=self.rev, source=self.source) for row in review.claims]
         elif self.last:
             # No live proposal survives a failed or question-only turn. The
             # prior candidate is retained solely for change control and recall.
             self.ledger["held"] = self.last
-        self.ledger["restricted"] = review.restricted
+        project_evidence(self, work, review)
         self.ledger["gaps"] = review.gaps[:32]
         self.ledger["unread"] = self.book.unread()
         self.ledger["seen"] = self.book.seen_ranges()
-        if work.get("probes"):
-            self.ledger.setdefault("probe_refs", []).append({
-                "revision": self.rev, "source": self.source, "receipt": digest(work["probes"])})
         if self.book.calls:
             self.actions.insert(0, f"检索获准原文或目录 {len(self.book.calls)} 次。")
         work["retrievals"] = self.book.calls
+        self.seal_question(work)
+        publish(self.ledger, self.before)
         work["knowledge"] = self.ledger
 
     def summary(self):
@@ -792,10 +1100,18 @@ class Knowledge:
         # the actual question and the original order of the alternatives.
         can_recall = not self.ledger["shared_data"] or share
         if can_recall:
-            asked = [(q["revision"], row, q) for row in self.issues for q in row["asked"]]
-            info["近期访谈"] = [{"位置": row["slot"], "编号": row["id"], "提问": q["question"],
-                                 "轮次": rev, "现状": row["state"], "影响": row["impact"][:180]}
-                                for rev, row, q in sorted(asked, key=lambda t: t[0])[-3:]]
+            events = self.ledger.get("events", [])
+            displays = {e["dependencies"][0]: e["value"] for e in events if e["kind"] == "options"}
+            info["近期访谈"] = []
+            rows = {row["id"]: row for row in self.issues}
+            for event in [e for e in events if e["kind"] == "asked"][-3:]:
+                q = event["value"]
+                row = rows[q["issue_id"]]
+                message = {"位置": q["slot"], "编号": row["id"], "提问": q["question"], "涉及": q["paths"],
+                           "轮次": q["revision"], "现状": row["state"], "影响": row["impact"][:180]}
+                if display := displays.get(event["id"]):
+                    message["当时选项顺序"] = [v["meaning"] for v in display["variants"]]
+                info["近期访谈"].append(message)
         elif any(row["asked"] for row in self.issues):
             info["访谈限制"] = "原提问或备选含曾获准使用的数据，本轮未获完整反馈授权。不可猜测选项序号。"
         selected = []

@@ -16,6 +16,7 @@ from ..tse import qualified
 from ..tsm import predicates
 from ..tsm.knowledge import Test
 from . import agent, learning
+from .learn_guard_reads import current_read
 from .learn_sources import column_evidence
 
 _LIMIT = "只描述本次可见数据。反例仅针对所查断言，未见反例不能证明完整性、独立性或业务含义。"
@@ -23,7 +24,13 @@ _LIMIT = "只描述本次可见数据。反例仅针对所查断言，未见反�
 
 async def read_projection(s, p, links):
     """Use inside turn.evidence. Keep driver text and file paths out of the study and tool output."""
+    from agentlab_harness.agent.structured import invocation_meter
+
     try:
+        if meter := current_read.get():
+            return await meter.project(s, p, links)
+        if invocation_meter.get() is not None:
+            raise Refusal("trial_receipt", "学习取证需要已登记的读取操作。")
         return await learning.read_trial(s, p, links)
     except (SnapshotMissing, SnapshotTampered):
         raise Refusal("snapshot_expired", "无法核对已选快照，请重新选择来源批次。", status=409) from None
@@ -200,6 +207,8 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
         probes.append(record)
         if getattr(turn, "share_values", False) is not True:
             record["status"] = "permission"
+            if hasattr(turn, "denied"):
+                await turn.denied(name, args, "permission")
             return {"status": "permission", "need": "share_values", "message": "未授权模型使用实际取值和统计摘要。"}
         try:
             projection, summarize = prepare()
