@@ -78,8 +78,9 @@ def verified(state, *, complete=True):
                 and "issue" not in results[0] and results[0].get("value") is not None
                 and results[0].get("proof", {}).get("complete") is True
                 and vector and all(v.get("snapshot") and (not complete or v.get("sha")) for v in vector.values())
-                and (not complete or feedback.get("period"))
-                and consistent(state, results[0], feedback.get("period")))
+                # The provisional signal is not an eligibility grant. Binding,
+                # external proof and current-window checks precede every save.
+                and (not complete or (feedback.get("period") and consistent(state, results[0], feedback["period"]))))
 
 
 def material_basis(state):

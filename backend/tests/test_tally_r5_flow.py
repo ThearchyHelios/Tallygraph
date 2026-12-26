@@ -1,0 +1,226 @@
+"""Host integration controls, empty synthetic databases and a local mock transport only."""
+from __future__ import annotations
+
+from contextlib import closing
+from copy import deepcopy
+import hashlib
+import json
+import sqlite3
+
+import pytest
+
+from app.api.deps import Principal
+from app.db.base import SessionLocal, new_id
+from app.db.models import DataSource, Provider, SourceSnapshot
+from app.providers import factory
+from app.tally.contracts import Refusal, digest
+from app.tally.host import agent, learn_eligibility, learn_path, learning, trials
+from tests.test_tally_r4_guard_models import reply, wire  # noqa: F401
+
+DAY = "2037-03-11"
+PERIOD = {"start": DAY, "end": "2037-03-12"}
+
+
+@pytest.fixture(params=[("滤片", "shade", "backing"), ("排期", "stage", "room")], ids=["optics", "theatre"])
+async def example(request, tmp_path, monkeypatch, scratch_source, wire):
+    title, x, y = request.param
+    monkeypatch.setattr(factory, "_resolve_key", lambda _: "synthetic")
+    person = Principal(username=None, via="off")
+    async with SessionLocal() as session:
+        provider = Provider(name=new_id(), kind="openai_compatible",
+                            base_url="http://127.0.0.1:1", default_model="unused")
+        session.add(provider)
+        await session.commit()
+        await session.refresh(provider)
+        consent = agent.Consent(provider=provider.id, destination=agent.destination(provider), approved=True)
+
+        async def make(pairs, *, notice="", mapping=False, values=True, wrong=False, extra=None, control=True):
+            db_file = tmp_path / (new_id() + ".sqlite")
+            with closing(sqlite3.connect(db_file)) as db, db:
+                db.execute(f"CREATE TABLE details (stamp TEXT, serial TEXT, {x} TEXT, {y} TEXT)")
+                db.execute("CREATE TABLE schedule (stamp TEXT, serial TEXT)")
+                rows = [(DAY, f"K{i}", a, b) for i, (a, b) in enumerate(pairs)]
+                db.executemany("INSERT INTO details VALUES (?,?,?,?)", rows)
+                db.executemany("INSERT INTO schedule VALUES (?,?)", [r[:2] for r in rows])
+            sid = await scratch_source(new_id(), db_file, schema=True)
+            src = await session.get(DataSource, sid)
+            snap = SourceSnapshot(id=new_id(), source_id=sid, schema_cache=src.schema_cache, db_path=str(db_file),
+                                  db_sha256=hashlib.sha256(db_file.read_bytes()).hexdigest())
+            src.origin, src.current_snapshot_id = "upload", snap.id
+            session.add(snap)
+            await session.commit()
+            sources = [learning.Source(source_id=sid, table=t) for t in ("details", "schedule")]
+            quote = f"第一输入按记录计数，第一输入只计 {x}=AA。"
+            selector = f"{x} 与 {y} 中，实际同时包含 AA 和 BB 的那一列表示对应列。" if mapping else ""
+            text = (f"计算{title}记录数。T1 为实际记录，T2 是独立应报清单。"
+                    "业务日 stamp。唯一键 serial。两表按业务日和完整标识逐项对应。" + selector + quote + notice)
+            link = dict(day="stamp", keys=["serial"])
+            plan = dict(name=title+"记录数", unit="", fact=dict(table="T1", **link), roster=dict(table="T2", **link),
+                        axes={}, variants=[dict(quote=quote, meaning="符合条件的记录数",
+                                               left=dict(op="count", field=None, where=dict(
+                                                   field=x, op="eq", values=["AA"])))])
+            body = learning.Begin(materials=text, sources=sources, consent=consent, zone="UTC", share_values=values)
+            first = deepcopy(plan)
+            if wrong:
+                first["variants"][0]["left"]["where"]["field"] = y
+            if not control:
+                first["roster"] = None
+            sequence = ([extra] if extra else []) + [first, first if wrong else plan, plan, plan, plan, plan]
+            wire.responses.extend(reply(json.dumps(p, ensure_ascii=False)) for p in sequence)
+            study = await learning.begin(session, person, body)
+            return person, study, wire, body, plan
+        yield make
+        await session.delete(provider)
+        await session.commit()
+
+
+async def reload_and_check(p, view, valid):
+    async with SessionLocal() as session:
+        task = await learning.study(session, p, view["id"], view["revision"])
+        saved = learning.view(task)
+        assert saved["progress"] == view["progress"]
+        assert learn_eligibility.current(task) is valid
+        assert saved["progress"]["can_submit"] is valid
+        body = trials.Decision(revision=task.revision, index=0, independent=True, basis="仅技术验证")
+        if valid:
+            result, = task.state["trial"]["feedback"]["results"]
+            assert result["value"] == "1" and result["proof"]["complete"]
+            assert (await trials.decide(session, p, task.id, body, preview=True))["risk"] == "new"
+        else:
+            with pytest.raises(Refusal):
+                await trials.decide(session, p, task.id, body)
+        return saved
+
+
+@pytest.mark.parametrize("mode", ["support", "substitute", "missing", "other_day", "background"])
+async def test_external_evidence_limits_manual_and_automatic_trials(example, mode):
+    notice = {"support": f"{DAY} 应报名单为 K0、K1。", "substitute": f"{DAY} 应报名单为 K0、K2。",
+              "missing": "本批每日应报 3 个成员。", "other_day": "2037-03-12 应报名单为 K0、K1。",
+              "background": f"历史版本：{DAY} 应报名单为 K0、K2。"}[mode]
+    p, study, wire, _, plan = await example([("AA", "XT"), ("BB", "YT")], notice=notice)
+    valid = mode in ("support", "background")
+    saved = await reload_and_check(p, study, valid)
+    assert len(wire.requests) == 1
+    result, = saved["trial"]["feedback"]["results"]
+    if mode == "support":
+        assert result["proof"]["external"]["complete"]
+    elif mode == "background":
+        assert "external" not in result["proof"]
+    else:
+        assert result["issue"]["code"] == "population_gap"
+        assert result["issue"]["proof"]["external"]["errors"]
+    async with SessionLocal() as session:
+        manual = await trials.trial(session, p, saved["id"], trials.Trial(revision=saved["revision"], period=PERIOD))
+        assert manual["progress"]["manual"]["scheduled"][0]["status"] == "reused"
+        assert manual["trial"]["feedback"]["results"] == [result]
+        await reload_and_check(p, manual, valid)
+    if mode == "support":
+        altered = deepcopy(saved)
+        altered["trial"]["feedback"]["results"][0]["proof"].pop("external")
+        assert not learn_eligibility.verified(altered)
+        key = trials._key(saved, PERIOD, "edition")
+        substituted = dict(saved, materials=saved["materials"].replace("K1", "K2"))
+        assert trials._key(substituted, PERIOD, "edition") != key
+
+
+@pytest.mark.parametrize("mode", ["support", "opposite", "conflict", "missing", "partial", "unrelated", "denied"])
+async def test_same_request_different_evidence_drives_next_step(example, mode):
+    pairs = [("AA", "AA"), ("BB", "XX")]
+    if mode == "opposite":
+        pairs = [("AA", "AA"), ("XX", "BB")]
+    elif mode == "conflict":
+        pairs = [("AA", "AA"), ("BB", "BB")]
+    elif mode == "missing":
+        pairs = [("AA", "AA"), ("XX", "XX")]
+    elif mode == "partial":
+        pairs = [("AA", "AA")] + [(f"V{i}", "XX") for i in range(10)] + [("BB", "XX")]
+    elif mode == "unrelated":
+        pairs[1] = ("BB", "different")
+    p, study, wire, body, plan = await example(pairs, mapping=True, values=mode != "denied")
+    checks = study["progress"]["checks"]
+    if mode == "denied":
+        assert study["progress"]["status"] == "permission"
+        assert not study["resources"]["used"]["read_dispatches"]
+        assert len(wire.requests) == 1
+        await reload_and_check(p, study, False)
+        return
+    assert checks[0]["scheduled"][0]["kind"] == "probe" and not checks[0]["suggested"]
+    assert checks[0]["next"] == "repair" and len(wire.requests) >= 2
+    findings = [f for c in checks for f in c["checks"] if f["purpose"] == "mapping"]
+    assert findings and all(f["refs"] and f["observation"] == digest(study["probes"][0]) for f in findings)
+    valid = mode in ("support", "unrelated", "partial")
+    await reload_and_check(p, study, valid)
+    if valid:
+        assert findings[-1]["finding"] == "supported"
+        assert checks[-1]["trial"]["binding"] == study["trial"]["binding"]
+        assert checks[-1]["next"] == "review"
+        assert len(wire.requests) == 2
+        assert study["resources"]["used"]["probes"] == 1 + (mode == "partial")
+    else:
+        assert not study.get("trial")
+        assert findings[-1]["finding"] == ("conflict" if mode == "conflict" else "refuted")
+
+
+@pytest.mark.parametrize("defect", ["hidden", "unknown", "other", "miscount", "duplicated", "unsupported"])
+def test_no_negative_from_partial_or_unrelated_distribution(defect):
+    summary = dict(common=[[["low"], 3]], matched=3, excluded=4, unknown=0, distinct=1)
+    expected = ["low", "high"]
+    assert learn_path.distribution_support(summary, expected) == {"low"}
+    if defect == "hidden":
+        summary["distinct"] = 2
+    elif defect == "unknown":
+        summary["unknown"] = 1
+    elif defect == "other":
+        summary["common"][0][0] = ["unrelated"]
+    elif defect == "miscount":
+        summary["matched"] += 1
+    elif defect == "duplicated":
+        summary.update(common=[[["low"], 1], [["low"], 2]], distinct=2)
+    else:
+        summary["common"][0][1] = -1
+    assert learn_path.distribution_support(summary, expected) is None
+
+
+async def test_wrong_mapping_needs_specific_feedback_and_is_reverified(example):
+    person, state, wire, _, plan = await example([("AA", "XX"), ("BB", "AA")], mapping=True, wrong=True)
+    await reload_and_check(person, state, True)
+    steps = state["progress"]["checks"]
+    assert [c["next"] for c in steps] == ["repair", "repair", "review"]
+    assert len(wire.requests) == 3 and steps[1]["proposal"] == steps[0]["proposal"] != steps[2]["proposal"]
+    assert [f["finding"] for c in steps for f in c["checks"] if f["purpose"] == "mapping"] == ["refuted", "supported"]
+    assert steps[1]["scheduled"] == [] and len(state["probes"]) == 1
+    assert state["resources"]["used"]["reads"] == 2
+    assert state["resources"]["used"]["interviews"] == 0
+
+
+async def test_an_unrelated_model_profile_does_not_waive_the_host_check(example):
+    other = {"tool": "profile", "args": {"table": "T2", "columns": ["serial"]}}
+    person, state, wire, body, plan = await example([("AA", "XX"), ("BB", "AA")], mapping=True, extra=other)
+    saved = await reload_and_check(person, state, True)
+    first, second = saved["progress"]["checks"]
+    assert first["suggested"][0]["key"] != first["scheduled"][0]["key"]
+    assert first["suggested"][0]["index"] == 0 and first["scheduled"][0]["index"] == 1
+    assert [p["table"] for p in saved["probes"]] == ["T2", "T1"]
+    assert second["checks"][0]["observation"] == digest(saved["probes"][1])
+
+
+async def test_reused_observation_is_limited_to_the_declared_obligation(example):
+    person, study, wire, body, plan = await example([("AA", "XX"), ("BB", "AA")],
+                                                    notice=f"{DAY} 应报名单为 K0、K1。")
+    await reload_and_check(person, study, True)
+    # Do not let a forged presentation flag, a changed pair or an obsolete
+    # learning implementation reissue an approval through manual re-trial.
+    prior = deepcopy(study)
+    assert learn_eligibility.trial_permission(prior)
+    prior["resources"]["method"] = "old"
+    prior["review_basis"] = learn_eligibility.material_basis(prior)
+    assert not learn_eligibility.trial_permission(prior)
+    bad = deepcopy(study)
+    bad["knowledge"]["relation"]["sources"]["T1"] = "wrong"
+    assert not learn_eligibility.verified(bad)
+    bad = deepcopy(study)
+    bad["knowledge"]["relation"]["supplement"] = {"period": {**PERIOD, "end": "2037-03-15"}}
+    assert not learn_eligibility.verified(bad)
+    bad = deepcopy(study)
+    bad["trial"]["feedback"]["results"][0]["proof"]["external"]["basis"] = "different"
+    assert not learn_eligibility.verified(bad)
