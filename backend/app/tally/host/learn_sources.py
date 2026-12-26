@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from bisect import bisect_right
+from dataclasses import dataclass, replace
 
 from app.ledger.docdraft import verify_quote
 from app.memory.embeddings import BM25
@@ -124,6 +125,62 @@ class Part:
         return [self.start, self.body]
 
 
+# Currency and force are different dimensions. In particular, "current"
+# may date an observation just as easily as it dates a binding rule.
+_PAST = re.compile(r"上(?:一)?(?:批|期|版)|往期|过往|以往|先前版本|旧系统|曾经|原先|此前|历史|"
+                   r"\b(?:previous|formerly|past|historical|legacy)\b", re.I)
+_SAMPLE = re.compile(rf"{OBSERVED}|观察(?!员)|样例|(?:数据|记录)(?:显示|表明|中仅见)|"
+                     r"(?:本批|本次|当期|目前|当前|现有).{0,12}(?:只见|仅见|所见|查见|发现|测得)|"
+                     r"\b(?:observation|observations|sampling)\b", re.I)
+_DEFAULT = re.compile(r"默认|缺省|\bdefault\b", re.I)
+_GOVERNING = re.compile(r"现行(?:规定|要求|口径|规则)|正式(?:规定|要求|采用|规则)|应按|必须|规定|"
+                        r"\b(?:shall|must|policy|rule)\b", re.I)
+_OPEN = re.compile(rf"{CHOICE}|待核|待查|待审|尚未确认|\bpending\b", re.I)
+_AFTER = re.compile(rf"\s*(?:以上|上述|此项|该条|这)?(?:仅|只)?(?:为|是|属)?"
+                    rf"(?:{NON_RULE}|{OBSERVED}|{_DEFAULT.pattern})\s*", re.I)
+
+
+@dataclass(frozen=True)
+class _Statement:
+    start: int
+    end: int
+    kind: str
+    currency: str
+    basis: tuple[tuple[int, int], ...]
+
+
+def _statement(text, start, end, prior, qualifier):
+    """Apply a heading to its body and a bare qualification to its own assertion."""
+    visible = prose(text[start:end])
+    basis = ((start, end),)
+    if qualifier:
+        visible += prose(text[slice(*qualifier)])
+        basis += (qualifier,)
+    current = re.search(CURRENT + r"|本批|本期|本版", visible, re.I)
+    governing = _GOVERNING.search(visible)
+    sample = _SAMPLE.search(visible)
+    default = _DEFAULT.search(visible)
+    currency = "current" if current else "unspecified"
+    if re.search(RETIRED, visible, re.I):
+        kind, currency = "history", "retired"
+    elif _PAST.search(visible) or re.search(HISTORICAL, visible, re.I):
+        kind, currency = "history", "historical"
+    elif re.search(HYPOTHETICAL, visible, re.I):
+        kind = "hypothesis"
+    elif _OPEN.search(visible):
+        kind = "unresolved"
+    elif sample and (not governing or sample.start() < governing.start()):
+        kind = "observation"
+    elif default and (not governing or default.start() < governing.start()):
+        kind = "default"
+    elif prior and not (current or governing) and prior.kind not in ("rule", "unresolved"):
+        kind, currency = prior.kind, prior.currency
+        basis += (prior.basis[-1],)
+    else:
+        kind = "rule"
+    return _Statement(start, end, kind, currency, basis)
+
+
 class Sources:
     """Cursor is a character offset. Unread ranges remain addressable across turns."""
 
@@ -140,33 +197,83 @@ class Sources:
         self.names = re.compile("|".join(escaped(c) for c in sorted(self.columns, key=len, reverse=True) if c)
                                 or r"(?!)")
         self.parts: list[Part] = []
+        self._statements: list[_Statement] = []
         self.shown = set()
         self.calls = []
         # Punctuation is a candidate boundary, not an obligation. Do not split
         # decimal constants, identifiers or quoted codes on ASCII dots.
         boundary = r".{1,539}?(?:[。；;！？?\n]+|!(?!=|\s*[(（])|\.(?=\s)|$)|.{1,540}"
-        context = ""
+        heading = None
         for hit in re.finditer(boundary, prose(self.text), re.S):
             raw = self.text[hit.start():hit.end()]
             body = raw.strip()
             if not body:
                 continue
             start = hit.start() + raw.index(body)
-            visible = hit.group()
-            if re.search(CURRENT, visible, re.I):
-                context = ""
-            self.parts.append(Part(start, start + len(body), body, self.fields(visible), tuple(roles(visible)),
-                                   bool(re.search(CHOICE, visible, re.I)), bool(re.search(LIMIT, visible, re.I)),
-                                   bool(context or re.search(NON_RULE, visible, re.I)), context))
+            spans = [(start + m.start(), start + m.end()) for m in clauses(body) if m[0].strip()]
+            prior, group = heading, []
+            for i, (lo, hi) in enumerate(spans):
+                after = spans[i + 1] if i + 1 < len(spans) else None
+                tail = after if after and _AFTER.fullmatch(prose(self.text[slice(*after)])) else None
+                prior = _statement(self.text, lo, hi, prior, tail)
+                group.append(prior)
+            self._statements.extend(group)
+            context = (self.text[heading.start:heading.end] if heading and group
+                       and (heading.start, heading.end) in group[0].basis else "")
+            background = bool(group) and all(s.kind not in ("rule", "unresolved") for s in group)
+            part = self._part(start, start + len(body), background, context)
+            # Keep pure observations without a rule subject available to
+            # factual checks (e.g. the length of an observed window). Such
+            # observations still have no normative authority, even in full.
+            if (not (part.fields or part.roles or part.limit) and not body.endswith(("：", ":"))
+                    and group and all(s.kind == "observation" for s in group)):
+                part = replace(part, background=False)
+            self.parts.append(part)
             # Bind an explicit non-rule heading only to the next statement.
             # A note in running text cannot weaken the following paragraph.
-            context = visible if (body.endswith(("：", ":")) and not self.parts[-1].fields
-                                  and re.search(NON_RULE, visible, re.I)) else ""
+            heading = prior if body.endswith(("：", ":")) and not part.fields and background else None
+        self._ends = [s.end for s in self._statements]
         self.rank = BM25([part.body for part in self.parts])
         self.catalog = [[key, col, kind] for key, t in self.tables.items() for col, kind in t["columns"].items()]
 
     def fields(self, text):
         return tuple(dict.fromkeys(self.names.findall(text)))
+
+    def _part(self, start, end, background, context=""):
+        body = self.text[start:end]
+        visible = prose(body)
+        return Part(start, end, body, self.fields(visible), tuple(roles(visible)),
+                    bool(re.search(CHOICE, visible, re.I)), bool(re.search(LIMIT, visible, re.I)),
+                    background, context)
+
+    def _overlapping(self, start, end):
+        for i in range(bisect_right(self._ends, start), len(self._statements)):
+            item = self._statements[i]
+            if item.start >= end:
+                break
+            yield item
+
+    def authority(self, start, end):
+        """Return traceable authority for an absolute half-open original span.
+
+        Keep the requested location and the governing text distinct. A short
+        quote cannot strip off its context. A mixed quote cannot confer a
+        blanket permission on any of its children.
+        """
+        valid = 0 <= start < end <= len(self.text)
+        rows = list(self._overlapping(start, end)) if valid else []
+        kinds, times = {s.kind for s in rows}, {s.currency for s in rows}
+        kind = next(iter(kinds)) if len(kinds) == 1 else "unknown"
+        basis = dict.fromkeys(span for s in rows for span in s.basis)
+        return dict(kind=kind, active=kind == "rule", ref=ref(self.text, start, end) if valid else None,
+                    currency=next(iter(times)) if len(times) == 1 else "unspecified",
+                    scope=roles(prose(self.text[start:end])) if valid else [],
+                    basis=[ref(self.text, *span) for span in basis])
+
+    def statements(self, part):
+        """Apply the same span tests to a source declaration as to a condition."""
+        for item in self._overlapping(part.start, part.end):
+            yield self._part(item.start, item.end, item.kind not in ("rule", "unresolved"))
 
     def restore_line_breaks(self, quote):
         """Reinsert a missing line ending, never a word, separator or assertion.
