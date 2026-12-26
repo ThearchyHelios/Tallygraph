@@ -21,7 +21,7 @@ from .learn_sources import (
 
 SLOTS = frozenset((*ROLES, "goal", "name", "types", "condition"))
 INPUTS = ("population", "left", "right")
-SUM = r"求和|加总|合计|累加|累计(?!次数|个数|条数)|\bsum\b"
+SUM = r"(?:求|总|之)和|加总|合计|累加|累计(?!次数|个数|条数)|\bsum\b"
 COUNT = r"计数|条数|个数|次数|按.+?计次|\bcount\b"
 RATIO = r"比率|比例|占比|百分比|(?<!排)除以(?![上前下后])|\b(?:ratio|divided by|percentage)\b"
 FILTER = r"条件|资格|限定|纳入|计入|筛选|排除|限制|\b(?:filter|eligible|include)\w*\b"
@@ -440,6 +440,10 @@ def exclusive_groups(needs):
 
 
 _HEAD = re.compile("|".join(f"(?P<{key}>{ROLES[key]})" for key in INPUTS), re.I)
+_ROW_NOUN = re.compile(r"记录|对象|明细行|数据行|(?<=的)行|\b(?:rows?|records?)\b", re.I)
+_ADMISSION = re.compile(rf"{FILTER}|{LIMIT}|保留|列入", re.I)
+_QUALIFICATION = re.compile(r"资格|范围|纳入条件|筛选条件|\beligibility\b", re.I)
+_REDUCTION = re.compile(SUM, re.I)
 _MEMBERS = re.compile(r"\s*[、,，]\s*")
 _OPEN = {"(": ")", "（": "）", "[": "]", "{": "}"}
 
@@ -461,6 +465,38 @@ def _listed(text):
             return values[0], tuple(values[1:]), offset+end.end()
         else:
             raise ValueError
+
+
+def _record_heading(head):
+    return _ROW_NOUN.search(head) and _QUALIFICATION.search(head)
+
+
+def _record_scope(body, start, tests):
+    """Attach a relative clause to its row subject before inspecting any plan.
+
+    The noun alone is insufficient. Bind either an admission heading or an
+    action and its record argument on the two sides of a located predicate.
+    An aggregate's own qualified summand has a different subject.
+    """
+    left = body[:min(t.span[0] for t in tests)-start]
+    right = body[max(t.span[1] for t in tests)-start:]
+    if _record_heading(left) or _record_heading(right):
+        return True
+    if _ROW_NOUN.search(left) and (_ADMISSION.search(right) or _ADMISSION.search(left)):
+        return True
+    return bool(_ROW_NOUN.search(right) and (_ADMISSION.search(left) or _ADMISSION.search(right))
+                and not _REDUCTION.search(left + right))
+
+
+def _predicate_text(visible, explicit):
+    """Shield reduction operators and the assignment of a term. Retain every
+    original offset, including any dangling connector next to a summand.
+    """
+    text = _REDUCTION.sub(lambda m: " " * len(m[0]), visible)
+    if explicit and (head := _HEAD.match(text)):
+        end = head.end()
+        text = text[:end] + re.sub(r"^(\s*)[=＝](?!=)", r"\1 ", text[end:])
+    return text
 
 
 def _sections(part, book):
@@ -504,6 +540,8 @@ def _sections(part, book):
 def _force(visible, following, previous, book=None, start=0):
     if hasattr(book, "authority"):
         status = book.authority(start, start + len(visible))
+        if status.get("purpose") == "domain" and not status["active"]:
+            return "domain"
         return "rule" if status["active"] else status["kind"]
     # A bare trailing qualification applies to the preceding assertion. A
     # new historical example with its own operands never waives that assertion.
@@ -541,25 +579,32 @@ def anchors(book: Sources, *, links=None):
             if not tail or re.fullmatch(COUNT, tail, re.I):
                 heading = head.lastgroup
                 introduced = part.body.endswith(("：", ":"))
+        elif (_active(book, part) and part.body.endswith(("：", ":")) and not part.fields
+              and _record_heading(prose(part.body))):
+            heading, introduced = "population", True
+            continue
         force = _force(part.context, "", "rule") if part.context else "rule"
         alternate = bool(_ALTERNATIVE.search(part.body))
         for offset, body, following in _sections(part, book):
             visible = prose(body)
+            a, b = part.start + offset, part.start + offset + len(body)
+            previous = force
+            force = _force(visible, following, previous, book, a)
+            background = force not in ("rule", "unresolved")
+            if background != (previous not in ("rule", "unresolved")):
+                role = None  # An inactive heading cannot scope a new rule.
             local = roles(visible)
             explicit = next((k for k in INPUTS if k in local), None)
             if explicit or any(k in local for k in ("time", "roster", "identity", "unit", "scope")):
                 role = explicit
-            elif role == "population" and re.match(rf"\s*(?:{SUM}|{COUNT})", visible, re.I):
+            elif role == "population" and re.search(rf"{SUM}|{COUNT}", visible, re.I):
                 # A new reduction is a component, not a continuation of the
                 # population heading. Resolve only a unique input later.
                 role = None
             fields = book.fields(visible)
-            a, b = part.start + offset, part.start + offset + len(body)
             choice = bool(re.search(UNCERTAIN, visible, re.I) or _OPINION.search(visible) or _ATTRIBUTION.search(visible.strip())
                           or _ALTERNATIVE.search(visible.strip()) or alternate and (explicit or fields))
-            force = _force(visible, following, force, book, a)
             choice |= force == "unresolved"
-            background = force not in ("rule", "unresolved")
             # Mutual exclusion constrains competing explanations, not individual data rows.
             if _EXCLUSIVE.fullmatch(body) and not fields:
                 yield Need("goal", "exclusive", a, b, choice=choice, background=background, force=force)
@@ -680,18 +725,24 @@ def anchors(book: Sources, *, links=None):
                 yield need(role or "condition", "structure", "比较条件没有可唯一定位的列与原值")
             if tests and {"left", "right"} <= set(local) and "population" not in local:
                 yield need("condition", "structure", "同时指向两个输入，须明确按共同总体还是分别限定输入")
-            tests, connective, error = assemble(sorted(tests, key=lambda n: n.span), body, a)
+            # The same clause can restrict the records and name the quantity
+            # to sum. No reduction belongs to the population itself.
+            reduction = role if role in ("left", "right") else "goal"
+            if tests and not role and _record_scope(visible, a, tests):
+                role = "population"
+                tests = [replace(t, slot=role + "." + t.field) for t in tests]
+            tests, connective, error = assemble(sorted(tests, key=lambda n: n.span), _predicate_text(visible, explicit), a)
             if error:
                 yield need(role or "condition", "structure", error)
             yield from tests
             if connective:
                 yield replace(need(role or "condition", "connective", connective),
                               alternatives=tuple(dict.fromkeys(t.field for t in tests)), logic=tests[0].logic)
-            if role != "population":
-                for op, marker in [("sum", SUM), ("count", COUNT)]:
-                    if re.search(marker, visible, re.I):
-                        used = [c for c in fields if c not in {t.field for t in tests}]
-                        yield need(role or "goal", "input", used[0] if op == "sum" and len(used) == 1 else "", op)
+            for op, marker in [("sum", SUM), ("count", COUNT)]:
+                if re.search(marker, visible, re.I):
+                    used = {m.group() for m in book.names.finditer(visible)
+                            if not any(t.span[0] <= a+m.start() < t.span[1] for t in tests)}
+                    yield need(reduction, "input", next(iter(used)) if op == "sum" and len(used) == 1 else "", op)
             limited = re.search(LIMIT, visible, re.I) or (
                 explicit and (re.search(FILTER, visible, re.I) or (role == "population" and fields)))
             if limited and not tests and not re.search(CLEAR, body, re.I):
@@ -1164,8 +1215,8 @@ class Review:
         in_scope = [n for n in self.needs if n.start < loc[1] and n.end > loc[0]]
         stale = bool(in_scope) and all(n.background for n in in_scope)
         if hasattr(self.book, "authority"):
-            kind = self.book.authority(*loc[:2])["kind"]
-            stale |= kind not in ("rule", "unresolved", "unknown")
+            status = self.book.authority(*loc[:2])
+            stale |= not status["active"] and status["kind"] not in ("unresolved", "unknown")
         elif not in_scope:
             stale = bool(re.search(NON_RULE, prose(body), re.I))
         if not informative or self.memory.unusable(loc) or stale:
