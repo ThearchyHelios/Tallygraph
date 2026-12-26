@@ -442,3 +442,50 @@ def test_correct_implicit_role_only_with_one_prior_occurrence_and_matching_opera
         assert revised.protect(proposed) == []
         proposed["variants"][0]["left"]["where"][0][1]["values"] = ["W"]
         assert revised.protect(proposed)
+
+
+@pytest.mark.parametrize("other", ["right", "left"])
+@pytest.mark.parametrize("defer", [False, True])
+def test_choice_refers_to_exact_projection_not_a_whole_variant(other, defer):
+    side = "分母" if other == "right" else "分子"
+    pending = side + "是否排除 zone=P 待定"
+    data, mem, review = turn(state(LOW+"。"+pending+"。"), discover=True)
+    variants = []
+    for op in ("ge", "gt"):
+        for exclude in (False, True):
+            branch = rule([[atom("level", op, 4)]], op+str(exclude))
+            if exclude:
+                branch[other]["where"] = [(branch[other]["where"] or [[]])[0]+[atom("zone", "ne", "P")]]
+            variants.append(branch)
+    prop = program(*variants)
+    first = offer(mem, prop, "分母 level 应采用哪种下界？", source=LOW)
+    mem.asked(first, first["question"])
+    assert first["paths"] == ["right.level"]
+    msg = "分母 level>4" + (("，"+side+"排除 zone=P 暂缓") if defer else "")
+    data, mem, review = turn(save(data, mem, review, prop), msg, target=first["id"], discover=True)
+    assert mem.new["state"] == "decision", mem.new
+    assert mem.new["applies"] == ["right.level"]
+    assert mem.new["matching_options"] == [2, 3] and "choice" not in mem.new
+    assert mem.pending() and not mem.protect(program(*variants[2:]))
+    assert mem.protect(program(*variants[:2]))
+    data, mem, _ = turn(save(data, mem, review, program(*variants[2:])), discover=True)
+    assert mem.pending() and not mem.protect(program(*reversed(variants[2:])))
+    assert mem.protect(program(variants[0]))
+
+
+
+@pytest.mark.parametrize("mutation", ["disjunction", "extra_bound", "no_contrast"])
+def test_one_match_in_ambiguous_drafts_cannot_authorise_a_decision(mutation):
+    from app.tally.host.learn_knowledge import choose
+
+    selected = atom("level", "gt", 4)
+    sibling = atom("zone", "ne", "P")
+    variants = [rule([[selected]]), rule([[selected, sibling]]),
+                rule([[atom("level", "ge", 4)]])]
+    if mutation == "disjunction":
+        variants[1]["right"]["where"] = [[selected], [sibling]]
+    if mutation == "extra_bound":
+        variants[1]["right"]["where"][0].append(atom("level", "lt", 9))
+    if mutation == "no_contrast":
+        variants.pop()
+    assert choose("分母 level>4", program(*variants), ["right.level"], Sources(state(LOW))) is None

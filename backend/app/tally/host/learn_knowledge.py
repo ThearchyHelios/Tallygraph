@@ -13,7 +13,7 @@ from .learn_claims import (
     publish, replay, same_subject, signature, statements,
 )
 from .learn_review import (
-    INPUTS, MEASURE, SLOTS, UNCERTAIN, anchors, candidates, covers, differing, effects, facets, guess,
+    INPUTS, MEASURE, SLOTS, UNCERTAIN, anchors, atom_key, candidates, covers, differing, effects, facets, guess,
     matches, report_matches, slot_match, terms,
 )
 from .learn_sources import HISTORICAL, LIMIT, MISSING, ROLES, Sources, ref, roles, root
@@ -119,6 +119,39 @@ _REFERENCE = re.compile(
     r"\s*([^，,。；;\n]{1,24}?)\s*的?(?:意见|建议|主张|提议|说法)(?=$|[，,。；;\s])")
 
 
+def scoped_choice(options, hits, paths, obligations):
+    """A reply can determine one predicate without picking an entire draft.
+
+    Require the same complete, mandatory occurrence in every matching rule.
+    A shared atom in one disjunct, an incidental bound or a field name alone
+    gives no authority to choose a projection.
+    """
+    unique = hits[0] if len(hits) == 1 else None
+    if not hits or len(paths) != 1 or len(obligations) != 1:
+        return unique
+    need, = obligations
+    path, = paths
+    side = root(path)
+    if (need.kind != "test" or not need.field or need.period or side not in INPUTS
+            or path != side + "." + need.field or not slot_match(need.slot, path)):
+        return unique
+    branches = [dict(terms(v))[side] for v in options]
+    related = [i for i, expr in enumerate(branches)
+               if any(exact_atom(t, need) for branch in expr for t in branch)]
+    if len(related) < 2:
+        return unique
+    if hits != related or len(hits) == len(options):
+        return None
+    occurrences = set()
+    for i in hits:
+        for branch in branches[i]:
+            own = [t for t in branch if t["field"] == need.field]
+            if len(own) != 1 or not exact_atom(own[0], need):
+                return None
+            occurrences.add(atom_key(own[0]))
+    return tuple(hits) if len(occurrences) == 1 else None
+
+
 def choose(response, proposal, paths, book, *, recorded=()):
     """Resolve a choice from the *displayed* alternatives, not their trial values."""
     if (not proposal or len(proposal["variants"]) < 2
@@ -162,7 +195,9 @@ def choose(response, proposal, paths, book, *, recorded=()):
     hits = [i for i, rule in enumerate(options)
             if (not numbers or i in numbers) and (not named or i in named)
             and all(matches(n, proposal, rule, reply, {}) for n in obligations)]
-    return hits[0] if len(hits) == 1 else None
+    if named or numbers:
+        return hits[0] if len(hits) == 1 else None
+    return scoped_choice(options, hits, paths, obligations)
 
 
 def polarity(text):
@@ -789,7 +824,11 @@ class Knowledge:
         if asked["options"] and index is None:
             return
         if index is not None:
-            record.update(choice=index, named=display["variants"][index]["meaning"] == text.strip(" 。"))
+            if isinstance(index, tuple):
+                record["matching_options"] = list(index)
+                index = index[0]  # Only the common effect on the addressed paths is used.
+            else:
+                record.update(choice=index, named=display["variants"][index]["meaning"] == text.strip(" 。"))
             plans = effects(display)
             plan = plans[index]
             # With three options a third field change can hide the fact that
