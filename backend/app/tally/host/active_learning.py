@@ -161,6 +161,7 @@ class Session:
         self.fallback = None
         self.stage = None
         self.evaluated = {}
+        self.membership = None
         self.mapping_checks = [part for part in self.book.parts
                                if not part.background and len(part.fields) > 1
                                and re.search(r"哪一?列|那一?列|列名|区分列|字段映射|对应列|which column", part.body, re.I)
@@ -307,13 +308,16 @@ class Session:
         Keep a documented but unobserved value possible. A distribution
         cannot decide what a code means, and disclosure is opt-in.
         """
-        documented = {}
+        documented, sources, replacements = {}, {}, {}
+        original = digest(prop)
         for part, field, term, raw in declared_codes(self.book):
-            if not self.memory.unusable(self.book.reference(part)):
+            loc = self.book.reference(part)
+            if not self.memory.unusable(loc):
                 documented.setdefault((field, term), set()).add(raw)
+                sources[field, term, raw] = loc
         for rule in prop["variants"]:
             for slot, test in candidates(rule):
-                for value in test["values"]:
+                for position, value in enumerate(test["values"]):
                     field = test["field"]
                     codes = documented.get((field, value))
                     if not codes or value in codes:
@@ -332,11 +336,36 @@ class Session:
                             if value in seen:
                                 return Stop("data", "说明名也作为原值出现，需再核对二者关系。",
                                             "取得该列在当前版本的解释及适用范围。")
+                            # A material definition plus a complete, current and unambiguous
+                            # physical domain permits literal binding, not predicate invention.
+                            unique = not any(other != value and raw in targets for (f, other), targets in documented.items()
+                                             if f == field)
+                            complete = (evidence["distinct"] == len(seen) == len(evidence["common"])
+                                        and not evidence.get("nulls") and None not in seen)
+                            if (unique and complete and raw in seen and raw not in test["values"]
+                                    and test["op"] in {"eq", "ne", "in", "not_in"}
+                                    and (field, raw) not in documented):
+                                test["values"][position] = raw
+                                replacements[slot, value] = sources[field, value, raw]
+                                continue
                             self.memory.ledger["shared_data"] = True
                             message += "。已见所述原码。" if raw in seen else "。本批摘要未见原码，不能据此否定。"
                     self.memory.actions.append("对照材料中明确的记录码，保留原记载位置。")
                     return self.repair(("literal", slot, value), message,
                                        Stop("semantic", "候选以称谓替代了记载值。", "核对字段原值与解释的对应。"))
+
+        if replacements:
+            # Recheck types, duplicates, source locations and the normalised
+            # model wire before the ordinary coverage, protection and trial gates.
+            verified = learning.validate_proposal(proposal_input(prop), self.work["tables"], self.book.text)
+            prop.update(verified["proposal"])
+            proof = dict(kind="binding", revision=self.turn.revision, before=original, after=digest(prop),
+                         positions=[dict(slot=slot, ref=loc) for (slot, _), loc in replacements.items()],
+                         probes=digest(self.work["probes"]))
+            log = self.memory.ledger.setdefault("adjustments", [])
+            if proof not in log:
+                log.append(proof)
+                self.memory.actions.append("按列的唯一记载对照和完整值域核实原码，保留谓词与所在位置。")
 
     async def verify_codes(self, prop):
         for use, source, prefix in code_references(self.book):
@@ -363,7 +392,53 @@ class Session:
                                    + encode([use.field, found]), Stop("semantic", "候选未使用对应的原值。",
                                                                     "按已核实的列值修正，不得去掉限制。"))
 
-    async def check_amendment(self, prop, questions):
+    def verify_membership(self, observations):
+        """Accept a local factual correction only against a complete, same-turn domain.
+
+        The model supplies the referenced typed keys, not a waiver or an edited
+        candidate. Check them against the notice AND the independent two-table
+        read. Never infer a missing record from a sample or a truncated tuple.
+        """
+        pending = self.membership
+        if pending is None or not self.turn.share_values:
+            raise agent.Repair("本轮没有完整可核的联合域。请提交原文支持的草案或保留缺口。")
+        draft, change, width, domain = pending
+        insert = r"新增|加入|补入|补交|补报|补录|增加|添加|录入"
+        remove = r"删除|删去|移除|撤下|撤去|撤销|剔除"
+        moves = list(re.finditer(rf"(?P<add>{insert})|{remove}", change.body))
+        if (not isinstance(observations, list) or not moves or len(observations) != len(moves)
+                or re.search(r"不再|不得|无需|除非|如果|计划|拟|尚未|不应|不能|未能|未曾|待定", change.body)):
+            raise agent.Repair("仅能逐条核对已签发且明确的增删记录。保留不确定项。")
+        # Only an unambiguous day shared by all members may be inherited.
+        days = set(re.findall(r"(?<!\d)\d{4}-\d\d-\d\d(?!\d)", change.body))
+        checked = set()
+        for i, (move, item) in enumerate(zip(moves, observations)):
+            if (not isinstance(item, dict) or set(item) != {"key", "present"} or type(item["present"]) is not bool
+                    or not isinstance(item["key"], list) or len(item["key"]) != width
+                    or not all(isinstance(k, str) and k for k in item["key"])):
+                raise agent.Repair("按目录顺序逐一给出完整业务日和键数组以及布尔在场状态。")
+            key = tuple(item["key"])
+            fragment = change.body[move.end():moves[i+1].start() if i+1 < len(moves) else None]
+            if (key in checked or item["present"] != bool(move["add"]) or (key in domain) != item["present"]
+                    or (days != {key[0]} and not mentions(fragment, key[0]))):
+                raise agent.Repair("声明与本版对象、业务日或变更方向不符，不能解除待核。")
+            fragment = re.sub(r"(?<!\d)\d{4}-\d\d-\d\d(?!\d)", " ", fragment)
+            for component in key[1:]:
+                if not mentions(fragment, component):
+                    raise agent.Repair("联合键的每一段都须能在该条变更中定位。")
+                fragment = fragment.partition(component)[2]
+            checked.add(key)
+        answer = deepcopy(draft)
+        claim, = answer["unresolved"]
+        answer["unresolved"] = []
+        self.memory.ledger.setdefault("adjustments", []).append(dict(
+            kind="membership", revision=self.turn.revision, claim=claim, ref=self.book.reference(change),
+            observations=observations, probes=digest(self.work["probes"]), before=digest(draft), after=digest(answer)))
+        self.memory.actions.append("已逐项核实签发说明中的增删对象和同版完整联合键域。业务规则未变。")
+        self.membership = None
+        return answer
+
+    async def check_amendment(self, prop, questions, draft):
         """Verify a claimed snapshot change, distinct from asking when a policy applies.
 
         Check the proposed *full* identity on both authorised sides before
@@ -419,6 +494,19 @@ class Session:
         self.memory.actions.append("按完整业务日和键交叉核对两表，查阅本版联合分布。")
         evidence = encode([columns, summary["common"]])
         complete = not summary["unknown"] and len(summary["common"]) == summary["distinct"] and len(evidence) <= 330
+        if (complete and not summary.get("excluded") and summary["common"]
+                and all(n == 1 and len(k) == len(columns) and all(k) for k, n in summary["common"])
+                and len(prop.get("unresolved", [])) == 1 and not prop.get("question")
+                and not draft.get("issues") and not self.memory.pending() and len(prop["variants"]) == 1
+                and len([p for p in self.book.parts if self.signed_change(p)]) == 1
+                and not re.search(r"如何|何时|何种|是否应|能否|生效|授权|批准|口径|规则|认定|裁决|适用期|定义",
+                                  prop["unresolved"][0])):
+            self.membership = (deepcopy(draft), change, len(columns), {tuple(k) for k, _ in summary["common"]})
+            return self.repair(action,
+                '同版两表一一对应。按签发说明顺序核对每条增删。无需再查或重交规则，'
+                '只回 {"membership":[{"key":["日期","键值…"],"present":true}]}，'
+                '每项按列顺序填全键，新增为true，撤除为false。有冲突保留未决。完整的联合键域' + evidence,
+                fallback)
         return self.repair(action, "本版两表按日及全部键一一对应。"
                            + ("以下为完整的联合键域。" if complete else "只展示部分，须用带条件分布查具体对象，未见不证明缺失。")
                            + "逐条核对已给变更和本版。已核实的事实不再追问，保留原规则。"
@@ -447,6 +535,10 @@ class Session:
             # A request to see the consequences changes no rule. Revalidate
             # the stored alternatives against current materials and catalog.
             obj = proposal_input(self.memory.last)
+        if set(obj) == {"membership"}:
+            obj = self.verify_membership(obj["membership"])
+        else:
+            self.membership = None
         answer, basis = self.parse(obj)
         prop = answer.get("proposal")
         question = answer.get("question", "")
@@ -465,7 +557,7 @@ class Session:
                 raise agent.Repair("请给完整候选，或指出确实影响本次计算的必要缺口。")
             return await self.next_action(row, proposal=False)
         queries = [question, *prop.get("unresolved", []), *(i["question"] for i in self.memory.pending())]
-        if stop := await self.check_amendment(prop, queries):
+        if stop := await self.check_amendment(prop, queries, obj):
             return stop
         for clarification in [question, *prop.get("unresolved", [])]:
             if clarification and re.search(OBSERVATION, clarification, re.I) and not self.work["probes"]:

@@ -1392,3 +1392,96 @@ async def test_check_snapshot_amendment_uses_both_sources_before_asking(app, mon
     assert app.reads == (["join", "distinct"] if consent and aligned else ["join"] if consent else [])
     assert result["progress"]["can_submit"] is (consent and aligned), result["progress"]
     assert ("完整的联合键域" in app.prompts[-1][-1]) is (consent and aligned)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["explicit", "incomplete", "collision", "ambiguous", "untouched", "no_permission"])
+async def test_literal_grounding_requires_a_bijection_and_preserves_other_paths(app, monkeypatch, kind):
+    slot = "分区"
+    doc = BASE + "总体仅含东分区。东分区记为甲，西分区记为乙。分子计数，排除 flag=X。分母按 score>=5 还是 score>5 待定。"
+    if kind == "ambiguous":
+        doc += "东分区记为乙。"
+    task = state(doc)
+    task["tables"]["T1"]["columns"][slot] = "TEXT"
+    variants = []
+    for op in ("gt", "ge"):
+        opt = option(op, quote="总体仅含东分区")
+        opt["population"] = atom(slot, "eq", "甲" if kind == "untouched" else "东分区")
+        variants.append(opt)
+
+    def tools(s, p, work, turn):
+        @tool
+        async def profile(table: str, columns: list[str]):
+            """取值。"""
+            app.reads.append(table)
+            common = [["甲", 7], ["东分区" if kind == "collision" else "乙", 3]]
+            summary = {slot: {"common": common, "distinct": 3 if kind == "incomplete" else 2, "nulls": 0}}
+            work["probes"].append(dict(tool="profile", table=table, summary=summary, status="observed"))
+            return {"summary": summary}
+        return [profile]
+
+    monkeypatch.setattr(active, "tools_for", tools)
+    before = plan(variants=variants, question=QUESTION)
+    after = await app.run(task, before, before, share_values=kind != "no_permission")
+    assert len(app.reads) <= 1
+    if kind in ("explicit", "untouched"):
+        assert after["question"] == QUESTION, after["progress"]
+        assert len(app.evaluations) == 1
+        assert [v["population"][0][0] for v in after["proposal"]["variants"]] == [atom(slot, "eq", "甲")] * 2
+        assert [v["right"]["where"][0][0]["op"] for v in after["proposal"]["variants"]] == ["gt", "ge"]
+        assert bool(after["knowledge"].get("adjustments")) is (kind == "explicit")
+    else:
+        assert not after.get("trial") and not after["question"]
+        assert not after["progress"]["can_submit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["", "wrong_day", "wrong_side", "unknown_code", "unsourced", "partial_list",
+                                   "duplicate", "not_complete", "extra_claim", "wrong_order"])
+async def test_joint_ledger_check_is_supported_by_records_not_a_model_waiver(app, monkeypatch, error):
+    doc = ALL + "清单变更已签署，删除 2032-01-09 东区 B2，新增同日东区 B4。"
+    removed = ["2032-01-09", "东区", "B2"]
+    added = ["2032-01-09", "东区", "B4"]
+
+    def tools(s, p, work, turn):
+        @tool
+        async def check_correspondence(table: str, keys: list[str], day: str, other_table: str,
+                                       other_keys: list[str], other_day: str):
+            """对账。"""
+            app.reads.append("join")
+            return {"summary": {"one_to_one": "no_counterexample"}}
+
+        @tool
+        async def check_distribution(table: str, columns: list[str], types: dict):
+            """核实完整对象。"""
+            app.reads.append("domain")
+            return {"summary": {"common": [[added, 1]], "distinct": 2 if error == "not_complete" else 1,
+                                "unknown": 0, "matched": 1, "excluded": 0}}
+        return [check_correspondence, check_distribution]
+
+    monkeypatch.setattr(active, "tools_for", tools)
+    q = "本批数据是否已体现清单调整？"
+    draft = plan(unresolved=[q]+(["是否应更改原口径？"] if error=="extra_claim" else []))
+    delta = [dict(key=removed, present=False), dict(key=added, present=True)]
+    if error == "wrong_day":
+        removed[0] = "2032-01-02"
+    if error == "wrong_side":
+        delta[0]["present"] = True
+    if error == "unknown_code":
+        removed[2] = "B8"
+    if error == "unsourced":
+        doc = doc.replace("东区 B2", "另一名额")
+    if error == "duplicate":
+        delta[0] = delta[1]
+    if error == "partial_list":
+        delta = delta[1:]
+    if error == "wrong_order":
+        removed[1:] = ["B2", "东区"]
+    check = {"membership": delta}
+    result = await app.run(state(doc), draft, check, check, check, check, check, share_values=True)
+    assert result["progress"]["can_submit"] is (not error), result["progress"]
+    if not error:
+        assert result.get("trial") and len(app.evaluations) == 1 and result["proposal"]["unresolved"] == []
+        assert app.reads == ["join", "domain"]
+        assert result["knowledge"]["adjustments"][-1]["claim"] == q
+        assert not result["question"]
