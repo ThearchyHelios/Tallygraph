@@ -106,7 +106,9 @@ def observed_window(book, notice, domain):
     # or infer an unseen business day from the order in which rows arrived.
     spans = []
     for part in book.parts:
-        if part.background:
+        # A measured interval can support a fact about this snapshot;
+        # it cannot create a policy or a calendar for another version.
+        if part.background and book.authority(part.start, part.end)["kind"] != "observation":
             continue
         body = part.body
         if re.search(r"\d{4}[-/年]|起算|生效期|节假日|工作日|间隔|停报|隔日|跳过|前一批", body):
