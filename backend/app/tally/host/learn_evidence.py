@@ -10,6 +10,7 @@ from copy import deepcopy
 
 from ..contracts import digest
 from ..tsm.knowledge import Proposal
+from .learn_authority_coverage import check_coverage as check_coverage, coverage_basis as coverage_basis
 from .learn_sources import NON_RULE, OPTIONAL, clauses, mentions, prose, ref, roles
 
 
