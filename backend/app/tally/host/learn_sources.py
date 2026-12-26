@@ -49,7 +49,7 @@ LIMIT = (r"仅(?!供|用于说明)|只(?:对|统计|算|计|取|纳入|含|保�
          r"\b(?:only|must|exclude\w*|except|unless|without|not eligible)\b")
 NEGATIVE = r"排除|剔除|禁止|不(?:计|算|含|得|应|纳入|包括|参与|适用)|除外|\b(?:not|exclud\w*|except|without|omit\w*)\b"
 HISTORICAL = (r"举例|示例|例如|旧(?:版|算法|说明|备注|注释|标注|实现|口径|代码|脚本|作法|做法)|历史(?:实现|口径|版本|注释|做法)"
-              r"|已废止|仅供参考|不适用本|另一个指标|其他指标|不(?:是|作|作为|构成|代表)(?:正式|现行|业务|有效|当前)*(?:规范|规则|依据|口径|决定)"
+              r"|(?:原有|旧|原)[^，,。；;\n]{1,22}(?:批注|注解|注记|备注|的注|附注|遗留说明)\s*[:：]|已废止|仅供参考|不适用本|另一个指标|其他指标|不(?:是|作|作为|构成|代表)(?:正式|现行|业务|有效|当前)*(?:规范|规则|依据|口径|决定)"
               r"|\b(?:example|historical rule|obsolete|unrelated|legacy (?:implementation|note|comment))\b")
 MISSING = r"未知|尚无|不清楚|不确定|待补|未提供|缺少|缺失|暂无|无法确定|\b(?:missing|unknown|unsure)\b"
 

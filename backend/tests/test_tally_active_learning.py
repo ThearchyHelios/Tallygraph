@@ -906,3 +906,71 @@ async def test_explicit_policy_options_do_not_require_both_filters_in_each_varia
     assert result["progress"]["status"] == "interview", result["progress"]
     assert len(result["trial"]["feedback"]["results"]) == 2
     assert not result["progress"]["can_submit"]
+
+
+@pytest.mark.asyncio
+async def test_partition_and_grain_are_not_row_predicates_and_retired_notes_cannot_define_a_rule(app):
+    text = ALL + "memo 是分区。每一天同一 node_id 下相同的 seq 计作一项任务。旧报表的批注：只计 score 为7。"
+    valid = plan(axes={"memo": "位置"})
+    result = await app.run(state(text), valid, valid)
+    assert result["progress"]["can_submit"], result["progress"]
+    assert result["knowledge"]["restricted"]
+    missing = await app.run(state(text + "现行规定只计 memo=G。"), valid, valid)
+    assert not missing["progress"]["can_submit"]
+    assert any(item["slot"].endswith(".memo") for item in missing["knowledge"]["gaps"])
+
+
+@pytest.mark.asyncio
+async def test_attributed_alternatives_share_only_their_explicit_decision(app):
+    common = "总体限定 pool=R。分子计数，排除 flag=X。分母计数。"
+    one, two = "成员建议分母按 score>=5", "另一方主张分母按 amount>=5"
+    text = BASE + common + one + "；" + two + "。二者择一，不得混合。"
+    first, second = option(quote=one), option(quote=two)
+    second["right"]["where"]["field"] = "amount"
+    second["meaning"] = "改按数量"
+    choice = plan(variants=[first, second], question="分母应按 score 还是 amount 限定？")
+    result = await app.run(state(text), choice, choice)
+    assert result["progress"]["status"] == "interview", result["progress"]
+    assert len(result["trial"]["feedback"]["results"]) == 2
+    fused = deepcopy(choice)
+    fused["variants"][0]["right"]["where"] = {"all": [v["right"]["where"] for v in choice["variants"]]}
+    failed = await app.run(state(text), fused, fused)
+    assert not failed.get("trial") and any("互斥" in g["problem"] for g in failed["knowledge"]["gaps"])
+    answer = dict(issue_id=result["progress"]["issue_id"], response="选择第二项", answer_kind="decision")
+    after = await app.run(result, plan(variants=[second]), plan(variants=[second]), incoming=answer)
+    assert after["progress"]["can_submit"], after["progress"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,values,missing,share", [
+    ("review", ["R34", "B1"], 0, True), ("data", ["R34", "R1"], 0, True),
+    ("data", ["R34", "B1"], 1, True), ("permission", ["R34", "B1"], 0, False),
+    ("data", ["A34", "B1"], 0, True)])
+async def test_code_binding_requires_a_unique_material_designation_and_complete_authorized_profile(
+        app, monkeypatch, status, values, missing, share):
+    text = BASE + "总体仅纳入 pool 优先类。优先类指 pool 列中以 R 开头的唯一完整代码。" + RULE.split("。", 1)[1]
+    draft = option(quote="总体仅纳入 pool 优先类")
+    draft["population"]["values"] = ["R34"]
+    def tools(s, p, work, turn):
+        @tool
+        async def profile(table: str, columns: list[str]):
+            """取值核验。"""
+            assert columns == ["pool"] and table == "T1"
+            app.reads.append(table)
+            summary = {"pool": {"common": [[v, 1] for v in values], "distinct": len(values) + missing}}
+            work["probes"].append(dict(tool="profile", status="observed", table=table, summary=summary))
+            return {"summary": summary}
+        return [profile]
+    monkeypatch.setattr(active, "tools_for", tools)
+    proposed = plan(variants=[draft])
+    result = await app.run(state(text), proposed, proposed, share_values=share)
+    assert result["progress"]["status"] == status, result["progress"]
+    assert bool(result.get("trial")) == (status == "review")
+    assert len(app.reads) == int(share)
+
+
+def test_an_opinion_cannot_waive_an_adjacent_mandatory_comparison():
+    from app.tally.host.learn_review import anchors
+
+    needs = list(anchors(Sources(state("一人认为 score 至少 4，同时正式规定 amount>3。"))))
+    assert [(n.field, n.choice) for n in needs if n.kind == "test"] == [("score", True), ("amount", False)]

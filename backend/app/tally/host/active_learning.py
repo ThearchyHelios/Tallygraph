@@ -13,7 +13,7 @@ from ..contracts import Contract, Refusal, digest
 from . import agent, learning, trials
 from .learn_knowledge import Knowledge, proposal_input
 from .learn_review import (
-    FILTER, MEASURE, SLOTS, Review, candidates, differing, effects, guess, slot_match,
+    FILTER, MEASURE, SLOTS, Review, candidates, code_references, differing, effects, guess, slot_match,
 )
 from .learn_sources import CHOICE, LIMIT, Sources, encode, mentions, root
 
@@ -178,6 +178,10 @@ class Session:
         missing = memory.pending()
         if paths:
             slot = next((p for p in paths if cue and slot_match(cue, p)), paths[0])
+            for _, options in self.review.groups:
+                if all(any(slot_match(n.slot, path) for path in paths) for n in options):
+                    slot = options[0].slot
+                    break
         elif hint:
             slot = hint.slot
         else:
@@ -277,6 +281,46 @@ class Session:
                            "按原文在列层面先选映射，不能合并不同列的逐行条件。清单不全时缺席不作反例。"
                            + encode(table)[:340], fallback)
 
+    async def verify_codes(self, prop):
+        for use, source, prefix in code_references(self.book):
+            if self.memory.unusable(use.cite(self.book)) or self.memory.superseded(use):
+                continue
+            table = prop["fact"]["table"]
+            if use.field not in self.work["tables"][table]["columns"]:
+                return Stop("data", "原文中的编码列未定位在候选事实表。", "核对事实来源及字段。")
+            if not self.turn.share_values:
+                return Stop("permission", "尚未获准向模型提供编码证据。", "补充权威对应关系或许可必要的列摘要。")
+            def observed():
+                return next((p["summary"][use.field] for p in self.work["probes"]
+                             if p.get("status") == "observed" and p.get("tool") == "profile"
+                             and p.get("table") == table and use.field in p.get("summary", {})), None)
+            summary = observed()
+            if summary is None:
+                profile = next((t for t in self.tools if t.name == "profile"), None)
+                if not profile:
+                    return Stop("tool", "缺少可用的授权列画像。", "提供完整代码对照，或恢复受控查证工具。")
+                try:
+                    await profile.ainvoke({"table": table, "columns": [use.field]})
+                except Refusal as exc:
+                    if classify(exc.code) == "auth" or exc.status == 403 and classify(exc.code) != "permission":
+                        raise
+                    return problem(exc.code)
+                except (agent.Repair, ValidationError):
+                    return problem("probe_unavailable")
+                summary = observed()
+            if not summary or summary["distinct"] != len(summary["common"]):
+                return Stop("data", "摘要未覆盖完整编码域，不能证明前缀唯一。", "补充完整编码对照。")
+            found = [v for v, count in summary["common"] if count and isinstance(v, str) and v.startswith(prefix)]
+            if len(found) != 1:
+                return Stop("data", "该版本前缀未能唯一定位原值。", "提供能区分完整编码的依据。")
+            self.review.bind_code(use, source, found[0])
+            self.memory.actions.append("已按材料指定的前缀在本版完整值域核实唯一原值。")
+            if not all(any(slot_match(k, use.slot) and t["values"] == found for k, t in candidates(rule))
+                       for rule in prop["variants"]):
+                return self.repair(("code", use.slot, prefix), "按原文前缀核对该列完整编码，须使用已确认的唯一原值。"
+                                   + encode([use.field, found]), Stop("semantic", "候选未使用对应的原值。",
+                                                                    "按已核实的列值修正，不得去掉限制。"))
+
     async def finish(self, obj):
         if (self.memory.last and self.memory.new and self.memory.new["state"] == "requested"
                 and not self.stage and (set(obj) == {"question"} or len(self.memory.last["variants"]) > 1)):
@@ -310,6 +354,9 @@ class Session:
             if changed:
                 return self.repair("lost", "不得通过删除或替换条件消除试算错误。保留原输入及资格：" + "、".join(changed),
                                    self.failed)
+        stop = await self.verify_codes(prop)
+        if stop:
+            return stop
         gaps = self.review.check(answer, basis)
         if self.repairing:
             protected = self.memory.protect(prop, repair_paths=self.repair_paths(self.repairing[1]))

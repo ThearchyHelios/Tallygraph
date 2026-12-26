@@ -17,7 +17,7 @@ from .learn_sources import (
 
 SLOTS = frozenset((*ROLES, "goal", "name", "types", "condition"))
 INPUTS = ("population", "left", "right")
-SUM = r"求和|加总|合计|\bsum\b"
+SUM = r"求和|加总|合计|累加|累计(?!次数|个数|条数)|\bsum\b"
 COUNT = r"计数|条数|个数|次数|按.+?计次|\bcount\b"
 RATIO = r"比率|比例|占比|百分比|除以|\b(?:ratio|divided by|percentage)\b"
 FILTER = r"条件|资格|限定|纳入|计入|筛选|排除|限制|\b(?:filter|eligible|include)\w*\b"
@@ -156,7 +156,7 @@ _TYPE = re.compile(r"\s*(?:列|字段|类型|的数据类型)?\s*(?:是|为|属�
 _LABEL = re.compile(r"^(?:(?:编[码号]|代码|字面值|枚举值|code|value)(?:\s*[:：]\s*|\s+|(?=[“‘\"'])))", re.I)
 _DECLARATION = re.compile(
     r"(?:本表的?|该表的?|独立的?|逐日的?|联合的?|组合的?|复合的?|唯一的?|共同的?|统计的?|对应的?)*"
-    r"(?:应报(?:依据|表|清单|名册)|控制清单|业务键|标识(?:列|符)?|键(?:列)?|主键|身份|业务日|业务日期|日期列|分组列|分类列|分析轴|维度)\s*$")
+    r"(?:应报(?:依据|表|清单|名册)|控制清单|业务键|标识(?:列|符)?|键(?:列)?|主键|身份|业务日|业务日期|日期列|分组列|分类列|分析轴|维度|分区)\s*$")
 
 
 _DISJUNCTION = re.compile(r"或者?|以及其中之一|\bor\b", re.I)
@@ -181,7 +181,7 @@ def _enumerated(tail, start, columns):
             break
         value, length = _raw_value(literal)
         if (not value or not literal.group(1) and
-                (value in columns or OP.match(right[length:]) or re.search(UNCERTAIN, value, re.I))):
+                (re.match(r"同时|还须|且|并且|以及", right) or value in columns or OP.match(right[length:]) or re.search(UNCERTAIN, value, re.I))):
             break
         values.append(value)
         offset = sep.end() + length
@@ -202,17 +202,79 @@ def _joined(tests, spans, body):
 
 _ASSIGNMENT = re.compile(
     r"(?:归属|所属|隶属|归入|归在|归到|分到|划入|划分|被分配|分配给|对应)(?:于|到|至|给|有)?\s*(?:单一|唯一|同一|一个|一类|一项|一组)"
+    r"|(?:开头|前缀|打头|起始).{0,9}(?:唯一|单一).{0,9}(?:代码|编码|取值|原值)"
     r"|(?:归属|所属|类别|分类|分组|维度|角色|属性|标签|分区|取值).{0,10}(?:唯一|单一)"
     r"|(?:唯一|单一).{0,12}(?:归属|所属|分类|分组|维度|角色|类别|属性|标签|分区|取值)"
     r"|\b(?:belongs to|assigned to)\s+(?:one|a single)\b", re.I)
-_AXIS = re.compile(r"分组|分析轴|维度|切分|分层|分类|分段|\b(?:axis|dimension|group by)\b", re.I)
+_AXIS = re.compile(r"分组|分析轴|维度|切分|分层|分类|分段|分区|\b(?:axis|dimension|group by)\b", re.I)
 _ALTERNATIVE = re.compile(r"^(?:(?:备选)?(?:方案|提议|主张|口径|解释|意见|选项|定义|方式|版本|建议|说法|分支)"
                           r"\s*(?:[甲乙丙丁戊一二三四五\dA-E]|[（(].{1,4}[)）])[\s:：、.]"
                           r"|(?:另)?一(?:种|方|派|说|项)(?:认为|要求|建议|主张|做法|意见|观点|口径|定义)|"
                           r"(?:alternative|option|proposal)\s+[\da-z]\b)", re.I)
 _OPINION = re.compile(r"个人意见|个人建议|有人(?:提出|主张|建议|认为)|仅是建议|未经(?:批准|认可|确认)|"
                       r"尚未(?:定案|授权|批准|认可|确认)|未获(?:批|认可|确认)|待拍板|尚无定论|未决")
+_ATTRIBUTION = re.compile(
+    r"^(?!.*(?:已(?:经)?批准|正式(?:决定|规定)|采用了|采纳了|不建议|现行规定))"
+    r"(?:[^，,。；;！？?]{1,20}?(?:建议|提议|主张|认为|声称)|(?:另)?一(?:方|人|派)(?:称|说|提出))")
+_EXCLUSIVE = re.compile(r"^\s*(?:(?:两|二|三)者|各(?:项|方案)|方案|选项)?(?:只可|仅可|必须)?"
+                        r"(?:择一|选一|互斥|不(?:得|可|能)(?:同时采用|合取|混合|并用|合并)(?:或混合|或合取)?)\s*$")
+_GRAIN = re.compile(r"(?:每|同一?|相同|逐)[^,，。;；]{1,46}(?:为|是|算作?|视为|计作|只记|记为)\s*一(?:个|条|件|次|笔|份|项|行|组)?[^，,。；;]{1,12}$")
 _KEY = re.compile(r"主键|业务键|唯一键|身份|标识|去重|联合键|(?:唯一|联合)确定|\b(?:key|identity)\b", re.I)
+
+
+def code_references(book):
+    """A source designates a single whole code by prefix and uses it in a separate condition.
+
+    No authorization follows from the observed values alone. A profile
+    must cover this column and the whole value domain in the same snapshot.
+    """
+    for part in book.parts:
+        if part.choice or part.background or len(part.fields) != 1:
+            continue
+        field = part.fields[0]
+        clause = re.split("[，,。；;]", part.body)[0]
+        match = re.search(
+            r"^(?P<label>[^，,。：:；;]{1,32}?)(?:指的是|对应|指|是|为|[：:])\s*(?:在|该)?"
+            + re.escape(field) + r"\s*(?:栏|列|字段)?(?:中|内)?\s*(?:以|前缀为)\s*[“‘\"']?"
+            r"(?P<prefix>[\w./+-]{1,36}?)[”’\"']?\s*(?:开头|起始|打头)"
+            r"(?=.*(?:完整|唯一|那个|原值))", clause)
+        if not match or re.search(r"不得|不应|不是|可能|猜测|建议|认为|比如", clause):
+            continue
+        label = match["label"].strip(" “”“‘’\"'")
+        if not label:
+            continue
+        for use in book.parts:
+            if use == part or use.background or use.choice or field not in use.fields:
+                continue
+            for block in re.finditer(r"[^，,。；;！？?\n]+", use.body):
+                body = block.group()
+                hit = re.search(re.escape(field) + r"\s*(?:列|栏)?\s*(?:为|是|等于|=)?\s*[“‘\"']?"
+                                + re.escape(label) + r"(?![a-zA-Z0-9_])", body)
+                if not hit or re.search(r"建议|认为|举例|猜测", body):
+                    continue
+                role = next((k for k in INPUTS if k in roles(body)), "condition")
+                negative = re.search(NEGATIVE, body[:hit.start()], re.I)
+                use_ref = Need(role + "." + field, "test", use.start + block.start(), use.start + block.end(),
+                               label, "ne" if negative else "eq")
+                yield use_ref, part, match["prefix"]
+
+
+def exclusive_groups(needs):
+    """Only bind a local, explicit choice between single-predicate alternatives."""
+    options = {}
+    for n in needs:
+        if n.background or n.kind == "unclear" or (n.choice and n.kind == "ratio"):
+            continue
+        if n.kind == "exclusive":
+            if len(options) in (2, 3) and all(len(items) == 1 for items in options.values()):
+                items = [row[0] for row in options.values()]
+                if n.start - items[0].start <= 540:
+                    yield n, items
+            options = {}
+        elif n.choice and n.kind == "test":
+            options.setdefault(n.start, []).append(n)
+        else:
+            options = {}
 
 
 def anchors(book: Sources):
@@ -233,8 +295,12 @@ def anchors(book: Sources):
                 role = explicit
             fields = book.fields(body)
             a, b = part.start + block.start(), part.start + block.end()
-            choice = bool(re.search(UNCERTAIN, body, re.I) or _OPINION.search(body)
+            choice = bool(re.search(UNCERTAIN, body, re.I) or _OPINION.search(body) or _ATTRIBUTION.search(body.strip())
                           or _ALTERNATIVE.search(body.strip()) or alternate and (explicit or fields))
+            # Mutual exclusion constrains competing explanations, not individual data rows.
+            if _EXCLUSIVE.fullmatch(body) and not fields:
+                yield need("goal", "exclusive")
+                continue
             assignment = _ASSIGNMENT.search(body) and not _KEY.search(body)
             axis = _AXIS.search(body) and not explicit and not re.search(r"[<>=≠]|等于|排除|计入", body)
             # A subsequent note cannot retroactively waive an earlier clause.
@@ -265,9 +331,11 @@ def anchors(book: Sources):
             if "roster" in local and not re.search(r"无需|没有|缺少|暂无", body):
                 yield need("roster", "roster")
             if (axis and fields and len(fields) == 1 and not re.search(r"不(?:作|用|按|是|需要)|可选", body)
-                    and re.search(r"分组|分析轴|维度|切分|分层|按.+分类|group by|dimension", body, re.I)):
+                    and re.search(r"分组|分析轴|维度|切分|分层|按.+分类|分区|group by|dimension", body, re.I)):
                 yield need("axes." + fields[0], "axis", fields[0])
-            key_declared = "identity" in local and not assignment
+            grain = bool(fields and _GRAIN.search(body) and not explicit and not axis and not
+                         re.search(r"[<>=≠]|等于|且|或者|计入|满足|仅限|只计", body))
+            key_declared = ("identity" in local or grain) and not assignment
             if key_declared and fields and not optional and not re.search(
                     r"重复|不唯一|冲突|\bduplicate", body, re.I):
                 for col in fields:
@@ -297,7 +365,7 @@ def anchors(book: Sources):
                 if (op.group().strip().lower() in ("是", "为", "is") and _DECLARATION.fullmatch(tail)
                         and not re.search(LIMIT, body, re.I)):
                     continue
-                if (assignment or axis) and not explicit and op.group().strip() in ("属于", "是", "为"):
+                if (assignment or axis or grain) and not explicit and op.group().strip() in ("属于", "是", "为"):
                     continue
                 labelled = _LABEL.sub("", tail, count=1)
                 if labelled and VALUE.match(labelled):
@@ -480,6 +548,17 @@ class Review:
         self.exempt = set()
         self.conflicts = []
         self.lookups = []
+        self.groups = list(exclusive_groups(self.needs))
+        self.mapped = {}
+
+    def bind_code(self, use, source, actual):
+        # Replace the symbolic operand, not other occurrences, conditions or operators.
+        target = replace(use, value=actual)
+        self.needs = [n for n in self.needs if not (
+            n.start == use.start and n.field == use.field and n.kind == "test" and n.value == use.value
+            and n.op == use.op and not n.alternatives)]
+        self.needs.append(target)
+        self.mapped[target] = self.book.reference(source)
 
     def discover(self, aside):
         # "Background" is a limited use of evidence, not deletion. Strong
@@ -487,6 +566,7 @@ class Review:
         live = []
         # Descriptive measurements are not normative alternatives, even
         # when the sample lies exactly on a selected comparison boundary.
+        grouped = {n.start: items[0].slot for _, items in self.groups for n in items}
         observations = []
         for answer in self.memory.answers:
             if answer["state"] not in ("fact", "lead", "reported"):
@@ -499,6 +579,8 @@ class Review:
         for need in self.needs:
             loc = need.cite(self.book)
             why = next((reason for span, reason in aside if span[0] <= need.start and need.end <= span[1]), "")
+            if need.kind == "exclusive":
+                continue
             if self.memory.unusable(loc):
                 self.exempt.add(need)
                 self.restricted.append({"slot": need.slot, "ref": loc, "why": "答复未覆盖该项，不作为业务决定"})
@@ -515,7 +597,7 @@ class Review:
                 self.exempt.add(need)
                 self.restricted.append({"slot": need.slot, "ref": loc, "why": why or "示例或历史说法，未用作当前规范"})
             elif need.kind == "unclear" or need.choice:
-                self.memory.ambiguity(need.slot, loc)
+                self.memory.ambiguity(grouped.get(need.start, need.slot), loc)
             else:
                 live.append(need)
         for x, y in conflict_pairs(live):
@@ -554,7 +636,7 @@ class Review:
             effects_seen.add(digest(impact))
             refs = defaultdict(list)
             for need in self.needs:
-                if need in self.exempt or need.kind == "unclear":
+                if need in self.exempt or need.kind in ("unclear", "exclusive"):
                     continue
                 linked = self.memory.named_boundary(need)
                 if linked and matches(linked, prop, rule, self.book, basis):
@@ -569,6 +651,12 @@ class Review:
                         "unit": "单位不同", "input": "聚合方式或输入列不同", "roster": "缺少独立应报依据",
                         "connective": "条件的合取或析取未保留",
                     }.get(need.kind, "限制、取值、否定或所在输入未对应"), need.cite(self.book))
+            for marker, options in self.groups:
+                if any(n in self.exempt for n in options):
+                    continue
+                matches_option = [n for n in options if matches(n, prop, rule, self.book, basis)]
+                if len(matches_option) != 1:
+                    self.gap(i, options[0].slot, "互斥提议须各自保留一项，不得合并或全部忽略", marker.cite(self.book))
             for slot in {n.slot for n in self.conflicts}:
                 if slot not in refs and not any(k == slot for k, _ in candidates(rule)):
                     self.gap(i, slot, "存在冲突，不能从所有解释中略去该位置", loc)
@@ -607,6 +695,11 @@ class Review:
             # membership, a nearby unrelated number, and observed frequency
             # are insufficient to define a condition.
             for value in test["values"] or [None]:
+                mapping = [n for n in self.mapped if slot_match(n.slot, slot) and covers(test, n)
+                           and n.value == value and matches(n, prop, rule, self.book, basis)]
+                if mapping:
+                    refs[slot].extend(self.mapped[n] for n in mapping)
+                    continue
                 if self.memory.inherited(slot, test):
                     continue
                 found = False
