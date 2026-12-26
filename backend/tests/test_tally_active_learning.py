@@ -1439,7 +1439,46 @@ async def test_literal_grounding_requires_a_bijection_and_preserves_other_paths(
 @pytest.mark.parametrize("error", ["", "wrong_day", "wrong_side", "unknown_code", "unsourced", "partial_list",
                                    "duplicate", "not_complete", "extra_claim", "wrong_order"])
 async def test_joint_ledger_check_is_supported_by_records_not_a_model_waiver(app, monkeypatch, error):
-    doc = ALL + "清单变更已签署，删除 2032-01-09 东区 B2，新增同日东区 B4。"
+    await check_moves(app, monkeypatch, error, "清单变更已签署，删除 2032-01-09 东区 B2，新增同日东区 B4。")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removal,insertion,tail,valid", [
+    ("已经删除", "新增", "", True),
+    ("确定删除", "实际新增", "", True),
+    ("删除", "并已新增", "，无其他变更", True),
+    ("撤销", "补录缺失记录", "，无需其他操作", True),
+    ("删除", "补入未提供的记录", "", True),
+    ("删除", "补交", "，缺少的是旧版资料", True),
+    ("删除", "补交", "，无需再次确认", True),
+    ("删除", "新增", "，本次签发已撤销", False),
+    ("删除", "新增", "，该变更未经批准", False),
+    ("删除", "并未按原计划新增", "", False),
+    ("删除", "不能在本版新增", "", False),
+    ("删除", "没有在本次新增", "", False),
+    ("删除", "严禁新增", "", False),
+    ("删除", "新增", "，决定暂缓执行", False),
+    ("并未删除", "新增", "", False),
+    ("不删除", "新增", "", False),
+    ("暂缓删除", "新增", "", False),
+    ("建议删除", "新增", "", False),
+    ("若删除", "新增", "", False),
+    ("删除", "不可新增", "", False),
+    ("删除", "并没有实际新增", "", False),
+    ("删除", "考虑新增", "", False),
+    ("删除", "计划新增", "", False),
+    ("删除", "新增", "，仅供讨论", False),
+    ("删除", "新增", "，签发消息不实", False),
+    ("删除", "新增", "，尚待核准", False),
+    ("删除", "新增", "，方案已经被否决", False),
+])
+async def test_matching_domain_cannot_confirm_a_nonbinding_notice(app, monkeypatch, removal, insertion, tail, valid):
+    doc = f"清单变更已签署，{removal} 2032-01-09 东区 B2，{insertion}同日东区 B4{tail}。"
+    await check_moves(app, monkeypatch, "" if valid else "unasserted", doc)
+
+
+async def check_moves(app, monkeypatch, error, notice, claim=None):
+    doc = ALL + notice
     removed = ["2032-01-09", "东区", "B2"]
     added = ["2032-01-09", "东区", "B4"]
 
@@ -1460,7 +1499,7 @@ async def test_joint_ledger_check_is_supported_by_records_not_a_model_waiver(app
         return [check_correspondence, check_distribution]
 
     monkeypatch.setattr(active, "tools_for", tools)
-    q = "本批数据是否已体现清单调整？"
+    q = claim or "本批数据是否已体现清单调整？"
     draft = plan(unresolved=[q]+(["是否应更改原口径？"] if error=="extra_claim" else []))
     delta = [dict(key=removed, present=False), dict(key=added, present=True)]
     if error == "wrong_day":
@@ -1484,4 +1523,76 @@ async def test_joint_ledger_check_is_supported_by_records_not_a_model_waiver(app
         assert result.get("trial") and len(app.evaluations) == 1 and result["proposal"]["unresolved"] == []
         assert app.reads == ["join", "domain"]
         assert result["knowledge"]["adjustments"][-1]["claim"] == q
+        if claim:
+            assert result["knowledge"]["adjustments"][-1]["scope"] == "snapshot"
+            assert not result["knowledge"]["answers"]
         assert not result["question"]
+
+
+@pytest.mark.parametrize("source,excerpt,restored", [
+    ("观察。甲。\n乙。记录。", "甲。乙。", "甲。\n乙。"),
+    ("复核。\r\n  可用。", "复核。可用。", "复核。\r\n  可用。"),
+    ("甲。\n乙。\n丙。", "甲。乙。丙。", "甲。\n乙。\n丙。"),
+    ("甲。\n乙。甲。\n乙。", "甲。乙。", None),
+    ("甲。\n乙。\n丙。", "甲。丙。", None),
+    ("甲。\n乙。", "甲。丁。", None),
+    ("上限1\n2", "上限12", None),
+    ("只算 A\nB", "只算 AB", None),
+    ("甲。\n\n乙。", "甲。乙。", None),
+    ("甲。\n业务方补充或纠正（最新）：乙。", "甲。业务方补充或纠正（最新）：乙。", None),
+    ("甲。\n乙。", "甲。 乙。", None),  # already handled by ordinary quote verification
+])
+def test_omitted_line_break_requires_a_unique_contiguous_source(source, excerpt, restored):
+    book = Sources(state(source))
+    assert book.restore_line_breaks(excerpt) == restored
+
+
+@pytest.mark.asyncio
+async def test_review_uses_the_literal_source_and_unambiguous_predicate_path(app):
+    source = RULE.replace("。分子", "。\n分子")
+    attempt = plan(basis={"left.where": "排除 flag=X"})
+    result = await app.run(state(BASE+source), attempt)
+    assert result["progress"]["can_submit"]
+    assert result["proposal"]["variants"][0]["quote"] == source
+    adjustment = result["knowledge"]["adjustments"][-1]
+    assert adjustment["kind"] == "source" and "left.flag" in adjustment["basis"]
+    lo, hi = result["locations"][0]
+    assert result["materials"][lo:hi] == source
+    assert result["knowledge"]["claims"][0]["support"]["left.flag"]
+    assert len(app.prompts) == len(app.evaluations) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["wrong_source", "missing", "other_side", "collision", "unknown"])
+async def test_structural_basis_cannot_invent_or_broaden_evidence(app, reason):
+    key = "left.where" if reason != "unknown" else "left.misspelled"
+    hint = {"wrong_source": "pool=R", "missing": "没有这样的原文", "other_side": "score>=5"}
+    basis = {key: hint.get(reason, "排除 flag=X")}
+    if reason == "collision":
+        basis["left.flag"] = "排除 flag=X"
+    draft = plan(basis=basis)
+    result = await app.run(state(), *([draft]*6))
+    assert not result["progress"]["can_submit"] and not app.evaluations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim,qualification,valid", [
+    ("本批已签清单删除原记录并新增记录，确认调整是否已生效并反映在明细表。", "", True),
+    ("签发的变更单删除旧记录，新增替换项；须核实该变更生效与否，以此调整实收数据。", "", True),
+    ("调整单新增的记录是否生效，据此核实当前清单。", "本单需另行批准。", False),
+    ("调整单新增的记录是否生效，据此核实当前清单。", "另设生效日。", False),
+    ("调整单新增的记录是否生效，据此核实当前清单。", "变更已撤回。", False),
+    ("调整单新增的记录是否生效，据此核实当前清单。", "业务方对该变更有异议。", False),
+    ("调整单新增的记录是否生效，据此核实当前清单。", "须等管理员确认后方可使用。", False),
+    ("调整单新增的记录是否生效，据此核实当前清单。", "本次调整自下月起施行。", False),
+    ("数据对齐，是否应该批准变更并立即生效？", "", False),
+    ("调整的长期规则是否生效并影响名单？", "", False),
+    ("新增记录何时生效？", "", False),
+    ("2033-10-05 的新增记录是否生效，核对实收数据。", "", False),
+    ("数据调整是否生效，还要确定业务费率。", "", False),
+    ("删除的清单记录是否已生效，授权人是谁？", "", False),
+    ("数据新增记录的口径是否生效？", "", False),
+])
+async def test_current_physical_effect_is_not_authority_to_decide_policy(app, monkeypatch, claim, qualification, valid):
+    doc = "已签署的变更清单：删除 2032-01-09 东区 B2，新增同日东区 B4。" + qualification
+    await check_moves(app, monkeypatch, "" if valid else "scope", doc, claim)

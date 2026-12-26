@@ -120,6 +120,33 @@ class Sources:
     def fields(self, text):
         return tuple(dict.fromkeys(self.names.findall(text)))
 
+    def restore_line_breaks(self, quote):
+        """Reinsert a missing line ending, never a word, separator or assertion.
+
+        Only a single line boundary following sentence punctuation is a
+        presentation detail. Keep paragraph boundaries, field tokens and
+        incoming-answer boundaries. Return the exact unique original span.
+        """
+        if (not isinstance(quote, str) or not 0 < len(quote) <= 180 or "\n" not in self.text
+                or verify_quote(self.text, quote)):
+            return None
+        if not hasattr(self, "_joined_lines"):
+            breaks = re.finditer(r"(?<=[。！？；!?;])[ \t　]*\r?\n[ \t　]*(?![ \t　\r\n]|业务方补充或纠正（最新）：)",
+                                 self.text)
+            skip = {i for match in breaks for i in range(match.start(), match.end())}
+            offsets = [i for i in range(len(self.text)) if i not in skip]
+            self._joined_lines = "".join(self.text[i] for i in offsets), offsets
+        joined, offsets = self._joined_lines
+        start = joined.find(quote)
+        if start < 0 or joined.find(quote, start+1) >= 0:
+            return None
+        lo, hi = offsets[start], offsets[start+len(quote)-1]+1
+        actual = self.text[lo:hi]
+        if (hi-lo <= 180 and "\n业务方补充或纠正（最新）：" not in actual
+                and verify_quote(self.text, actual) == (lo, hi)):
+            return actual
+        return None
+
     def cite(self, quote):
         loc = verify_quote(self.text, quote)
         if not loc:
