@@ -419,3 +419,26 @@ def test_response_controls_show_only_the_actual_offer_and_expire_with_it():
         assert not offered_choices(changed, uid)
     next(e for e in logged["knowledge"]["events"] if e["kind"] == "options")["value"]["variants"].reverse()
     assert not offered_choices(logged, uid)
+
+
+@pytest.mark.parametrize("ambiguous", [True, False])
+def test_correct_implicit_role_only_with_one_prior_occurrence_and_matching_operator(ambiguous):
+    data, mem, review = turn(state("只按 level>=4 且 tag=U 取数。"))
+    prop = program(limits())
+    old = prop["variants"][0]
+    old["right"] = None
+    lower = atom("level", "ge", 4)
+    old["left"]["where"] = [[lower, atom("tag", "eq", "U")]]
+    if ambiguous:
+        old["population"] = [[lower]]
+    _, revised, _ = turn(save(data, mem, review, prop), "改为 level>=6", kind="correction")
+    if ambiguous:
+        assert revised.new["state"] == "partial"
+    else:
+        assert revised.new["state"] == "correction"
+        assert revised.new["applies"] == ["left.level"]
+        proposed = deepcopy(prop)
+        proposed["variants"][0]["left"]["where"][0][0]["values"] = [6]
+        assert revised.protect(proposed) == []
+        proposed["variants"][0]["left"]["where"][0][1]["values"] = ["W"]
+        assert revised.protect(proposed)

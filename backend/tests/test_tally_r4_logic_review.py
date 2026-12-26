@@ -301,3 +301,14 @@ def test_a_new_reduction_does_not_inherit_the_population_heading():
     assert not review(text, [[A]], pop=[[C]]).gaps
     assert review(text, [], pop=[[C, A]]).gaps
     assert review(text, [[A]], pop=[[C]], right=[]).gaps
+
+
+def test_independent_choices_are_composed_but_the_final_connective_is_still_proved():
+    text = "第一输入按 mass<4 还是 mass>=4 待定。第一输入 zone=A 还是 zone=B 待定。"
+    for bound in (G, L):
+        for member in (A, B):
+            result = review(text, [[member, bound]])
+            assert not result.gaps, result.gaps
+            assert len(result.claims[0]["conditions"]) == 2
+    for expr in ([[A]], [[G], [A]], [[G, A, B]], [[G], [L, B]]):
+        assert review(text, expr).gaps

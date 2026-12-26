@@ -1128,6 +1128,41 @@ class Review:
             elif side in basis:
                 refs[side].append(basis[side])
 
+    def selections(self, alternatives, actual, prop):
+        """Resolve independent alternatives locally, then prove their conjunction as a whole.
+
+        One input may have several questions. Disjoint decisions have independent
+        source spans and field sets; explicit mutual exclusions remain a single
+        choice. No search over combinations, no authority from trial populations.
+        """
+        grouped = defaultdict(list)
+        exclusive = {n.start: marker.start for marker, options in self.groups for n in options}
+        for part in alternatives:
+            _, needs = part
+            start = needs[0].start
+            grouped[exclusive.get(start, start)].append(part)
+        legacy = [[part] for part in alternatives]
+        if len(legacy) <= 1:
+            legacy.append([])
+        if len(grouped) < 2 or any(n in self.conflicts for _, ns in alternatives for n in ns):
+            return legacy
+        sets = [{n.field for _, ns in group for n in ns} for group in grouped.values()]
+        if sum(map(len, sets)) != len(set.union(*sets)):
+            # A shared operand could be a contrast between two explanations.
+            # Do not grant a conjunction merely from co-occurrence.
+            return legacy
+        selected = []
+        for group, names in zip(grouped.values(), sets):
+            projection = [[atom for atom in row if atom["field"] in names] for row in actual]
+            if not any(projection) and len(group) == 1:
+                continue
+            compatible = [part for part in group if projection and all(projection)
+                          and _compare(part[0], projection, self.book, prop) == "equal"]
+            if len(compatible) != 1:
+                return []
+            selected.extend(compatible)
+        return [selected]
+
     def conditions(self, i, prop, rule, loc, basis, refs, uses):
         """A proof per role, once for each variant, on the entire expression."""
         per_role = defaultdict(lambda: defaultdict(list))
@@ -1183,12 +1218,8 @@ class Review:
                             self.lookups.append((slot, loc))
                 continue
 
-            # Unresolved options may be proposed separately, never combined.
-            # An option on whether to add a restriction permits its absence.
-            choices = [[a] for a in alternatives]
-            if not choices or len(choices) == 1:
-                choices.append([])
-            for option in choices:
+            change = "unproved"
+            for option in self.selections(alternatives, actual, prop):
                 parts = mandatory + option
                 expected = _conjoin(groups for groups, _ in parts)
                 change = "unproved" if expected is None else _compare(expected, actual, self.book, prop)

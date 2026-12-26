@@ -590,6 +590,13 @@ class Knowledge:
         if NONBINDING.search(text) or re.search(UNDECIDED, text, re.I):
             return
         entries = [n for n in statements(text, self.book) if not n.choice]
+        if self.last and len(entries) == 2 and {n.kind for n in entries} == {"input", "test"}:
+            # A repetition of the unchanged aggregation is context, never a
+            # second edit. An altered aggregation stays unresolved.
+            aggregate = next(n for n in entries if n.kind == "input")
+            if all(not v.get("right") and matches(aggregate, self.last, v, self.book, {})
+                   for v in self.last["variants"]):
+                entries.remove(aggregate)
         if len(entries) != 1:
             return
         n, = entries
@@ -597,6 +604,15 @@ class Knowledge:
         slot = n.slot
         if root(slot) == "condition" and root(scope) in INPUTS:
             slot = root(scope) + "." + n.field
+        elif root(slot) == "condition" and self.last and n.kind == "test":
+            # Resolve the subject from an actual occurrence, its operator
+            # family and role across all prior variants. A lone issue or
+            # column name alone cannot distinguish a population from an input.
+            positions = [{p for p, atom in candidates(v) if atom["field"] == n.field
+                          and family(atom["op"]) == family(n.op)} for v in self.last["variants"]]
+            if positions and all(not v.get("right") for v in self.last["variants"]) and all(
+                    places == {"left." + n.field} for places in positions):
+                slot = "left." + n.field
         if not scoped(slot, scope, text, self.book) or not answer_signal(text, slot, self.book):
             return
         candidates_for_edit = [i for i in self.issues if i["state"] in ("decided", "evidenced")
