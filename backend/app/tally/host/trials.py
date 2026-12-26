@@ -1,21 +1,27 @@
-"""Try alternatives on one source vector. Preserve membership witnesses, never auto-approve."""
+"""Compare proposed interpretations on a single managed read. A trial cannot publish."""
 from __future__ import annotations
 
 from datetime import timedelta
+from itertools import combinations
+from types import SimpleNamespace
 
 from pydantic import Field
 
 from ..contracts import Contract, Label, Member, Period, Refusal, digest, display, number, require
-from ..tse import calendar, qualified
-from ..tsm.graph import compile_rule
+from ..editions import active
+from ..tse import calendar, qualified, reader
 from ..tsm.binding import Calendar
+from ..tsm.graph import compile_rule
 from . import governance, learning
-from .access import authorize
+from .access import authorize, validate_actor
+from .learning_checks import read_projection
 
 
 class Trial(Contract):
     revision: int
     period: Period | None = None
+    request_id: str = Field(default="", max_length=128)
+    acknowledge_action: str = Field(default="", max_length=32)
 
 
 class Decision(Contract):
@@ -28,7 +34,10 @@ class Decision(Contract):
 
 
 async def trial(s, p, uid, body):
-    task = await learning.study(s, p, uid, body.revision)
+    return await learning.manual_trial(s, p, uid, body, evaluate)
+
+
+async def _plan(s, p, task):
     state = task.state
     require(state.get("proposal"), "no_proposal", "请先补充业务材料。")
     defs = [compile_rule(task, i, p.username or "工作区") for i in range(len(state["proposal"]["variants"]))]
@@ -38,73 +47,260 @@ async def trial(s, p, uid, body):
     old = None
     if state.get("previous"):
         old = (await authorize(s, p, state["previous"])).d
-        if (old.program.domains and old.program.sources == defs[0].program.sources and old.program.fact == defs[0].program.fact
-                and old.program.roster == defs[0].program.roster):
+        before, after = old.program, defs[0].program
+        if (before.domains and before.control and before.sources == after.sources
+                and before.fact == after.fact and before.roster == after.roster
+                and old.binding.calendar == defs[0].binding.calendar
+                and (before.rule.columns() | set(before.roles.values()))
+                <= state["tables"][after.fact.table]["columns"].keys()):
             defs.append(old)
     links = {}
     for d in defs:
         for name, link in d.program.links().items():
             fields = sorted(set(link.fields.values()) | (set(links[name].fields.values()) if name in links else set()))
             links[name] = link.model_copy(update={"fields": {f"v{i}": col for i, col in enumerate(fields)}})
-    raw, receipts, vector = await learning.read_trial(s, p, links)
-    period = body.period
-    if not period:
-        key = "expected" if "expected" in links else "base"
-        days = [calendar.locate(r["row"][links[key].date_column], "business_date", defs[0].binding.calendar)[0]
+    return defs, links, old
+
+
+def _key(state, period, method):
+    # A clarification or reworded quote can reuse a computation. Bind the full
+    # proposal and its exact evidence separately when attaching it to the study.
+    prop = state["proposal"]
+    rules = [{k: v[k] for k in ("population", "left", "right")} for v in prop["variants"]]
+    return {"version": 1, "method": method, "zone": state.get("zone"), "previous": state.get("previous"),
+            "period": period, "tables": digest(state["tables"]),
+            "rule": digest([prop["unit"], prop["fact"], prop.get("roster"), prop["axes"], prop.get("types"), rules])}
+
+
+def _binding(task, trial):
+    state = task.state
+    return digest([task.id, task.revision, state["object"], state["materials"], state["locations"],
+                   _key(state, trial["feedback"]["period"], trial["method"]), trial["vector"], trial["rule"],
+                   trial["feedback"], trial["receipts"]])
+
+
+def _period(definition, links, raw):
+    key = "expected" if "expected" in links else "base"
+    try:
+        days = [calendar.locate(r["row"][links[key].date_column], "business_date", definition.binding.calendar)[0]
                 for r in raw[key]]
         require(days, "missing_period", "未读到有效日期，请核对应报材料。")
-        period = Period(start=max(min(days), max(days) - timedelta(days=365)), end=max(days) + timedelta(days=1))
-    results, witnesses = [], []
-    for d in defs:
+        # Without an explicit window neither the latest year nor the roster's
+        # own endpoints prove which actual rows can be silently excluded.
+        if key == "expected":
+            days.extend(calendar.locate(r["row"][links["base"].date_column], "business_date",
+                                        definition.binding.calendar)[0] for r in raw["base"])
+        require((max(days) - min(days)).days < 3660, "period_required",
+                "资料超过单次核对跨度，请明确选择有依据的试算期间。")
+        return Period(start=min(days), end=max(days) + timedelta(days=1))
+    except (OverflowError, ValueError):
+        raise Refusal("bad_business_date", "日期超出可试算范围，请核对归期。") from None
+
+
+def _short(key):
+    return all(len(part) <= 128 for part in (key if isinstance(key, (tuple, list)) else [key]))
+
+
+def _result(d, raw, period):
+    try:
+        clock = calendar.resolve(period, d.binding.calendar)
+        rows, proof, members = qualified.qualify(d, raw, clock)
+        point = qualified.reduce(d, clock, rows, proof, [])
+        amount = point["parent"]["value"]
+        return {"value": amount, "inputs": point["parent"]["states"], "proof": proof,
+                "types": {k: v.wire() for k, v in d.program.domains.items()},
+                "display": display(number(amount) * (100 if d.model.format == "percent" else 1), 4)
+                + d.model.unit}, members
+    except Refusal as exc:
+        issue = exc.wire()
+        if exc.code == "population_gap" and "examples" in issue:
+            issue["examples"] = {k: [key for key in keys if _short(key)] for k, keys in issue["examples"].items()}
+        return {"issue": issue}, None
+
+
+def _changes(first, second):
+    """Surface differences in the written rule independently of what this batch can show."""
+    a, b = first.program.rule, second.program.rule
+    changes = ["总体条件"] if a.population != b.population else []
+    left, right = first.program.domains, second.program.domains
+    if any(left[k] != right[k] for k in left.keys() & right.keys()):
+        changes.append("字段类型")
+    for name, term in a.inputs().items():
+        other = b.inputs()[name]
+        label = ("分子" if name == "left" else "分母") if a.right else "计算项"
+        if (term.op, term.field) != (other.op, other.field):
+            changes.append(label + "的输入列或算法")
+        if term.where != other.where:
+            changes.append(label + "的资格条件")
+    return changes
+
+
+def _compare(a, b, defs, results, witnesses, changed, samples):
+    """Only compare complete pairs. An absent witness cannot refute membership."""
+    before, after = results[a], results[b]
+    left, right = witnesses[a], witnesses[b]
+    if left is None or right is None:
+        return {"status": "missing_evidence", "impact": "至少一侧未完成核验，无法判断差异。"}
+    if (defs[a].model.unit != defs[b].model.unit or defs[a].model.format != defs[b].model.format
+            or before["inputs"].keys() != after["inputs"].keys() or left.keys() != right.keys()):
+        return {"status": "incomparable", "impact": "单位、计算结构或核对身份不一致，不能直接比较。"}
+
+    # qualified.qualify returns one state for every verified day/key, even
+    # outside the population. Count an eligible zero as a participating row.
+    added = removed = population = eligibility = values = count = 0
+    sampled = False
+    for key, x in left.items():
+        y = right[key]
+        if x == y:
+            continue
+        count += 1
+        changed.add(key)
+        if not sampled and len(samples) < 8 and _short(key):
+            sampled = True
+            samples.add(key)
+        xv, yv = x.get("values", {}), y.get("values", {})
+        added += int(bool(yv) and not xv)
+        removed += int(bool(xv) and not yv)
+        population += int(x["population"] != y["population"])
+        eligibility += int(xv.keys() != yv.keys())
+        values += int(any(xv[k] != yv[k] for k in xv.keys() & yv.keys()))
+
+    totals = {k: [v["value"], after["inputs"][k]["value"]] for k, v in before["inputs"].items()}
+    same = before["value"] == after["value"]
+    differs = count or not same or any(x != y for x, y in totals.values())
+    if differs:
+        impact = (f"总值{'相同' if same else '不同'}。后者新增计入 {added} 个对象日，移出 {removed} 个。"
+                  f"总体归属改变 {population} 个，输入资格改变 {eligibility} 个，仍计入但输入值改变 {values} 个。")
+    else:
+        impact = "本期成员、资格、输入值和总值均相同。尚不能判定逻辑等价，仍需核对业务依据。"
+    return {"status": "different" if differs else "same_observed", "value": "same" if same else "different",
+            "rule_changes": _changes(defs[a], defs[b]), "totals": [before["display"], after["display"]],
+            "different": count, "added": added, "removed": removed, "population_changed": population,
+            "eligibility_changed": eligibility, "values_changed": values, "inputs": totals, "impact": impact}
+
+
+def _feedback(defs, old, results, witnesses, period):
+    has_prior = defs[-1] is old
+    n = len(defs) - int(has_prior)
+    changed, samples, pairs = set(), set(), []
+    for a, b in combinations(range(len(defs)), 2):
+        pair = _compare(a, b, defs, results, witnesses, changed, samples)
+        pairs.append({"a": a, "b": b if b < n else "prior", "logic": "unknown", **pair})
+    if old and not has_prior:
+        for i in range(n):
+            pairs.append({"a": i, "b": "prior", "logic": "unknown", "status": "incomparable",
+                          "impact": "原发布与候选的批次、日期、权限或身份映射无法对齐，不能把变化归于规则。"})
+    for key in sorted(changed):
+        if len(samples) == 8:
+            break
+        if _short(key):
+            samples.add(key)
+    examples = [{"key": list(key), "inclusion": [w.get(key) if w is not None else None for w in witnesses]}
+                for key in sorted(samples)]
+    return {"period": period.wire() if period else None, "results": results[:n], "different": len(changed),
+            "prior": results[-1] if has_prior else None, "comparisons": pairs, "examples": examples,
+            "previous_fields": {k: v.kind for k, v in old.program.domains.items()} if old else {},
+            "changed_batch_or_mapping": bool(old and not has_prior)}
+
+
+async def evaluate(s, p, state, turn, period=None):
+    """Evaluate even an unsettled proposal. Only the host persists a study revision."""
+    task = SimpleNamespace(id=turn.uid, revision=turn.revision, state=state)
+    defs, links, old = await _plan(s, p, task)
+    method = active("observation", True)["fingerprint"]
+    key = _key(state, period.wire() if period else None, method)
+
+    async def read():
+        raw, receipts, vector = await read_projection(s, p, links)
         try:
-            clock = calendar.resolve(period, d.binding.calendar)
-            rows, proof, members = qualified.qualify(d, raw, clock)
-            point = qualified.reduce(d, clock, rows, proof, [])
-            amount = point["parent"]["value"]
-            results.append({"value": amount, "inputs": point["parent"]["states"], "proof": proof,
-                            "types": {k: v.wire() for k, v in d.program.domains.items()},
-                            "display": display(number(amount) * (100 if d.model.format == "percent" else 1), 4)
-                            + d.model.unit})
-            witnesses.append(members)
+            window = period or _period(defs[0], links, raw)
         except Refusal as exc:
-            results.append({"issue": exc.wire()})
-            witnesses.append({})
-    differences = []
-    for key in sorted(set().union(*witnesses)):
-        by_variant = [member.get(key) for member in witnesses]
-        if len({digest(v) for v in by_variant if v}) > 1:
-            differences.append({"key": list(key), "inclusion": by_variant})
-    prior = results.pop() if old is not None and defs[-1] is old else None
-    feedback = {"period": period.wire(), "results": results, "different": len(differences),
-                "prior": prior, "previous_fields": {k: v.kind for k, v in old.program.domains.items()} if old else {}, "changed_batch_or_mapping": bool(old and not prior),
-                "examples": differences[:8]}
-    from ..editions import active
-    trial = {"method": active("observation", True)["fingerprint"], "feedback": feedback, "receipts": receipts, "vector": vector, "rule": digest(state["proposal"])}
-    return await learning.save(s, p, task, {**state, "trial": trial})
+            feedback = _feedback(defs, old, [{"issue": exc.wire()} for _ in defs], [None] * len(defs), None)
+        else:
+            results, witnesses = zip(*(_result(d, raw, window) for d in defs))
+            feedback = _feedback(defs, old, list(results), witnesses, window)
+        return {"feedback": feedback, "receipts": receipts, "vector": vector}
+
+    evidence = await turn.evidence("trial", key, read)
+    result = {**evidence, "method": method, "rule": digest(state["proposal"])}
+    return {**result, "binding": _binding(task, result)}
+
+
+_HINTS = {
+    "population_gap": "核对应报与实收的键和日期，缺报不能补零。",
+    "no_control": "需要独立应报依据。",
+    "null_identity": "核对复合身份，不能自行填补空键。",
+    "bad_business_date": "核对业务日期列。",
+    "invalid_date": "核对日期格式和日期角色。",
+    "missing_period": "缺少可核对的业务日期。",
+    "physical_type": "核对物理类型。",
+    "not_numeric": "核对数值列及精度。",
+    "invalid_code": "核对身份或编码列。",
+    "boolean_type": "核对布尔类型与编码。",
+    "unknown_membership": "条件依赖空值，需确认空值语义。",
+    "null_value": "符合资格的记录缺少输入值。",
+    "empty_population": "总体为空，核对限定和编码依据。",
+    "denominator_domain": "分母不在允许范围，核对分母资格与输入。",
+}
+
+
+def model_feedback(trial, *, share: bool) -> dict:
+    """Closed summary. Never forward receipts, keys, example rows or free-text diagnostics."""
+    if share is not True:
+        return {"status": "local_only"}
+    feedback = trial["feedback"]
+    results = []
+    for entry in feedback["results"]:
+        if "issue" in entry:
+            issue = entry["issue"]
+            code = issue.get("code")
+            item = {"issue": code if code in _HINTS else "trial_failed", "hint": _HINTS.get(code, "需本地核对。")}
+            gaps = issue.get("proof", {}).get("differences", {})
+            if code == "population_gap":
+                item["gaps"] = {k: gaps[k] for k in ("uncovered_days", "missing", "extra", "duplicates",
+                                                    "duplicate_obligations") if type(gaps.get(k)) is int and gaps[k]}
+            results.append(item)
+        else:
+            results.append({"status": "computed"})
+    pairs = [[pair["a"], pair["b"], pair["status"], pair.get("value")]
+             for pair in feedback.get("comparisons", [])
+             if type(pair.get("a")) is int and (type(pair.get("b")) is int or pair.get("b") == "prior")
+             and pair.get("status") in ("same_observed", "different", "missing_evidence", "incomparable")
+             and pair.get("value") in ("same", "different", None)]
+    return {"results": results, "comparisons": pairs, "logic": "unknown"}
 
 
 async def decide(s, p, uid, body, *, preview=False):
     task = await learning.study(s, p, uid, body.revision)
     state = task.state
     trial = state.get("trial")
-    require(trial and trial["rule"] == digest(state["proposal"]), "trial_missing", "请先试算当前候选。")
-    from ..editions import active
+    require(trial and state.get("proposal") and trial.get("rule") == digest(state["proposal"]),
+            "trial_missing", "请先试算当前候选。")
     require(trial.get("method") == active("observation", True)["fingerprint"], "trial_method", "求值方法已更新，请重新试算。")
-    require(not state["proposal"]["unresolved"], "pending_knowledge", "请先在访谈中解决仍待确认的关键条件。")
+    require(not state["proposal"]["unresolved"] and
+            ("progress" not in state or (state["progress"] or {}).get("can_submit") is True),
+            "pending_knowledge", "请先在访谈中解决仍待确认的关键条件。")
+    if "progress" in state or "binding" in trial:
+        require(trial.get("binding") == _binding(task, trial), "trial_changed", "当前任务、材料或试算依据已有变化，请重新试算。")
     results = trial["feedback"]["results"]
-    require(body.index < len(results) and "value" in results[body.index],
-            "trial_failed", "该候选尚无通过完整性核验的试算。")
+    require(body.index < len(results) and "value" in results[body.index]
+            and results[body.index]["proof"]["complete"], "trial_failed", "该候选尚无通过完整性核验的试算。")
     vector = trial["vector"]
-    require(body.independent and all(x["snapshot"] for x in vector.values()), "no_control",
+    require(body.independent and vector and all(x.get("snapshot") and x.get("sha") for x in vector.values()), "no_control",
             "请确认独立应报依据与同批次快照，正式发布要求可固定版本。")
+    # Re-resolve exactly the union projection used in the trial, including the
+    # prior if compared. Never run another customer query at decision time.
+    _, links, old = await _plan(s, p, task)
+    current = await reader.describe_sources(s, links, p)
+    await validate_actor(s, p)
+    require(current["vector"] == vector, "trial_changed", "来源、快照或可见范围已变化，请重新核对。", status=409)
     evidence = {"method": trial["method"], "choice": body.index, "basis": body.basis, "material": digest(state["materials"]),
                 "pins": {k: digest([v["snapshot"], v["sha"], v["source"]]) for k, v in vector.items()},
                 "location": state["locations"][body.index], "feedback": trial["feedback"],
                 "receipts": digest(trial["receipts"]), "actor": p.username or "工作区"}
     inherited = {}
     owner = p.username or "工作区"
-    if state.get("previous"):
-        old = (await authorize(s, p, state["previous"])).d
+    if old:
         from ..tsm.identity import inherit
         inherited = inherit(old.program, results[body.index]["types"], body.continuity)
         evidence["continuity"] = body.continuity

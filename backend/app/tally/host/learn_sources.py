@@ -1,0 +1,199 @@
+"""Local, position-preserving index of *only* this study's authorized text and catalog."""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+
+from app.ledger.docdraft import verify_quote
+from app.memory.embeddings import BM25
+
+from ..contracts import digest
+from . import agent
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def mentions(text, token):
+    """Keep codes opaque. In particular 1 is not evidence of 11, nor A of AA."""
+    word = str(token)
+    if not word:
+        return False
+    edge = r"[A-Za-z0-9_]"
+    start = rf"(?<!{edge})" if re.match(edge, word) else ""
+    end = rf"(?!{edge})" if re.match(edge, word[-1]) else ""
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", word):
+        start = r"(?<![A-Za-z0-9_.])"
+        end += r"(?!\.\d)"
+    return bool(re.search(start + re.escape(word) + end, text))
+
+
+# Semantic roles of the existing Proposal. These are recall cues, not a source
+# of business vocabulary, bindings, default values or approval.
+ROLES = {
+    "population": r"统计总体|总体|全局|适用对象|共同范围|统计范围|所有输入|两项均|\b(?:population|universe|both inputs)\b",
+    "left": r"分子|第一项|第一输入|\bnumerator\b",
+    "right": r"分母|第二项|第二输入|\bdenominator\b",
+    "identity": r"唯一|标识|身份|主键|业务键|去重|粒度|每.+?一条|\b(?:unique|identity|key|grain)\b",
+    "roster": r"应报|清单|覆盖依据|\b(?:roster|expected)\b",
+    "time": r"业务日|日期|归期|时点|日历|时区|\b(?:time|day|date|calendar)\b",
+    "unit": r"单位|百分|%|％|\b(?:unit|percent)\b",
+    "axes": r"分组|分析轴|分类|维度|\b(?:group by|dimension)\b",
+    "scope": r"适用范围|生效|失效|适用期|有效期|\b(?:effective|scope)\b",
+}
+CHOICE = r"是否|还是|哪(?:种|个|一|项)|二选一|未定|待(?:定|确认|裁决)|可选|有争议|\b(?:either|whether|versus|undecided)\b"
+LIMIT = (r"仅(?!供|用于说明)|只(?:对|统计|算|计|取|纳入|含|保留|包括)|须满足|满足.+才|"
+         r"必须|同时满足|符合.+才|除非|排除|禁止|不(?:计|算|含|得|应|纳入|包括|参与|适用)|剔除|除外|例外|"
+         r"\b(?:only|must|exclude\w*|except|unless|without|not eligible)\b")
+NEGATIVE = r"排除|剔除|禁止|不(?:计|算|含|得|应|纳入|包括|参与|适用)|除外|\b(?:not|exclud\w*|except|without|omit\w*)\b"
+HISTORICAL = r"举例|示例|例如|旧版|历史(?:实现|口径|版本)|已废止|仅供参考|不适用本|另一个指标|其他指标|\b(?:example|historical rule|obsolete|unrelated)\b"
+MISSING = r"未知|尚无|不清楚|不确定|待补|未提供|缺少|缺失|暂无|无法确定|\b(?:missing|unknown|unsure)\b"
+
+
+def roles(text):
+    return [key for key, pattern in ROLES.items() if re.search(pattern, text, re.I)]
+
+
+def root(slot):
+    return slot.partition(".")[0]
+
+
+def related(one, other):
+    return one == other or one.startswith(other + ".") or other.startswith(one + ".")
+
+
+def ref(text, start, end):
+    return [start, end, digest(text[start:end])[:16]]
+
+
+@dataclass(frozen=True)
+class Part:
+    start: int
+    end: int
+    body: str
+    fields: tuple[str, ...]
+    roles: tuple[str, ...]
+    choice: bool
+    limit: bool
+    background: bool
+
+    def wire(self):
+        return [self.start, self.body]
+
+
+class Sources:
+    """Cursor is a character offset. Unread ranges remain addressable across turns."""
+
+    def __init__(self, state):
+        self.text, self.tables = state["materials"], state["tables"]
+        self.columns = list(dict.fromkeys(col for t in self.tables.values() for col in t["columns"]))
+        # Scan a union of quoted identifiers once, in longest-name order. Only
+        # visible metadata may participate in either retrieval or grounding.
+        def escaped(name):
+            edge = r"[A-Za-z0-9_]"
+            return ((rf"(?<!{edge})" if re.match(edge, name) else "") + re.escape(name)
+                    + (rf"(?!{edge})" if re.match(edge, name[-1]) else ""))
+
+        self.names = re.compile("|".join(escaped(c) for c in sorted(self.columns, key=len, reverse=True) if c)
+                                or r"(?!)")
+        self.parts: list[Part] = []
+        self.shown = set()
+        self.calls = []
+        # Punctuation is a candidate boundary, not an obligation. Do not split
+        # decimal constants, identifiers or quoted codes on ASCII dots.
+        boundary = r".{1,539}?(?:[。；;！？?\n]+|!(?!=)|\.(?=\s)|$)|.{1,540}"
+        for hit in re.finditer(boundary, self.text, re.S):
+            body = hit.group().strip()
+            if not body:
+                continue
+            start = hit.start() + hit.group().index(body)
+            self.parts.append(Part(start, start + len(body), body, self.fields(body), tuple(roles(body)),
+                                   bool(re.search(CHOICE, body, re.I)), bool(re.search(LIMIT, body, re.I)),
+                                   bool(re.search(HISTORICAL, body, re.I))))
+        self.rank = BM25([part.body for part in self.parts])
+        self.catalog = [[key, col, kind] for key, t in self.tables.items() for col, kind in t["columns"].items()]
+
+    def fields(self, text):
+        return tuple(dict.fromkeys(self.names.findall(text)))
+
+    def cite(self, quote):
+        loc = verify_quote(self.text, quote)
+        if not loc:
+            raise agent.Repair("补充依据也须逐字引用已给资料中的连续原文。")
+        return ref(self.text, *loc)
+
+    def read(self, pointer):
+        a, b, seal = pointer
+        return self.text[a:b] if 0 <= a < b <= len(self.text) and seal == digest(self.text[a:b])[:16] else ""
+
+    def reference(self, part):
+        return ref(self.text, part.start, part.end)
+
+    def ranked(self, query):
+        scores = self.rank.score(query[:240])
+        return sorted(range(len(scores)), key=lambda i: (
+            -scores[i], -int(self.parts[i].choice or self.parts[i].limit), i))
+
+    def page(self, order, limit, count=50):
+        page = []
+        for i in dict.fromkeys(order):
+            part = self.parts[i]
+            size = len(encode(part.wire()))
+            if size > limit:
+                break
+            self.shown.add(i)
+            page.append(part.wire())
+            limit -= size
+            if len(page) == count:
+                break
+        return sorted(page)
+
+    def context(self, query, prior):
+        # Include the goal, the latest changes and high-risk clauses, then
+        # rank the remaining material. The coverage scan always sees it all.
+        n = len(self.parts)
+        first = [0, n-1] if n else []
+        critical = [i for i, t in enumerate(self.parts) if t.choice or t.limit or t.roles]
+        order = [*first, *self.ranked(query)[:5], *(i for i in critical if i not in self.shown),
+                 *(i for i in range(n) if i not in self.shown), *critical, *range(n)]
+        page = self.page(order, 3600 if prior else 6600, count=64)
+        return {"原文[位置,内容]": page, "未展示段数": n-len(page), "未展示起点": self.unread(),
+                "获准表": [[k, str(t.get("name", ""))[:64], t["table"]] for k, t in self.tables.items()],
+                "列[表,名称,物理类型]": self.columns_page(0, 3500)}
+
+    def columns_page(self, offset, budget=1900):
+        result = []
+        for item in self.catalog[offset:]:
+            budget -= len(encode(item))
+            if budget < 0:
+                break
+            result.append(item)
+        end = offset + len(result)
+        return {"条目": result, "下一列": end if end < len(self.catalog) else None}
+
+    def unread(self):
+        return next((part.start for i, part in enumerate(self.parts) if i not in self.shown), None)
+
+    def seen_ranges(self):
+        result = []
+        for i in sorted(self.shown):
+            part = self.parts[i]
+            if result and i-1 in self.shown:
+                result[-1][1] = part.end
+            else:
+                result.append([part.start, part.end])
+        return result
+
+    async def retrieve(self, query: str = "", offset: int = 0, catalog: bool = False) -> dict:
+        """检索当前资料。query 为空从 offset 位置顺读，catalog=true 时从第 offset 列读目录。"""
+        if offset < 0 or len(query) > 400:
+            raise agent.Repair("请输入非负位置，检索词不超过400字。")
+        if catalog:
+            return self.columns_page(offset)
+        order = self.ranked(query) if query else range(len(self.parts))
+        page = self.page([i for i in order if self.parts[i].end > offset], 1900, count=10)
+        self.calls.append({"query": query[:90], "offset": offset, "hits": [p[0] for p in page]})
+        return {"段落": page, "未读起点": self.unread(),
+                "顺读下一位置": page[-1][0] + len(page[-1][1]) if page else None}

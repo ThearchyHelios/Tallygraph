@@ -13,7 +13,7 @@ from app.data import rls
 from app.db.models import DataSource
 from app.db.base import new_id
 from app.db.models import SemanticMetric
-from app.db.models_tally import TallyDraft, TallyEvent, TallyHead, TallyRecord, TallyRelease, TallyWatch
+from app.db.models_tally import TallyDraft, TallyEvent, TallyHead, TallyRecord, TallyRelease, TallyStudy, TallyWatch
 
 from ..contracts import FORMAT, Json, digest, require
 from ..tse.reader import describe_sources, describe_tables
@@ -116,7 +116,33 @@ async def impact(s: AsyncSession, d: Definition, p: Principal) -> Json:
             "contracts": checked, "definition_hash": digest(d.wire())}
 
 
+async def _current_learning(s, d):
+    """Tie a *pending* learned draft to the study actually submitted, never to a newer answer.
+
+    A published definition is immutable. Historical read/replay paths do not
+    depend on the continued availability of the original private workspace.
+    """
+    if not isinstance(d, graph.Scoped):
+        return
+    program = d.program
+    task = await s.scalar(select(TallyStudy).where(TallyStudy.id == program.study)
+                          .execution_options(populate_existing=True).with_for_update())
+    require(task and task.revision == program.revision, "stale_learning",
+            "学习依据已有更新，请按当前业务决定重新核对候选和试算。", status=409)
+    state = task.state
+    trial = state.get("trial") or {}
+    evidence = program.evidence
+    require(trial and trial["rule"] == digest(state.get("proposal"))
+            and digest(state["materials"]) == evidence.get("material")
+            and trial.get("method") == evidence.get("method")
+            and digest(trial.get("receipts")) == evidence.get("receipts")
+            and trial.get("feedback") == evidence.get("feedback")
+            and ("progress" not in state or state["progress"].get("can_submit") is True),
+            "stale_learning", "试算、业务决定或审核条件已失效。", status=409)
+
+
 async def submit(s: AsyncSession, d: Definition, p: Principal, *, expected: str | None) -> TallyDraft:
+    await _current_learning(s, d)
     report = await impact(s, d, p)
     require(report["previous"] == expected, "stale_head", "当前生效版本已改变，请重新预览影响。", status=409)
     old = (await s.get(TallyRelease, expected)).manifest if expected else {}
@@ -153,6 +179,8 @@ async def review(s: AsyncSession, p: Principal, draft_id: str, *, step: Literal[
                 "草案不存在或审核内容不一致。", status=409)
         history = await reviews(s, draft_id)
         require(not {"published", "reject", step} & history.keys(), "review_closed", "该审核步骤已经完成。", status=409)
+        if step != "reject":
+            await _current_learning(s, graph.decode(row.definition))
         if step == "binding":
             current = await validate_bindings(s, graph.decode(row.definition), p)
             require(current == row.impact["contracts"], "binding_changed", "来源环境已改变，请重新审阅。", status=409)
@@ -170,6 +198,7 @@ async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
         require({"model", "binding"} <= history.keys() and not {"reject", "published"} & history.keys(),
                 "unapproved", "请先分别确认业务定义与本地绑定。", status=409)
         d = graph.decode(draft.definition)
+        await _current_learning(s, d)
         head = await s.get(TallyHead, draft.family, populate_existing=True)
         require((head.release_id if head else None) == draft.previous_id
                 and (head.generation if head else 0) == draft.impact["generation"],

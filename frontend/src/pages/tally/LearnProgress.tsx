@@ -1,0 +1,160 @@
+import { short, type Data } from './api'
+import { Raw, Table } from './common'
+
+const counters: Record<string, string> = {
+  turns: '学习轮次', steps: '模型步骤', interviews: '访谈', reads: '读取', queries: '查询', rows: '读取行数',
+  input_tokens: '输入词元', output_tokens: '输出词元', cache_hits: '缓存命中', model_ms: '模型用时（毫秒）',
+  seconds: '总用时（秒）', model_steps: '模型步骤', probes: '探查', trials: '试算', calls: '调用',
+}
+const unknownFlags: Record<string, string> = {
+  input_tokens: 'input_unknown', output_tokens: 'output_unknown', reads: 'read_unknown',
+  queries: 'read_unknown', rows: 'read_unknown',
+}
+const uncertainty: Record<string, string> = {
+  input_unknown: '输入用量未知', output_unknown: '输出用量未知', read_unknown: '读取用量未知', cost_unknown: '费用未知',
+}
+const statuses: Record<string, string> = {
+  unknown: '结果未知', failed: '已失败', active: '处理中', saved: '已保存', abandoned: '已放弃',
+}
+const kinds: Record<string, string> = { begin: '首次学习', answer: '提交回答', trial: '手动试算' }
+
+function measurement(counts: Data, key: string) {
+  const n = counts[key]
+  if (unknownFlags[key] && counts[unknownFlags[key]]) {
+    return typeof n === 'number' && n > 0 ? '至少 ' + n : '未知'
+  }
+  return typeof n === 'number' && Number.isFinite(n) ? String(n) : '—'
+}
+
+function gaps(counts: Data) {
+  return Object.entries(uncertainty).filter(([k]) => counts[k]).map(([k, label]) =>
+    typeof counts[k] === 'number' ? label + ' ' + counts[k] + ' 次' : label)
+}
+
+function usageText(action: Data) {
+  // usage also contains internal timing and dispatch metadata. Only show
+  // known counters, including uncertainty reported by the host.
+  const counts = action.counts || action.usage || {}
+  const details = Object.keys(counters)
+    .filter(k => counts[k] != null || (unknownFlags[k] && counts[unknownFlags[k]]))
+    .map(k => counters[k] + ' ' + measurement(counts, k))
+  return [...details, ...gaps(counts)].join(' · ') || '用量待核对'
+}
+
+function Resources({ data }: { data: Data }) {
+  const used = data.used || {}
+  const missing = gaps(used)
+  const rows = Object.keys(counters).filter(k =>
+    used[k] != null || data.limits?.[k] != null || data.remaining?.[k] != null ||
+    (unknownFlags[k] && used[unknownFlags[k]]))
+  return <>
+    {!!rows.length && <Table title="学习任务累计用量" headers={['任务用量', '已用', '剩余', '上限']}>
+      {rows.map(k => <tr key={k}>
+        <th scope="row">{counters[k]}</th>
+        <td>{measurement(used, k)}</td>
+        <td>{measurement(data.remaining || {}, k)}</td>
+        <td>{measurement(data.limits || {}, k)}</td>
+      </tr>)}
+    </Table>}
+    {!!missing.length && <p className="tg-warn">{missing.join(' · ')}。已记录用量仅供核对。</p>}
+  </>
+}
+
+function ActionDetail({ action }: { action: Data }) {
+  return <dl className="tg-grid-list">
+    <dt>操作</dt><dd>{kinds[action.usage?.kind] || '学习操作'} · {statuses[action.status] || '待核对'}</dd>
+    <dt>操作编号</dt><dd>{action.action}</dd>
+    <dt>任务版本</dt><dd>{action.saved_study ? '第 ' + action.revision + ' 版' : '尚未保存'}</dd>
+    <dt>本轮用量</dt><dd>{usageText(action)}</dd>
+  </dl>
+}
+
+export function RecentActions({ actions, latest, restore }: {
+  actions: Data[]; latest?: Data; restore: (id: string) => void
+}) {
+  if (!actions.length) return null
+  return <>
+    {latest && <section className="tg-stack" aria-label="最近一轮明细">
+      <h3>最近一轮明细</h3>
+      <ActionDetail action={latest} />
+    </section>}
+    <details className="tg-details">
+      <summary>我的最近操作 · {actions.length}</summary>
+      <Table title="按任务核对最近操作和用量" headers={['任务', '版本', '操作', '操作编号', '状态', '本轮用量']}>
+        {actions.map(a => <tr key={a.action}>
+          <th scope="row">{a.saved_study && a.study ? <button className="tg-link" onClick={() => restore(a.study)}>
+            读取 {short(a.study)}</button> : '未保存'}</th>
+          <td>{a.saved_study ? a.revision : '—'}</td>
+          <td>{kinds[a.usage?.kind] || '学习操作'}</td>
+          <td><code>{a.action}</code></td>
+          <td className={a.status === 'unknown' ? 'tg-warn' : ''}>{statuses[a.status] || '待核对'}</td>
+          <td style={{ whiteSpace: 'normal', minWidth: '16rem' }}>{usageText(a)}</td>
+        </tr>)}
+      </Table>
+    </details>
+  </>
+}
+
+export function BeginRecovery({ actions, selected, select }: {
+  actions: Data[]; selected: string; select: (id: string) => void
+}) {
+  return <fieldset className="tg-stack">
+    <legend>未保存且结果未知的首次请求</legend>
+    <p>请逐项核对操作编号和已记录用量。恢复时须使用原材料、时区、资料表和授权设置。页面不会从操作记录取回材料。</p>
+    {actions.map(a => <label key={a.action} className="tg-pick">
+      <input type="radio" name="begin_recovery" value={a.action} checked={selected === a.action}
+        onChange={() => select(a.action)} />
+      <span>恢复操作 {a.action}<br />{usageText(a)}</span>
+    </label>)}
+    <label className="tg-pick">
+      <input type="radio" name="begin_recovery" checked={selected === 'new'} onChange={() => select('new')} />
+      另建独立任务，保留以上未决操作
+    </label>
+  </fieldset>
+}
+
+export function Recovery({ action, checked, confirm, begin = false }: {
+  action: Data; checked: boolean; confirm: (id: string) => void; begin?: boolean
+}) {
+  return <section className="tg-note tg-stack" aria-label="核对未确认的操作">
+    <p className="tg-warn" role="alert">这次操作结果未知，可能已发生调用。请先核对操作记录与用量。</p>
+    <ActionDetail action={action} />
+    <label className="tg-pick"><input type="checkbox" checked={checked}
+      onChange={e => confirm(e.target.checked ? action.action : '')} />
+      {begin ? '我已核对操作 ' + action.action + '，确认使用相同输入重新发起首次学习，可能再次消耗额度。' :
+        '我已核对以上操作。下次提交回答或手动试算时，确认发起一次新操作，可能再次消耗额度。'}</label>
+  </section>
+}
+
+const stages: Record<string, string> = {
+  interview: '等待回答', material: '待补材料', permission: '待核对权限', data: '待核对数据',
+  tool: '检查未完成', semantic: '待确认含义', error: '本轮未完成', stalled: '需要新依据',
+  budget: '已达使用上限', trial: '待核对试算', review: '待人工复核',
+}
+
+export function Progress({ item }: { item: Data }) {
+  const p = item.progress
+  return <section className="tg-note tg-stack" aria-label="学习进度">
+    <div className="tg-line" role="status">
+      <h3>第 {item.revision} 版</h3>
+      {p && <span className={p.can_submit ? 'tg-pill' : 'tg-pill caution'}>{stages[p.status] || '学习进度'}</span>}
+    </div>
+    {p && <dl className="tg-grid-list">
+      {p.reason && <><dt>当前情况</dt><dd>{p.reason}</dd></>}
+      {p.impact && <><dt>业务影响</dt><dd>{p.impact}</dd></>}
+      {p.resume && <><dt>如何继续</dt><dd>{p.resume}</dd></>}
+    </dl>}
+    {item.question && <strong>{item.question}</strong>}
+    {p && Object.entries({ open: '待确认', conflicts: '冲突', facts: '已知事实', actions: '本轮操作' })
+      .map(([key, label]) => p[key]?.length > 0 && <details key={key} className="tg-details" open={key === 'conflicts'}>
+        <summary>{label} · {p[key].length}</summary>
+        {p[key].map((v: string | Data, i: number) => {
+          if (typeof v === 'string') return <p key={i}>{v}</p>
+          const title = [v?.question, v?.text, v?.summary, v?.message, v?.reason, v?.title, v?.kind]
+            .find(x => typeof x === 'string' && x)
+          return <Raw key={i} title={title || label + ' ' + (i + 1)} data={v} />
+        })}
+      </details>)}
+    {item.resources && <Resources data={item.resources} />}
+  </section>
+}

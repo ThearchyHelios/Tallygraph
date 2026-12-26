@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from contextvars import ContextVar
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -17,6 +18,9 @@ from app.providers import catalog
 from app.providers.mock_model import MockChatModel
 
 logger = logging.getLogger(__name__)
+
+# A metered invocation may not silently reissue a second, differently configured request.
+single_dispatch = ContextVar("provider_single_dispatch", default=False)
 
 
 class ModelSpec(BaseModel):
@@ -495,6 +499,10 @@ def _reasoning_aware_openai() -> type:
 
         async def _agenerate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any):
             hint_key = (_endpoint_key(self), str(getattr(self, "model_name", "") or ""))
+            if single_dispatch.get() and self._reasoning_hint:
+                return await super()._agenerate(
+                    messages, stop, run_manager, **_merge_reasoning_hint(kwargs, self._reasoning_hint)
+                )
             use_hint = bool(self._reasoning_hint) and not _has_no_reasoning_hint(hint_key)
             if not use_hint:
                 return await super()._agenerate(messages, stop, run_manager, **kwargs)

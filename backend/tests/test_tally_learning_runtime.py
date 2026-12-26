@@ -1,0 +1,425 @@
+"""Runtime invariants tested with disposable sessions, never an external provider."""
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.api.deps import Principal
+from app.db.base import Base, new_id, utcnow
+from app.db.models import DataSource, Provider, SourceSnapshot
+from app.db.models_tally import TallyEvent, TallyLearningAction, TallyStudy
+from app.tally.contracts import Refusal
+from app.tally.host import learning, learning_turn
+from app.tally.host.agent import Consent, destination
+from app.tally.host.trials import Trial
+
+
+@pytest.fixture
+async def task(tmp_path):
+    # Do not make this synthetic provider visible to other application tests.
+    engine = create_async_engine("sqlite+aiosqlite:///" + str(tmp_path / "study.db"))
+    async with engine.begin() as conn:
+        tables = [t.__table__ for t in (TallyStudy, TallyEvent, TallyLearningAction, DataSource,
+                                       SourceSnapshot, Provider)]
+        await conn.run_sync(Base.metadata.create_all, tables=tables)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with sessions() as s:
+        user = Principal(username=None, via="off")
+        source, snapshot = new_id(), new_id()
+        schema = {"tables": {"events": {"columns": [{"name": "day", "type": "DATE"}]}}}
+        src = DataSource(name=source, id=source, kind="sqlite", origin="upload",
+                         schema_cache=schema, current_snapshot_id=snapshot)
+        snap = SourceSnapshot(id=snapshot, source_id=source, db_sha256="f" * 64, schema_cache=schema)
+        prov = Provider(name=new_id(), kind="openai_compatible", base_url="http://127.0.0.1:1", default_model="unused")
+        s.add_all([src, snap, prov])
+        await s.commit()
+        await s.refresh(prov)
+        body = learning.Begin(materials="一般技术记录，按天核验", zone="UTC",
+                              sources=[learning.Source(source_id=source, table="events")],
+                              consent=Consent(provider=prov.id, destination=destination(prov), approved=True))
+        state = dict(tables=await learning.tables(s, body.sources, user), zone=body.zone,
+                     materials=body.materials, object=new_id(), proposal={"name": "备选"})
+        saved = await learning.save(s, user, None, state)
+        row = await learning.study(s, user, saved["id"])
+        yield SimpleNamespace(sessions=sessions, s=s, p=user, row=row, body=body, src=src, snap=snap, prov=prov,
+                              state=deepcopy(row.state), uid=row.id)
+    await engine.dispose()
+
+
+class Metered:
+    def __init__(self, fail=False):
+        self.calls = 0
+        self.fail = fail
+
+    async def ainvoke(self, messages):
+        self.calls += 1
+        if self.fail:
+            raise TimeoutError()
+        return SimpleNamespace(usage_metadata=dict(input_tokens=10, output_tokens=25,
+                                                   output_token_details=dict(reasoning=8)))
+
+
+def answer(t, **kw):
+    return learning.Continue(revision=t.row.revision, response="收到本次记录。", consent=t.body.consent, **kw)
+
+
+def turn(t, **kw):
+    body = answer(t, **kw)
+    state = {**t.state, "materials": t.state["materials"] + "\n" + body.response}
+    return learning_turn.Turn(t.s, t.p, state, t.row, body, "answer")
+
+
+async def test_charges_survive_rollback_and_reconnect(task):
+    x = turn(task)
+    assert await x.reserve() is None
+    model = Metered()
+    await x.invoke(model, [])
+    with pytest.raises(Refusal):
+        await x.reserve()
+    await x.abort(Refusal("conflict", "rollback"))
+    async with task.sessions() as s:
+        op = await s.get(TallyLearningAction, x.action_id)
+        assert op.status == "failed"
+        assert op.usage["models"][0]["output_tokens"] == 25
+        assert op.usage["models"][0]["reasoning"] == 8
+        assert (await s.get(TallyStudy, task.uid)).revision == 1
+    assert model.calls == 1
+
+
+async def test_concurrent_slots_and_revision_replay(task):
+    x = turn(task, request_id="once")
+    await x.reserve()
+    async with task.sessions() as s:
+        other = learning_turn.Turn(s, task.p, task.state, task.row, answer(task, request_id="another"), "answer")
+        with pytest.raises(Refusal) as caught:
+            await other.reserve()
+        assert caught.value.status == 409
+    state = await x.finish({**x.state, "progress": {"status": "interview"}, "question": "确认？"})
+    result = await learning.save(task.s, task.p, task.row, state, turn=x)
+    assert result["resources"]["used"]["interviews"] == 1
+    retry = await learning.respond(task.s, task.p, task.uid, x.body)
+    assert retry == result
+    changed = x.body.model_copy(update={"response": "其他"})
+    with pytest.raises(Refusal, match="请求编号"):
+        await learning.respond(task.s, task.p, task.uid, changed)
+    event = await task.s.scalar(select(TallyEvent).where(TallyEvent.subject_id == task.uid))
+    assert "materials" not in event.details["delta"]["replaced"]
+    assert learning.restore_prior(task.row.state, event.details) == task.state
+    assert learning.restore_prior({}, {"prior": task.state}) == task.state
+    with pytest.raises(Refusal):
+        learning.restore_prior({}, event.details)
+
+
+async def test_unknown_does_not_retry(task):
+    x = turn(task, request_id="one")
+    await x.reserve()
+    model = Metered(True)
+    with pytest.raises(TimeoutError):
+        await x.invoke(model, [])
+    await x.abort(TimeoutError())
+    await task.s.refresh(task.row)
+    with pytest.raises(Refusal) as caught:
+        await turn(task, request_id="two").reserve()
+    assert caught.value.code == "outcome_unknown"
+    y = turn(task, request_id="two", acknowledge_action=x.action_id)
+    await y.reserve()
+    assert y.resources["used"]["output_unknown"] == 1
+    assert y.resources["used"]["turns"] == 2
+    assert y.resources["remaining"]["output_tokens"] == y.caps["output_tokens"] - 3200
+    assert model.calls == 1
+
+
+async def test_step_and_interview_budget(task, monkeypatch):
+    monkeypatch.setenv("AGENTLAB_TALLY_LEARNING_INTERVIEWS", "0")
+    x = turn(task)
+    await x.reserve()
+    model = Metered()
+    for _ in range(6):
+        await x.invoke(model, [])
+    with pytest.raises(Refusal, match="预算"):
+        await x.invoke(model, [])
+    with pytest.raises(Refusal, match="访谈"):
+        await x.finish({"progress": {"status": "interview"}, "question": "?"})
+    assert model.calls == 6
+
+
+async def test_same_pinned_proof_is_not_re_read_or_recharged(task):
+    seen = []
+
+    async def read():
+        seen.append(1)
+        return {"receipts": [{"rows": 3}], "summary": {"distinct": 3}}
+
+    async def evaluate(s, p, state, op, period):
+        return await op.evidence("trial", {"period": None, "rule": 1}, read)
+
+    trial = Trial(revision=1)
+    a = await learning.manual_trial(task.s, task.p, task.uid, trial, evaluate)
+    b = await learning.manual_trial(task.s, task.p, task.uid, trial, evaluate)
+    assert a == b
+    c = await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=2), evaluate)
+    assert c["resources"]["used"]["reads"] == c["resources"]["used"]["cache_hits"] == 1
+    assert len(seen) == 1
+    task.snap.retired_at = utcnow()
+    await task.s.commit()
+    with pytest.raises(Refusal, match="批次"):
+        await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=3), evaluate)
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("lost", ["source", "domain", "destination"])
+async def test_lost_consent_stops_next_step(task, lost):
+    x = turn(task)
+    await x.reserve()
+    model = Metered()
+    if lost == "source":
+        task.src.enabled = False
+    elif lost == "domain":
+        task.src.options = {"masked_columns": ["day"]}
+    else:
+        task.prov.default_model = "changed"
+    await task.s.commit()
+    with pytest.raises(Refusal):
+        await x.invoke(model, [])
+    assert model.calls == 0
+
+
+async def test_conflicting_save_retains_usage_but_no_interview(task, monkeypatch):
+    monkeypatch.setenv("AGENTLAB_TALLY_LEARNING_TURNS", "1")
+    x = turn(task)
+    await x.reserve()
+    await x.invoke(Metered(), [])
+    # Force a lost compare-and-swap after dispatch. Never overwrite the committed winner.
+    async with task.sessions() as other:
+        row = await other.get(TallyStudy, task.uid)
+        row.revision = 2
+        row.state = {**row.state, "winner": True}
+        await other.commit()
+    pending = await x.finish({**x.state, "progress": {"status": "interview"}, "question": "确认？"})
+    with pytest.raises(Refusal) as err:
+        await learning.save(task.s, task.p, task.row, pending, turn=x)
+    assert err.value.code == "stale_study"
+    await x.abort(err.value)
+    await task.s.refresh(task.row)
+    assert task.row.revision == 2 and task.row.state["winner"]
+    with pytest.raises(Refusal, match="学习操作"):
+        await turn(task).reserve()
+    op = next(x for x in await learning_turn.actions(task.s, task.p) if x["study"] == task.uid)
+    assert op["status"] == "failed"
+    assert not op["usage"]["interview"] and op["usage"]["models"][0]["output_tokens"] == 25
+
+
+async def test_revalidation_for_new_snapshot_digest(task):
+    x = turn(task)
+    await x.reserve()
+    state = await x.finish({**x.state, "progress": {"status": "stalled"}})
+    await learning.save(task.s, task.p, task.row, state, turn=x)
+    task.snap.db_sha256 = "c" * 64
+    await task.s.commit()
+    with pytest.raises(Refusal, match="证据版本"):
+        await learning.study(task.s, task.p, task.uid)
+
+
+async def test_approval_requires_current_basis(task):
+    from app.tally.contracts import digest
+    from app.tally.host import governance
+    from app.tally.tsm.graph import Program, Scoped
+    body = {"material": digest(task.state["materials"]), "receipts": digest([]),
+            "feedback": {"ready": True}, "method": "same"}
+    definition = Scoped.model_construct(program=Program.model_construct(
+        study=task.uid, revision=1, evidence=body))
+    trial = {"rule": digest(task.state["proposal"]), "receipts": [], "feedback": body["feedback"],
+             "method": body["method"]}
+    task.row.state = {**task.state, "trial": trial, "progress": {"can_submit": True}}
+    await task.s.commit()
+    await governance._current_learning(task.s, definition)
+    task.row.state = {**task.row.state, "materials": "依据发生变化"}
+    await task.s.commit()
+    with pytest.raises(Refusal, match="试算"):
+        await governance._current_learning(task.s, definition)
+    task.row.revision += 1
+    await task.s.commit()
+    with pytest.raises(Refusal, match="学习依据"):
+        await governance._current_learning(task.s, definition)
+
+
+async def test_reasoning_hint_failure_cannot_double_send(task, monkeypatch):
+    from app.providers import factory
+    from langchain_openai import ChatOpenAI
+
+    calls = []
+
+    async def unavailable(self, messages, *args, **kwargs):
+        calls.append(kwargs)
+        raise ValueError("unsupported thinking parameter")
+
+    monkeypatch.setattr(ChatOpenAI, "_agenerate", unavailable)
+    model = factory.build_chat_model(task.prov, factory.ModelSpec(model="deepseek-test", thinking="off"))
+    x = turn(task)
+    await x.reserve()
+    with pytest.raises(ValueError, match="unsupported"):
+        await x.invoke(model, [])
+    assert len(calls) == 1 and not factory.single_dispatch.get()
+
+
+async def test_first_request_locked_even_when_client_changes_id(task):
+    first = task.body.model_copy(update={"request_id": "new"})
+    start = learning_turn.Turn(task.s, task.p, task.state, None, first, "begin")
+    await start.reserve()
+    next_request = first.model_copy(update={"request_id": "refresh"})
+    duplicate = learning_turn.Turn(task.s, task.p, task.state, None, next_request, "begin")
+    with pytest.raises(Refusal, match="正在处理"):
+        await duplicate.reserve()
+    with pytest.raises(TimeoutError):
+        await start.invoke(Metered(True), [])
+    await start.abort(TimeoutError())
+    with pytest.raises(Refusal, match="结果未明"):
+        await duplicate.reserve()
+    ack = next_request.model_copy(update={"acknowledge_action": start.action_id})
+    resumed = learning_turn.Turn(task.s, task.p, task.state, None, ack, "begin")
+    await resumed.reserve()
+    assert start.uid == resumed.uid and resumed.resources["used"]["turns"] == 2
+    assert resumed.resources["used"]["output_unknown"] == 1
+    final = await resumed.finish({**task.state, "progress": {"status": "review"}})
+    saved = await learning.save(task.s, task.p, None, final, turn=resumed)
+    assert saved["source_log"][0]["start"] == 0 and saved["source_log"][0]["end"] == len(first.materials)
+    assert await learning.begin(task.s, task.p, ack) == saved
+
+
+async def test_simultaneous_reservations_only_one_winner(task):
+    import asyncio
+
+    async def contender(number):
+        async with task.sessions() as s:
+            body = answer(task, request_id=str(number))
+            x = learning_turn.Turn(s, task.p, task.state, task.row, body, "answer")
+            try:
+                await x.reserve()
+                return x.action_id
+            except Refusal as exc:
+                assert exc.code == "busy_study" and exc.status == 409
+                return None
+
+    results = await asyncio.gather(*(contender(i) for i in range(6)))
+    ids = list(await task.s.scalars(select(TallyLearningAction.id)))
+    assert len(ids) == 1 and [r for r in results if r] == ids
+
+
+async def test_manual_live_source_rechecks_instead_of_reusing_stale_evidence(task):
+    task.src.origin = "manual"
+    task.src.current_snapshot_id = None
+    await task.s.commit()
+    source = await learning.tables(task.s, task.body.sources, task.p)
+    task.row.state = {**task.row.state, "tables": source}
+    await task.s.commit()
+    reads = []
+
+    async def execute(s, p, state, op, period):
+        async def read():
+            reads.append(True)
+            return {"receipts": [{"row_count": 2}], "observation": len(reads)}
+        return await op.evidence("trial", {"rule": "A"}, read)
+
+    for i in (1, 2):
+        result = await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=i), execute)
+        assert result["trial"]["observation"] == i
+        assert result["resources"]["used"]["queries"] == i
+        assert result["resources"]["used"]["rows"] == 2*i
+
+
+async def test_stale_or_unrelated_issue_fails_before_reservation(task):
+    for body in [answer(task, issue_id="unrelated"), answer(task).model_copy(update={"revision": 900})]:
+        with pytest.raises(Refusal) as exc:
+            await learning.respond(task.s, task.p, task.uid, body)
+        assert exc.value.code in {"stale_issue", "stale_study"}
+    assert not await learning_turn.actions(task.s, task.p)
+
+
+async def test_denied_data_does_not_gain_export_by_trial(task):
+    x = turn(task)
+    await x.reserve()
+    assert not x.share_values and not x.share_trial
+    with pytest.raises(Refusal, match="不得修改"):
+        await x.finish({"progress": {"status": "review"}, "materials": "changed"})
+    await x.abort(Refusal("lost_material", "拒绝"))
+    item, = await learning_turn.actions(task.s, task.p)
+    assert item["status"] == "failed" and not item["usage"]["share_values"]
+    assert not item["usage"]["share_trial"] and not item["usage"]["models"]
+
+
+async def test_confirmation_cannot_be_borrowed_or_bypass_dispatch(task):
+    active = turn(task)
+    await active.reserve()
+    with pytest.raises(TimeoutError):
+        await active.invoke(Metered(True), [])
+    with pytest.raises(Refusal) as lost:
+        await active.finish({**active.state, "progress": {"status": "error"}})
+    assert lost.value.code == "outcome_unknown"
+    await active.abort(lost.value)
+    await task.s.refresh(task.row)
+    with pytest.raises(Refusal) as other:
+        await turn(task, request_id="different", acknowledge_action="absent").reserve()
+    assert other.value.code == "stale_confirmation"
+    op, = await learning_turn.actions(task.s, task.p)
+    assert op["status"] == "unknown" and op["counts"]["output_unknown"] == 1 and op["saved_study"]
+    assert not op["counts"]["interviews"]
+
+
+def test_automatic_window_preserves_scope_and_exposes_outside_actuals():
+    from app.tally.host.trials import _period
+    from app.tally.tsm.binding import Calendar
+
+    d = SimpleNamespace(binding=SimpleNamespace(calendar=Calendar(zone="UTC")))
+    links = {k: SimpleNamespace(date_column="d") for k in ("base", "expected")}
+    dates = {"base": [{"row": {"d": "2027-04-09"}}],
+             "expected": [{"row": {"d": "2025-01-02"}}, {"row": {"d": "2027-04-08"}}]}
+    assert _period(d, links, dates).wire() == {"start": "2025-01-02", "end": "2027-04-10"}
+    dates["base"].append({"row": {"d": "2001-08-09"}})
+    with pytest.raises(Refusal, match="跨度"):
+        _period(d, links, dates)
+
+
+async def test_auto_trial_resolved_period_reuses_only_the_exact_range(task):
+    days = {"start": "2025-01-01", "end": "2025-01-03"}
+    calls = []
+
+    async def run(s, p, state, op, period):
+        async def read():
+            calls.append(period)
+            return {"feedback": {"period": period.wire() if period else days}}
+        return await op.evidence("trial", {"period": period.wire() if period else None, "rule": 1}, read)
+
+    await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=1), run)
+    same = await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=2, period=days), run)
+    assert same["resources"]["used"]["cache_hits"] == 1
+    another = Trial(revision=3, period={**days, "start": "2025-01-02"})
+    await learning.manual_trial(task.s, task.p, task.uid, another, run)
+    assert len(calls) == 2 and calls[1] == another.period
+
+
+async def test_probe_limit_does_not_charge_same_proof_twice(task):
+    tx = turn(task)
+    await tx.reserve()
+
+    async def read():
+        return {"summary": {"distinct": 3}}
+
+    for name in ("x", "x", "y", "z"):
+        await tx.evidence("probe", {"field": name}, read)
+    with pytest.raises(learning_turn.agent.Repair, match="三次"):
+        await tx.evidence("probe", {"field": "w"}, read)
+    assert tx.resources["used"]["reads"] == 3 and tx.resources["used"]["cache_hits"] == 1
+
+
+def test_types_and_document_purpose_are_not_row_filters():
+    from app.tally.host.learn_review import anchors
+    from app.tally.host.learn_sources import Sources
+
+    data = {"materials": '仅用于教学演示。a 是数字。b 为文本。仅限辖区内对象。仅统计 b 为“文本”。a>=3。',
+            "tables": {"T1": {"name": "a", "table": "records", "columns": {"a": "INT", "b": "TEXT"}}}}
+    book = Sources(data)
+    restriction = [n for n in anchors(book) if n.kind in ("test", "restriction")]
+    assert [n.text(book) for n in restriction] == ["仅限辖区内对象", "仅统计 b 为“文本”", "a>=3"]
+    assert [n.value for n in restriction] == ["", "文本", "3"]

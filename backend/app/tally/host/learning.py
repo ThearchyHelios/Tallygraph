@@ -1,26 +1,24 @@
 """Proposal-only modeling. Neither a model reply nor a trial can activate a release."""
 from __future__ import annotations
 
-from collections import Counter
+from copy import deepcopy
+from typing import Literal
 
-from langchain_core.tools import tool
-from pydantic import Field
-from sqlalchemy import select, update
+from pydantic import Field, StrictBool
+from sqlalchemy import update
 
 from app.data.engine import masked_columns
 from app.db.base import new_id
 from app.db.models import DataSource
 from app.db.models_tally import TallyEvent, TallyStudy
 from app.ledger.docdraft import verify_quote
-from app.memory.embeddings import BM25
-from app.memory.kb import chunk_text
 
-from ..contracts import Contract, Json, Member, Refusal, require
+from ..contracts import Contract, Json, Member, Refusal, digest, require
 from ..tse import reader
 from ..tsm.binding import Calendar, FactBinding, Table, TableRef
 from ..tsm.knowledge import Proposal
 from ..tsm import graph, predicates
-from . import agent
+from . import agent, learning_turn
 from .access import current_sources, identity, manager, validate_actor
 
 
@@ -29,17 +27,26 @@ class Source(Contract):
     table: Table
 
 
-class Begin(Contract):
+class Permission(Contract):
+    consent: agent.Consent
+    request_id: str = Field(default="", max_length=128)
+    share_trial: StrictBool = False
+    share_values: StrictBool = False
+    acknowledge_action: str = Field(default="", max_length=32)
+
+
+class Begin(Permission):
     materials: str = Field(min_length=5, max_length=24000)
     zone: str = Field(min_length=1, max_length=80)
     sources: list[Source] = Field(min_length=1, max_length=12)
-    consent: agent.Consent
 
 
-class Continue(Contract):
+class Continue(Permission):
     revision: int
     response: str = Field(min_length=1, max_length=6000)
-    consent: agent.Consent
+    answer_kind: Literal["unspecified", "decision", "fact", "need_evidence", "correction"] = "unspecified"
+    issue_id: str = Field(default="", max_length=128)
+    scope: str = Field(default="", max_length=500)
 
 
 class TrialMeter:
@@ -119,91 +126,53 @@ def boolean(value):
         raise agent.Repair(exc.message) from None
 
 
-async def learn(s, p, state, consent):
-    catalog = state["tables"]
-    text = state["materials"]
-    chunks = chunk_text(text)
-    probes = []
-    public = [{"table": k, "说明": t["name"] + "/" + t["table"], "columns": t["columns"]}
-              for k, t in catalog.items()]
-
-    @tool
-    async def retrieve(query: str) -> list[str]:
-        """在本次获准原文中按含义检索相关段落与交叉依据。"""
-        scores = BM25(chunks).score(query)
-        return [chunks[i] for i in sorted(range(len(chunks)), key=lambda i: -scores[i])[:3]]
-
-    @tool
-    async def profile(table: str, columns: list[str]) -> dict:
-        """检查一张获准表中指定列的实际编码、空值与重复，返回有限个常见值。"""
-        if table not in catalog or not 0 < len(columns) <= 8 or not set(columns) <= catalog[table]["columns"].keys():
-            raise agent.Repair(f"探查 table 只能填 {list(catalog)} 之一，columns 使用对应的至多八个原始列名。")
-        if len(probes) >= 3:
-            raise agent.Repair("本轮探查额度已用尽，请据已有材料生成候选。")
-        raw, receipts, _ = await read_trial(s, p, {table: projection(catalog[table], columns)})
-        summary = {}
-        for name in columns:
-            counts = Counter(str(r["row"][name])[:90] if r["row"][name] is not None else None for r in raw[table])
-            summary[name] = {"distinct": len(counts), "nulls": counts[None], "common": counts.most_common(8)}
-        probes.append({"table": table, "receipts": receipts, "summary": summary})
-        return summary
-
-    async def accept(obj):
-        if set(obj) == {"question"} and isinstance(obj["question"], str) and obj["question"].strip():
-            return {"question": obj["question"][:700]}
-        # Explicit quantifiers on the model wire, normalized DNF on the compiler wire.
-        variants = obj.get("variants")
-        for variant in variants if isinstance(variants, list) else []:
-            if isinstance(variant, dict):
-                for node, key in [(variant, "population"), (variant.get("left"), "where"),
-                                  (variant.get("right"), "where")]:
-                    if isinstance(node, dict):
-                        node[key] = boolean(node.get(key))
-        normalized = []
-        for kind in ("fact", "roster"):
-            link = obj.get(kind)
-            if isinstance(link, dict) and isinstance(link.get("keys"), list) and link.get("day") in link["keys"]:
-                # Day is always in the composite identity. Idempotently factor it out.
-                link["keys"] = [col for col in link["keys"] if col != link["day"]]
-                normalized.append(kind)
-        prop = Proposal.model_validate(obj)
-        locations = []
-        for link in (prop.fact, prop.roster):
-            if link:
-                if link.table not in catalog or not {link.day, *link.keys} <= catalog[link.table]["columns"].keys():
-                    raise agent.Repair(f"映射 {link.wire()} 无效。table 只能填 {list(catalog)} 之一，day 和 keys 使用对应的原列名。")
-        for item in prop.variants:
-            extra = (item.columns() | prop.axes.keys()) - catalog[prop.fact.table]["columns"].keys()
-            if extra:
-                raise agent.Repair("未授权或不存在的事实列 " + str(sorted(extra)))
-            if item.population and any(term.where == item.population for term in item.inputs().values()):
-                raise agent.Repair("总体条件和输入条件完全重复。请按业务原文分别核对总体和每项局部计入资格。")
-            try:
-                graph.type_rule(prop, item, catalog)
-            except Refusal as exc:
-                raise agent.Repair(exc.message + " 请核对类型和业务依据，不能丢弃条件。") from None
-            loc = verify_quote(text, item.quote)
-            if not loc:
-                raise agent.Repair("候选依据未在原文定位，请逐字引用连续原文。")
-            locations.append(list(loc))
-        return {"proposal": prop.wire(), "locations": locations, "question": prop.question,
-                "factored_day": normalized}
-
-    prior = state.get("proposal")
-    context = {"资料": text, "授权目录": public, "已批准规则": state.get("base"),
-               "前一轮": [v["meaning"] for v in prior["variants"]] if prior else state.get("question"),
-               "试算反馈": state.get("trial", {}).get("feedback")}
-    if state.get("lead"):
-        context["仅供追问，不能作为定义依据"] = state["lead"]
-    answer, audit = await agent.ask(s, p, consent, PROMPT, context, accept, tools=[retrieve, profile], steps=6)
-    inherited = {k: state[k] for k in ("base", "readers", "feedback", "zone", "lead") if k in state}
-    return {**inherited, **answer, "tables": catalog, "materials": text, "probes": probes,
-            "audit": audit, "object": state["object"], "previous": state.get("previous")}
-
+def validate_proposal(obj, tables, text):
+    catalog = tables
+    obj = deepcopy(obj)
+    # Explicit quantifiers on the model wire, normalized DNF on the compiler wire.
+    variants = obj.get("variants")
+    for variant in variants if isinstance(variants, list) else []:
+        if isinstance(variant, dict):
+            for node, key in [(variant, "population"), (variant.get("left"), "where"),
+                              (variant.get("right"), "where")]:
+                if isinstance(node, dict):
+                    node[key] = boolean(node.get(key))
+    normalized = []
+    for kind in ("fact", "roster"):
+        link = obj.get(kind)
+        if isinstance(link, dict) and isinstance(link.get("keys"), list) and link.get("day") in link["keys"]:
+            # Day is always in the composite identity. Idempotently factor it out.
+            link["keys"] = [col for col in link["keys"] if col != link["day"]]
+            normalized.append(kind)
+    prop = Proposal.model_validate(obj)
+    locations = []
+    for link in (prop.fact, prop.roster):
+        if link:
+            if link.table not in catalog or not {link.day, *link.keys} <= catalog[link.table]["columns"].keys():
+                raise agent.Repair(f"映射 {link.wire()} 无效。table 只能填 {list(catalog)} 之一，day 和 keys 使用对应的原列名。")
+    for item in prop.variants:
+        extra = (item.columns() | prop.axes.keys()) - catalog[prop.fact.table]["columns"].keys()
+        if extra:
+            raise agent.Repair("未授权或不存在的事实列 " + str(sorted(extra)))
+        if item.population and any(term.where == item.population for term in item.inputs().values()):
+            raise agent.Repair("总体条件和输入条件完全重复。请按业务原文分别核对总体和每项局部计入资格。")
+        try:
+            graph.type_rule(prop, item, catalog)
+        except Refusal as exc:
+            raise agent.Repair(exc.message + " 请核对类型和业务依据，不能丢弃条件。") from None
+        loc = verify_quote(text, item.quote)
+        if not loc:
+            raise agent.Repair("候选依据未在原文定位，请逐字引用连续原文。")
+        locations.append(list(loc))
+    return {"proposal": prop.wire(), "locations": locations, "question": prop.question,
+            "factored_day": normalized}
 
 async def check_scope(s, p, state):
     """Private drafts may contain previously visible values and investigation summaries."""
     from app.data.rls import has_rls_policies
+    if state.get("previous"):
+        from .access import authorize
+        await authorize(s, p, state["previous"])
     for asset in state["tables"].values():
         src = await s.get(DataSource, asset["source_id"], populate_existing=True)
         require(src and src.enabled and src.readonly and reader.source_identity(src) == asset["source"]
@@ -223,29 +192,87 @@ async def study(s, p, uid, revision=None):
     row = await s.get(TallyStudy, uid, populate_existing=True)
     require(row and row.actor_id == identity(p), "study_missing", "找不到可访问的建模任务。", status=404)
     require(revision is None or row.revision == revision, "stale_study", "任务已有更新，请刷新。", status=409)
-    await check_scope(s, p, row.state)
+    await learning_turn.scope(s, p, row.state)
     return row
 
 
 def view(row):
-    return {"id": row.id, "revision": row.revision, **row.state}
+    result = {"id": row.id, "revision": row.revision, **row.state}
+    result.setdefault("resources", {"history": "unknown"})
+    return result
 
 
-async def save(s, p, row, state):
+def prior_delta(prior, current):
+    # Reconstruct backwards from the live study. Shared text remains in one copy.
+    delta = {k: v for k, v in prior.items() if k != "materials" and (k not in current or v != current[k])}
+    require(current["materials"].startswith(prior["materials"]), "lost_material", "学习修订必须保留原文。")
+    prefix = {}
+    for key in list(delta):
+        if isinstance(delta[key], list) and isinstance(current.get(key), list):
+            size = len(delta[key])
+            if current[key][:size] == delta[key]:
+                prefix[key] = size
+                del delta[key]
+    return dict(version=1, before=digest(prior), after=digest(current), prefix=prefix,
+                characters=len(prior["materials"]), replaced=delta, added=sorted(current.keys() - prior.keys()))
+
+
+def restore_prior(current, details):
+    if "prior" in details:  # Original full revision event
+        return deepcopy(details["prior"])
+    change = details["delta"]
+    require(change["version"] == 1 and change["after"] == digest(current),
+            "study_history", "学习修订版本不对应。")
+    result = {k: v for k, v in current.items() if k not in change["added"]}
+    result.update(change["replaced"])
+    for key, size in change.get("prefix", {}).items():
+        result[key] = current[key][:size]
+    result["materials"] = result["materials"][:change["characters"]]
+    require(change["before"] == digest(result), "study_history", "无法复原原修订依据。")
+    return deepcopy(result)
+
+
+async def save(s, p, row, state, *, turn=None):
     await validate_actor(s, p)
     await check_scope(s, p, state)
     if not row:
-        row = TallyStudy(id=new_id(), actor_id=identity(p), revision=1, state=state)
+        if turn is None:
+            state = {**state, "origin": "revision"}
+        row = TallyStudy(id=turn.uid if turn else new_id(), actor_id=identity(p), revision=1, state=state)
         s.add(row)
     else:
         from .access import event
-        s.add(event(p, row.id, "study_revision", prior=row.state, revision=row.revision))
+        s.add(event(p, row.id, "study_revision", delta=prior_delta(row.state, state), revision=row.revision))
         res = await s.execute(update(TallyStudy).where(TallyStudy.id == row.id, TallyStudy.revision == row.revision)
                               .values(state=state, revision=row.revision+1))
         require(res.rowcount == 1, "stale_study", "任务已有更新，请刷新。", status=409)
     await s.commit()
     await s.refresh(row)
     return view(row)
+
+
+async def _advance(s, p, row, state, request, *, evaluate=None):
+    from agentlab_harness.agent.structured import invocation_meter
+    kind = "trial" if evaluate else ("begin" if row is None else "answer")
+    turn = learning_turn.Turn(s, p, state, row, request, kind)
+    replay = await turn.reserve()
+    if replay:
+        return replay
+    token = invocation_meter.set(turn.invoke)
+    try:
+        if evaluate:
+            require(state.get("proposal"), "no_proposal", "请先补充业务材料。")
+            state["trial"] = await evaluate(s, p, state, turn, request.period)
+        else:
+            from . import active_learning
+            state = await active_learning.run(s, p, state, request.consent, turn)
+        state = await turn.finish(state)
+        return await save(s, p, row, state, turn=turn)
+    except BaseException as exc:
+        await turn.abort(exc)
+        raise
+    finally:
+        invocation_meter.reset(token)
 
 
 async def begin(s, p, request: Begin):
@@ -256,12 +283,22 @@ async def begin(s, p, request: Begin):
         raise Refusal("unknown_zone", "请选择业务日历使用的 IANA 时区。") from None
     state = {"object": "m_" + new_id(), "tables": await tables(s, request.sources, p),
              "zone": calendar.zone, "materials": request.materials}
-    return await save(s, p, None, await learn(s, p, state, request.consent))
+    return await _advance(s, p, None, state, request)
 
 
 async def respond(s, p, uid, request: Continue):
-    row = await study(s, p, uid, request.revision)
-    text = row.state["materials"] + "\n业务方补充或纠正（最新）：" + request.response
-    require(len(text) <= 26000, "material_limit", "请拆分过长材料。")
-    result = await learn(s, p, {**row.state, "materials": text}, request.consent)
-    return await save(s, p, row, result)
+    row = await study(s, p, uid)
+    state = deepcopy(row.state)
+    if row.revision == request.revision:
+        issue = state.get("progress", {}).get("issue_id")
+        require(not request.issue_id or request.issue_id == issue, "stale_issue",
+                "答复必须对应当前待决事项。", status=409)
+        text = state["materials"] + "\n业务方补充或纠正（最新）：" + request.response
+        require(len(text) <= 26000, "material_limit", "请拆分过长材料。")
+        state["materials"] = text
+    return await _advance(s, p, row, state, request)
+
+
+async def manual_trial(s, p, uid, body, evaluate):
+    row = await study(s, p, uid)
+    return await _advance(s, p, row, deepcopy(row.state), body, evaluate=evaluate)

@@ -425,9 +425,16 @@ async def learning_index(s: Session, p: Actor) -> Json:
 
     tasks = await s.scalars(select(TallyStudy).where(TallyStudy.actor_id == identity(p))
                             .order_by(TallyStudy.updated_at.desc()).limit(50))
-    return {"providers": await agent.choices(s),
-            "tasks": [{"id": t.id, "name": t.state.get("proposal", {}).get("name", "待澄清"),
-                       "revision": t.revision} for t in tasks]}
+    visible = []
+    for task in tasks:
+        try:
+            await learning.check_scope(s, p, task.state)
+        except Refusal:
+            continue
+        visible.append({"id": task.id, "name": (task.state.get("proposal") or {}).get("name", "待澄清"),
+                        "revision": task.revision})
+    return {"providers": await agent.choices(s), "tasks": visible,
+            "actions": await learning.learning_turn.actions(s, p)}
 
 
 @router.post("/learning")

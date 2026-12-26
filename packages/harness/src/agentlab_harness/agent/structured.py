@@ -6,6 +6,7 @@ never recover actions from free text. The host supplies scoped tools and validat
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar
 from typing import Any, Awaitable, Callable
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -13,6 +14,9 @@ from langchain_core.tools import BaseTool
 from pydantic import ValidationError
 
 from . import AgentProfile, _extract_msg_text
+
+# An optional, request-local host reservation. No model or tool can install it.
+invocation_meter: ContextVar[Callable | None] = ContextVar("structured_invocation_meter", default=None)
 
 
 class Repair(ValueError):
@@ -67,7 +71,8 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
     for step in range(profile.max_steps):
         if sum(len(m.content) for m in messages) > max_chars:
             raise Repair("材料超过上下文预算，请缩小本次材料范围。")
-        response = await model.ainvoke(messages)
+        meter = invocation_meter.get()
+        response = await meter(model, messages) if meter else await model.ainvoke(messages)
         usage = response.usage_metadata or {}
         event = {"step": step + 1, "input_tokens": usage.get("input_tokens"),
                  "output_tokens": usage.get("output_tokens")}

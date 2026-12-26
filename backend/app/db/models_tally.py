@@ -174,3 +174,22 @@ class TallyStudy(Base, TimestampMixin):
     actor_id: Mapped[str] = mapped_column(String(128), index=True)
     revision: Mapped[int] = mapped_column(default=0)
     state: Mapped[dict[str, Any]]
+
+
+class TallyLearningAction(Base, TimestampMixin):
+    """One durable reservation per learning intent, separate from released result actions."""
+    __tablename__ = "tally_learning_actions"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    actor_id: Mapped[str] = mapped_column(String(128), index=True)
+    study_id: Mapped[str] = mapped_column(String(32), index=True)
+    revision: Mapped[int]
+    request_key: Mapped[str] = mapped_column(String(64), unique=True)
+    # Unique while running and after success. Failed attempts keep their own meter.
+    slot: Mapped[str | None] = mapped_column(String(64), unique=True)
+    intent: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(24))
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    usage: Mapped[dict[str, Any]]
+    evidence: Mapped[dict[str, Any]] = mapped_column(default=dict)

@@ -1,0 +1,664 @@
+"""Mechanism tests with new synthetic sources and a scripted, local Harness response stream.
+
+The host's validator and B's physical reads have separate owners. No model,
+application data or external service participates in these tests.
+"""
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
+
+from app.tally.contracts import Refusal, digest
+from app.tally.host import active_learning as active
+from app.tally.host.learn_sources import Sources
+from app.tally.tsm.knowledge import Proposal
+from agentlab_harness.agent import AgentProfile
+from agentlab_harness.agent.structured import Repair, run_structured
+
+
+BASE = "计算通行占比，单位 %。唯一键 node_id 和 seq。业务日 work_day。应报清单独立。"
+RULE = "总体限定 pool=R。分子计数，排除 flag=X。分母只计 score>=5。"
+QUESTION = "分母应包含分值恰为五的对象，还是只含高于五的对象？"
+EITHER = "总体限定 pool=R。分子计数，排除 flag=X。分母按 score>=5 还是 score>5 待定。"
+ALL = BASE + RULE
+
+
+def state(text=ALL):
+    cols = dict(node_id="TEXT", seq="INTEGER", work_day="DATE", other_day="DATE", pool="TEXT",
+                flag="TEXT", score="INTEGER", amount="INTEGER", memo="TEXT")
+    return {"materials": text, "object": "generic", "zone": "UTC",
+            "tables": {"T1": {"table": "observed", "name": "a", "columns": cols, "snapshot_id": "batch"},
+                       "T2": {"table": "expected", "name": "b", "columns": {k: cols[k] for k in (
+                           "node_id", "seq", "work_day")}, "snapshot_id": "batch"}}}
+
+
+def atom(field, op, value):
+    return {"field": field, "op": op, "values": [value]}
+
+
+
+
+def option(op="ge", quote=None):
+    return dict(meaning="含边界" if op == "ge" else "不含边界", quote=quote or RULE,
+                population=atom("pool", "eq", "R"),
+                left=dict(op="count", field=None, where=atom("flag", "ne", "X")),
+                right=dict(op="count", field=None, where=atom("score", op, 5)))
+
+
+def plan(*, variants=None, question="", **kwargs):
+    link = dict(day="work_day", keys=["node_id", "seq"])
+    body = dict(name="通行占比", unit="%", fact=dict(table="T1", **link),
+                roster=dict(table="T2", **link), axes={}, variants=variants or [option()],
+                question=question, unresolved=[])
+    return {**body, **kwargs}
+
+
+def alternatives():
+    return plan(variants=[option("ge", EITHER), option("gt", EITHER)], question=QUESTION)
+
+
+def prepared(obj, tables, text):
+    """Test fixture adapter for the literal single-atom plans above, prior to integration."""
+    assert set(obj) <= Proposal.model_fields.keys()
+    for v in obj["variants"]:
+        v["population"] = [[v["population"]]] if v["population"] else []
+        for k in ("left", "right"):
+            if v[k]:
+                atom = v[k]["where"]
+                v[k]["where"] = [[atom]] if atom else []
+    result = Proposal.model_validate(obj).wire()
+    spans = [[text.index(v["quote"]), text.index(v["quote"]) + len(v["quote"])] for v in obj["variants"]]
+    return dict(proposal=result, locations=spans, question=result["question"])
+
+
+class Script:
+    """Only the model response transport, not the action parser or step limit, is replaced."""
+
+    def __init__(self, monkeypatch):
+        self.replies = []
+        self.prompts = []
+        self.contexts = []
+        self.evaluations = []
+        self.failures = []
+        self.shared = []
+        self.reads = []
+        self.asks = []
+        self.with_tools = True
+        self.different = 2
+        if not hasattr(active.learning, "validate_proposal"):
+            monkeypatch.setattr(active.learning, "validate_proposal", prepared, raising=False)
+        monkeypatch.setattr(active.agent, "ask", self.ask)
+        monkeypatch.setattr(active.trials, "evaluate", self.evaluate, raising=False)
+        monkeypatch.setattr(active.trials, "model_feedback", self.model_feedback, raising=False)
+        monkeypatch.setattr(active, "tools_for", self.tools)
+
+    def tools(self, s, p, work, turn):
+        assert not work["probes"]
+
+        @tool
+        async def profile(table: str, columns: list[str]):
+            """受控检查原值与缺失。"""
+            self.reads.append((table, columns))
+            work["probes"].append({"table": table, "receipts": ["restricted-receipt"]})
+            return {"status": "local"} if not turn.share_values else {"codes": ["secret-code"]}
+
+        return [profile] if self.with_tools else []
+
+    async def ask(self, s, p, consent, prompt, context, finish, *, tools, steps):
+        self.asks.append(steps)
+        self.contexts.append(context)
+        trace = []
+        try:
+            answer = await run_structured(AgentProfile("synthetic", system_prompt=prompt, max_steps=steps),
+                                          self, context, list(tools), finish, trace)
+        except Repair as exc:
+            raise Refusal("agent_incomplete", str(exc), diagnostics=trace[-2:]) from None
+        return answer, {"steps": trace}
+
+    async def ainvoke(self, messages):
+        self.prompts.append([m.content for m in messages])
+        assert self.replies, self.prompts[-1][-1]
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return AIMessage(content=json.dumps(reply, ensure_ascii=False))
+
+    async def evaluate(self, s, p, work, turn, period=None):
+        self.evaluations.append(deepcopy(work))
+        assert "trial" not in work and "locations" in work and "proposal" in work
+        results = [dict(value="3000", proof={"complete": True}) for _ in work["proposal"]["variants"]]
+        if self.failures:
+            failure = self.failures.pop(0)
+            if isinstance(failure, Exception):
+                raise failure
+            results[0] = {"issue": {"code": failure, "message": "private-error", "sample": "private-row"}}
+        return {"vector": {"T1": {"snapshot": "b1"}}, "method": "test", "rule": digest(work["proposal"]),
+                "feedback": {"different": self.different, "results": results, "examples": ["private-row"]}}
+
+    def model_feedback(self, trial, *, share):
+        self.shared.append(share)
+        return {"check": "typed"} if share else {"status": "local"}
+
+    async def run(self, data, *replies, incoming=None, revision=None, **options):
+        before = deepcopy(data)
+        version = data.get("knowledge", {}).get("revision", 0)
+        if incoming:
+            data = {**data, "materials": data["materials"] + "\n业务方补充或纠正（最新）：" + incoming["response"]}
+        opts = dict(uid="case", revision=revision or version+1, actor="same-owner", fresh=not version,
+                    share_trial=False, share_values=False, steps_left=6, interviews_left=3, incoming=incoming or {})
+        self.replies = list(replies)
+        result = await active.run(None, None, data, None, SimpleNamespace(**{**opts, **options}))
+        assert "resources" not in result
+        assert result["question"] or result["progress"]["status"] != "interview"
+        if not incoming:
+            assert data == before
+        return json.loads(json.dumps(result))
+
+
+@pytest.fixture
+def app(monkeypatch):
+    return Script(monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_one_harness_call_and_trial_without_extra_metadata(app):
+    source = state()
+    result = await app.run(source, plan(), steps_left=12)
+    assert app.asks == [6]
+    assert len(app.evaluations) == 1
+    assert result["progress"]["can_submit"]
+    assert result["progress"]["status"] == "review"
+    assert result["knowledge"]["claims"][0]["support"]["left.flag"]
+    assert not result["question"] and result["trial"]["rule"] == digest(result["proposal"])
+    assert "approved" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["drop", "reverse", "identity", "date", "unit", "swap", "invent", "threshold"])
+async def test_bidirectional_review_rejects_incorrect_shared_conditions(app, mutation):
+    bad = alternatives()
+    for v in bad["variants"]:
+        if mutation == "drop":
+            v["left"]["where"] = None
+        if mutation == "reverse":
+            v["left"]["where"]["op"] = "eq"
+        if mutation == "swap":
+            v["population"], v["left"]["where"] = v["left"]["where"], v["population"]
+        if mutation == "invent":
+            v["left"]["where"]["values"] = ["NO_SUCH_CODE"]
+        if mutation == "threshold":
+            v["right"]["where"]["values"] = [55]
+    if mutation == "identity":
+        for link in (bad["fact"], bad["roster"]):
+            link["keys"] = ["node_id"]
+    if mutation == "date":
+        bad["fact"]["day"] = "other_day"
+    if mutation == "unit":
+        bad["unit"] = "q"
+    result = await app.run(state(BASE+EITHER), bad, bad)
+    assert result["progress"]["status"] == "semantic"
+    assert not app.evaluations
+    assert not result["progress"]["can_submit"]
+    assert result["knowledge"]["gaps"]
+    assert "trial" not in result and "proposal" not in result
+
+
+@pytest.mark.asyncio
+async def test_even_equal_trial_values_require_a_real_decision(app):
+    app.different = 0
+    result = await app.run(state(BASE+EITHER), alternatives())
+    assert result["question"] == QUESTION
+    assert result["progress"]["status"] == "interview"
+    assert not result["progress"]["can_submit"]
+    assert result["trial"]["feedback"]["different"] == 0
+    assert len(app.evaluations) == 1
+    key = result["progress"]["issue_id"]
+    answer = {"answer_kind": "decision", "issue_id": key, "response": "选择第二个", "scope": "本任务"}
+    selected = plan(variants=[option("gt", EITHER)])
+    done = await app.run(result, selected, incoming=answer)
+    assert done["progress"]["can_submit"], done["progress"]
+    assert not done["question"]
+    assert done["knowledge"]["answers"][0]["state"] == "decision"
+    assert done["knowledge"]["excluded"][0]["kind"] == "decision"
+    assert "private-row" not in json.dumps(app.contexts)
+    assert len(app.evaluations) == 2
+
+
+
+@pytest.mark.asyncio
+async def test_unearned_interview_is_repaired_without_pending_ghosts(app):
+    fake = {"question": "分子是否需要排除 flag=X？"}
+    done = await app.run(state(), fake, plan())
+    assert not done["question"] and done["progress"]["can_submit"]
+    assert not done["knowledge"]["issues"]
+    assert app.asks == [6]
+    assert [x["action"] for x in done["audit"]["steps"]] == ["repair", "submit"]
+
+
+@pytest.mark.asyncio
+async def test_rewording_fact_and_evidence_request_cannot_decide_policy(app):
+    start = await app.run(state(BASE+EITHER), alternatives())
+    key = start["progress"]["issue_id"]
+    changed = alternatives()
+    changed["question"] = "边界分数的记录在分母里要算吗？"
+    for kind, text, expected in [("fact", "实测有两条这样的记录", "stalled"),
+                                 ("unspecified", "还没有想好", "stalled"),
+                                 ("need_evidence", "请先核对记录", "trial")]:
+        current = await app.run(start, changed, incoming=dict(issue_id=key, response=text, answer_kind=kind))
+        assert current["progress"]["status"] == expected, current["progress"]
+        assert not current["question"] and not current["progress"]["can_submit"]
+        row = next(r for r in current["knowledge"]["issues"] if r["id"] == key)
+        assert len(row["asked"]) == 1 and row["state"] != "decided"
+        start = current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [
+    {"issue_id": "stale"}, {"scope": "left"}, {"response": "暂不决定"}, {"answer_kind": "unspecified"},
+    {"response": "我也不知道"}, {"response": "仅本期选择第二个", "scope": "仅本期"},
+])
+async def test_scope_partial_and_unbound_answer_do_not_decide(app, options):
+    start = await app.run(state(BASE+EITHER), alternatives())
+    answer = dict(response="选第二个", answer_kind="decision", issue_id=start["progress"]["issue_id"])
+    current = await app.run(start, alternatives(), incoming={**answer, **options})
+    assert not current["question"] and not current["progress"]["can_submit"]
+    assert current["knowledge"]["answers"][-1]["state"] != "decision"
+
+
+@pytest.mark.asyncio
+async def test_rejected_alternative_cannot_replace_choice_or_be_resent_for_review(app):
+    start = await app.run(state(BASE+EITHER), alternatives())
+    answer = dict(response="选第一项", answer_kind="decision", issue_id=start["progress"]["issue_id"])
+    incorrect = plan(variants=[option("gt", EITHER)])
+    current = await app.run(start, incorrect, incorrect, incoming=answer)
+    assert current["progress"]["status"] == "semantic"
+    assert "trial" not in current and "proposal" not in current
+    assert len(app.evaluations) == 1
+
+
+@pytest.mark.asyncio
+async def test_zero_interview_and_zero_step_limits(app):
+    result = await app.run(state(BASE+EITHER), alternatives(), interviews_left=0)
+    assert result["progress"]["status"] == "budget"
+    assert not result["question"]
+    assert result["trial"] and not any(x["asked"] for x in result["knowledge"]["issues"])
+    result = await app.run(result, steps_left=0)
+    assert app.asks == [6]
+    assert not result["question"] and "trial" not in result and "proposal" not in result
+
+
+@pytest.mark.asyncio
+async def test_probe_before_question_and_no_unauthorized_feedback(app):
+    direct = {"question": "flag 实际有哪些编码取值？"}
+    result = await app.run(state(), direct)
+    assert app.reads == [("T1", ["flag"])]
+    assert result["probes"] and not result["question"]
+    assert result["progress"]["status"] == "permission"
+    assert "secret-code" not in str(app.prompts)
+    result = await app.run(state(), direct, plan(), share_values=True)
+    assert "secret-code" in str(app.prompts)
+    assert result["progress"]["can_submit"]
+
+
+@pytest.mark.asyncio
+async def test_real_harness_menu_includes_bounded_retrieval_and_check_tools(app):
+    result = await app.run(state(), {"tool": "retrieve", "args": {"query": "分母"}},
+                           {"tool": "profile", "args": {"table": "T1", "columns": ["score"]}}, plan(),
+                           share_values=True)
+    assert result["progress"]["can_submit"]
+    assert [x["action"] for x in result["audit"]["steps"]] == ["retrieve", "profile", "submit"]
+    assert app.asks == [6]
+
+
+@pytest.mark.asyncio
+async def test_automatic_trial_refusal_and_no_stale_trial(app):
+    done = await app.run(state(), plan())
+    app.failures.append(Refusal("query_budget", "private-error"))
+    now = await app.run(done, plan(), incoming={"answer_kind": "fact", "response": "补充原文说明"})
+    assert now["progress"]["status"] == "budget"
+    assert not now["progress"]["can_submit"] and "trial" not in now
+    assert now["knowledge"]["trials"][-1]["code"] == "query_budget"
+    assert "private-error" not in str(app.contexts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["member_unconfirmed", "null_identity", "population_gap", "unknown_membership"])
+async def test_non_observation_and_missing_rows_never_exclude_or_disclose(app, reason):
+    app.failures = [reason]
+    result = await app.run(state(), plan())
+    assert not result["question"] and result["progress"]["status"] == "data"
+    assert "trial" in result and not result["knowledge"]["excluded"]
+    assert app.shared == [False]
+    assert not result["progress"]["can_submit"]
+    assert "private-error" not in str(app.prompts)
+
+
+@pytest.mark.asyncio
+async def test_positive_counterexample_specific_to_key_and_authorized_repair(app):
+    app.failures = ["duplicate_fact"]
+    text = ALL.replace("唯一键 node_id 和 seq。", "唯一键 node_id。可用 seq 作复合键的另一部分。")
+    initial = plan()
+    initial["fact"]["keys"] = initial["roster"]["keys"] = ["node_id"]
+    done = await app.run(state(text), initial, plan(), share_trial=True)
+    assert done["progress"]["can_submit"], done["progress"]
+    assert [t["status"] for t in done["knowledge"]["trials"]] == ["failed", "evaluated"]
+    assert done["knowledge"]["excluded"][0]["kind"] == "counterexample"
+    assert app.asks == [6] and app.shared == [True]
+    assert "private-error" not in str(app.prompts) and "private-row" not in str(app.prompts)
+    assert "typed" in app.prompts[1][-1]
+
+
+@pytest.mark.asyncio
+async def test_failed_trial_cannot_be_repaired_by_subtraction(app):
+    app.failures = ["invalid_date"]
+    shorter = plan()
+    shorter["variants"][0]["left"]["where"] = None
+    result = await app.run(state(), plan(), shorter, shorter, share_trial=True)
+    assert not result["progress"]["can_submit"]
+    assert len(app.evaluations) == 1
+    assert result["trial"]["feedback"]["results"][0]["issue"]["code"] == "invalid_date"
+    assert result["proposal"]["variants"][0]["left"]["where"]
+
+
+@pytest.mark.asyncio
+async def test_protect_unchanged_roles_in_correction(app):
+    original = await app.run(state(), plan())
+    answer = {"answer_kind": "correction", "response": "分母改为 score>6", "scope": "right.score"}
+    update = plan()
+    update["variants"][0]["right"]["where"] = atom("score", "gt", 6)
+    tampered = {**update, "axes": {"memo": "附加分组"}}
+    done = await app.run(original, tampered, update, incoming=answer)
+    assert done["progress"]["can_submit"], done["progress"]
+    assert not done["proposal"]["axes"] and len(app.evaluations) == 2
+    assert "恢复" in app.prompts[-1][-1]
+
+
+@pytest.mark.asyncio
+async def test_invalidated_evidence_or_actor_cannot_reuse_history(app):
+    original = await app.run(state(), plan())
+    original["materials"] = original["materials"].replace("flag=X", "flag=Y")
+    with pytest.raises(Refusal, match="失效"):
+        await app.run(original, plan())
+    with pytest.raises(Refusal, match="主体"):
+        await app.run(original, plan(), actor="someone-else")
+    assert app.asks == [6]
+
+
+@pytest.mark.asyncio
+async def test_long_unread_range_remains_retrievable_and_checked_independently(app):
+    text = BASE + RULE + ("记录为说明文字。" * 1750) + "分母排除 memo=K。"
+    book = Sources(state(text))
+    assert book.context("目标", True)["未展示段数"] > 0
+    last = await book.retrieve(offset=len(text)-9)
+    assert "memo=K" in str(last)
+    result = await app.run(state(text), plan(), plan())
+    assert result["progress"]["status"] == "semantic"
+    assert not app.evaluations
+    assert len(json.dumps(app.contexts[0], ensure_ascii=False)) < 11000
+
+
+@pytest.mark.asyncio
+async def test_unsupported_temporal_scope_cannot_be_silently_dropped(app):
+    result = await app.run(state(ALL+"2025年起生效。"), plan())
+    assert result["progress"]["status"] == "semantic" and not app.evaluations
+    assert result["knowledge"]["gaps"][0]["slot"] == "scope"
+
+
+
+@pytest.mark.asyncio
+async def test_two_decisions_are_not_closed_by_one_partial_response(app):
+    text = BASE + "分子是否排除 flag=X 待定。分母是否排除 score=5 待定。"
+    question = {"question": "分子应排除 flag=X 吗？", "issues": [
+        {"slot": "left.flag", "quote": "分子是否排除 flag=X 待定", "question": "分子应排除 flag=X 吗？"},
+        {"slot": "right.score", "quote": "分母是否排除 score=5 待定", "question": "分母应排除 score=5 吗？"}]}
+    first = await app.run(state(text), question)
+    assert len(first["knowledge"]["issues"]) == 2
+    assert sum(len(r["asked"]) for r in first["knowledge"]["issues"]) == 1
+    answer = dict(issue_id=first["progress"]["issue_id"], answer_kind="decision",
+                  response="分子排除 flag=X，分母暂不决定")
+    later = await app.run(first, {"question": "分母应排除 score=5 吗？"}, incoming=answer)
+    assert later["progress"]["status"] == "interview" and "分母" in later["question"]
+    assert later["progress"]["issue_id"] != answer["issue_id"]
+    assert later["knowledge"]["answers"][0]["partial"] is True
+    assert [r["state"] for r in later["knowledge"]["issues"]] == ["decided", "asked"]
+    assert "分母" not in later["progress"]["facts"][0]
+
+
+@pytest.mark.asyncio
+async def test_new_targeted_counterstatement_reopens_decided_issue_only_once(app):
+    first = await app.run(state(BASE+EITHER), alternatives())
+    key = first["progress"]["issue_id"]
+    selected = plan(variants=[option("ge", EITHER)])
+    decided = await app.run(first, selected, incoming=dict(issue_id=key, answer_kind="decision", response="第一项"))
+    assert decided["progress"]["can_submit"]
+    conflict = dict(answer_kind="fact", response="另一份资料的分母规定 score>7。")
+    question = {"question": "新资料与原决定的分母下限不同，应以哪种为准？"}
+    reopened = await app.run(decided, question, incoming=conflict)
+    assert reopened["progress"]["conflicts"] and reopened["progress"]["issue_id"] == key
+    assert reopened["progress"]["status"] == "interview"
+    assert not reopened["progress"]["can_submit"]
+    again = await app.run(reopened, question, incoming=conflict)
+    assert not again["question"] and again["progress"]["status"] == "stalled"
+    assert len(again["knowledge"]["issues"][0]["asked"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_conflict_discovery_is_independent_of_model_list_and_not_waivable(app):
+    text = BASE + RULE + "另一条当前条款要求总体限定 pool=B。"
+    proposed = plan(aside=[dict(quote="另一条当前条款要求总体限定 pool=B", reason="不想使用")])
+    result = await app.run(state(text), proposed, proposed)
+    assert result["progress"]["conflicts"]
+    assert not result["question"] and not result["progress"]["can_submit"]
+
+
+@pytest.mark.asyncio
+async def test_historical_illustration_does_not_create_current_restriction(app):
+    text = ALL + "旧版示例要求分母排除 memo=H。"
+    result = await app.run(state(text), plan(aside=[dict(quote="旧版示例要求分母排除 memo=H", reason="已替代的示例")]))
+    assert result["progress"]["can_submit"]
+    assert any(x["slot"] == "right.memo" for x in result["knowledge"]["restricted"])
+
+
+@pytest.mark.asyncio
+async def test_request_evidence_revalidates_and_trials_current_alternatives(app):
+    first = await app.run(state(BASE+EITHER), alternatives())
+    incoming = dict(answer_kind="need_evidence", response="请先告诉我会影响哪些对象", issue_id=first["progress"]["issue_id"])
+    result = await app.run(first, {"question": QUESTION}, incoming=incoming)
+    assert not result["question"] and result["progress"]["status"] == "trial"
+    assert len(app.evaluations) == 2
+    assert not result["progress"]["can_submit"]
+
+
+@pytest.mark.asyncio
+async def test_no_authority_from_a_mere_question_or_invented_impact(app):
+    msg = {"question": "请您确认一下可以吗？", "issues": [{
+        "slot": "right.score", "quote": "score>5", "impact": "改变所有结果", "question": "请您确认一下可以吗？"}]}
+    result = await app.run(state(BASE+EITHER), msg, msg)
+    assert result["progress"]["status"] == "material"
+    assert not result["question"]
+    assert not any(r["asked"] for r in result["knowledge"]["issues"])
+
+
+@pytest.mark.asyncio
+async def test_new_source_and_long_material_resume_advance_read_cursor(app):
+    text = ALL + "备注文字没有计算含义。" * 1300
+    initial = await app.run(state(text), plan())
+    point = initial["knowledge"]["unread"]
+    assert point is not None
+    initial["tables"]["T1"]["snapshot_id"] = "batch-2"
+    later = await app.run(initial, plan(), incoming={"answer_kind": "fact", "response": "补充一条文字。"})
+    assert later["knowledge"]["unread"] is None or later["knowledge"]["unread"] > point
+    assert any("重新核验" in action for action in later["progress"]["actions"])
+
+
+@pytest.mark.asyncio
+async def test_opaque_time_role_and_exceptions_need_actual_support(app):
+    text = ALL + "例外，分子不得包含 memo=Y 的对象。"
+    result = await app.run(state(text), plan(), plan())
+    assert result["knowledge"]["gaps"]
+    assert not app.evaluations
+
+
+@pytest.mark.asyncio
+async def test_an_independent_additive_rule_keeps_an_executable_not_equal_sign(app):
+    text = "Sum amount when flag!=Q. Unit kg. Unique key node_id and seq. Date work_day."
+    v = option(quote=text)
+    v.update(population=None, right=None, left=dict(op="sum", field="amount", where=atom("flag", "ne", "Q")),
+             meaning="sum eligible amounts")
+    result = await app.run(state(text), plan(name="eligible amount", unit="kg", variants=[v]))
+    assert result["progress"]["can_submit"]
+    assert result["knowledge"]["claims"][0]["support"]["condition.flag"]
+
+
+
+@pytest.mark.asyncio
+async def test_draft_with_no_independent_roster_stops_without_a_trial(app):
+    result = await app.run(state(), plan(roster=None))
+    assert result["progress"]["status"] == "material"
+    assert not result["question"] and not app.evaluations and not result["progress"]["can_submit"]
+
+
+@pytest.mark.asyncio
+async def test_unsupported_code_triggers_targeted_probe_not_a_vote(app):
+    text = ALL.replace("排除 flag=X", "排除未确认记录")
+    v = option(quote=text)
+    result = await app.run(state(text), plan(variants=[v]))
+    assert app.reads == [("T1", ["flag"])] and not app.evaluations
+    assert not result["question"] and result["progress"]["status"] == "permission"
+
+
+@pytest.mark.asyncio
+async def test_already_answered_question_cannot_force_a_second_read_or_interview(app):
+    question = plan(question="分子是否排除 flag=X？")
+    result = await app.run(state(), question, question)
+    assert len(app.evaluations) == 1 and not result["question"]
+    assert result["progress"]["status"] == "stalled"
+
+
+@pytest.mark.asyncio
+async def test_retry_budget_and_terminal_model_failure_do_not_reuse_live_artifacts(app):
+    result = await app.run(state(), plan())
+    failure = await app.run(result, Refusal("model_timeout", "local-error"),
+                            incoming={"answer_kind": "unspecified", "response": "继续"})
+    assert failure["progress"]["status"] == "error"
+    assert "proposal" not in failure and "trial" not in failure
+    too_short = await app.run(failure, {"tool": "retrieve", "args": {"query": "总体"}}, steps_left=1)
+    assert too_short["progress"]["status"] == "budget"
+    assert app.asks == [6, 6, 1]
+    assert not too_short["question"] and not too_short["progress"]["can_submit"]
+    recovered = await app.run(too_short, plan())
+    assert recovered["progress"]["status"] == "review"
+
+
+@pytest.mark.asyncio
+async def test_confirmed_position_and_answer_survive_model_failure(app):
+    old = await app.run(state(BASE+EITHER), alternatives())
+    answer = {"response": "第二项", "answer_kind": "decision", "issue_id": old["progress"]["issue_id"]}
+    saved = await app.run(old, Refusal("model_timeout", "local-error"), incoming=answer)
+    assert saved["knowledge"]["answers"][0]["state"] == "decision"
+    assert "trial" not in saved and "proposal" not in saved
+    wrong = plan(variants=[option("ge", EITHER)])
+    right = plan(variants=[option("gt", EITHER)])
+    current = await app.run(saved, wrong, right)
+    assert current["progress"]["can_submit"] and not current["question"]
+    assert len(app.evaluations) == 2
+
+
+@pytest.mark.asyncio
+async def test_only_positive_counterexample_is_scoped_to_the_fixed_source(app):
+    app.failures = ["duplicate_fact"]
+    result = await app.run(state(), plan())
+    assert result["knowledge"]["excluded"][0]["current"]
+    result["tables"]["T1"]["snapshot_id"] = "other"
+    updated = await app.run(result, plan())
+    assert not updated["knowledge"]["excluded"][0]["current"]
+    assert updated["progress"]["can_submit"]
+    assert "private-error" not in str(app.prompts)
+
+
+@pytest.mark.asyncio
+async def test_previous_approved_baseline_kept_for_local_change(app):
+    original = await app.run(state(), plan())
+    p = original["proposal"]
+    base = {**{k: p[k] for k in ("name", "unit", "axes", "fact", "roster", "types")}, "rule": p["variants"][0]}
+    old = {**state(), "previous": "prior", "base": base, "readers": ["r"], "lead": "local investigation",
+           "feedback": {"record": "ref"}, "question": "请说明要纠正的业务决定。"}
+    update = plan()
+    update["variants"][0]["right"]["where"]["values"] = [7]
+    answer = {"answer_kind": "correction", "response": "分母改为 score>=7"}
+    done = await app.run(old, {**update, "name": "renamed"}, update, incoming=answer)
+    for k in ("base", "readers", "lead", "feedback", "previous", "object", "zone"):
+        assert done[k] == old[k]
+    assert done["progress"]["can_submit"] and done["proposal"]["name"] == p["name"]
+    assert "local investigation" not in str(app.prompts)
+
+
+@pytest.mark.asyncio
+async def test_nontrivial_quote_must_address_an_actual_claim(app):
+    unrelated = "无关的讨论没有给出任何说明"
+    result = await app.run(state(ALL+unrelated), plan(variants=[option(quote=unrelated)]), plan())
+    assert app.evaluations[0]["proposal"]["variants"][0]["quote"] == RULE
+    assert result["progress"]["can_submit"]
+
+
+
+@pytest.mark.asyncio
+async def test_whole_structured_flow_fits_in_six_steps_without_another_ask(app):
+    text = ALL.replace("唯一键 node_id 和 seq。", "唯一键 node_id。也可用 seq 共同标识。")
+    app.failures = ["duplicate_fact"]
+    bad = plan()
+    bad["variants"][0]["left"]["where"] = None
+    first = plan()
+    first["fact"]["keys"] = first["roster"]["keys"] = ["node_id"]
+    result = await app.run(state(text),
+                           {"tool": "retrieve", "args": {"query": "身份"}},
+                           {"tool": "profile", "args": {"table": "T1", "columns": ["node_id", "seq"]}},
+                           plan(issues=[{"slot": "left", "kind": "unrecognized"}]),
+                           bad, first, plan(), share_values=True, share_trial=True)
+    assert app.asks == [6] and len(app.prompts) == 6
+    assert result["progress"]["can_submit"] and not result["question"], result["audit"]["steps"]
+    assert [e["action"] for e in result["audit"]["steps"]] == [
+        "retrieve", "profile", "repair", "repair", "repair", "submit"]
+    assert len(app.evaluations) == 2
+    assert all(sum(map(len, prompt)) <= 42000 for prompt in app.prompts)
+
+
+def test_required_exclusion_must_not_be_optional_on_one_disjunction_branch():
+    from app.tally.host.learn_review import anchors, matches
+    book = Sources(state())
+    need = next(n for n in anchors(book) if n.slot == "left.flag" and n.kind == "test")
+    rule = {"population": [], "left": {"where": [[atom("flag", "ne", "X")], [atom("memo", "eq", "Y")]]}}
+    assert not matches(need, {}, rule, book, {})
+    rule["left"]["where"][1].append(atom("flag", "ne", "X"))
+    assert matches(need, {}, rule, book, {})
+
+
+@pytest.mark.asyncio
+async def test_draft_can_never_hide_a_named_outstanding_issue_by_omitting_question(app):
+    draft = plan(issues=[{"slot": "scope", "quote": "总体限定 pool=R"}])
+    result = await app.run(state(), draft, draft)
+    assert result["trial"] and not result["progress"]["can_submit"]
+    assert not result["question"] and result["progress"]["open"]
+
+
+@pytest.mark.asyncio
+async def test_an_interview_cannot_be_inferred_from_a_rejected_attempt(app):
+    result = await app.run(state(), {"question": "分子是否需要排除 flag=X？"}, steps_left=1)
+    assert not result["question"]
+    assert all(not row["asked"] for row in result["knowledge"]["issues"])
+    assert result["progress"]["status"] == "stalled"
+
+
+
+@pytest.mark.asyncio
+async def test_different_explicit_periods_are_limited_not_a_same_scope_vote(app):
+    text = BASE + RULE.replace("总体限定 pool=R。", "2024年总体限定 pool=R。2025年总体限定 pool=B。")
+    result = await app.run(state(text), plan(variants=[option(quote=BASE)]))
+    assert not result["progress"]["conflicts"] and not result["question"]
+    assert result["progress"]["status"] == "semantic"
+    assert not result["progress"]["can_submit"] and not app.evaluations
