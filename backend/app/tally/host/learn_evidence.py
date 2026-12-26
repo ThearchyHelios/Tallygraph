@@ -11,7 +11,7 @@ from copy import deepcopy
 from ..contracts import digest
 from ..tsm.knowledge import Proposal
 from .learn_authority_coverage import check_coverage as check_coverage, coverage_basis as coverage_basis
-from .learn_sources import OPTIONAL, mentions, prose, roles
+from .learn_sources import OPTIONAL, _PAST, mentions, prose, roles
 
 
 def relation_key(table):
@@ -334,8 +334,13 @@ def source_binding(book, proposal, usable, *, needs=(), exclusions=()):
             where = n.cite(book)
             if where not in references:
                 references.append(where)
-    if cross and not (links or set(fk) <= {n.value for n in requirements}):
+    supported = {n.value for n in sides[a]} | {field for p in links for field in book.fields(book.read(p))}
+    if supplement:
+        supported.update(book.fields(book.read(supplement["option"])))
+    if cross and not set(fk) <= supported:
         return "不同来源须分别指明日期、身份与逐项对应依据，再按本版完整向量试算。", {}
+    if not pending and not set(fk) <= supported and references:
+        pending = "需定位业务日期和各身份字段的原件依据，物理列相同不能独立证明键义。"
     return None, dict(pair=identity(proposal), sources={k: digest(catalog[k]) for k in (a, b)},
                       references=references, projection=sorted(cols), supplement=supplement,
                       control_projection=rk, pending=pending,
@@ -357,6 +362,9 @@ def matches_notice(claim, notice, observations, moves, ordinal, negated):
     its moves. A reference with a key must select a unique witnessed operation.
     """
     operations = [(tuple(r["key"]), r["present"]) for r in observations]
+    if (not operations or _PAST.search(prose(claim)) or len({key for key, _ in operations}) != len(operations)
+            or any(len(key) < 2 or type(present) is not bool for key, present in operations)):
+        return False
     keys = {k for key, _ in operations for k in key[1:]}
     dates = {key[0] for key, _ in operations}
     requested = list(moves.finditer(claim))
@@ -374,15 +382,17 @@ def matches_notice(claim, notice, observations, moves, ordinal, negated):
     # A key can also precede its verb. Never let a leading object be
     # discarded or interpreted as the target of an unrelated operation.
     prefix = claim[:requested[0].start()] if requested[0] else ""
-    leading = {k for k in keys if mentions(prefix, k)}
+    leading = {k for k in keys if mentions(_DATE.sub(" ", prefix), k)}
     if leading and len(requested) != 1:
         return False
+    matched = set()
     for i, move in enumerate(requested):
         if move and negated.search(claim[:move.start()]):
             return False
         end = requested[i+1].start() if i+1 < len(requested) else None
         clause = claim[move.end() if move else 0:end]
-        observed = leading | {k for k in keys if mentions(clause, k)}
+        body = _DATE.sub(" ", prefix + clause)
+        observed = leading | {k for k in keys if mentions(body, k)}
         tokens = literals(clause)
         if tokens - observed:
             return False
@@ -393,4 +403,16 @@ def matches_notice(claim, notice, observations, moves, ordinal, negated):
                     and (not specific or specific == {key[0]}) and observed <= set(key[1:])]
         if not eligible or (observed and len(eligible) != 1):
             return False
+        if observed:
+            key, = eligible
+            if key in matched:
+                return False
+            matched.add(key)
+            # A composite identity is ordered. Every referenced component
+            # must occur in its own relative position, including repeats.
+            for token in key[1:]:
+                if token in observed:
+                    if not mentions(body, token):
+                        return False
+                    body = body.partition(token)[2]
     return True

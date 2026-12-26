@@ -165,3 +165,21 @@ def test_only_an_explicit_pair_entitles_a_formal_claim_after_a_provisional_trial
         memory.ledger["relation"] = relation
         project_evidence(memory, state, review)
         assert any(g["kind"] == "relation" for g in review.gaps) == missing
+
+
+@pytest.mark.parametrize("claim,valid", [
+    ("本批新增 W8 北区，移除 E6 南区，是否反映？", True),
+    ("本批新增 北区 W8，移除 E6 南区，是否反映？", False),
+    ("上批新增 W8 北区，是否反映？", False),
+    ("本批新增 W8 北区，新增 W8 北区，是否反映？", False),
+    ("本批 2037-11-18 已新增 W8 北区？", True),
+    ("本批新增 W8 南区，是否反映？", False),
+])
+def test_notice_question_cannot_switch_component_order_operation_or_batch(claim, valid):
+    from app.tally.host import active_learning as host
+
+    notice = "已签署清单调整，新增 2037-11-18 W8 北区，移除同日 E6 南区。"
+    observations = [dict(key=["2037-11-18", "W8", "北区"], present=True),
+                    dict(key=["2037-11-18", "E6", "南区"], present=False)]
+    assert evidence.matches_notice(claim, notice, observations, host._MOVES, host._DAY_INDEX,
+                                   host._NEGATED_ACTION) is valid

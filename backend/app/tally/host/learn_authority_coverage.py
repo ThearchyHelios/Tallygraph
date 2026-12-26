@@ -70,6 +70,9 @@ def _payload(text, width, book):
         return
     values = rest[operator.end():] if operator else rest
     values = values.lstrip(" ：:=")
+    if subject and (re.match(r"(?:列|字段|栏位|属性|独立|事前|预先)", values)
+                    or set(book.fields(prose(values))) and re.fullmatch(r"业务键|身份|标识|键", subject[0].strip())):
+        return
     if subject and values.strip() in {name for key, asset in book.tables.items()
                                       for name in (key, asset.get("table"), asset.get("name"))}:
         return
@@ -157,7 +160,10 @@ def coverage_basis(state):
                 continue
             days = _DATE.findall(section.body)
             daily = bool(_DAILY.search(section.body))
-            if len(days) > 1:
+            if (len(days) == 2 and daily and days[0] <= days[1] and re.search(
+                    rf"{_DATE.pattern}\s*(?:至|到|~|—|through)\s*{_DATE.pattern}", section.body, re.I)):
+                test["range"] = True
+            elif len(days) > 1:
                 test = dict(kind="unresolved")
             obligations.append(dict(ref=book.reference(section), days=days, daily=daily, **test))
     if not obligations:
@@ -195,6 +201,8 @@ def _difference(item, groups, days):
         targets = [days[index-1]]
     if targets and not set(targets) <= groups.keys():
         return "window"
+    if item.get("range"):
+        targets = [d for d in days if targets[0] <= d <= targets[1]]
     if not targets and not item.get("daily") and len(days) > 1:
         if kind == "count":
             return "count" if sum(map(len, groups.values())) != item["count"] else None

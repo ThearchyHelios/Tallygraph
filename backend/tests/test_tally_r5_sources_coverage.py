@@ -55,6 +55,8 @@ def test_two_balanced_inputs_alone_cannot_establish_the_named_set():
     ("2038-04-14 应报须包含 G7。", ["G7", "G8"], True),
     ("2038-04-14 应报须包含 G7。", ["G77", "G8"], False),
     ("2038-04-15 应报须包含 G7。", ["G7"], False),
+    ("2038-04-14 至 2038-04-14 每日应报成员为 G7、G8。", ["G7", "G8"], True),
+    ("2038-04-14 至 2038-04-15 每日应报成员为 G7、G8。", ["G7", "G8"], False),
 ])
 def test_external_member_evidence_is_checked_before_eligibility(notice, codes, valid):
     state = data(notice)
@@ -93,6 +95,7 @@ def test_obligation_identity_changes_only_for_relevant_evidence():
 
 @pytest.mark.parametrize("text", [
     "实际记录来自 Q，应报清单为 R。", "独立应报名册是 registry。", "应报成员是否为 D1 待核？",
+    "应报清单是独立的。", "应报清单包含字段 member 和 dt。",
     "本批样本应报成员为 D1、D2。", "上期签发的应报调整，新增 2038-04-14 D1。",
 ])
 def test_a_source_identifier_or_a_non_current_notice_is_not_a_member(text):

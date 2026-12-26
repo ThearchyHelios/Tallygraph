@@ -130,6 +130,7 @@ class Part:
 _PAST = re.compile(r"上(?:一)?(?:批|期|版)|往期|过往|以往|先前版本|旧系统|曾经|原先|此前|历史|"
                    r"\b(?:previous|formerly|past|historical|legacy)\b", re.I)
 _SAMPLE = re.compile(rf"{OBSERVED}|观察(?!员)|样例|(?:数据|记录)(?:显示|表明|中仅见)|"
+                     r"(?:本批|本期|当前|现有|本次|目前)的?(?:数据|记录|快照)(?:中|里|[：:]|$)|"
                      r"(?:本批|本次|当期|目前|当前|现有).{0,12}(?:只见|仅见|所见|查见|发现|测得)|"
                      r"\b(?:observation|observations|sampling)\b", re.I)
 _DEFAULT = re.compile(r"默认|缺省|\bdefault\b", re.I)
@@ -267,7 +268,7 @@ class Sources:
         basis = dict.fromkeys(span for s in rows for span in s.basis)
         return dict(kind=kind, active=kind == "rule", ref=ref(self.text, start, end) if valid else None,
                     currency=next(iter(times)) if len(times) == 1 else "unspecified",
-                    scope=roles(prose(self.text[start:end])) if valid else [],
+                    scope=roles(prose(self.text[rows[0].start:rows[-1].end])) if rows else [],
                     basis=[ref(self.text, *span) for span in basis])
 
     def statements(self, part):
