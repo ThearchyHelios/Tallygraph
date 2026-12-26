@@ -6,13 +6,13 @@ default. A catalog match proves a column exists, not what it means.
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 
 from ..contracts import Refusal, digest
 from ..tsm import predicates
 from ..tsm.predicates import INVERSE
-from .learn_logic import equivalent as equivalent, relation
+from .learn_logic import equivalent as equivalent, relation, unsupported
 from .learn_logic_text import Formula, assemble, operand, quantified
 from .learn_sources import (
     CHOICE, CURRENT, HISTORICAL, HYPOTHETICAL, LIMIT, MISSING, NEGATIVE, NON_RULE, OBSERVED, OPTIONAL,
@@ -1124,7 +1124,8 @@ class Review:
                         "unit": "单位不同", "input": "聚合方式或输入列不同", "roster": "缺少独立应报依据",
                         "structure": need.value,
                     }.get(need.kind, "限制、取值、否定或所在输入未对应"), need.cite(self.book), need.kind)
-            occurrences = self.conditions(i, prop, rule, loc, basis, refs, uses)
+            corrections = []
+            occurrences = self.conditions(i, prop, rule, loc, basis, refs, uses, corrections)
             for marker, options in self.groups:
                 if any(n in self.exempt for n in options):
                     continue
@@ -1138,6 +1139,8 @@ class Review:
             self.forward(i, prop, rule, loc, basis, refs)
             self.claims.append({"effect": digest(impact), "quote": loc, "conditions": occurrences,
                                 "support": {k: v[:6] for k, v in refs.items()}})
+            if corrections:
+                self.claims[-1]["corrections"] = corrections
         return self.gaps
 
     def forward(self, i, prop, rule, loc, basis, refs):
@@ -1187,14 +1190,22 @@ class Review:
             legacy.append([])
         if len(grouped) < 2 or any(n in self.conflicts for _, ns in alternatives for n in ns):
             return legacy
-        sets = [{n.field for _, ns in group for n in ns} for group in grouped.values()]
+        # The edit guard's operator families distinguish a lower from an
+        # upper bound without splitting two alternatives for the same bound.
+        from .learn_claim_guard import family
+        fields = Counter(f for group in grouped.values() for f in {n.field for _, ns in group for n in ns})
+
+        def coordinate(name, op):
+            return name, family(op) if fields[name] > 1 else ""
+
+        sets = [{coordinate(n.field, n.op) for _, ns in group for n in ns} for group in grouped.values()]
         if sum(map(len, sets)) != len(set.union(*sets)):
             # A shared operand could be a contrast between two explanations.
             # Do not grant a conjunction merely from co-occurrence.
             return legacy
         selected = []
         for group, names in zip(grouped.values(), sets):
-            projection = [[atom for atom in row if atom["field"] in names] for row in actual]
+            projection = [[a for a in row if coordinate(a["field"], a["op"]) in names] for row in actual]
             if not any(projection) and len(group) == 1:
                 continue
             compatible = [part for part in group if projection and all(projection)
@@ -1204,17 +1215,52 @@ class Review:
             selected.extend(compatible)
         return [selected]
 
-    def conditions(self, i, prop, rule, loc, basis, refs, uses):
+    def revised_occurrences(self, i):
+        """Join an authorized edit to one original operand, before DNF expansion.
+
+        The old citation determines where, the answer determines what. Neither
+        a model's replacement nor a matching column can choose the target.
+        """
+        from .learn_claim_guard import exact_atom
+        origins, replacements = {}, {}
+        for answer in self.memory.answers:
+            edit = answer.get("edit") or {}
+            if answer["state"] != "correction" or not edit.get("prior"):
+                continue
+            slot, pointer = edit["path"], answer.get("basis", answer["ref"])
+            tests = [n for n in self.needs if n.kind == "test" and n.span and not n.background
+                     and slot_match(n.slot, slot) and n.field == slot.partition(".")[2]]
+            old = [n for n in tests if n.end <= pointer[0] and n in self.exempt and n not in replacements
+                   and any(exact_atom(t, n) for t in edit["prior"]) and self.memory.superseded(n)]
+            new = [n for n in tests if pointer[0] <= n.span[0] and n.span[1] <= pointer[1]]
+            if not old:
+                continue  # An inherited version may have no new textual occurrence.
+            if len(old) != 1 or len(new) != 1 or new[0].choice:
+                self.gap(i, slot, "局部修订无法唯一定位原条件与替代条件", pointer, "structure")
+                continue
+            original = origins.get(old[0], old[0])
+            origins[new[0]] = original
+            replacements[original] = new[0]
+        return replacements, origins
+
+    def conditions(self, i, prop, rule, loc, basis, refs, uses, corrections):
         """A proof per role, once for each variant, on the entire expression."""
         per_role = defaultdict(lambda: defaultdict(list))
-        for n in self.needs:
-            if n.kind != "test" or n.background:
+        replacements, consumed = self.revised_occurrences(i)
+        applied = {}
+        for source in self.needs:
+            if source.kind != "test" or source.background or source in consumed:
                 continue
+            n = replacements.get(source, source)
             # Selected, now superseded alternatives retain their documentary
             # support only for the decision which actually picked them.
             if n in self.exempt and not (n.choice and self.memory.selected(n.slot, rule)):
                 continue
-            roles_here = {root(u.slot) for u in uses[n.start]} or {root(n.slot)}
+            if source in replacements:
+                new = n
+                n = replace(n, index=source.index, path=source.path, branch=source.branch, disjunct=source.disjunct)
+                applied[n] = source, new
+            roles_here = {root(u.slot) for u in uses[source.start]} or {root(source.slot)}
             for role in sorted(roles_here):
                 if role == "condition":
                     if rule.get("right"):
@@ -1223,7 +1269,7 @@ class Review:
                         continue
                     role = "left"
                 # Several alternatives in one question are distinct proposals.
-                key = (n.start, n.logic or n.span, n.choice or n in self.conflicts)
+                key = (source.start, source.logic or source.span, n.choice or n in self.conflicts)
                 per_role[role][key].append(n)
 
         occurrences = []
@@ -1292,6 +1338,10 @@ class Review:
                     refs[slot].append(self.mapped[n])
                 refs[slot].extend(u.cite(self.book) for u in uses[n.start] if root(u.slot) == role)
                 occurrences.append(n.occurrence(self.book, slot))
+                if n in applied:
+                    prior, updated = applied[n]
+                    corrections.append(dict(prior=prior.occurrence(self.book, slot),
+                                            source=updated.occurrence(self.book, slot)))
             self.ground(i, role, actual, prop, required, uses, loc, basis)
         return occurrences
 
@@ -1319,6 +1369,20 @@ class Review:
                     continue  # a reduction may cite a source even without a condition
             if self.memory.unusable(linked) or not any(a < linked[1] and linked[0] < b for a, b in evidence):
                 self.gap(i, key, "补充引文没有指向本位置的适用依据", linked)
+        domains = {name: _domain(name, self.book, prop) for name in by_field}
+        rewrites = []
+
+        def values(field, literals):
+            spec = domains[field]
+            return {spec.read(v, literal=True) if spec else str(v) for v in literals}
+
+        # Pair each value with its own operator before considering rewrites.
+        # Merely finding the same scalar somewhere on this field is not proof.
+        known = defaultdict(set)
+        for n in required:
+            field, op, literals = operand(n)
+            op = {"in": "eq", "not_in": "ne"}.get(op, op)
+            known[field, op].update(values(field, literals))
         for branch in actual:
             for atom in branch:
                 field = atom["field"]
@@ -1326,15 +1390,17 @@ class Review:
                 if not by_field[field]:
                     self.gap(i, slot, "候选使用了没有独立依据的列", loc)
                     continue
-                values = [v for n in by_field[field] for v in operand(n)[2]]
-                if all(str(v) in values for v in atom["values"]):
+                op = {"in": "eq", "not_in": "ne"}.get(atom["op"], atom["op"])
+                wanted = values(field, atom["values"])
+                if (field, op) in known and wanted <= known[field, op]:
                     continue
-                spec = _domain(field, self.book, prop)
-                if spec and spec.kind in ("number", "boolean", "date"):
-                    source = {spec.read(v, literal=True) for v in values}
-                    if all(spec.read(v, literal=True) in source for v in atom["values"]):
-                        continue
-                    if spec.kind == "date" and any(
-                            relation(_single(n), [[atom]], {field: spec}) == "equal" for n in by_field[field]):
-                        continue  # calendar-adjacent inclusive and exclusive boundaries
-                self.gap(i, slot, "原值与该位置列出的比较值不符", loc)
+                spec = domains[field]
+                if spec and spec.kind in ("date", "boolean") and any(
+                        relation(_single(n), [[atom]], domains) == "equal" for n in by_field[field]):
+                    continue
+                if wanted <= set().union(*(v for (f, _), v in known.items() if f == field)):
+                    rewrites.append(atom)
+                else:
+                    self.gap(i, slot, "原值与该位置列出的比较值不符", loc)
+        if rewrites and (extra := unsupported(actual, rewrites, domains)):
+            self.gap(i, role + "." + extra["field"], "该运算既无逐项依据，也未证明是等义改写所需", loc)

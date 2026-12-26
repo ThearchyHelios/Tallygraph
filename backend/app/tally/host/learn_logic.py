@@ -82,7 +82,11 @@ def _signatures(tests, spec, charge):
     return rows
 
 
-def _diagram(expressions, domains):
+def _key(atom):
+    return atom["field"], atom["op"], tuple((type(v), v) for v in atom.get("values", ()))
+
+
+def _diagram(expressions, domains, *, omit=()):
     """Ordered, reduced, multi-terminal diagram. Bounds fail closed."""
     budget = 500_000
 
@@ -108,7 +112,7 @@ def _diagram(expressions, domains):
             test = Test.model_validate(atom)
             if test.field != atom["field"] or test.op != atom["op"]:
                 raise ValueError("non-canonical atom")
-            key = test.field, test.op, tuple((type(v), v) for v in test.values)
+            key = _key(atom)
             grouped[test.field][key] = test
             ids.append(key)
         trees.append((tree, ids))
@@ -169,6 +173,17 @@ def _diagram(expressions, domains):
         _, edges = branches(a, b)
         return frozenset().union(*(differences(i, j) for i, j in edges))
 
+    if omit:
+        # Counterfactuals share the same domain partition, node table and
+        # budget. Drop every duplicate of the same rewritten predicate.
+        root = compile_node(*trees[0])
+        rows = [[_key(atom) for atom in row] for row in expressions[0]]
+        for key, atom in {_key(a): a for a in omit}.items():
+            charge(len(trees[0][1]))
+            remaining = [[k for k in row if k != key] for row in rows]
+            if root == compile_node(*p.expression([row for row in remaining if row])):
+                return atom
+        return None
     left, right = (compile_node(*tree) for tree in trees)
     return differences(left, right)
 
@@ -193,3 +208,11 @@ def relation(left, right, domains=None):
 def equivalent(left, right):
     """True only for a proof on the full joint domain of both TSM groups."""
     return relation(left, right) == "equal"
+
+
+def unsupported(groups, atoms, domains):
+    """Find a rewrite not proved to affect the three-valued result."""
+    try:
+        return _diagram((groups,), domains, omit=atoms)
+    except (Refusal, ValueError, TypeError, KeyError, RecursionError, _Limit):
+        return atoms[0]
