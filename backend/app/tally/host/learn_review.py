@@ -310,6 +310,65 @@ def code_references(book):
             break
 
 
+
+# Index definitions separately from uses. In "not ready means mode=hold"
+# the negation is part of the *name*. Inverting eq here would reverse it.
+_ACTION = re.compile(r"(?:且|并且|同时|须|只计|只含|只看|仅计|只纳入|仅纳入|限于|限定|满足|要求|计入|其中|^)"
+                     r"\s*(?P<name>未(?!知|定|决|明|提供|获得|确认|说明)[\u4e00-\u9fff]{1,14}?)"
+                     r"(?=的|才|时|且|并且|则|$)")
+_FIELD_DESCRIPTION = re.compile(
+    r"(?:字段|表中|目录|列出|列有|只有|仅有|有.+和|表含|有.+、|"
+    r"(?:列|栏|项)(?:分别|依次)?(?:是|为|记|记录|含|载|表示|存放))")
+
+
+def predicate_links(book):
+    """Link explicit name → field/literal declarations to scoped conditions.
+
+    Keep the name on each independent use. An unmapped negative
+    qualification remains a gap, never an inferred boolean.
+    """
+    declarations = defaultdict(list)
+    uses = []
+    for part in book.parts:
+        if part.background:
+            continue
+        role = None
+        for block in _CLAUSE.finditer(part.body):
+            body = block.group().strip()
+            local = roles(body)
+            if local:
+                role = next((k for k in INPUTS if k in local), None)
+            if re.search(rf"{HISTORICAL}|{UNCERTAIN}|可能|猜测|比如", body, re.I) or _ATTRIBUTION.match(body):
+                continue
+            declared = False
+            for column in book.names.finditer(body):
+                head = _LABELLED.fullmatch(body[:column.start()])
+                if not head:
+                    continue
+                name = head["label"].strip(" “”‘’\"'")
+                rhs = re.sub(r"^\s*(?:栏|列|字段)?\s*", "", body[column.end():])
+                comparison = OP.match(rhs)
+                literal = rhs[comparison.end():] if comparison else rhs
+                if (not name or len(name) > 24 or not (value := VALUE.fullmatch(literal)) or
+                        not value.group(1) and re.search(r"且|同时|或者|的|才|时|包含|开头|取值|只有", literal)):
+                    continue
+                declarations[name].append((part, column.group(), comparison.lastgroup if comparison else "eq",
+                                           value.group(1) or value.group(2)))
+                declared = True
+            if not declared:
+                uses.append((part, role or "condition", block))
+    if not declarations:
+        return
+    labels = "|".join(re.escape(label) for label in sorted(declarations, key=len, reverse=True))
+    pattern = re.compile(r"(?:且|并且|同时|须|只计|只含|只看|仅计|只纳入|仅纳入|限于|限定|满足|要求|计入|其中|^)"
+                         r"\s*(?P<name>" + labels + r")(?=的|才|时|且|并且|则|$)")
+    for part, role, block in uses:
+        for use in pattern.finditer(block.group()):
+            for source, field, op, raw in declarations[use["name"]]:
+                yield (Need(role + "." + field, "test", part.start + block.start(),
+                            part.start + block.end(), raw, op), source, use["name"])
+
+
 def exclusive_groups(needs):
     """Only bind a local, explicit choice between single-predicate alternatives."""
     options = {}
@@ -350,7 +409,7 @@ def anchors(book: Sources):
                           or _ALTERNATIVE.search(body.strip()) or alternate and (explicit or fields))
             # Mutual exclusion constrains competing explanations, not individual data rows.
             if _EXCLUSIVE.fullmatch(body) and not fields:
-                yield need("goal", "exclusive")
+                yield Need("goal", "exclusive", a, b, choice=choice, background=historical)
                 continue
             assignment = _ASSIGNMENT.search(body) and not _KEY.search(body)
             axis = _AXIS.search(body) and not explicit and not re.search(r"[<>=≠]|等于|排除|计入", body)
@@ -399,6 +458,11 @@ def anchors(book: Sources):
                 if len(candidates or fields) == 1 and not re.search(r"[<>]=?", body):
                     yield need("roster" if "roster" in local else "time", "day", (candidates or fields)[0])
 
+            if not background and not choice:
+                for use in _ACTION.finditer(body):
+                    if not book.fields(use["name"]) and not re.search(UNCERTAIN, use["name"], re.I) and (
+                            use.start() != use.start("name") or explicit or fields or re.search(LIMIT, body)):
+                        yield need(role or "condition", "named", use["name"])
             matches = list(book.names.finditer(body))
             tests, spans = [], []
             for i, match in enumerate(matches):
@@ -470,7 +534,7 @@ def anchors(book: Sources):
                 if (not explicit and not fields and re.fullmatch(r"\s*(?:不含|未含|没有|不提供)"
                         r"[^的且或，。]{1,18}(?:字段|列|标记|标志位)\s*", body)):
                     head = part.body[:block.start()]
-                    if (book.fields(head) and re.search(r"字段|表中|目录|列出|列有|只有|仅有|有.+和|表含|有.+、", head)
+                    if (book.fields(head) and _FIELD_DESCRIPTION.search(head)
                             and not re.search(r"记录|仅计|只计|计入|纳入|排除|筛选", head)):
                         yield need("types", "absent_column")
                         continue
@@ -528,6 +592,8 @@ def conflict_pairs(needs):
 
 def matches(need, proposal, rule, book, basis):
     role, value = root(need.slot), need.value
+    if need.kind == "named":
+        return False
     if need.kind == "axis":
         return value in proposal.get("axes", {})
     if need.kind == "ratio":
@@ -557,8 +623,15 @@ def matches(need, proposal, rule, book, basis):
             if need.alternatives:
                 expected = {need.value, *need.alternatives}
                 accepted = ("in", "eq") if need.op == "eq" else ("not_in", "ne")
-                subsets = [{str(v) for t in branch if t["field"] == need.field and t["op"] in accepted
-                            for v in t["values"]} for branch in expr]
+                # An OR of branches may implement an enumeration. Within a
+                # branch all positive predicates intersect, while exclusions
+                # accumulate. A conjunction of distinct equalities is empty.
+                subsets = []
+                for branch in expr:
+                    clauses = [{str(v) for v in t["values"]} for t in branch
+                               if t["field"] == need.field and t["op"] in accepted]
+                    combine = set.intersection if need.op == "eq" else set.union
+                    subsets.append(combine(*clauses) if clauses else set())
                 if (set.union(*subsets) == expected and (disjoint or all(subsets))
                         and (need.op == "eq" or all(values == expected for values in subsets))):
                     return True
@@ -612,6 +685,15 @@ class Review:
         self.lookups = []
         self.groups = list(exclusive_groups(self.needs))
         self.mapped = {}
+        for target, declaration, name in predicate_links(book):
+            link = book.reference(declaration)
+            if memory.unusable(link) or memory.unusable(target.cite(book)) or memory.superseded(target):
+                continue
+            self.needs.append(target)
+            self.mapped[target] = link
+            for need in self.needs:
+                if (need.kind == "named" and need.start == target.start and need.value == name):
+                    self.exempt.add(need)
 
     def bind_code(self, use, source, actual):
         # Replace the symbolic operand, not other occurrences, conditions or operators.
@@ -742,10 +824,13 @@ class Review:
                     refs[linked.slot].extend((linked.cite(self.book), need.cite(self.book)))
                 elif matches(need, prop, rule, self.book, basis):
                     refs[need.slot].append(need.cite(self.book))
+                    if need in self.mapped:
+                        refs[need.slot].append(self.mapped[need])
                 elif need not in self.conflicts and not need.choice:
                     self.gap(i, need.slot, {
                         "scope": "当前表达式不能证明适用期，应明确限用或待定",
                         "axis": "分类、分组或维度列未纳入 axes",
+                        "named": "限定条件未定位独立定义，需补充该称谓与实际条件的对应",
                         "key": "身份键未逐项对应", "day": "时间角色不同", "ratio": "遗漏分母",
                         "unit": "单位不同", "input": "聚合方式或输入列不同", "roster": "缺少独立应报依据",
                         "connective": "条件的合取或析取未保留",

@@ -31,6 +31,8 @@ PROMPT = """
 不要求使用工具，不能依次调用全部工具。优先提交可试算的完整候选，业务待选时也提交。系统会自动组织试算。最后一步须提交，不要自行批准或发布。
 输出 JSON 如下。name 名称，unit 单位（百分比写%），fact 明细、roster 独立逐日应报清单均为 {table:表标识,keys:[唯一键列],day:业务日期列}。
 table 必须填获准表第一列的标识（如 T1），不要填名称。键逐一对应，day 已计入身份不再列入 keys。缺少独立清单写 null 并说明。axes 为 {分类列:业务角色名}。分组和归属列不自动属于身份。
+原文明确每个对象有单一分类或归属时，用对应列保留分析轴，必要时 check_identity 加 dependent 查反例。仅有唯一键不代表分类。
+总体、局部计入条件、聚合共同构成一个解释，不拆成多个变体。仅补交数据或证据时不得增添无条件版本。候选共享的限制在各变体逐项保留。
 可选 types 为 {事实列:number/text/code/boolean/date之一}，默认沿用物理类型。文本数值须有依据才声明 number。日期与键由角色决定。
 variants 为数组，每项 {"meaning":"业务含义","quote":"连续原文，不超过180字","population":null,"left":{"op":"count","field":null,"where":null},"right":null}。
 population 只放所有输入共同的总体条件，left 第一输入，right 分母或 null。sum 须有数值 field，count 按身份不填 field。
@@ -364,6 +366,9 @@ class Session:
             if any(g["kind"] == "exclusive" for g in gaps):
                 detail.insert(0, "先核对互斥条件，以材料的列和值为准。必要时用画像区分原值与释义：" +
                               encode([[n.field, n.op, n.value] for _, group in self.review.groups for n in group])[:195])
+            if len(plans) > 1 and len({g["variant"] for g in gaps}) < len(plans):
+                detail.insert(0, "已定位到候选间的覆盖差异。核对原文哪些条件对所有候选都成立，"
+                              "不得把总体或不带必要条件的中间值当成另一种解释。")
             reason = "；".join(detail)
             fallback = Stop("semantic", reason, "补齐对应依据或修正指定位置，不能通过删除条件继续。")
             if any(g["slot"] == "scope" for g in gaps):

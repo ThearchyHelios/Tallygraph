@@ -33,7 +33,7 @@ def mentions(text, token):
 # Semantic roles of the existing Proposal. These are recall cues, not a source
 # of business vocabulary, bindings, default values or approval.
 ROLES = {
-    "population": r"统计总体|总体|全局|适用对象|共同范围|统计范围|所有输入|两项均|\b(?:population|universe|both inputs)\b",
+    "population": r"统计总体|总体|整体(?=只|仅|范围|限定|条件)|全局|适用对象|共同范围|统计范围|所有输入|两项均|\b(?:population|universe|both inputs)\b",
     "left": r"分子|第一项|第一输入|\bnumerator\b",
     "right": r"分母|第二项|第二输入|\bdenominator\b",
     "identity": r"唯一|标识|身份|主键|业务键|去重|粒度|每.+?一条|\b(?:unique|identity|key|grain)\b",

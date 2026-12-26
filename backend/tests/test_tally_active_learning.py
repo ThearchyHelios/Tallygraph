@@ -1101,3 +1101,114 @@ async def test_a_named_qualification_requires_the_actual_predicate_not_a_column_
     x = option("gt", quote="分母只纳入合格的对象")
     blocked = await app.run(state(text), plan(variants=[x]), plan(variants=[x]))
     assert not blocked["progress"]["can_submit"] and blocked["knowledge"]["gaps"]
+
+
+def test_a_leading_choice_marker_is_an_observation_without_invented_options():
+    from app.tally.host.learn_review import anchors, exclusive_groups
+    book = Sources(state("二者择一。总体限定 pool=R。"))
+    needs = list(anchors(book))
+    assert needs[0].kind == "exclusive" and needs[0].text(book) == "二者择一"
+    assert not list(exclusive_groups(needs))
+    assert any(n.kind == "test" and n.value == "R" for n in needs)
+
+
+def test_enumeration_distinguishes_union_of_branches_from_intersection_of_atoms():
+    from app.tally.host.learn_review import anchors, matches
+
+    book = Sources(state("总体仅限 pool=H 或 K。"))
+    condition, = list(anchors(book))
+    h, k = atom("pool", "eq", "H"), atom("pool", "eq", "K")
+    either = dict(field="pool", op="in", values=["H", "K"])
+
+    def covers_source(*branches):
+        return matches(condition, {}, {"population": branches}, book, {})
+
+    assert covers_source([h], [k])
+    assert covers_source([either])
+    assert not covers_source([h, k])
+    assert not covers_source([either, h])
+    assert covers_source([either, h], [k])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["complete", "missing", "inverted", "other_role", "weakened", "unresolved"])
+async def test_an_action_defined_by_a_separate_code_is_required_on_every_qualifying_branch(app, mutation):
+    # Separate definitions are real evidence, not an implicit mapping of 未 to false.
+    source = "分子只计 flag 不为 X 且未封存的项。"
+    text = BASE + "总体限定 pool=R。" + source + "分母只计 score>=5。"
+    if mutation != "unresolved":
+        text += "未封存指 memo 栏为“可用”。"
+    draft = option(quote=source)
+    a = draft["left"]["where"]
+    b = atom("memo", "ne" if mutation == "inverted" else "eq", "可用")
+    if mutation == "other_role":
+        draft["right"]["where"] = {"all": [draft["right"]["where"], b]}
+    elif mutation not in ("missing", "unresolved"):
+        draft["left"]["where"] = {"any" if mutation == "weakened" else "all": [a, b]}
+    result = await app.run(state(text), plan(variants=[draft]), plan(variants=[draft]))
+    assert result["progress"]["can_submit"] is (mutation == "complete"), result["progress"]
+    assert len(app.evaluations) == int(mutation == "complete")
+    if mutation == "complete":
+        refs = result["knowledge"]["claims"][0]["support"]["left.memo"]
+        assert any("未封存的项" in text[i:j] for i, j, _ in refs)
+        assert any("可用" in text[i:j] for i, j, _ in refs)
+
+
+def test_source_linking_uses_literals_and_requires_an_independent_predicate_occurrence():
+    from app.tally.host.learn_review import predicate_links
+
+    book = Sources(state("记录须满足入册且未归档的要求。未归档为档位新。"))
+    assert not list(predicate_links(book))
+    batch = state("原版说明。未归档为档位新。分母仅计完成且未归档的记录。")
+    batch["tables"]["T1"]["columns"]["档位"] = "TEXT"
+    use, declaration, label = list(predicate_links(Sources(batch)))[0]
+    assert label == "未归档"
+    assert (use.slot, use.op, use.value) == ("right.档位", "eq", "新")
+    assert declaration.body == "未归档为档位新。"
+    batch["materials"] = "旧版说明未归档为档位新。分母仅计完成且未归档的记录。"
+    assert not list(predicate_links(Sources(batch)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply,selected", [
+    ("这次我方选择夜班组的意见，按该意见执行。", True),
+    ("主管本次决定采纳夜班组的建议。", True),
+    ("这次不选择夜班组的意见。", False),
+    ("如果本次选择夜班组的意见，能否先比较后果？", False),
+    ("听说主管选择夜班组的意见。", False),
+    ("考虑选择夜班组的意见。", False),
+    ("这次我方选择夜班组的意见，但分母按日班>=4。", False),
+])
+async def test_scoped_choice_refers_to_speaker_not_the_field_in_their_name(app, reply, selected):
+    clauses = ("日班组建议分母按日班>=4", "夜班组主张分母按夜班>=4")
+    source = BASE + "总体限定 pool=R。分子计数，排除 flag=X。分母计数。" + "；".join(clauses) + "。两者择一。"
+    initial = state(source)
+    initial["tables"]["T1"]["columns"].update(日班="INTEGER", 夜班="INTEGER")
+    variants = []
+    for name, sentence in zip(["日班", "夜班"], clauses):
+        opt = option(quote=sentence)
+        opt.update(meaning=name + "值", right=dict(op="count", field=None, where=atom(name, "ge", 4)))
+        variants.append(opt)
+    proposal = plan(variants=variants, question="分母按日班还是夜班限定？")
+    first = await app.run(initial, proposal, proposal)
+    assert first["progress"]["status"] == "interview", first["progress"]
+    answer = dict(issue_id=first["progress"]["issue_id"], answer_kind="decision", response=reply)
+    second = plan(variants=[dict(variants[1], quote=reply)])
+    after = await app.run(first, second, second, incoming=answer)
+    assert (after["knowledge"]["answers"][-1]["state"] == "decision") is selected, after["progress"]
+    assert after["progress"]["can_submit"] is selected, after["progress"]
+    if selected:
+        revoke = dict(answer_kind="correction", response="撤回夜班组先前的意见。")
+        again = await app.run(after, proposal, proposal, incoming=revoke)
+        assert again["progress"]["status"] == "interview", again["progress"]
+        assert again["knowledge"]["answers"][-1]["state"] == "withdrawal"
+
+
+@pytest.mark.parametrize("prior,description", [("两列分别存放 score 和 amount", True),
+                                                 ("这张表有 score、amount", True),
+                                                 ("计入的记录有 score 和 amount", False)])
+def test_dictionary_absence_is_distinct_from_a_negative_qualification(prior, description):
+    from app.tally.host.learn_review import anchors
+    needs = list(anchors(Sources(state(prior + "，不含晋级标记。"))))
+    assert any(n.kind == "absent_column" for n in needs) == description
+    assert any(n.kind == "restriction" and n.op == "negative" for n in needs) != description

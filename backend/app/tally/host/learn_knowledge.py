@@ -70,7 +70,8 @@ NUMBER = re.compile(r"(?:第\s*|(?:选择?|方案|候选|解释|口径)\s*)([一
 
 
 _REFERENCE = re.compile(
-    r"(?:^|[，,。；;\s])(?:我|我们|本次|确认|决定|正式|明确)*(?:采纳|采用|同意|选择|支持|赞成|按)"
+    r"(?:^|[，,。；;\s])(?:我们|我方|我|本人|本方|业务方|业务|主管|负责人|管理方|双方|本次|这次|此次|现在|当前|"
+    r"确认|决定|正式|明确|最终|裁定|批准|同意按|统一|一致|直接|只|就|\s)*(?:采纳|采用|同意|选择|支持|赞成|按)"
     r"\s*([^，,。；;\n]{1,24}?)\s*的?(?:意见|建议|主张|提议|说法)(?=$|[，,。；;\s])")
 
 
@@ -92,7 +93,7 @@ def choose(response, proposal, paths, book, *, recorded=()):
     named = {k for k, v in enumerate(options) if v["meaning"] in clauses}
     speakers = {m[1].strip() for m in _REFERENCE.finditer(response)}
     if speakers:
-        if len(speakers) != 1 or re.search(r"拒绝|不赞成|不采纳|不同意|反对|并非", response):
+        if len(speakers) != 1 or re.search(r"拒绝|不赞成|不采纳|不同意|反对|并非|听说|据说|假如|如果|转述", response):
             return None
         speaker = re.escape(next(iter(speakers)))
         claims = [n for _, n in recorded if n.choice and n.kind == "test"
@@ -407,7 +408,7 @@ class Knowledge:
             fields = self.book.fields(text)
             applies = prior["applies"]
             aligned = any(path.partition(".")[2] in fields for path in applies)
-            previous = re.search(r"(?:上次|此前|刚才|之前|先前|原来|原有|原|前次)(?:的)?(?:选择|决定|确认|意见|答复|裁决)", text)
+            previous = re.search(r"(?:上次|此前|刚才|之前|先前|原来|原有|原|前次)(?:的)?(?:选择|决定|确认|意见|答复|裁决|裁定)", text)
             if not target and not (aligned or (previous and not fields)):
                 record["state"] = "unbound"
                 return
