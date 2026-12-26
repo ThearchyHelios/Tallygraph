@@ -267,3 +267,56 @@ def test_a_repair_requires_the_actual_refuted_prefix_and_authorized_extension(fa
         assert error and not bound
     else:
         assert not error and bound["supplement"]["failed"] == "x"
+
+
+@pytest.mark.parametrize("problem", ["order", "label", "missing", "extra", "none"])
+def test_independent_columns_must_match_declared_business_roles(problem):
+    from app.tally.host.learn_review import anchors
+    state = task().state
+    state["tables"]["T2"]["columns"] = dict(period="DATE", person="TEXT", stream="TEXT")
+    declaration = "period、person、stream 对应服务日、参与者、组别"
+    if problem == "order":
+        declaration = declaration.replace("person、stream", "stream、person")
+    if problem == "label":
+        declaration = declaration.replace("参与者", "档案")
+    if problem == "missing":
+        declaration = declaration.partition(" 对应")[0]
+    if problem == "extra":
+        declaration += "、科类"
+    state["materials"] = "T1 为实收。服务日 stamp 与参与者 rack 和组别 entry 逐日唯一。T2 为独立名册，" + declaration + "。"
+    roster = state["proposal"]["roster"]
+    roster.update(keys=["person", "stream"], day="period")
+    book = Sources(state)
+    error, bound = proof.source_binding(book, state["proposal"], lambda part: True, needs=anchors(book))
+    if problem != "none":
+        assert error and not bound
+    else:
+        assert not error and bound["pair"]["roster"] == roster
+
+
+@pytest.mark.parametrize("case", ["active", "unlisted", "retired", "no_direction", "conflicting", "reversed"])
+def test_independent_source_spans_and_direction_must_agree(case):
+    state = task().state
+    tables = state["tables"]
+    for t in ("T1", "T3"):
+        tables[t] = source("ledger" + t, qty="INTEGER")
+    state["materials"] = "T1 记录回收批次。T2 提供日程。"
+    candidate = state["proposal"]
+    if case != "no_direction":
+        candidate["variants"][0]["left"].update(op="sum", field="qty")
+        state["materials"] += "第一输入对 qty 求和。"
+    if case == "unlisted":
+        candidate["fact"]["table"] = "T3"
+    if case == "retired":
+        state["materials"] += "旧版 T3 记录回收批次。"
+    if case == "conflicting":
+        state["materials"] += "T3 也记录回收批次。"
+    if case == "reversed":
+        candidate["roster"], candidate["fact"] = candidate["fact"], candidate["roster"]
+    book = Sources(state)
+    error, bound = proof.source_binding(book, candidate, lambda p: not p.background)
+    if case in ("active", "retired"):
+        assert not error
+        assert {book.read(ref) for ref in bound["references"]} == {"T1 记录回收批次", "T2 提供日程"}
+    else:
+        assert error and not bound

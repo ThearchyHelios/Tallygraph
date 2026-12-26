@@ -67,6 +67,30 @@ def live(issue):
     return issue["state"] not in CLOSED
 
 
+def offered_choices(state, issue_id):
+    """Derive the response controls from the exact interview, never a later draft."""
+    ledger = state.get("knowledge") or {}
+    item = next((i for i in ledger.get("issues", ()) if i["id"] == issue_id), None)
+    if (not item or item.get("kind") != "decision" or item["state"] not in ("asked", "partial")
+            or not item.get("interview") or item.get("conflicts")):
+        return
+    events = ledger.get("events", ())
+    asked = next((e for e in events if e["id"] == item["interview"] and e["kind"] == "asked"), None)
+    if (not asked or asked["value"]["issue_id"] != issue_id or asked["revision"] < item.get("reopened", 0)
+            or asked["source"] != ledger.get("source")):
+        return
+    displays = [e for e in events if e["kind"] == "options" and e["dependencies"] == [asked["id"]]]
+    if len(displays) != 1:
+        return
+    display, = displays
+    for event in (asked, display):
+        if (event["revision"] != asked["revision"] or event["scope"] != ledger.get("scope")
+                or event["id"] != digest({k: v for k, v in event.items() if k != "id"})):
+            return
+    return {"revision": asked["revision"], "question": asked["value"]["question"],
+            "variants": display["value"]["variants"]}
+
+
 def ordinal(response, n):
     match = re.fullmatch(r"\s*(?:我|本次|确认|决定|使用|按|采用|选(?:择)?|第|方案|解释|口径|候选|\s)*"
                          r"([1-5一二三四五])(?:号|个|条|项|种|方案|解释|口径|候选|执行|计算|。|\s)*", response)
@@ -852,6 +876,10 @@ class Knowledge:
 
     def selected(self, slot, rule):
         if self.last:
+            # A condition with no explicit side has the same unique input
+            # here as in Review.conditions. Never borrow the population.
+            if root(slot) == "condition" and not rule.get("right"):
+                slot = "left" + slot[len("condition"):]
             value = facets(self.last, rule).get(slot)
             return any(r["state"] == "decided" and r.get("selected", {}).get(slot) == value
                        for r in self.issues if value)

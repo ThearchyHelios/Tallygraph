@@ -187,6 +187,10 @@ def view(row):
         elif not progress["can_submit"] and progress.get("status") == "review":
             progress.update(status="data", reason="旧稿或当前试算缺少可复核的同版送审依据。",
                             resume="保留原记录，核实来源并重新学习后再送审。")
+        elif progress.get("issue_id"):
+            from .learn_knowledge import offered_choices
+            if offer := offered_choices(result, progress["issue_id"]):
+                progress["offer"] = offer
         result["progress"] = progress
     return result
 

@@ -400,3 +400,22 @@ def test_choice_between_the_same_atoms_in_different_branches_survives_a_third_op
     assert not mem.protect(program(conjunction))
     assert mem.protect(program(disjunction))
     assert mem.protect(program(third))
+
+
+def test_response_controls_show_only_the_actual_offer_and_expire_with_it():
+    from app.tally.host.learn_knowledge import offered_choices
+    data, mem, review = turn(state(LOW + "。"), discover=True)
+    original = program(limits(), limits("gt"))
+    row = offer(mem, original, "分母应采用哪个下界？", source=LOW)
+    mem.asked(row, row["question"])
+    logged = save(data, mem, review, original)
+    logged["proposal"]["variants"].reverse()
+    uid = row["id"]
+    assert offered_choices(logged, uid)["variants"] == original["variants"]
+    assert not offered_choices(logged, "wrong")
+    for key, value in (("state", "decided"), ("reopened", 2), ("conflicts", [1])):
+        changed = deepcopy(logged)
+        next(r for r in changed["knowledge"]["issues"] if r["id"] == uid)[key] = value
+        assert not offered_choices(changed, uid)
+    next(e for e in logged["knowledge"]["events"] if e["kind"] == "options")["value"]["variants"].reverse()
+    assert not offered_choices(logged, uid)

@@ -70,6 +70,16 @@ function nextAttempt(path: string, body: Data, actions: Data[], recovery: Return
     ...(recovery.uncertain ? { acknowledge_action: recovery.uncertain.action } : {}) } }
 }
 
+function Explanation({ value, index }: { value: Data; index: number }) {
+  return <>
+    <strong>解释 {index + 1}　{value.meaning}</strong>
+    <p>依据　「{value.quote}」</p>
+    <p>总体　{scopeText(value.population)}</p>
+    <p>{value.right ? '分子' : '计算'}　{term(value.left)}</p>
+    {value.right && <p>分母　{term(value.right)}</p>}
+  </>
+}
+
 function Proposal({ item }: { item: Data }) {
   const prop = item.proposal
   const name = (id: string) => item.tables[id].name + ' · ' + item.tables[id].table
@@ -80,11 +90,7 @@ function Proposal({ item }: { item: Data }) {
       <p>应报依据　{prop.roster ? name(prop.roster.table) + ' · ' + [prop.roster.day, ...prop.roster.keys].join('、') : '尚缺'}</p>
     </div>
     {prop.variants.map((v: Data, i: number) => <div className="tg-note" key={i}>
-      <strong>解释 {i + 1}　{v.meaning}</strong>
-      <p>依据　「{v.quote}」</p>
-      <p>总体　{scopeText(v.population)}</p>
-      <p>{v.right ? '分子' : '计算'}　{term(v.left)}</p>
-      {v.right && <p>分母　{term(v.right)}</p>}
+      <Explanation value={v} index={i} />
     </div>)}
     {prop.unresolved.map((v: string, i: number) => <p className="tg-warn" key={i}>{v}</p>)}
   </section>
@@ -249,6 +255,16 @@ export function Learn({ sources, refresh, reload, review }: {
         <Field label="适用范围（可选）"><input className="field" value={scope} onChange={e => applyTo(e.target.value)} /></Field>
       </div>
       {answerKind === 'decision' && <p>本次确认只用于学习任务。正式定义和本地绑定需另行审核。</p>}
+      {answerKind === 'decision' && item.progress?.offer && <fieldset className="tg-stack">
+        <legend>第 {item.progress.offer.revision} 版提问时的选项</legend>
+        <p>{item.progress.offer.question}</p>
+        {item.progress.offer.variants.map((v: Data, i: number) => <div className="tg-note" key={i}>
+          <Explanation value={v} index={i} />
+          <button type="button" className="btn" disabled={blocked || !!text.trim()}
+            onClick={() => edit(`选择第${i + 1}个`)}>填入解释 {i + 1}</button>
+        </div>)}
+        <p>选项只填入空白答复。请核对适用范围后再提交。也可直接填写需要补证或修改的内容。</p>
+      </fieldset>}
     </>}
     <Field label={item ? '用业务语言回答、补充依据或纠正' : '业务资料与希望建立的概念'}>
       <textarea className="field" maxLength={item ? 6000 : 24000} value={text} rows={6}
