@@ -4,12 +4,14 @@ from __future__ import annotations
 import re
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import date, timedelta
+from unicodedata import numeric
 from typing import Literal
 
 from langchain_core.tools import tool
 from pydantic import Field, ValidationError
 
-from ..contracts import Contract, Refusal, digest
+from ..contracts import Contract, Period, Refusal, digest
 from . import agent, learning, trials
 from .learn_knowledge import NONBINDING, Knowledge, proposal_input
 from .learn_review import (
@@ -82,6 +84,55 @@ def stated_change(text):
     signatures = list(_SIGNATURE.finditer(text))
     return bool(signatures) and not any(
         _NEGATED_ACTION.search(text[:hit.start()]) for hit in [*signatures, *_MOVES.finditer(text)])
+
+
+
+# Only for relative claims about the current finite snapshot. The
+# independent trial, not this reference, establishes its actual window.
+_NUMBER_DAY = r"(?:[1-9][0-9]*|[一二两三四五六七八九十])"
+_DAY_INDEX = re.compile(rf"第\s*({_NUMBER_DAY})\s*(?:个)?(?:业务)?[日天]|首日|最后一[日天]|末日")
+_COUNT_DAYS = re.compile(rf"(?<![第0-9一二两三四五六七八九十月/-])({_NUMBER_DAY})\s*(?:个)?(?:业务)?[日天]")
+
+
+def observed_window(book, notice, domain):
+    """Propose a position within the observed days, not an authorised start date."""
+    def number(value):
+        return int(value) if value.isdigit() else int(numeric(value.replace("两", "二")))
+
+    indices = list(_DAY_INDEX.finditer(notice.body))
+    if len(indices) != 1 or not domain:
+        return
+    # Do not use a preceding snapshot, select one among multiple spans,
+    # or infer an unseen business day from the order in which rows arrived.
+    spans = []
+    for part in book.parts:
+        if part.background:
+            continue
+        body = part.body
+        if re.search(r"\d{4}[-/年]|起算|生效期|节假日|工作日|间隔|停报|隔日|跳过|前一批", body):
+            return
+        if (not part.choice and not re.search(r"可能|大约|预计|猜测|建议|暂定|假设|上批|此前|历史|之前", body)
+                and re.search(r"本次|本期|本批|当期|当前|这次|本轮|本版", body)
+                and re.search(r"观察|观测|核算|统计|核对|覆盖|记录期|数据期|采集|区间|期间|窗口|周期|报送", body)
+                and not re.search(r"多(?:期|个)|[两二三四五六七八九十2-9]个(?:观察|核算|统计|采集|数据)?(?:窗口|期|区间)|保留期|有效期|保留|留存|旧版", body)):
+            for match in _COUNT_DAYS.finditer(body):
+                if body[:match.start()].rstrip().endswith(("第", "最后")):
+                    continue
+                spans.append((number(match[1]), book.reference(part)))
+    if len(spans) != 1:
+        return
+    size, source = spans[0]
+    try:
+        days = sorted({date.fromisoformat(key[0]) for key in domain})
+        if len(days) != size or (days[-1]-days[0]).days+1 != size:
+            return
+        period = Period(start=days[0], end=days[-1]+timedelta(days=1))
+    except (TypeError, ValueError, OverflowError):
+        return
+    index, = indices
+    pos = number(index[1]) if index[1] else 1 if index[0] == "首日" else size
+    if 1 <= pos <= size:
+        return dict(source=source, day=days[pos-1].isoformat(), ordinal=pos, period=period.wire(), verified=False)
 
 
 class Issue(Contract):
@@ -200,6 +251,8 @@ class Session:
         self.stage = None
         self.evaluated = {}
         self.membership = None
+        self.observed = None
+        self.control_link = None
         self.mapping_checks = [part for part in self.book.parts
                                if not part.background and len(part.fields) > 1
                                and re.search(r"哪一?列|那一?列|列名|区分列|字段映射|对应列|which column", part.body, re.I)
@@ -480,6 +533,11 @@ class Session:
             raise agent.Repair("仅能逐条核对已签发且明确的增删记录。保留不确定项。")
         # Only an unambiguous day shared by all members may be inherited.
         days = set(re.findall(r"(?<!\d)\d{4}-\d\d-\d\d(?!\d)", change.body))
+        window = observed_window(self.book, change, domain) if not days else None
+        if window:
+            days = {window["day"]}
+        if not days:
+            raise agent.Repair("无法唯一定位本版业务日。核对当前观察期间和对应原句，不可从旧批次借用起点。")
         checked = set()
         for i, (move, item) in enumerate(zip(moves, observations)):
             if (not isinstance(item, dict) or set(item) != {"key", "present"} or type(item["present"]) is not bool
@@ -501,9 +559,10 @@ class Session:
         claim, = answer["unresolved"]
         answer["unresolved"] = []
         self.memory.ledger.setdefault("adjustments", []).append(dict(
-            kind="membership", scope="snapshot", revision=self.turn.revision, claim=claim, ref=self.book.reference(change),
+            kind="membership", scope="snapshot", window=window, revision=self.turn.revision, claim=claim, ref=self.book.reference(change),
             observations=observations, probes=digest(self.work["probes"]), before=digest(draft), after=digest(answer)))
-        self.memory.actions.append("已逐项核实签发说明中的增删对象和同版完整联合键域。仅证实本版数据，未裁决效力或改变业务规则。")
+        self.observed = window
+        self.memory.actions.append("已核对签发说明中的增删对象和本版完整联合键域。未裁决效力或改变业务规则。")
         self.membership = None
         return answer
 
@@ -629,6 +688,72 @@ class Session:
             item["needs_policy"] = True
             return item
 
+    async def missing_control(self, prop):
+        """Look for a testable control hypothesis, never nominate independence from shape."""
+        stopped = Stop("material", "尚未建立独立逐日应报依据。", "补充独立清单或标明对应关系。",
+                       self.memory.issue("roster", "material", reason="独立来源尚未绑定"))
+        if self.repairing or ("control",) in self.attempts:
+            return self.failed or stopped
+        fact = prop["fact"]
+        tables = self.book.tables
+        source = tables[fact["table"]]
+        columns = [fact["day"], *fact["keys"]]
+        eligible = []
+        for name, table in tables.items():
+            if name == fact["table"] or not table.get("snapshot_id"):
+                continue
+            if any(table.get(k) != source.get(k) for k in ("source_id", "snapshot_id")):
+                continue
+            if not all(table["columns"].get(col) == source["columns"][col] for col in columns):
+                continue
+            for part in self.book.parts:
+                text = part.body
+                if (part.choice or NONBINDING.search(text) or self.memory.unusable(self.book.reference(part))
+                        or re.search(r"未提供|无独立|暂无|缺少|不再|并非|不是|不独立|非独立|不可|无法|不得|待确认", text)):
+                    continue
+                if (not re.search(r"独立|事前|预先|预定|应报|应有|应到", text)
+                        or not re.search(r"登记|名单|清单|名册|注册|应报|计划|台账|底册|清册", text)):
+                    continue
+                # A named source, or an explicit contrast of expected vs actual,
+                # is required even when just one other table is available.
+                if (mentions(text, table["table"]) or mentions(text, name)
+                        or re.search(r"实际|事实|实收|实报|实到|实测|返回|已收", text)):
+                    eligible.append((name, part))
+                    break
+        if len(eligible) != 1:
+            return stopped
+        other, part = eligible[0]
+        if not self.turn.share_values:
+            return Stop("permission", "资料中有可核来源，但未获准分享对应检查。", "提供已核对的身份关系或授权检查。", stopped.issue)
+        tool = next((t for t in self.tools if t.name == "check_correspondence"), None)
+        if not tool:
+            return Stop("tool", "无法核实应报与事实的对应关系。", "提供独立对应证据或恢复对应检查。", stopped.issue)
+        args = dict(table=fact["table"], day=fact["day"], keys=fact["keys"],
+                    other_table=other, other_day=fact["day"], other_keys=fact["keys"])
+        try:
+            result = await tool.ainvoke(args)
+        except Refusal as exc:
+            if classify(exc.code) == "auth" or (exc.status == 403 and classify(exc.code) != "permission"):
+                raise
+            return problem(exc.code)
+        except (agent.Repair, ValidationError):
+            return problem("probe_unavailable")
+        verdict = result.get("summary", {}).get("one_to_one")
+        self.memory.actions.append("原文提示独立来源，按授权目录的同名同型身份核对两表。")
+        self.memory.ledger["shared_data"] = True
+        self.control_link = dict(table=other, day=fact["day"], keys=fact["keys"])
+        self.repairing = (effects(prop), "missing_control")
+        self.failed = stopped
+        if verdict == "no_counterexample":
+            note = "同日同键未见对应反例。"
+        elif verdict == "counterexample":
+            note = "已有对应反例，保留不符并检查覆盖，不能删减对象。"
+        else:
+            note = "没有充分的对应证据，保留限制。"
+        return self.repair(("control",), "资料指出可核来源，当前缺 roster。" + note +
+                           "核对后仅补原文确有依据的 roster 映射，保留全部解释、条件及待决选择。"
+                           "一致不证明独立性。依据与已查列：" + encode([part.body[:145],args]), stopped)
+
     async def finish(self, obj):
         if (self.memory.last and self.memory.new and self.memory.new["state"] == "requested"
                 and not self.stage and (set(obj) == {"question"} or len(self.memory.last["variants"]) > 1)):
@@ -662,6 +787,13 @@ class Session:
         for clarification in [question, *prop.get("unresolved", [])]:
             if clarification and re.search(OBSERVATION, clarification, re.I) and not self.work["probes"]:
                 return await self.fetch(self.question(clarification))
+        if self.control_link:
+            if prop.get("roster") != self.control_link:
+                return self.repair("control_link", "只补充已取证的对应关系，禁止切换来源或改变键顺序。", self.failed)
+            # Compare the repaired plan after the same evidence-backed code
+            # normalisation used when the incomplete proposal was recorded.
+            if stop := await self.verify_literals(prop):
+                return stop
         plans = effects(prop)
         paths = differing(plans) if len(plans) > 1 else []
         if self.repairing:
@@ -669,7 +801,7 @@ class Session:
             if changed:
                 return self.repair("lost", "不得通过删除或替换条件消除试算错误。保留原输入及资格：" + "、".join(changed),
                                    self.failed)
-        stop = await self.verify_literals(prop) or await self.verify_codes(prop)
+        stop = (None if self.control_link else await self.verify_literals(prop)) or await self.verify_codes(prop)
         if stop:
             return stop
         gaps = self.review.check(answer, basis)
@@ -716,8 +848,7 @@ class Session:
             row["options"] = len(set(digest(plan) for plan in plans))
         self.stage = answer
         if not prop.get("roster"):
-            return Stop("material", "没有独立逐日应报依据。", "提供可与事实按业务日和键逐项核对的独立清单。",
-                        self.memory.issue("roster", "material", reason="缺独立应报清单"))
+            return await self.missing_control(prop)
         key = digest(prop)
         if key in self.evaluated:
             self.stage, stopped = self.evaluated[key]
@@ -736,7 +867,7 @@ class Session:
     @staticmethod
     def repair_paths(code):
         return {
-            "member_unconfirmed": set(), "population_gap": {"identity", "time", "roster"},
+            "missing_control": {"roster"}, "member_unconfirmed": set(), "population_gap": {"identity", "time", "roster"},
             "duplicate_fact": {"identity", "roster"}, "invalid_date": {"time", "roster"},
             "numeric_type": {"types"}, "boolean_type": {"types"}, "not_numeric": {"types"},
             "physical_type": {"types"}, "null_identity": {"identity", "roster"},
@@ -813,6 +944,12 @@ class Session:
             return self.failed
         if not trial.get("vector") or not all(v.get("snapshot") for v in trial["vector"].values()):
             return Stop("data", "试算来源无法固定版本。", "选用同一批次可固定的快照再核对。")
+        if self.observed:
+            if feedback.get("period") != self.observed["period"]:
+                return Stop("material", "试算期间与序日核对窗口不符。", "提供当版的起止日期和变更所属业务日。",
+                            self.memory.issue("time", "material", reason="缺少同版日期对应依据"))
+            self.observed["verified"] = True
+            self.memory.actions.append("序日仅按本次两侧完整日期域及试算期间定位，未认定文书的绝对起算日或长期效力。")
         self.failed = None
         if self.repairing:
             self.memory.actions.append("局部修正后已重新试算，旧失败记录仍保留。")
@@ -952,6 +1089,8 @@ class Session:
         work, memory = self.work, self.memory
         if self.stage:
             work.update({k: v for k, v in self.stage.items() if k != "question"})
+        if self.observed and not self.observed["verified"]:
+            memory.issue("time", "material", reason="序日对应的观察窗口尚未通过本版试算核验")
         issue = stop.issue
         if stop.status == "interview":
             work["question"] = issue["question"]

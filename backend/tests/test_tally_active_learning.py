@@ -1596,3 +1596,122 @@ async def test_structural_basis_cannot_invent_or_broaden_evidence(app, reason):
 async def test_current_physical_effect_is_not_authority_to_decide_policy(app, monkeypatch, claim, qualification, valid):
     doc = "已签署的变更清单：删除 2032-01-09 东区 B2，新增同日东区 B4。" + qualification
     await check_moves(app, monkeypatch, "" if valid else "scope", doc, claim)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["both_roles", "named", "no_permission", "conflict", "unspecified",
+                                   "unrelated", "withdrawn", "multiple", "different_source", "unconfirmed",
+                                   "repeated", "drift", "other_binding", "other_key"])
+async def test_control_mapping_must_be_sourced_checked_and_proposed(app, monkeypatch, case):
+    scope = "本次事前独立登记与实际记录都按相同业务日和标识对照。"
+    if case == "named":
+        scope = "expected 另为独立应报名册，按业务日和相同标识核对。"
+    if case == "unrelated":
+        scope = "附件 expected 仅供示例，非独立清单。"
+    if case == "unspecified":
+        scope = ""
+    if case == "withdrawn":
+        scope = "事前独立登记已经作废，与实际数据不再对应。"
+    data = state(BASE+scope+EITHER)
+    if case == "different_source":
+        data["tables"]["T2"]["source_id"] = "other"
+    if case == "multiple":
+        data["tables"]["T3"] = dict(data["tables"]["T2"], table="third")
+    stub = alternatives()
+    stub["roster"] = None
+
+    def available(s, p, work, turn):
+        @tool
+        async def check_correspondence(table: str, keys: list[str], day: str, other_table: str,
+                                       other_keys: list[str], other_day: str):
+            """Confirm or challenge a provisional common identity."""
+            assert table=="T1" and other_table=="T2" and keys==other_keys==["node_id","seq"]
+            assert day==other_day=="work_day"
+            app.reads.append("pair")
+            status = {"conflict":"counterexample", "unconfirmed":"insufficient"}.get(case,"no_counterexample")
+            return {"summary":{"one_to_one":status}}
+        return [check_correspondence]
+    monkeypatch.setattr(active, "tools_for", available)
+    again = alternatives() if case in ("both_roles","named","drift","other_binding","other_key") else deepcopy(stub)
+    if case == "drift":
+        again["variants"].pop()
+    if case == "other_binding":
+        again["roster"]["table"] = "T1"
+    if case == "other_key":
+        again["roster"]["keys"].reverse()
+    current = await app.run(data, stub, *([again]*5), share_values=case!="no_permission")
+    assert app.reads == (["pair"] if case in ("both_roles","named","conflict","unconfirmed","repeated","drift","other_binding","other_key") else [])
+    if case in ("both_roles","named"):
+        assert current["question"] and current["progress"]["status"]=="interview"
+        assert len(current["proposal"]["variants"])==2 and len(app.evaluations)==1
+        assert len(app.prompts)==2 and "roster" in app.prompts[-1][-1]
+    else:
+        assert not current["progress"]["can_submit"] and not current["question"] and not app.evaluations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["middle", "last", "numeric", "first", "wrong_index", "calendar_gap", "different_scope",
+                                   "other_window", "no_anchor", "wrong_receipt", "two_ordinals", "uncertain",
+                                   "negative", "explicit_period", "incomplete", "repeated_window", "retention", "prior", "two_sources"])
+async def test_relative_source_day_needs_a_single_complete_window_and_checked_trial(app, monkeypatch, kind):
+    valid = kind in ("middle", "last", "numeric", "first")
+    days = ["2032-01-31", "2032-02-01", "2032-02-02"]
+    position = {"first":0, "last":2}.get(kind,1)
+    word = {"first":"首日", "last":"最后一天", "numeric":"第2天",
+            "wrong_index":"第三天", "two_ordinals":"第二天或第三天"}.get(kind,"第二天")
+    declaration = "本批共观察三天。"
+    if kind == "calendar_gap":
+        days[-1] = "2032-02-03"
+    if kind == "different_scope":
+        declaration = "上批共观察三天。"
+    if kind == "repeated_window":
+        declaration += "本次另有三天观察。"
+    if kind == "other_window":
+        declaration = "本次共观察四天。"
+    if kind == "no_anchor":
+        declaration = ""
+    if kind == "uncertain":
+        declaration = "本次可能观察三天。"
+    if kind == "explicit_period":
+        declaration += "观察从 2031-12-18 起。"
+    if kind == "retention":
+        declaration = "本次保留三天后归还。"
+    if kind == "prior":
+        declaration = "本次引用旧版的三天观察样例。"
+    if kind == "two_sources":
+        declaration = "本批存在两个观察期，各为三天。"
+    change = f"已签发的清单调整，{word}移除西岸 D7，补入西岸 A9。"
+    if kind == "negative":
+        change = change.replace("移除", "并未移除")
+    old = [days[position],"西岸","D7"]
+    new = [days[position],"西岸","A9"]
+
+    def tools(s, p, work, turn):
+        @tool
+        async def check_correspondence(table: str, keys: list[str], day: str, other_table: str,
+                                       other_keys: list[str], other_day: str):
+            """双侧核验。"""
+            return {"summary":{"one_to_one":"no_counterexample"}}
+        @tool
+        async def check_distribution(table: str, columns: list[str], types: dict):
+            """按完整身份分组。"""
+            return {"summary":{"common":[[[d,"西岸","A9"],1] for d in reversed(days)],
+                               "distinct":len(days), "unknown":int(kind=="incomplete"), "excluded":0}}
+        return [check_correspondence,check_distribution]
+    monkeypatch.setattr(active, "tools_for", tools)
+    async def evaluate(*args, **kwargs):
+        proof = await app.evaluate(*args, **kwargs)
+        proof["feedback"]["period"] = {"start":"2032-01-30" if kind=="wrong_receipt" else days[0],"end":"2032-02-03"}
+        return proof
+    monkeypatch.setattr(active.trials,"evaluate",evaluate)
+    draft = plan(unresolved=["本批记录是否已按签发说明同步？"])
+    data = {"membership":[dict(key=old,present=False),dict(key=new,present=True)]}
+    result = await app.run(state(ALL+declaration+change), draft, *([data]*5), share_values=True)
+    assert result["progress"]["can_submit"] is valid, result["progress"]
+    if valid:
+        proof = result["knowledge"]["adjustments"][-1]["window"]
+        assert proof["day"] == days[position] and proof["period"] == result["trial"]["feedback"]["period"]
+        assert proof["verified"] and result["knowledge"]["answers"]==[]
+        assert len(app.evaluations)==1 and not result["question"]
+    elif kind == "wrong_receipt":
+        assert len(app.evaluations)==1
+        assert result["progress"]["open"]
