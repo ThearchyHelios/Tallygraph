@@ -65,7 +65,7 @@ async def example(request, tmp_path, monkeypatch, scratch_source, wire):
                 first["variants"][0]["left"]["where"]["field"] = y
             if not control:
                 first["roster"] = None
-            sequence = ([extra] if extra else []) + [first, first if wrong else plan, plan, plan, plan, plan]
+            sequence = (extra if isinstance(extra, list) else [extra] if extra else []) + [first, first if wrong else plan, plan, plan, plan, plan]
             wire.responses.extend(reply(json.dumps(p, ensure_ascii=False)) for p in sequence)
             study = await learning.begin(session, person, body)
             return person, study, wire, body, plan
@@ -224,3 +224,55 @@ async def test_reused_observation_is_limited_to_the_declared_obligation(example)
     bad = deepcopy(study)
     bad["trial"]["feedback"]["results"][0]["proof"]["external"]["basis"] = "different"
     assert not learn_eligibility.verified(bad)
+
+
+@pytest.mark.parametrize("kind", ["left_first", "right_first", "incomplete", "unrelated"])
+async def test_separate_authorized_profiles_cover_the_same_pinned_columns(example, request, kind):
+    _, x, y = request.node.callspec.params["example"]
+
+    def scan(t, col):
+        return {"tool": "profile", "args": {"table": t, "columns": [col]}}
+
+    extra = [scan("T1", c) for c in ([y, x] if kind == "right_first" else [x, y])]
+    if kind == "unrelated":
+        extra.insert(0, scan("T2", "serial"))
+    pairs = [("AA", "AA"), ("BB", "XX")]
+    if kind == "incomplete":
+        pairs = [("AA", "AA")] + [(f"V{i}", "XX") for i in range(10)] + [("BB", "XX")]
+    person, state, wire, _, _ = await example(pairs, mapping=True, extra=extra)
+    assert state["progress"]["status"] == "review", (state["progress"]["reason"], state["resources"]["used"])
+    await reload_and_check(person, state, True)
+    assert state["resources"]["used"]["probes"] == len(extra) + (kind == "incomplete")
+    assert len(wire.requests) == len(extra) + 1
+    assert state['resources']['used']['interviews'] == 0
+    checks = state["progress"]["checks"]
+    final = next(c for c in checks if c.get("proposal"))
+    assert [r["kind"] for r in final["scheduled"]] == (["probe", "trial"] if kind == "incomplete" else ["trial"])
+    mapping, = [c for c in final["checks"] if c["purpose"] == "mapping"]
+    assert mapping["finding"] == "supported"
+    scans = [row for row in state["probes"] if row["tool"] == "profile" and row["table"] == "T1"]
+    assert mapping["observations"] == list(map(digest, scans))
+    table = state["tables"]["T1"]
+    sid = table["source_id"]
+    join = learn_path.combine_profiles
+    fields = {x, y}
+    assert join(scans, fields, "T1", table)
+    assert not join(scans[:1], fields, "T1", table)
+    assert not join(scans, fields, "T2", table)
+    assert not join(scans, fields, "T1", dict(table, snapshot_id=None))
+    assert not join(scans, fields, "T1", dict(table, domain="changed"))
+    for key in ("snapshot", "domain", "sha", "source"):
+        mismatched = deepcopy(scans)
+        mismatched[1]["vector"][sid][key] = "other"
+        assert not join(mismatched, fields, "T1", table)
+    other = deepcopy(scans)
+    other[0]["vector"][sid]["schemas"] = {"T2": "other"}
+    assert not join(other, fields, "T1", table)
+    for key, value in (("truncated", True), ("content", ""), ("row_count", 0)):
+        incomplete = deepcopy(scans)
+        incomplete[1]["receipts"][0][key] = value
+        assert not join(incomplete, fields, "T1", table)
+    restricted = deepcopy(scans)
+    restricted[1]["args"]["where"] = {}
+    assert not join(restricted, fields, "T1", table)
+    assert not join([scans[0], dict(scans[1], status="permission")], fields, "T1", table)

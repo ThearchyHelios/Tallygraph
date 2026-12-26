@@ -21,6 +21,47 @@ def findings(work, revision, purpose, finding, *, refs=(), issue="", probe=None,
     work.setdefault("_findings", []).append(item)
 
 
+def combine_profiles(probes, names, table, asset):
+    """Combine only marginal counts for the same complete, pinned population.
+
+    These profiles have no filters. Their projected schemas differ by design.
+    They cannot establish row co-occurrence, a key, or a relationship.
+    """
+    from .learn_eligibility import receipts_match
+
+    sid = asset.get("source_id")
+    if not sid or not asset.get("snapshot_id"):
+        return
+    values, contributing = {}, []
+    version = None
+    for entry in probes:
+        if (entry.get("table") != table or entry.get("tool") != "profile"
+                or entry.get("status") != "observed" or not names.intersection(entry.get("summary", {}))):
+            continue
+        args = entry.get("args") or {}
+        vector = entry.get("vector") or {}
+        pin = vector.get(sid) or {}
+        if (set(args) != {"table", "columns"} or args["table"] != table
+                or set(args["columns"]) != entry["summary"].keys()
+                or set(vector) != {sid} or set(pin.get("schemas", {})) != {table} or not pin.get("sha")
+                or pin.get("snapshot") != asset["snapshot_id"]
+                or any(not pin.get(k) or pin[k] != asset.get(k) for k in ("source", "domain"))
+                or not receipts_match(entry) or len(entry["receipts"]) != 1):
+            return
+        current = (pin["sha"], entry["receipts"][0]["row_count"])
+        if version is not None and current != version:
+            return
+        version = current
+        selected = {k: v for k, v in entry["summary"].items() if k in names}
+        if any(k in values and values[k] != v for k, v in selected.items()):
+            return
+        if selected.keys() - values.keys():
+            contributing.append(digest(entry))
+            values.update(selected)
+    if values.keys() == names and len(contributing) > 1:
+        return values, contributing
+
+
 def distribution_support(summary, targets):
     """Check a finite, explicit set, not an entire column inferred from a top-k sample.
 

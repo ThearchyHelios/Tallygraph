@@ -402,12 +402,20 @@ class Session:
         if not prop and len({p.get("table") for p in probes}) > 1:
             return self.repair(("mapping_source", part.start), "先按资料定位目标事实表和待核列，不能用另一来源的画像。",
                                Stop("material", "多个来源均有候选列。", "核对原文中的事实表及用途。"))
-        if not probes or not self.turn.share_values:
+        table = prop["fact"]["table"] if prop else None
+        combined = None
+        if table and not probes and self.turn.share_values:
+            combined = learn_path.combine_profiles(self.work["probes"], names, table, self.book.tables[table])
+        if combined:
+            values, receipts = combined
+            context = {"observations": receipts}
+        elif probes and self.turn.share_values:
+            values = {field: probes[-1]["summary"][field] for field in part.fields}
+            context = {"probe": probes[-1]}
+        else:
             lookup = self.memory.issue("condition", "fact", part.body, refs=[self.book.reference(part)],
                                        reason="需核对候选映射的实际取值")
-            return await self.fetch(lookup, mapping=part, table=prop["fact"]["table"] if prop else None)
-        probe = probes[-1]
-        values = {field: probe["summary"][field] for field in part.fields}
+            return await self.fetch(lookup, mapping=part, table=table)
         analysis = column_evidence(part, values)
         ref = [part.start, part.end, digest(part.body)[:16]]
         if not analysis or not analysis.get("条件"):
@@ -423,7 +431,7 @@ class Session:
                         continue
                     column = row[0]
                     targets = analysis["条件"]
-                    query = dict(table=probe["table"], columns=[column],
+                    query = dict(table=table or probes[-1]["table"], columns=[column],
                                  where={"field": column, "op": "in", "values": targets})
                     try:
                         answer = await check.ainvoke(query)
@@ -447,7 +455,7 @@ class Session:
             finding = ("conflict" if sum(r[-1] == "满足" for r in rows) > 1 else
                        "partial" if any(r[-1] == "未知" for r in rows) else "refuted")
             learn_path.findings(self.work, getattr(self.turn, "revision", None), "mapping", finding,
-                                refs=[ref], probe=probe)
+                                refs=[ref], **context)
             return Stop("data", "当前列取值未能唯一证明对应关系。",
                         "补充完整值域、列选择依据或明确的列对应。摘要中未出现的值不能当成不存在。")
         if prop and not prop.get("unresolved"):
@@ -460,8 +468,8 @@ class Session:
             # the source itself prescribes a column-wide containment test.
             matches = all(cols == {analysis["可定位"]} for cols in relevant)
             learn_path.findings(self.work, getattr(self.turn, "revision", None), "mapping",
-                                "supported" if matches else "refuted", refs=[ref], probe=probe,
-                                selected=analysis["可定位"])
+                                "supported" if matches else "refuted", refs=[ref],
+                                selected=analysis["可定位"], **context)
             if matches:
                 return
         # Only the visible positive descriptions can ground an input. Neither
