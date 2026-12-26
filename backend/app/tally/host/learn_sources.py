@@ -391,6 +391,18 @@ _CONTAINMENT = re.compile(
     r"(?P<list>[^，。；;！？?\n]{1,160}?)(?=的(?:那|该|一|[^\s,，]{0,4}列)|才是|[，。；;！？?\n]|$)", re.I)
 
 
+def column_targets(part):
+    """Only the original, completely enumerated premise of a column lookup."""
+    match = _CONTAINMENT.search(part.body)
+    if not match:
+        return []
+    tokens = [v.strip(" \t“”‘’\"'") for v in re.split(r"、|,|以及|并且|和|与|及|\band\b", match["list"], flags=re.I)]
+    if not 2 <= len(tokens) <= 8 or len(set(tokens)) != len(tokens) or not all(
+            re.fullmatch(r"[-\w.+/%]{1,45}", v) for v in tokens):
+        return []
+    return tokens
+
+
 def column_evidence(part, summary):
     """Check a stated list against each entire column, independently of row-level tests.
 
@@ -400,12 +412,10 @@ def column_evidence(part, summary):
     """
     if any(f not in summary for f in part.fields):
         return None
-    match = _CONTAINMENT.search(part.body)
-    if not match:
-        return None
-    tokens = [v.strip(" \t“”‘’\"'") for v in re.split(r"、|,|以及|并且|和|与|及|\band\b", match["list"], flags=re.I)]
-    if not 2 <= len(tokens) <= 8 or len(set(tokens)) != len(tokens) or not all(
-            re.fullmatch(r"[-\w.+/%]{1,45}", v) for v in tokens):
+    tokens = column_targets(part)
+    if not tokens:
+        if not _CONTAINMENT.search(part.body):
+            return None
         return {"状态": "列选择依据未能逐项定位", "可定位": None}
     rows = []
     for field in part.fields:

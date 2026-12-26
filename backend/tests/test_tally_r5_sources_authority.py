@@ -71,3 +71,20 @@ def test_observed_window_is_a_fact_and_does_not_decide_eligibility():
     assert not window.background and evidence["kind"] == "observation"
     assert evidence["currency"] == "current" and not evidence["active"]
     assert book.authority(rule.start, rule.end)["active"]
+
+
+@pytest.mark.parametrize("premise,tokens", [
+    ("同时包含 J9 和 K4 的那一列", ["J9", "K4"]),
+    ("同时出现 C、D、F 的列", ["C", "D", "F"]),
+    ("同时包含 D 和 D 的那一列", []), ("同时出现 C 的列", []), ("仅核对列名", []),
+])
+def test_column_discovery_and_verification_use_the_same_independent_premise(premise, tokens):
+    from app.tally.host.learn_sources import column_evidence, column_targets
+
+    [part] = material("weight 和 seat 中，" + premise + "。").parts
+    assert column_targets(part) == tokens
+    profile = {"weight": dict(distinct=0, common=[]), "seat": dict(distinct=1, common=[["Z", 1]])}
+    result = column_evidence(part, profile)
+    assert not (result or {}).get("可定位")
+    assert (result or {}).get("条件", []) == tokens
+    assert (result is None) == (premise == "仅核对列名")
