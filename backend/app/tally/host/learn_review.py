@@ -812,9 +812,17 @@ class Review:
                            n.text(self.book))]
         return definitions[0] if len(definitions) == 1 else None
 
-    def unresolved_class(self, question):
+    def unresolved_class(self, question, *, proposed=True):
         """Link a business question to a required class with no authoritative criterion."""
         missing = [g for g in self.gaps if g["kind"] == "restriction" and "." not in g["slot"]]
+        if not proposed:
+            # Without a proposed rule the question alone is not a gap.
+            # Anchor it to a required but undefined category in the source.
+            missing = [{"slot": n.slot, "ref": n.cite(self.book)} for n in self.needs
+                       if n.kind == "restriction" and not n.field and not n.op
+                       and n not in self.exempt and not n.background and not n.choice
+                       and self.class_name(n) and self.class_name(n) in question
+                       and not self.defined_by(n)]
         if not missing:
             return
         slot = missing[0]["slot"]
@@ -838,7 +846,7 @@ class Review:
         # Both relevance and the need for a policy decision must be supported
         # by independent sources. A mere column mention is not a question.
         policy = any(not part.background and re.search(
-            r"有权|无权|须由|需由|决定权|裁定|裁决|签发|尚无|未定|尚未|未给出|无正式|没有正式|待确认",
+            r"有权|无权|须由|需由|决定权|裁定|裁决|签发|尚无|未定|尚未|未给出|未附|无正式|没有正式|待确认",
             part.body) for part in self.book.parts)
         fields = {n.field for n in choices}
         cue = guess(question, self.book, "")
@@ -850,9 +858,9 @@ class Review:
         if any(g not in missing for g in self.gaps) and (
                 name not in question or self.book.fields(question) or re.search(r"[0-9<>≥≤=]", question)):
             return
-        if not re.search(r"哪|还是|如何|怎样|标准|准则|依据|界定|定义|认定|选择|采用|判定|是否|应按|应取", question):
+        if not re.search(r"哪|还是|如何|怎样|标准|准则|依据|界定|定义|认定|选择|采用|判定|是否|应按|应取|判据|什么|为何|何者", question):
             return
-        return choices[0].slot if len(fields) == 1 else slot
+        return (choices[0].slot if len(fields) == 1 else slot), list(loc)
 
     def pending_policy(self, question):
         """Do not infer interview eligibility from a syntactically valid question.

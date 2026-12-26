@@ -1175,6 +1175,9 @@ def test_source_linking_uses_literals_and_requires_an_independent_predicate_occu
     ("此次讨论决定选择夜班组的意见，今后沿用。", True),
     ("这次签发选择夜班组的意见，今后沿用。", True),
     ("这次评议选择夜班组的意见。", True),
+    ("本次仅举例选择夜班组的意见。", False),
+    ("这次选择夜班组的意见，但稍后再作决定。", False),
+    ("这次已决定采纳夜班组的意见。", True),
     ("这次有人建议选择夜班组的意见。", False),
     ("这次暂不选择夜班组的意见。", False),
     ("本次听说会上选择夜班组的意见。", False),
@@ -1269,6 +1272,10 @@ async def test_explicit_recorded_codes_precede_decision_and_cannot_be_set_by_dis
 @pytest.mark.parametrize("document,eligible", [
     ("规则组正式签发长期规定。score 大于五才入围。", True),
     ("规则组签发长期规定。代理组另行规定 score 大于五才入围。", False),
+    ("规则组签发长期规定的消息不实。score 大于五才入围。", False),
+    ("规则组签发长期规定的提案遭否决。score 大于五才入围。", False),
+    ("规则组签发长期规定已作废。score 大于五才入围。", False),
+    ("规则组签发长期规定。score 大于五才入围。该决定已经撤销。", False),
     ("代理组签发长期规定。score 大于五才入围。", False),
     ("规则组尚未签发。score 大于五才入围。", False),
     ("规则组建议 score 大于五才入围。", False),
@@ -1294,3 +1301,94 @@ async def test_required_class_question_and_new_rule_are_scoped_documentary_evide
     if eligible:
         assert result["knowledge"]["answers"][-1]["state"] == "lead"
         assert any(i.get("document") and i["state"] == "evidenced" for i in result["knowledge"]["issues"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message,live", [
+    ("原规定已被规则组撤销。", False),
+    ("规则组签发的规定没有被撤销。", True),
+    ("其他部门的值班规定已作废。", True),
+    ("入围标准已经作废。", False),
+])
+async def test_document_retraction_invalidates_only_the_linked_evidence(app, message, live):
+    doc = (BASE + "总体限定 pool=R。分子计数，排除 flag=X。分母只纳入入围的对象。"
+           "由规则组裁定入围标准，尚未制定正式定义。有人建议 score 至少五。")
+    one = option(quote="分母只纳入入围的对象")
+    two = option("gt", quote=one["quote"])
+    variants = plan(variants=[one, two], question="请问入围采用哪种标准？")
+    initial = await app.run(state(doc), variants, variants)
+    document = "规则组新签发长期规定。score 大于五才入围。"
+    rule = plan(variants=[dict(two, quote=document)])
+    evidence = await app.run(initial, rule, rule, incoming=dict(response=document, answer_kind="fact"))
+    assert evidence["progress"]["can_submit"], evidence["progress"]
+    current = await app.run(evidence, rule, rule, incoming=dict(response=message, answer_kind="fact"))
+    assert current["progress"]["can_submit"] is live, current["progress"]
+    issue = next(i for i in current["knowledge"]["issues"] if i["slot"] == "condition.score")
+    assert (issue["state"] == "evidenced") is live
+    if not live:
+        assert issue["reopened"] == 3
+        assert issue["document"]["verification"] == "withdrawn"
+        assert current["knowledge"]["answers"][0]["state"] == "withdrawn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", [False, True])
+@pytest.mark.parametrize("wording", ["达标依哪位负责人的正式判据？", "达标的正式尺度是什么？", "达标按何标准认定？"])
+async def test_missing_class_delegation_without_a_proposal(app, complete, wording):
+    doc = (BASE + "总体限定 pool=R。分子计数，排除 flag=X。分母计数。只纳入达标的对象。"
+           "达标的正式判据未附，须由审校组定。观察员建议 score 至少五，登记员主张 score 大于五。二人均无权裁决。")
+    one = option(quote="观察员建议 score 至少五")
+    two = option("gt", quote="登记员主张 score 大于五")
+    draft = (plan(variants=[one, two], question=wording) if complete else {"question": wording})
+    ask = await app.run(state(doc), draft, draft)
+    assert ask["question"] == wording, ask["progress"]
+    assert ask["progress"]["status"] == "interview" and not ask.get("trial")
+    prior = await app.run(ask, draft, draft, incoming={"response": "请补充证据再确认", "answer_kind": "need_evidence"})
+    assert not prior["question"]
+    report = "审校组新签发的达标规定写明，score 大于五才达标。长期适用。"
+    revised = plan(variants=[dict(two, quote=report)])
+    verified = await app.run(prior, revised, revised, incoming={"response": report, "answer_kind": "fact"})
+    assert verified["progress"]["can_submit"], verified["progress"]
+    assert not any(i["state"] == "decided" for i in verified["knowledge"]["issues"])
+
+
+@pytest.mark.asyncio
+async def test_an_authorised_definition_is_not_an_invitation_to_reconfirm(app):
+    source = BASE + "总体限定 pool=R。分子计数，排除 flag=X。分母只纳入达标的对象。达标由审校组定。score 大于五才达标。"
+    done = await app.run(state(source), {"question": "达标的正式判据是什么？"},
+                         plan(variants=[option("gt", quote="score 大于五才达标")]))
+    assert not done["question"] and done["progress"]["can_submit"], done["progress"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consent,aligned", [(True, True), (True, False), (False, True)])
+async def test_check_snapshot_amendment_uses_both_sources_before_asking(app, monkeypatch, consent, aligned):
+    material = ALL + "已签署的清单变更。撤去 2032-01-09 西区 A15 并补录同日西区 A18。"
+    note = "本批原来的调整是否已同步，是否影响总体？"
+
+    def tools(s, p, work, turn):
+        @tool
+        async def check_correspondence(table: str, keys: list[str], day: str, other_table: str,
+                                       other_keys: list[str], other_day: str):
+            """查核。"""
+            assert table == "T1" and other_table == "T2"
+            assert keys == other_keys == ["node_id", "seq"] and day == other_day == "work_day"
+            app.reads.append("join")
+            return {"summary": {"one_to_one": "no_counterexample" if aligned else "counterexample"}}
+
+        @tool
+        async def check_distribution(table: str, columns: list[str], types: dict):
+            """看分布。"""
+            assert table == "T1" and columns == ["work_day", "node_id", "seq"]
+            assert types == {"work_day": "date", "node_id": "identity", "seq": "identity"}
+            app.reads.append("distinct")
+            return {"summary": {"common": [[["2032-01-09", "西区", "A18"], 1]], "distinct": 1, "unknown": 0}}
+        return [check_correspondence, check_distribution]
+
+    monkeypatch.setattr(active, "tools_for", tools)
+    before = plan(question=note, unresolved=[note])
+    result = await app.run(state(material), before, plan(), share_values=consent)
+    assert not result["question"]
+    assert app.reads == (["join", "distinct"] if consent and aligned else ["join"] if consent else [])
+    assert result["progress"]["can_submit"] is (consent and aligned), result["progress"]
+    assert ("完整的联合键域" in app.prompts[-1][-1]) is (consent and aligned)

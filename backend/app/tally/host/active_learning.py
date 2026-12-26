@@ -22,7 +22,7 @@ PROMPT = """
 先阅读已给的原文和列目录。仅在未读或需定位时检索原文。不要把检索原文当作查数据。
 优先按目标选择最少查证。画像已经核实映射时，直接交候选让试算核对身份和覆盖，无须另查全部表。unresolved 只保留仍未解决的业务问题，每项不超过180字。
 若需要从数据确定取值或对应列，先用 {"tool":"profile","args":{"table":"表标识","columns":["原列名"]}}。每步一个工具请求。实际字段来自目录。
-仅在有此类疑点时，用 check_identity、check_correspondence、check_distribution 核验身份、对应或组合条件。已明确的身份和覆盖由试算验证。整列证据用于决定物理映射，不能将列的选择条件改成逐行筛选。
+仅在有此类疑点时，用 check_identity、check_correspondence、check_distribution 核验身份、对应或组合条件。已明确的身份和覆盖由试算验证。清单有变更且需查证时，用按业务日和全部键的对应及条件分布核对本版，同版是否包含指定记录是数据事实。整列证据用于决定物理映射，不能将列的选择条件改成逐行筛选。
 可自行核实的事实不要塞入未决事项交给业务人员。不得用示例、旧实现或个人意见补造规则。
 若原文明确存在尚未决定的不同口径，各口径单独形成候选并核对原值。若规范缺失且无法列出有依据的完整备选，只发一项会影响结果的具体业务问题。
 同值不证明同义，未读到不构成反例，缺报不能作零，数据不能裁决业务意图。已有业务决定只限对应任务，不是正式审批。区分带签资料变更、待决业务定义与正式发布。已给的补件按本次快照核验，勿凭空追问生效日或发布许可。
@@ -363,6 +363,84 @@ class Session:
                                    + encode([use.field, found]), Stop("semantic", "候选未使用对应的原值。",
                                                                     "按已核实的列值修正，不得去掉限制。"))
 
+    async def check_amendment(self, prop, questions):
+        """Verify a claimed snapshot change, distinct from asking when a policy applies.
+
+        Check the proposed *full* identity on both authorised sides before
+        showing any examples. A partial distribution is never negative evidence.
+        """
+        roster, fact = prop.get("roster"), prop["fact"]
+        if not roster or not any(
+                re.search(r"清单|名单|总体|范围|本批|本版|批次|数据|快照|两表|两份|应报|实收|记录", q)
+                and re.search(r"是否已|是否有|已否|是否.*(?:含|纳|包含|反映|同步|落入|体现|更新|影响|一致|对应)|有无|有没有", q)
+                and not re.search(r"是否应|应否|是否需要|待批|是否同意|赞成|如何界定|批准|生效", q)
+                for q in questions if q):
+            return
+        change = next((p for p in reversed(self.book.parts) if self.signed_change(p)), None)
+        if not change:
+            return
+        if not self.turn.share_values:
+            return Stop("permission", "版本变更尚需按键核对，未获准分享核对证据。",
+                        "提供已核实的版本对应说明，或许可必要的列摘要。")
+        args = dict(table=fact["table"], keys=fact["keys"], day=fact["day"],
+                    other_table=roster["table"], other_keys=roster["keys"], other_day=roster["day"])
+        action = ("membership", digest(args))
+        fallback = Stop("data", "尚未证实具体变更在本版的对应关系。", "按同一业务日和完整身份核对两边及具体变更。")
+        if action in self.attempts:
+            return fallback
+        tools = {t.name: t for t in self.tools}
+        if "check_correspondence" not in tools or "check_distribution" not in tools:
+            return Stop("tool", "无法核对变更对象的联合身份。", "恢复授权的对应和分布检查。")
+        try:
+            pairs = await tools["check_correspondence"].ainvoke(args)
+            verdict = pairs.get("summary", {}).get("one_to_one")
+            if verdict != "no_counterexample":
+                self.memory.actions.append("按同一身份检查变更，本版未证实一一对应。")
+                if verdict == "counterexample":
+                    return self.repair(action, "当前应报与事实的日期和键没有一一对应，核对身份及变更依据。"
+                                       "不能通过删除限制或更改口径消除差异。", fallback)
+                return fallback
+            columns = [fact["day"], *fact["keys"]]
+            if len(columns) > 4:
+                return self.repair(action, "按日期和完整业务键核对通过，具体变更需要用条件分布分组取证。"
+                                   "分布列最多四列，其他键须用条件精确限定。", fallback)
+            sample = await tools["check_distribution"].ainvoke(dict(
+                table=fact["table"], columns=columns, types={c: "identity" if c != fact["day"] else "date" for c in columns}))
+        except Refusal as exc:
+            if classify(exc.code) == "auth" or exc.status == 403 and classify(exc.code) != "permission":
+                raise
+            return problem(exc.code)
+        except (agent.Repair, ValidationError):
+            return problem("probe_unavailable")
+        summary = sample.get("summary")
+        if not summary:
+            return fallback
+        self.memory.ledger["shared_data"] = True
+        self.memory.actions.append("按完整业务日和键交叉核对两表，查阅本版联合分布。")
+        evidence = encode([columns, summary["common"]])
+        complete = not summary["unknown"] and len(summary["common"]) == summary["distinct"] and len(evidence) <= 330
+        return self.repair(action, "本版两表按日及全部键一一对应。"
+                           + ("以下为完整的联合键域。" if complete else "只展示部分，须用带条件分布查具体对象，未见不证明缺失。")
+                           + "逐条核对已给变更和本版。已核实的事实不再追问，保留原规则。"
+                           + (evidence if len(evidence) <= 330 else encode(columns)[:160]), fallback)
+
+    def signed_change(self, part):
+        return (not part.background and not part.choice and not self.memory.unusable(self.book.reference(part))
+                and re.search(r"签署|签字|签发|签章|带签|已签|签名|落款", part.body)
+                and re.search(r"补交|补报|补录|调整|变更|更正|撤下|撤销|撤回|补入|修订|更换", part.body)
+                and not re.search(r"待批|待定|未签|未生效|尚未|另行确认|待生效|草案|无效|作废", part.body))
+
+    def class_question(self, question, *, proposed):
+        if not question or self.repairing or re.search(OBSERVATION, question, re.I):
+            return
+        policy = self.review.unresolved_class(question, proposed=proposed)
+        if policy:
+            slot, loc = policy
+            item = self.memory.issue(slot, "decision", question, refs=[loc],
+                                     reason="必要的资格定义缺少有权决定", impact="该定义会改变实际参加计算的对象。")
+            item["needs_policy"] = True
+            return item
+
     async def finish(self, obj):
         if (self.memory.last and self.memory.new and self.memory.new["state"] == "requested"
                 and not self.stage and (set(obj) == {"question"} or len(self.memory.last["variants"]) > 1)):
@@ -382,10 +460,13 @@ class Session:
         if not prop:
             if self.failed:
                 return self.failed
-            row = self.question(question)
+            row = self.class_question(question, proposed=False) or self.question(question)
             if not row:
                 raise agent.Repair("请给完整候选，或指出确实影响本次计算的必要缺口。")
             return await self.next_action(row, proposal=False)
+        queries = [question, *prop.get("unresolved", []), *(i["question"] for i in self.memory.pending())]
+        if stop := await self.check_amendment(prop, queries):
+            return stop
         for clarification in [question, *prop.get("unresolved", [])]:
             if clarification and re.search(OBSERVATION, clarification, re.I) and not self.work["probes"]:
                 return await self.fetch(self.question(clarification))
@@ -419,11 +500,7 @@ class Session:
             fallback = Stop("semantic", reason, "补齐对应依据或修正指定位置，不能通过删除条件继续。")
             if any(g["slot"] == "scope" for g in gaps):
                 return fallback
-            policy = self.review.unresolved_class(question) if question and not self.repairing else None
-            if policy and not re.search(OBSERVATION, question, re.I):
-                item = self.memory.issue(policy, "decision", question, refs=[g["ref"] for g in gaps],
-                                         reason="必要的资格定义缺少有权决定", impact="该定义会改变实际参加计算的对象。")
-                item["needs_policy"] = True
+            if item := self.class_question(question, proposed=True):
                 return await self.next_action(item, proposal=False)
             if question and not self.repairing and self.review.pending_policy(question):
                 # The invalid draft is not a trial result or a question by itself.
@@ -652,9 +729,7 @@ class Session:
             mentions(question, col) for col in self.book.fields(question) if col == slot.partition(".")[2])
         if root(slot) == "scope" and not explicit and not known and re.search(
                 r"生效|有效|执行时间|何时|启用|适用期", question):
-            signed = [p for p in self.book.parts if not p.background and not p.choice and
-                      re.search(r"签署|签字|签发|签章|带签|已签|签名|落款", p.body) and
-                      re.search(r"补交|补报|调整|变更|更正|撤下|撤销|撤回|补入|修订|更换", p.body)]
+            signed = [p for p in self.book.parts if self.signed_change(p)]
             if signed and not any(re.search(r"待批|待定|未签|未生效|尚未|另行确认|待生效", p.body)
                                   for p in self.book.parts):
                 return self.repair(("effective", slot), "已有签署的变更资料，请核对本次范围。"

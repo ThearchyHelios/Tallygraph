@@ -10,7 +10,7 @@ from .learn_review import (
     INPUTS, MEASURE, SLOTS, UNCERTAIN, anchors, candidates, covers, differing, effects, facets, guess,
     matches, projection, slot_match, terms,
 )
-from .learn_sources import LIMIT, MISSING, Sources, mentions, ref, roles, root
+from .learn_sources import HISTORICAL, LIMIT, MISSING, Sources, mentions, ref, roles, root
 
 IMPACT = {
     "identity": "改变同一业务日内哪些记录代表同一对象。", "time": "改变记录所属业务日和可比期间。",
@@ -24,6 +24,15 @@ IMPACT = {
 CLOSED = ("decided", "evidenced", "superseded")
 UNDECIDED = rf"{UNCERTAIN}|暂缓|再议|再查|不决定|无法回答|不知道|待查|可能|再说|待补|不确定|另议|再确认|暂不"
 NARROW = r"仅本次查询|仅作试算|临时|仅限本期|单次查询|仅供|仅本期|仅适用|仅对|\b(?:temporary|only for)\b"
+
+
+# A fragment cannot confer present authority when the complete utterance
+# explicitly denies its validity or defers the decision.
+VOID = r"作废|撤销|撤回|废止|否决|失实|不实|无效|伪造|失效|取消原决定|\b(?:withdrawn|revoked|void|retracted)\b"
+NONBINDING = re.compile(
+    rf"{HISTORICAL}|{VOID}|提案|草拟|假设|虚构|传言|转述|传闻|并未决定|未作决定|尚未决定|"
+    r"(?:再|另|以后|稍后|之后|待|暂缓|尚未|还没|不作)(?:行|作出|做出|作|做|定)?(?:决定|裁定|裁决|定夺|确认|表决)"
+    r"|(?:仅|只)(?:用作|作|为|供)(?:讨论|演示|测试|假设|说明|参考)", re.I)
 
 
 def prior_program(state):
@@ -389,6 +398,13 @@ class Knowledge:
             if item and live(item):
                 item.update(state="evidence_requested", reason="需要独立证据后再决定")
             return
+        if kind in ("fact", "correction", "decision") and self.withdraw_document(text, record, item):
+            return
+        if kind == "decision" and NONBINDING.search(text) and not re.search(r"撤回|撤销|作废|取消原决定", text):
+            record["state"] = "partial"
+            if item and live(item):
+                item.update(state="partial", reason="仅有示例、失效或待定的说明，不能作为本次选择")
+            return
         if item and kind == "decision" and re.search(UNDECIDED, text, re.I):
             parts = [part for part in re.finditer(r"[^，,。；;\n]+", text)
                      if slot_match(guess(part.group(), self.book, ""), item["slot"])
@@ -621,6 +637,32 @@ class Knowledge:
             errors += min(alternatives, key=len)
         return sorted(set(errors))
 
+    def withdraw_document(self, text, record, item):
+        """Suspend only a referenced report, not an unrelated approval or decision."""
+        if not re.search(VOID, text, re.I) or re.search(
+                rf"{NARROW}|是否|[?？]|(?:不|未|没有|并未|无需)(?:得|可|能|予|会|被|曾|再)?(?:{VOID})",
+                record["scope"] + " " + text, re.I):
+            return False
+        linked = [row for row in self.issues if row.get("document") and row["state"] == "evidenced"]
+        cited = {row["answer"] for row in linked if row is item or (
+            not item and row["document"].get("category") and row["document"]["category"] in text)}
+        # A reference to the last document without naming its subject is
+        # meaningful only if exactly one such document is still in effect.
+        if not cited and not item and re.search(
+                r"(?:该|此|上述|这项|上次|此前|原先|原)(?:的)?(?:文书|文件|补件|规定|标准|通知|规范)", text):
+            cited = {row["answer"] for row in linked}
+        if len(cited) != 1:
+            return False
+        rev = next(iter(cited))
+        prior = next(a for a in self.answers if a["revision"] == rev)
+        prior["state"] = "withdrawn"
+        record.update(state="withdrawal", applies=prior["applies"])
+        for row in linked:
+            if row["answer"] == rev:
+                row["document"]["verification"] = "withdrawn"
+                row.update(state="open", reopened=self.rev, reason="签发材料效力已受质疑，需重新取得适用依据")
+        return True
+
     def document_basis(self, proposal, review):
         """A reported document can substantiate a draft, never a signature or a vote.
 
@@ -633,7 +675,7 @@ class Knowledge:
                 or a["scope"] or len(proposal["variants"]) != 1 or review.gaps or review.conflicts):
             return
         text = self.book.read(a["ref"])
-        if (not re.search(r"长期|正式|规定|规范|决定|即日起|持续|今后|生效|规则|口径", text)
+        if (NONBINDING.search(text) or not re.search(r"长期|正式|规定|规范|决定|即日起|持续|今后|生效|规则|口径", text)
                 or re.search(rf"{NARROW}|{UNDECIDED}|未签|无权|撤回|草案|签发前|建议|考虑|如果|[？?]|代签|否认|不予|传闻|据说|疑似", text)):
             return
         links = [(n, review.defined_by(n)) for n in review.needs
@@ -649,9 +691,9 @@ class Knowledge:
         # The issuer must have been identified independently, for this
         # particular class. A later mention of a different issuer is ambiguous.
         authority = set()
-        for m in re.finditer(r"(?:由|交给|交予|仅限|只有|仅|须请|^|(?<=[。；，：\n]))"
+        for m in re.finditer(r"(?:(?:须|需|应|必须|应当|只能)?(?:由|交给|交予|仅限|只有|仅|须请)|^|(?<=[。；，：\n]))"
                              r"([\w·]{2,16}?)(?:方可|才可|才有权|有权|负责|来|作出|负责作出|最终|正式|独立)?"
-                             r"(?:裁定|认定|决定|定夺|签发|制定|审批|拍板|裁决|确定)", earlier):
+                             r"(?:裁定|认定|决定|定夺|签发|制定|审批|拍板|裁决|确定|定(?=$|[。，；：\n]))", earlier):
             role = m[1]
             line = re.split(r"[。；\n]", earlier[:m.start()])[-1] + re.split(r"[。；\n]", earlier[m.start():])[0]
             if name not in line or re.search(r"无权|不可|不能|不得|未获|不由|无授权|没有权|历史|曾由|建议由|如由", line):
@@ -665,17 +707,24 @@ class Knowledge:
                 authority.add(tuple(ref(self.book.text, m.start(), m.end())))
         if len(authority) != 1:
             return
+        assigned = next((x for x in self.pending() if x["id"] == a["issue_id"] and x.get("needs_policy")
+                         and required.cite(self.book) in x["refs"] and slot_match(x["slot"], definition.slot)), None)
         for row in self.pending():
             if row["kind"] != "decision" or row.get("conflicts") or row.get("options"):
                 continue
             slot = row["slot"]
             located = slot_match(slot, definition.slot) and slot_match(slot, required.slot)
             named = name in row["question"] or any(name in self.book.read(p) for p in row["refs"])
+            # Discovery can also hold an anonymous goal for exactly the
+            # same source clause. A different open goal must remain open.
+            if slot == "goal" and not row["question"] and row["refs"] and assigned:
+                named = named or all(p in assigned["refs"] and definition.field in self.book.fields(self.book.read(p))
+                                     for p in row["refs"])
             if not ((located and (named or slot.partition(".")[2] == definition.field)) or
                     (slot == "goal" and named)):
                 continue
             evidence = {"authority": list(next(iter(authority))), "statement": definition.cite(self.book),
-                        "requirement": required.cite(self.book), "verification": "pending_review"}
+                        "requirement": required.cite(self.book), "category": name, "verification": "pending_review"}
             row.update(state="evidenced", reason="收到与原定职责和资格对应的签发材料，待核原件及权限。",
                        document=evidence, answer=self.rev)
             a["applies"] = sorted(applicable)

@@ -197,3 +197,18 @@ async def test_driver_diagnostics_never_reach_probe_trace(checks, monkeypatch):
         await tools["profile"].ainvoke(dict(table="T1", columns=["n"]))
     assert failure.value.code == "trial_read_failed" and len(turn.calls) == 1
     assert "private" not in json.dumps([state["probes"], failure.value.wire()])
+
+
+async def test_snapshot_membership_uses_the_whole_dated_key_and_declared_types(checks):
+    state, _, tools = checks
+    summary = (await tools["check_distribution"].ainvoke(dict(
+        table="T1", columns=["d", "band", "slot"],
+        types={"d": "date", "band": "identity", "slot": "identity"})))["summary"]
+    assert summary["unknown"] == summary["excluded"] == 0
+    assert summary["matched"] == summary["distinct"] == len(summary["common"]) == 4
+    assert {tuple(values) for values, n in summary["common"] if n == 1} == {
+        ("2031-06-01", "001", "1"), ("2031-06-01", "001", "2"),
+        ("2031-06-01", "1", "1"), ("2031-06-02", "001", "1")}
+    probe, = state["probes"]
+    assert probe["receipts"][0]["truncated"] is False and probe["vector"]
+    assert "private" not in json.dumps(probe)
