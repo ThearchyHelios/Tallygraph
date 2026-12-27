@@ -14,7 +14,7 @@ from .learn_claim_guard import contrast, exact_atom, family
 from .learn_review import (
     COUNT, INPUTS, OP, SUM, UNIT, anchors, atom_key, candidates, differing, effects, report_matches, slot_match, terms,
 )
-from .learn_sources import ROLES, Sources, clauses, encode, prose, root
+from .learn_sources import QUOTED, ROLES, Sources, clauses, encode, prose, root
 
 
 _OPERATORS = {"eq": "=", "ne": "≠", "gt": ">", "ge": "≥", "lt": "<", "le": "≤",
@@ -283,8 +283,12 @@ def mentions_withdrawal(text):
     return bool(_RETRACT.search(prose(text)))
 
 
+def previous_vote(piece):
+    return bool(_PREVIOUS.fullmatch(piece.payload))
+
+
 def withdrawal_owner(piece):
-    if _PREVIOUS.fullmatch(piece.payload):
+    if previous_vote(piece):
         return ""
     who = _OWNER.fullmatch(piece.payload)
     if who and who[1] not in ("我", "本人", "我方", "我们"):
@@ -306,6 +310,26 @@ def _endpoint_family(text):
         return "upper"
 
 
+def _title(text):
+    """Only a separately delimited title, never a shared substring."""
+    header = re.fullmatch(r"([^（(：:）)]+?)(?:[（(].+[）)]|[：:].+)", prose(text))
+    if header:
+        return text[:header.end(1)].strip()
+
+
+def _unquote(text):
+    return text[1:-1] if QUOTED.fullmatch(text) else text
+
+
+def named_indices(text, options, book):
+    name = _unquote(text.strip())
+    if not name or _ROLE.fullmatch(name) or name in book.columns:
+        return set()
+    return {i for i, option in enumerate(options)
+            for label in (option["meaning"], _title(option["meaning"]))
+            if label and name == _unquote(label)}
+
+
 def _description_error(text, prop, index, paths, tables):
     """Check assertions in the label. A bare title is never evidence for a rule."""
     rule = prop["variants"][index]
@@ -324,7 +348,10 @@ def _description_error(text, prop, index, paths, tables):
                 need = replace(need, slot=next(iter(targets)) + need.slot[len("condition"):])
         if not report_matches(need, prop, rule, source):
             return need.slot
-    for piece in parse(text):
+    pieces = parse(text)
+    if title := _title(text):
+        pieces.extend(parse(title))
+    for piece in pieces:
         include = boundary(piece)
         if include is None:
             continue
@@ -429,7 +456,7 @@ def references(text, options, paths, book, recorded):
     requirements = []
     speakers = set()
     pieces = parse(text)
-    exact = {i for i, option in enumerate(options) if option["meaning"] == text.strip(" 。")}
+    exact = named_indices(text.strip(" 。"), options, book)
     if exact and len(pieces) > 1:
         # A complete displayed name can include a qualifier, e.g. an
         # endpoint. It is checked by Knowledge.named_boundary during review.
@@ -462,7 +489,9 @@ def references(text, options, paths, book, recorded):
         index = ordinal(target, len(options))
         if index is not None and piece.act == "statement" and not piece.side and target != piece.body:
             return
-        by_name = {i for i, opt in enumerate(options) if opt["meaning"] in (piece.body, target)}
+        by_name = named_indices(target, options, book)
+        if piece.act != "reject":
+            by_name |= named_indices(piece.body, options, book)
         if piece.act == "reject":
             if index is None and not by_name:
                 return

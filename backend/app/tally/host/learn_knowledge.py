@@ -14,8 +14,8 @@ from .learn_claims import (
     publish, question_terms, replay, same_subject, signature, statements,
 )
 from .learn_decision import (
-    affirmative, boundary, components, description_conflicts, executable_choices, mentions_withdrawal, ordinal,
-    parse, position, positioned, references, selector_spans, withdrawal, withdrawal_owner,
+    affirmative, boundary, components, description_conflicts, executable_choices, mentions_withdrawal, named_indices,
+    ordinal, parse, position, positioned, previous_vote, references, selector_spans, withdrawal, withdrawal_owner,
 )
 from .learn_review import (
     INPUTS, MEASURE, SLOTS, UNCERTAIN, anchors, atom_key, candidates, covers, differing, effects, facets, guess,
@@ -487,11 +487,37 @@ class Knowledge:
 
     def current_vote(self, row):
         """An unresolved challenge suspends use without erasing the original act."""
-        if not row or row["state"] not in ("decided", "partial") or not row.get("answer"):
+        if not row or not row.get("answer") or row["state"] != "decided" and not row.get("concern"):
             return
         prior = self.answer_for(row)
         if prior and prior["state"] == "decision" and prior["actor"] == self.turn.actor:
             return prior
+
+    def prior_match(self, row, prior, display, text, claims):
+        """Compare a complete referent to an existing vote, including a projected reply."""
+        paths = prior["applies"]
+        if display and "choice" in prior:
+            index = choose(text, display, paths, self.book, recorded=self.sources(row))
+            if isinstance(index, int):
+                return index == prior["choice"]
+            return
+        pieces = parse(text)
+        if len(claims) == len(pieces) == 1 and affirmative(pieces[0], claims):
+            claim, = claims
+            for loc in row.get("support", ()):
+                old = self.locate(loc)
+                if (old and old.kind == claim.kind == "test" and old.field == claim.field
+                        and slot_match(claim.slot, old.slot) and family(old.op) == family(claim.op)):
+                    return same_predicate(claim, old) == row.get("polar", True)
+
+    def confirm_vote(self, row, prior):
+        self.new.update(state="confirmation", applies=list(prior["applies"]), confirms=prior["revision"],
+                        issue_id=row["id"], interview=prior["interview"], change="unchanged", no_change=True)
+        for key in ("display", "choice_id"):
+            if key in prior:
+                self.new[key] = prior[key]
+        row.pop("concern", None)
+        row.update(state="decided", reason="已确认原业务决定，仍需正式审核")
 
     def answer_effect(self, incoming):
         """Record what changed in this revision, never infer consent from silence."""
@@ -517,30 +543,39 @@ class Knowledge:
         if (not parts or re.search(r"[?？]", prose(text)) or ASIDE.search(prose(text))
                 or re.search(rf"{OBSERVED}|{DENIED}", prose(text), re.I)):
             return
+        rejection = len(parts) == 1 and parts[0].act == "reject"
+        referent = parts[0].payload if rejection else text
         challenge = mentions_withdrawal(text) or any(p.act == "change" for p in parts)
-        selector = any(p.act in ("choose", "reject") for p in parts)
-        claims = [n for n in statements(text, self.book) if not n.choice and not n.period]
-        sides = {p.side for p in parts if p.side}
-        affected = []
+        # Split an ordinal from its attached explanation before detecting
+        # input roles. The ordinal itself is never an input address.
+        pieces = list(components(parse(referent)))
+        claims = [n for p in pieces if ordinal(p.payload, 5) is None
+                  for n in statements(p.body, self.book) if not n.choice and not n.period]
+        sides = {p.side for p in parts + pieces if p.side}
+        affected, unchanged = [], []
         for row in self.issues:
             prior = self.current_vote(row)
             if not prior or explicit and explicit != row["id"]:
                 continue
+            if (not explicit and record["issue_id"] and record["issue_id"] != row["id"]
+                    and not (challenge or claims or sides)):
+                continue
             paths = prior["applies"]
             display = self.display(row)
             if (sides and not sides.intersection(map(root, paths))
+                    or claims and not any(slot_match(n.slot, path) for n in claims for path in paths)
                     or not covers_paths(paths, record["scope"], text, self.book, display)):
                 continue
-            if display and "choice" in prior:
+            same = self.prior_match(row, prior, display, referent, claims)
+            if same is not None and same != rejection:
+                unchanged.append((row, prior))
+                continue
+            conflict = same is not None or rejection and previous_vote(parts[0])
+            if not conflict and display and "choice" in prior:
                 rule = display["variants"][prior["choice"]]
                 conflict = any(any(slot_match(n.slot, path) for path in paths)
                                and not report_matches(n, display, rule, self.book) for n in claims)
-            else:
-                conflict = any(n.kind == "test" and (old := self.locate(loc)) and old.kind == "test"
-                               and old.field == n.field and family(old.op) == family(n.op)
-                               and slot_match(n.slot, old.slot) and same_predicate(n, old) != row.get("polar", True)
-                               for n in claims for loc in row.get("support", ()))
-            if not (challenge or conflict or selector and record["issue_id"] == row["id"]):
+            if not (challenge or conflict or rejection and record["issue_id"] == row["id"]):
                 continue
             row.update(state="partial", concern=self.rev,
                        reason="补述可能改变原决定，尚未定位。请针对原问题确认、改选或明确撤销。")
@@ -548,6 +583,15 @@ class Knowledge:
         if affected:
             record.update(state="partial", affected=affected)
             self.actions.append("已暂停受影响的决定，原答复仍保留。请指明要更正的原问题及决定。")
+        elif len(unchanged) == 1:
+            row, prior = unchanged[0]
+            if (not rejection and record["kind"] in ("decision", "correction") and self.interview(row)
+                    and any(e["id"] == prior["interview"] and e["source"] == self.source
+                            for e in self.ledger["events"])):
+                self.confirm_vote(row, prior)
+            else:
+                # Rejection of an unselected option creates no affirmative authority.
+                record.update(state="partial", change="unchanged", no_change=True)
 
     @staticmethod
     def refresh_answer(answer):
@@ -758,9 +802,14 @@ class Knowledge:
                 continue
             if piece.side and piece.side not in {root(p) for p in paths}:
                 continue
-            if claim and (item.get("polar") is False or not any(
-                    same_predicate(claim, self.locate(p)) for p in item.get("support", ()))):
-                continue
+            if not withdrawal(piece):
+                display = self.display(item)
+                if claim:
+                    if self.prior_match(item, answer, display, piece.payload, [claim]) is not True:
+                        continue
+                elif (not display or "choice" not in answer
+                      or named_indices(piece.payload, display["variants"], self.book) != {answer["choice"]}):
+                    continue
             if previous is not None and answer.get("choice") != previous:
                 continue
             if speaker and not any((n := self.locate(p)) and re.match(
@@ -1059,7 +1108,7 @@ class Knowledge:
         if kind in ("correction", "decision") and pieces:
             first = pieces[0]
             claim = withdrawn_predicate(first, self.book)
-            if (withdrawal(first) or claim) and not re.search(r"[?？]", text):
+            if first.act == "withdraw" and not re.search(r"[?？]", text):
                 item = self.withdrawal_target(first, record, explicit, claim)
                 if not item:
                     record["state"] = "unbound"
@@ -1235,10 +1284,7 @@ class Knowledge:
             if index is None or not original:
                 return
             if original.get("choice") == index:
-                record.update(state="confirmation", applies=paths, confirms=original["revision"],
-                              choice_id=digest(effects(display)[index]))
-                item.pop("concern", None)
-                item.update(state="decided", reason="已确认原业务决定，仍需正式审核")
+                self.confirm_vote(item, original)
                 return
             # The replacement is established against the same immutable offer
             # before withdrawing any authority. No new interview is charged.

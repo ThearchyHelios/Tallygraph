@@ -251,3 +251,94 @@ def test_only_one_component_of_a_joint_reply_is_retired():
     restored = turn(work, 4)
     assert restored.answer_for(restored.issues[1])["state"] == "decision"
     assert len([e for e in restored.ledger["events"] if e["kind"] == "asked"]) == 1
+
+
+def titled_offer():
+    prop = offer("借期", 34, name="超期图书件数")
+    prop["variants"][0]["meaning"] = "晨盘（借期 >= 34）"
+    prop["variants"][1]["meaning"] = "夜盘：借期 > 34"
+    return prop
+
+
+@pytest.mark.parametrize("response,index", [("晨盘", 0), ("夜盘", 1), ("采用“夜盘”", 1),
+                                            ("我决定按晨盘，借期至少34。", 0)])
+def test_title_only_can_identify_the_checked_original_comparison(response, index):
+    original = titled_offer()
+    state = asked(original)
+    original["variants"].reverse()
+    commit_vote(state, response, index)
+
+
+@pytest.mark.parametrize("bad", ["盘", "晨", "晨盘，即借期 > 34", "不选晨盘", "假设采用夜盘", "选晨盘或者夜盘"])
+def test_fragment_denial_or_conflict_never_gives_a_positive_vote(bad):
+    memory, _ = reply(asked(titled_offer()), bad)
+    assert memory.pending() and memory.new["state"] != "decision"
+
+
+def test_repeated_title_needs_an_independent_discriminator():
+    prop = titled_offer()
+    prop["variants"][1]["meaning"] = "晨盘（借期 > 34）"
+    memory, _ = reply(asked(prop), "晨盘")
+    assert memory.pending() and memory.new["state"] != "decision"
+    commit_vote(asked(prop), "晨盘，即借期 > 34", 1)
+
+
+@pytest.mark.parametrize("response", ["我反对第一项", "不采用晨盘", "反对之前的决定", "我不同意借期 >= 34"])
+def test_objection_to_the_selected_effect_suspends_without_defaulting_to_a_sibling(response):
+    state = commit_vote(asked(titled_offer()))
+    memory, work = reply(state, response, kind="unspecified")
+    assert memory.pending() and memory.new["change"] == "unknown"
+    assert memory.new["affected"] == [memory.issues[0]["id"]]
+    assert memory.answers[0]["state"] == "decision" and "choice" not in memory.new
+    save(memory, work)
+    memory, _ = reply(work, "我确认晨盘", issue_id=memory.issues[0]["id"])
+    assert memory.new["change"] == "unchanged" and not memory.pending()
+
+
+@pytest.mark.parametrize("response", ["我反对第二项", "不采用夜盘", "晨盘", "我确认第一项"])
+def test_repetition_or_rejection_of_the_other_option_does_not_open_a_new_issue(response):
+    state = commit_vote(asked(titled_offer()))
+    memory, _ = reply(state, response, kind="correction")
+    assert memory.new["change"] == "unchanged" and not memory.pending()
+    assert memory.answers[0]["state"] == "decision"
+
+
+def test_retracting_an_original_title_still_requires_an_active_unique_target():
+    state = commit_vote(asked(titled_offer()))
+    invalid, _ = reply(state, "撤销夜盘", kind="correction")
+    assert invalid.answers[0]["state"] == "decision"
+    valid, _ = reply(state, "撤回晨盘", kind="correction")
+    assert valid.new["state"] == "withdrawal" and valid.answers[0]["state"] == "withdrawn"
+
+
+def test_false_endpoint_title_cannot_be_rescued_by_a_correct_qualifier():
+    prop = offer()
+    prop["variants"][0]["meaning"] = "不含等号（温度 >= 6）"
+    memory, _ = reply(asked(prop), "采用第一项")
+    assert memory.new["state"] != "decision" and memory.pending()
+
+
+def test_an_objection_to_one_component_does_not_hide_or_recharge_the_other():
+    memory, state = reply(paired_interview(), "分子温度 >= 6，分母重量 > 3")
+    save(memory, state)
+    state["progress"] = {"issue_id": ""}
+    memory, state = reply(state, "我反对分母重量 > 3", kind="unspecified")
+    assert memory.pending() == [memory.issues[1]]
+    assert memory.issues[0]["state"] == "decided"
+    save(memory, state)
+    confirmed, _ = reply(state, "确认分母重量 > 3", issue_id=memory.issues[1]["id"])
+    assert confirmed.new["state"] == "confirmation" and not confirmed.pending()
+    assert len([e for e in confirmed.ledger["events"] if e["kind"] == "asked"]) == 1
+
+
+def test_partial_reply_leaves_the_other_original_assertion_addressable():
+    memory, state = reply(paired_interview(), "分子温度 >= 6，分母暂缓")
+    assert memory.new["state"] == "decision" and memory.new["partial"]
+    assert memory.new["applies"] == ["left.温度"]
+    assert len(memory.pending()) == 1
+    child = memory.pending()[0]
+    save(memory, state)
+    memory, _ = reply(state, "分母重量 > 3", issue_id=child["id"])
+    assert memory.new["state"] == "decision" and not memory.pending()
+    assert memory.new["applies"] == ["right.重量"]
+    assert len([e for e in memory.ledger["events"] if e["kind"] == "asked"]) == 1
