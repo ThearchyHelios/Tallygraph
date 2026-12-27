@@ -139,6 +139,46 @@ _GOVERNING = re.compile(r"现行(?:规定|要求|口径|规则)|正式(?:规定|
 _OPEN = re.compile(rf"{CHOICE}|待核|待查|待审|尚未确认|\bpending\b", re.I)
 _AFTER = re.compile(rf"\s*(?:以上|上述|此项|该条|这)?(?:仅|只)?(?:为|是|属)?"
                     rf"(?:{NON_RULE}|{OBSERVED}|{_DEFAULT.pattern})\s*", re.I)
+# Only a complete, affirmative anaphoric predicate can retire an antecedent.
+# A named subject, a question and an intervening assertion break the link.
+_RETIRE = re.compile(
+    r"\s*(?:上述|以上|该|此|这|前述|前一|上一|原)(?:一)?(?:条|项)?(?:的)?"
+    r"(?:规定|规则|限制|要求|条件|口径|条款|决定|约束|做法|说明|政策)?\s*"
+    r"(?:现(?:在)?|目前)?(?:已(?:经)?(?:被)?(?:撤回|撤销|废止|失效|作废|废弃|取消)|不再(?:适用|生效|执行|有效))\s*")
+_INPUT = re.compile(rf"{ROLES['left']}|{ROLES['right']}|{ROLES['population']}|"
+                    r"计入|只计|仅计|纳入|排除|剔除|才(?:计|算|统计)|只(?:算|统计)|\b(?:include|exclude)\b", re.I)
+_REFERENCE = re.compile(
+    r"(?:仅|只)(?:供|用(?:于|作|来)|作为?|做)?(?:备查|查考|留档|留存|存档|追溯|核对|核查|备注|参考|审计)(?:使用|用)?\s*$")
+_QUALITY = re.compile(r"数据质量|(?:数据|字段|代码|编码)?字典|码域|值域|枚举值|允许值|合法(?:值|码)|"
+                      r"(?:单独|独立|另行)(?:核查|核对|验证|核验|检查)|\b(?:data quality|allowed values)\b", re.I)
+_PRESENCE = re.compile(r"(?:(?:不(?:得|能|可|允许)|禁止)(?:为|是|留)?空|必填|(?:必须|务必|须|要求|应)(?:为)?(?:非空|有值)|"
+                       r"\b(?:not null|required)\b)", re.I)
+_SET = re.compile(
+    r"(?:(?:取值(?:范围)?|编码|代码|值域|码域|允许值|合法(?:码|值)|枚举值|可选值|字典值)\s*"
+    r"(?:(?:只(?:能|允许)|仅允许|须|必须|允许)?(?:取值|取|为|是|有|在|包含|包括|[：:=])|仅?限(?:定)?于?|只允许)"
+    r"|(?:只(?:能|允许)|仅允许)(?:取值|取|为|是|有)|\ballowed values(?: are)?\b)[ \t]*", re.I)
+_CONSTRAINT = re.compile(r"取值(?:范围|只|仅|限定|限于|必须|须)|(?:只(?:能|允许)|仅允许)(?:取值|取|为|是|有)")
+_CONTAINS = re.compile(r"(?:必须|须|应当|需要|要求)(?:同时)?(?:包含|含有|出现)")
+_JOIN = re.compile(r"\s*(?:并且|且|并|同时|还|也|以及|和|及)\s*")
+
+
+def _codes(raw):
+    """A finite list of opaque codes. Quotes protect code-internal separators."""
+    raw = raw.strip().lstrip("：:=").strip()
+    if raw and {"[": "]", "(": ")", "{": "}", "（": "）"}.get(raw[0]) == raw[-1]:
+        raw = raw[1:-1]
+    values, pos = [], 0
+    for sep in re.finditer(r"、|[,，]|或者?|以及|和|与|及|\b(?:or|and)\b|$", prose(raw), re.I):
+        token = raw[pos:sep.start()].strip()
+        pos = sep.end()
+        if QUOTED.fullmatch(token):
+            token = token[1:-1]
+        elif not re.fullmatch(r"[-\w.+/%]{1,64}", token) or re.search(r"等$|之[内中]|之外|且|以外", token):
+            return []
+        if not token or token in values:
+            return []
+        values.append(token)
+    return values
 
 
 @dataclass(frozen=True)
@@ -174,7 +214,8 @@ def _statement(text, start, end, prior, qualifier):
         kind = "observation"
     elif default and (not governing or default.start() < governing.start()):
         kind = "default"
-    elif prior and not (current or governing) and prior.kind not in ("rule", "unresolved"):
+    elif (prior and not (current or governing) and prior.kind not in ("rule", "unresolved", "domain", "reference")
+          and prior.currency != "retired"):
         kind, currency = prior.kind, prior.currency
         basis += (prior.basis[-1],)
     else:
@@ -213,10 +254,23 @@ class Sources:
             start = hit.start() + raw.index(body)
             spans = [(start + m.start(), start + m.end()) for m in clauses(body) if m[0].strip()]
             prior, group = heading, []
+            question = body.endswith(("?", "？"))
             for i, (lo, hi) in enumerate(spans):
                 after = spans[i + 1] if i + 1 < len(spans) else None
-                tail = after if after and _AFTER.fullmatch(prose(self.text[slice(*after)])) else None
-                prior = _statement(self.text, lo, hi, prior, tail)
+                tail = after if after and not question and _AFTER.fullmatch(prose(self.text[slice(*after)])) else None
+                item = _statement(self.text, lo, hi, prior, tail)
+                if not question and _RETIRE.fullmatch(prose(self.text[lo:hi])):
+                    item = replace(item, kind="history", currency="retired")
+                    sequence = group or self._statements
+                    if sequence and re.fullmatch(r"[，,。；;\s]+", self.text[sequence[-1].end:lo]):
+                        old = sequence[-1]
+                        sequence[-1] = replace(old, kind="history", currency="retired",
+                                               basis=old.basis + ((lo, hi),))
+                        if not group:
+                            last = self.parts[-1]
+                            if last.start == old.start:
+                                self.parts[-1] = replace(last, background=True)
+                prior = self._purpose(item, prior) if item.kind == "rule" and not question else item
                 group.append(prior)
             self._statements.extend(group)
             context = (self.text[heading.start:heading.end] if heading and group
@@ -239,6 +293,59 @@ class Sources:
 
     def fields(self, text):
         return tuple(dict.fromkeys(self.names.findall(text)))
+
+    def _purpose(self, item, prior):
+        """Separate a rule about the stored data from a rule selecting records."""
+        text = prose(self.text[item.start:item.end])
+        if _INPUT.search(text):
+            return item
+        fields = self.fields(text)
+        if fields and _REFERENCE.search(text):
+            return replace(item, kind="reference")
+        quality = _QUALITY.search(text)
+        if not (quality or _PRESENCE.search(text) or _CONSTRAINT.search(text) or _CONTAINS.search(text)):
+            return item
+        if prior and _INPUT.search(prose(self.text[prior.start:prior.end])) and _JOIN.match(text) and not quality:
+            return item
+        if not fields and prior and prior.kind == "domain":
+            return replace(item, kind="domain", basis=item.basis + prior.basis)
+        if not fields and not (quality or re.search(r"字段|栏位|列", text)):
+            return item
+        return replace(item, kind="domain")
+
+    def domain_checks(self):
+        """Column obligations, independent of candidate row conditions and profile data."""
+        from .learn_evidence import named
+
+        checks = []
+        for item in self._statements:
+            if item.kind != "domain":
+                continue
+            body = self.text[item.start:item.end]
+            text = prose(body)
+            source = " ".join(prose(self.text[lo:hi]) for lo, hi in item.basis)
+            fields = self.fields(source)
+            tables = sorted(named(source, self.tables))
+            info = self.authority(item.start, item.end)
+            field = fields[0] if len(fields) == 1 else None
+            obligations = []
+            if _PRESENCE.search(text):
+                obligations.append(("required", []))
+            if _CONTAINS.search(text):
+                values = column_targets(self._part(item.start, item.end, True))
+                obligations.append(("contains" if values else "unresolved", values))
+            elif match := _SET.search(text):
+                tail = body[match.end():]
+                if required := _PRESENCE.search(prose(tail)):
+                    tail = re.sub(r"(?:并且|且|并|同时|以及|和|及)\s*$", "", tail[:required.start()])
+                values = _codes(tail)
+                obligations.append(("allowed" if values else "unresolved", values))
+            if not obligations or not field or len(tables) > 1:
+                obligations = [("unresolved", [])]
+            for kind, values in obligations:
+                checks.append(dict(kind=kind, field=field, values=values, tables=tables,
+                                   ref=info["ref"], basis=info["basis"]))
+        return checks
 
     def _part(self, start, end, background, context=""):
         body = self.text[start:end]
@@ -266,7 +373,7 @@ class Sources:
         kinds, times = {s.kind for s in rows}, {s.currency for s in rows}
         kind = next(iter(kinds)) if len(kinds) == 1 else "unknown"
         basis = dict.fromkeys(span for s in rows for span in s.basis)
-        return dict(kind=kind, active=kind == "rule", ref=ref(self.text, start, end) if valid else None,
+        return dict(kind=kind, active=kind == "rule", purpose=kind, ref=ref(self.text, start, end) if valid else None,
                     currency=next(iter(times)) if len(times) == 1 else "unspecified",
                     scope=roles(prose(self.text[rows[0].start:rows[-1].end])) if rows else [],
                     basis=[ref(self.text, *span) for span in basis])
