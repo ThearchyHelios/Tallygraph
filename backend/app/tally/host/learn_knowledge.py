@@ -224,6 +224,17 @@ def same_predicate(need, original):
             and signature(replace(need, slot=original.slot)) == signature(original))
 
 
+def withdrawn_predicate(piece, book):
+    """A reference to a document or a column alone is not a business vote."""
+    if piece.act != "withdraw" or withdrawal(piece):
+        return None
+    parts = parse(piece.payload)
+    needs = statements(piece.payload, book)
+    if (len(parts) == 1 and parts[0].act == "statement" and len(needs) == 1
+            and needs[0].kind == "test" and affirmative(parts[0], needs)):
+        return needs[0]
+
+
 def requests_evidence(text):
     """Conservative fallback for an unlabelled reply. Never infers a decision."""
     if re.search(r"不用|无需|不需要|不必|无须|不要求|\b(?:no need|do not|don't)\b", text, re.I):
@@ -644,22 +655,12 @@ class Knowledge:
         item.update(state="open", question="", reopened=self.rev, reason=reason)
         return answer
 
-    def withdrawal_target(self, piece, record, explicit):
+    def withdrawal_target(self, piece, record, explicit, claim=None):
         """Check every provided reference against the still-active answer."""
         speaker = withdrawal_owner(piece)
         previous = ordinal(piece.payload, 5)
         if not (explicit or piece.payload):
             return None
-        claim = None
-        if not withdrawal(piece):
-            # A complete predicate may name the old choice. It cannot serve
-            # as evidence for the new choice, or name an unselected option.
-            parts = parse(piece.payload)
-            needs = statements(piece.payload, self.book)
-            if (len(parts) != 1 or parts[0].act != "statement" or len(needs) != 1
-                    or needs[0].kind != "test" or not affirmative(parts[0], needs)):
-                return None
-            claim, = needs
         targets = []
         for item in self.issues:
             if item["state"] != "decided" or explicit and item["id"] != explicit:
@@ -972,8 +973,9 @@ class Knowledge:
         replacing = False
         if kind in ("correction", "decision") and pieces:
             first = pieces[0]
-            if first.act == "withdraw" and not re.search(r"[?？]", text):
-                item = self.withdrawal_target(first, record, explicit)
+            claim = withdrawn_predicate(first, self.book)
+            if (withdrawal(first) or claim) and not re.search(r"[?？]", text):
+                item = self.withdrawal_target(first, record, explicit, claim)
                 if not item:
                     record["state"] = "unbound"
                     return
