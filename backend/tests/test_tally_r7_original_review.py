@@ -117,11 +117,27 @@ def test_reinstatement_needs_a_fresh_basis_and_leaves_the_old_reference_inactive
     assert not examine(initial, plan)[1].gaps
     invalidated = study(old, changed, withdrawn)
     assert examine(invalidated, plan)[1].gaps
+    assert examine(invalidated, proposal(old, left=[[eq("grade", "A")]]))[1].gaps
     current = study(old, changed, withdrawn, restored)
     memory, review = examine(current, proposal(restored, left=[[eq("grade", "B")]]))
     assert not review.gaps and not memory.pending()
     assert review.claims[0]["support"]["left.grade"] == [memory.book.cite(restored)]
     assert examine(current, plan)[1].gaps
+
+
+@pytest.mark.parametrize("prefix", ["", "现行", "现行规定"])
+def test_repeated_change_is_one_effect_across_currency_annotations(prefix):
+    old, first, repeat = prefix + "总体只计 weight>5", "总体改为 weight>=8", "总体改为 weight≥8"
+    kept = "总体只计 weight<12"
+    data = study(first, old, kept, repeat)
+    lower = predicate("weight", "ge", 8)
+    upper = predicate("weight", "lt", 12)
+    memory, review = examine(data, proposal(first, population=[[lower, upper]]))
+    assert not memory.pending() and not review.gaps
+    old_status = memory.book.disposition(*memory.book.cite(old)[:2])
+    assert old_status["currency"] == "retired" and not old_status["active"]
+    assert old_status["opposition"] == [memory.book.cite(first), memory.book.cite(repeat)]
+    assert examine(data, proposal(first, population=[[lower]]))[1].gaps
 
 
 @pytest.mark.parametrize("aside", ["旧版分子改为 grade=B", "转述分子改为 grade=B", "假设分子改为 grade=B"])
@@ -131,3 +147,38 @@ def test_background_cannot_contest_a_live_condition(aside):
     memory, review = examine(study(aside, old), plan)
     assert not review.gaps and not memory.pending() and not review.conflicts
     assert [n.value for n in review.operative if n.kind == "test"] == ["A"]
+
+
+def test_qualified_report_stays_a_reference_even_without_a_neighbor():
+    line = "转述分子改为 grade=B"
+    data = study(line)
+    data["materials"] = line + "。"
+    memory, review = examine(data, proposal(line, left=[[eq("grade", "B")]]))
+    assert not memory.book.disposition(*memory.book.cite(line)[:2])["active"]
+    assert review.gaps
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_ambiguous_edit_resolved_once_against_actual_display(index):
+    old, first, second = "总体只计 weight>5", "总体改为 weight>8", "总体改为 weight>=9"
+    data, memory, review = resume(study(old, first, second), discover=True)
+    issue, = memory.pending()
+    plans = [proposal(text, population=[[predicate("weight", op, value)]])
+             for text, op, value in ((old, "gt", 5), (first, "gt", 8), (second, "ge", 9))]
+    display = dict(plans[0], question="总体按 weight 的哪种解释执行？",
+                   variants=[plan["variants"][0] for plan in plans])
+    assert offered(memory, display) is issue
+    assert not review.check(dict(proposal=display), {})
+    memory.asked(issue, display["question"])
+    saved = store(data, memory, review, display)
+    reply = ["选择第一项。", "选择第二项。", "选择第三项。"][index]
+    current, memory, review = resume(saved, reply, issue=issue["id"], discover=True)
+    assert not memory.pending() and not review.conflicts
+    assert memory.new["choice"] == index and not memory.protect(plans[index])
+    assert not review.check(dict(proposal=plans[index]), {})
+    accepted = store(current, memory, review, plans[index])
+    _, memory, review = resume(accepted, discover=True)
+    assert not memory.pending() and not review.conflicts
+    assert not review.check(dict(proposal=plans[index]), {})
+    assert memory.protect(plans[(index+1) % len(plans)])
+    assert len(memory.issues) == sum(e["kind"] == "asked" for e in memory.ledger["events"]) == 1

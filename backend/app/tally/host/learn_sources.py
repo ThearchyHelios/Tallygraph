@@ -336,7 +336,9 @@ class Sources:
             for target in _antecedents(self, index):
                 resolved[target] = resolved[target].retired_by((notice.start, notice.end))
         self._statements = resolved
-        if self.columns and len(resolved) > 1:
+        # A report or an objection has no affirmative force even when it
+        # is the only occurrence. Only catalog predicates need this pass.
+        if any(part.fields for part in self.parts):
             from .learn_effectivity import resolve
 
             self._statements = resolve(self)

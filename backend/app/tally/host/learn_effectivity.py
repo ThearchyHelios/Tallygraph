@@ -5,6 +5,7 @@ compound expression and relation proofs remain with their respective ledgers.
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from copy import copy
 from dataclasses import replace
@@ -13,7 +14,7 @@ from .learn_claim_guard import family
 from .learn_decision import affirmative, parse
 from .learn_evidence import _CORRECTION, _REINSTATE, named
 from .learn_review import INPUTS, anchors, conflict_pairs
-from .learn_sources import prose, root
+from .learn_sources import CURRENT, _GOVERNING, prose, root
 
 
 def _subject(book, need, raw):
@@ -37,6 +38,10 @@ def _action(book, row, need):
     reported = ASIDE.match(prose(raw))
     if reported:
         raw = raw[reported.end():].strip()
+    # Currency is already attached to this statement. Keep its heading out
+    # of the action frame: it neither reinstates nor supersedes a predicate.
+    if row.currency == "current" and (label := _GOVERNING.match(raw) or re.match(CURRENT, raw, re.I)):
+        raw = raw[label.end():].strip()
     pieces = parse(raw)
     if len(pieces) != 1:
         return
