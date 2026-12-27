@@ -13,7 +13,7 @@ from .learn_claims import (
     publish, question_terms, replay, same_subject, signature, statements,
 )
 from .learn_decision import (
-    affirmative, boundary, ordinal, parse, references, selector_span, withdrawal, withdrawal_owner,
+    affirmative, boundary, ordinal, parse, position, references, selector_spans, withdrawal, withdrawal_owner,
 )
 from .learn_review import (
     INPUTS, MEASURE, SLOTS, UNCERTAIN, anchors, atom_key, candidates, covers, differing, effects, facets, guess,
@@ -878,14 +878,22 @@ class Knowledge:
         if not replacing and (kind == "correction" or self.base and not item and kind == "unspecified"):
             self.correct(text, record, explicit)
             return
-        if item and not scoped(item["slot"], scope, text, self.book):
+        asked = self.interview(item)
+        display = self.display(item) if asked and asked["options"] else None
+        if display and (kind == "decision" or replacing):
+            # A generic question slot is intentionally compatible with many
+            # input positions. The immutable offer says which were asked.
+            applies = (all(scoped(path, scope, text, self.book) for path in asked["paths"])
+                       or position(scope, display["variants"], asked["paths"], self.book) == "")
+        else:
+            applies = not item or scoped(item["slot"], scope, text, self.book)
+        if not applies:
             record["state"] = "out_of_scope"
             return
-        asked = self.interview(item)
         if asked:
             record["interview"] = item["interview"]
         if replacing:
-            if not item or item["state"] != "decided" or not asked or not self.display(item):
+            if not item or item["state"] != "decided" or not display:
                 record["state"] = "unbound"
                 return
             record["issue_id"] = item["id"]
@@ -944,7 +952,6 @@ class Knowledge:
         if NONBINDING.search(text) or re.search(r"[?？]", text):
             return
         paths = list(asked["paths"])
-        display = self.display(item)
         required = polarity(text)
         index = None
         if required is not None:
@@ -1002,9 +1009,12 @@ class Knowledge:
                 index = index[0]  # Only the common effect on the addressed paths is used.
             else:
                 record.update(choice=index, named=display["variants"][index]["meaning"] == text.strip(" 。"))
-                if span := selector_span(text, index, len(display["variants"])):
+                span, addresses = selector_spans(text, index, display["variants"], paths, self.book)
+                if span:
                     offset = record.get("basis", pointer)[0] if not replacing else pointer[1]-len(text)
                     record["selector"] = ref(self.book.text, offset+span[0], offset+span[1])
+                    if addresses:
+                        record["positions"] = [ref(self.book.text, offset+a, offset+b) for a, b in addresses]
             plans = effects(display)
             plan = plans[index]
             # With three options a third field change can hide the fact that
@@ -1068,6 +1078,12 @@ class Knowledge:
     def superseded(self, need):
         pointer = need.cite(self.book)
         for answer in self.answer_parts():
+            # A proved input address names the subject of a vote. It is not
+            # another free-standing restriction on the rows being counted.
+            if (need.kind == "restriction" and answer["state"] == "decision" and answer.get("selector")
+                    and any(overlaps(pointer, p) for p in answer.get("positions", ()))
+                    and any(slot_match(need.slot, path) for path in answer["applies"])):
+                return True
             if (answer["state"] == "decision" and answer.get("selector")
                     and overlaps(pointer, answer["selector"]) and need.kind in ("test", "structure")):
                 # Some ordinals are also input aliases. Their role in this

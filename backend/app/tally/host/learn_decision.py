@@ -66,6 +66,7 @@ class Speech:
     act: str
     payload: str
     side: str = ""
+    addressed: bool = False
 
 
 def speech(piece):
@@ -106,6 +107,77 @@ def speech(piece):
 
 def parse(text):
     return [speech(piece) for piece in clauses(text) if piece[0].strip()]
+
+
+def position(text, options, paths, book):
+    """Consume an explicitly identified position of the sealed contrast.
+
+    A source 'condition' can stand for a local filter only at the actual
+    input where the displayed rules differ. An unnumbered input requires
+    one physical input in *every* variant. A field cannot change that role.
+    Return the remaining text, or None if the position is not established.
+    """
+    sides = {root(k) for k in paths}
+    if len(sides) != 1 or not sides <= set(INPUTS):
+        return None
+    side, = sides
+    body = text.strip()
+    role = ""
+    if head := _ROLE.match(body):
+        if _OPTION.fullmatch(head[0]):
+            return None  # An option index cannot also locate the input.
+        role, body = head.lastgroup, body[head.end():]
+    elif head := re.match(r"(left|right|population)(?![a-zA-Z_0-9])", body):
+        role, body = head[1], body[head.end():].removeprefix(".")
+    elif head := re.match(r"(?:计算)?输入", body):
+        if not options or not all(v.get("left") and not v.get("right") for v in options):
+            return None
+        role, body = "left", body[head.end():]
+    if role and role != side:
+        return None
+    if role:
+        body = body.strip().removeprefix("的").lstrip()
+    if field := book.names.match(body):
+        if set(paths) != {side+"."+field[0]}:
+            return None
+        body = body[field.end():].strip().removeprefix("的").lstrip()
+    elif not role:
+        return None
+    if body.startswith("条件"):
+        body = body[2:].strip().removeprefix("的").lstrip()
+    return body.strip()
+
+
+def positioned(pieces, options, paths, book):
+    """Bind a position before or after the act, without discarding any words.
+
+    Position-only clauses carry no authority. A separate choice must be
+    present, and every original position still has to match the same offer.
+    """
+    for piece in pieces:
+        if piece.act not in ("statement", "choose"):
+            yield piece
+            continue
+        body = piece.body
+        target = position(body.removeprefix("用于"), options, paths, book)
+        if target == "":
+            yield replace(piece, act="position", addressed=True)
+            continue
+        if target is not None:
+            rest = _consume(_ACTOR, target.lstrip("：: "))
+            verb = _CHOOSE.match(rest)
+            if verb or target.startswith(("：", ":")):
+                selector = rest[verb.end():].lstrip("：: ") if verb else rest
+                if ordinal(selector, len(options)) is not None:
+                    yield replace(piece, act="choose", payload=selector, addressed=True)
+                    continue
+        subject = _consume(_ACTOR, body)
+        if piece.act == "choose" and _CHOOSE.match(subject):
+            target = position(_consume(_CHOOSE, subject), options, paths, book)
+            if target and ordinal(target, len(options)) is not None:
+                yield replace(piece, payload=target, addressed=True)
+                continue
+        yield piece
 
 
 def ordinal(text, count):
@@ -233,15 +305,20 @@ def components(pieces):
             yield replace(clause, act="explanation") if clause.act == "statement" else clause
 
 
-def selector_span(text, choice, count):
+def selector_spans(text, choice, options, paths, book):
     """Locate the original selector, independently of the role in its qualifier."""
-    for piece in parse(text):
+    addresses = []
+    selector = None
+    for piece in positioned(parse(text), options, paths, book):
+        if piece.addressed:
+            addresses.append((piece.start, piece.end))
         if piece.act not in ("choose", "change", "statement"):
             continue
         number = _OPTION.match(piece.payload)
-        if number and ordinal(number[0], count) == choice:
+        if number and ordinal(number[0], len(options)) == choice:
             start = piece.start + text[piece.start:piece.end].rfind(piece.payload)
-            return start, start+len(number[0])
+            selector = start, start+len(number[0])
+    return selector, addresses
 
 
 def references(text, options, paths, book, recorded):
@@ -249,7 +326,7 @@ def references(text, options, paths, book, recorded):
     if re.search(r"[?？]", prose(text)):
         return
     allowed = set(range(len(options)))
-    explicit = directed = False
+    explicit = directed = located = False
     rejected = set()
     requirements = []
     speakers = set()
@@ -263,10 +340,13 @@ def references(text, options, paths, book, recorded):
         allowed &= exact
         explicit = True
         pieces = []
-    for piece in components(pieces):
+    for piece in components(positioned(pieces, options, paths, book)):
         if piece.side and not any(root(k) == piece.side for k in paths):
             return
         if piece.act == "context":
+            continue
+        if piece.act == "position":
+            located = True
             continue
         if piece.act in ("explanation", "reason"):
             if not explicit and not requirements:
@@ -314,7 +394,7 @@ def references(text, options, paths, book, recorded):
         if not all(any(slot_match(n.slot, k) for k in paths) for n in needs):
             return
         requirements.extend((need, local) for need in needs)
-    if rejected and not directed:
+    if (rejected or located) and not directed:
         return
     if not explicit and not requirements:
         return
