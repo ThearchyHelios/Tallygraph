@@ -12,7 +12,7 @@ from langchain_core.tools import tool
 from pydantic import Field, ValidationError
 
 from ..contracts import Contract, Period, Refusal, digest
-from . import agent, learn_eligibility, learn_evidence, learn_path, learn_protocol, learning, trials
+from . import agent, learn_assessment, learn_eligibility, learn_evidence, learn_path, learn_protocol, learning, trials
 from .learn_knowledge import NONBINDING, Knowledge, proposal_input
 from .learn_review import (
     FILTER, MEASURE, SLOTS, Review, candidates, code_references, declared_codes, differing, effects, guess, slot_match,
@@ -788,8 +788,7 @@ class Session:
             return item
 
     def usable(self, part):
-        return (not part.choice and not part.background and not NONBINDING.search(part.body)
-                and not self.memory.unusable(self.book.reference(part)))
+        return learn_assessment.usable(self.book, self.memory.answers, part)
 
     def binding(self, prop):
         return learn_evidence.source_binding(

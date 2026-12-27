@@ -202,8 +202,12 @@ def view(row):
     result = {"id": row.id, "revision": row.revision, **row.state}
     result.setdefault("resources", {"history": "unknown"})
     if result.get("progress"):
-        progress = dict(result["progress"], can_submit=learn_eligibility.current(row))
-        if learning_turn.prior_method(result):
+        prior = learning_turn.prior_method(result)
+        check = None if prior else learn_eligibility.assess(row.state)
+        progress = dict(result["progress"], can_submit=learn_eligibility.current(row, assessment=check))
+        if check is not None:
+            progress["verification"] = check
+        if prior:
             progress["trial_readonly"] = True
         if getattr(row, "in_flight", False):
             progress.update(status="error", reason="另有操作进行中或结果未明。",

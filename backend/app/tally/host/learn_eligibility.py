@@ -9,7 +9,8 @@ from app.cluster.mutex import lock
 from app.db.models_tally import TallyLearningAction
 
 from ..contracts import digest
-from .learn_knowledge import decision_gaps, live
+from .learn_assessment import assess
+from .learn_knowledge import live
 from .learn_protocol import applicable
 
 
@@ -25,7 +26,7 @@ async def in_flight(session, uid):
         action.study_id == uid, action.status.in_(("active", "unknown"))).limit(1)) is not None
 
 
-def settled(state):
+def _provisional(state):
     """A question may be displayed in several places. Closing one display closes no issue."""
     ledger = state.get("knowledge") or {}
     proposal = state.get("proposal") or {}
@@ -33,8 +34,12 @@ def settled(state):
     return bool(proposal and applicable(state) and not (
         state.get("question") or proposal.get("question") or proposal.get("unresolved")
         or ledger.get("gaps") or ledger.get("pending_membership") or any(live(item) for item in ledger.get("issues", ()))
-        or progress.get("conflicts") or progress.get("open") or decision_gaps(state)
+        or progress.get("conflicts") or progress.get("open")
     ))
+
+
+def settled(state, *, assessment=None):
+    return _provisional(state) and not (assessment if assessment is not None else assess(state))["gaps"]
 
 
 def consistent(state, result, period):
@@ -54,6 +59,14 @@ def consistent(state, result, period):
         sources = {link["table"] for link in pair.values() if link}
         if not sources <= tables.keys() or relation.get("sources") != {k: digest(tables[k]) for k in sources}:
             return False
+        if knowledge.get("version"):
+            vector = state["trial"].get("vector", {})
+            for tag in sources:
+                table = tables[tag]
+                pin = vector.get(table.get("source_id"))
+                if (not pin or not table.get("snapshot_id") or pin.get("snapshot") != table["snapshot_id"]
+                        or any(not pin.get(k) or pin[k] != table.get(k) for k in ("domain", "source"))):
+                    return False
         required = (relation.get("supplement") or {}).get("period")
         if required and required != period:
             return False
@@ -73,13 +86,13 @@ def consistent(state, result, period):
                 and external.get("basis") == digest(basis) and not external.get("errors"))
 
 
-def verified(state, *, complete=True):
+def verified(state, *, complete=True, assessment=None):
     """One successful choice only. A pending comparison can still be tried."""
     trial = state.get("trial") or {}
     feedback = trial.get("feedback") or {}
     results, vector = feedback.get("results") or [], trial.get("vector") or {}
     choices = state.get("proposal", {}).get("variants")
-    return bool(settled(state) and (choices is None or len(choices) == 1) and len(results) == 1
+    return bool((settled(state, assessment=assessment) if complete else _provisional(state)) and (choices is None or len(choices) == 1) and len(results) == 1
                 and "issue" not in results[0] and results[0].get("value") is not None
                 and results[0].get("proof", {}).get("complete") is True
                 and vector and all(v.get("snapshot") and (not complete or v.get("sha")) for v in vector.values())
@@ -111,7 +124,7 @@ def receipts_match(trial):
         for receipt in receipts)
 
 
-def blocked(state, *, task=None):
+def blocked(state, *, task=None, assessment=None):
     """Return one stable reason in a deterministic order, shared by preview, submission and approval."""
     from . import trials
     trial = state.get("trial") or {}
@@ -120,9 +133,13 @@ def blocked(state, *, task=None):
     if trial.get("method") != trials.active("observation", True)["fingerprint"]:
         return "trial_method"
     progress = state.get("progress") or {}
-    if progress.get("status") != "review" or not settled(state):
+    if progress.get("status") != "review":
         return "pending_knowledge"
-    if not verified(state) or not receipts_match(trial):
+    if assessment is None:
+        assessment = assess(state)
+    if not settled(state, assessment=assessment):
+        return "pending_knowledge"
+    if not verified(state, assessment=assessment) or not receipts_match(trial):
         return "trial_failed"
     if task is not None:
         try:
@@ -150,10 +167,10 @@ def grounded(state):
                 "variants": [base["rule"]], "unresolved": [], "question": ""})
 
 
-def trial_permission(state):
+def trial_permission(state, *, assessment=None):
     """Selecting a window may not repair a semantic failure or promote a pre-R4 study."""
     from . import learn_evidence
-    if not grounded(state) or not settled(state) or learn_evidence.source_revocations(state):
+    if not grounded(state) or not settled(state, assessment=assessment) or learn_evidence.source_revocations(state):
         return False
     progress = state.get("progress") or {}
     if not state.get("trial") and not state.get("knowledge"):
@@ -170,20 +187,22 @@ def certify(state, task):
     progress = state.get("progress")
     state.pop("review_basis", None)
     if progress:
-        reason = blocked(state, task=task)
+        assessment = assess(state)
+        reason = blocked(state, task=task, assessment=assessment)
         window = progress.get("needs_window") or progress.get("retry_verified_basis")
-        if grounded(state) and (not reason or window and settled(state)):
+        if grounded(state) and (not reason or window and settled(state, assessment=assessment)):
             state["review_basis"] = material_basis(state)
         progress["can_submit"] = not reason and "review_basis" in state
         if not progress["can_submit"] and progress.get("status") == "review":
-            progress.update(status="data", reason="候选、待决事项与试算尚未形成完整的同版依据。",
+            gap = next(iter(assessment["gaps"]), {})
+            progress.update(status="data", reason=gap.get("reason", "候选、待决事项与试算尚未形成完整的同版依据。"),
                             resume="核对未决事项和证据来源后重新学习。")
 
 
-def current(task):
+def current(task, *, assessment=None):
     from .learning_turn import implementation
     state = task.state
     if getattr(task, "in_flight", False) or state.get("resources", {}).get("method") != implementation():
         return False
-    return (not blocked(state, task=task) and grounded(state)
+    return (not blocked(state, task=task, assessment=assessment) and grounded(state)
             and state.get("review_basis") == material_basis(state))
