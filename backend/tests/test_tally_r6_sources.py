@@ -215,3 +215,75 @@ def test_coverage_evidence_cannot_transfer_across_versions():
     period = result["proof"]["external"]["period"]
     failed, _ = learn_evidence.check_coverage(learn_evidence.coverage_basis(state), period, result, witness)
     assert failed["issue"]["proof"]["external"]["errors"] == [{"reason": "witness"}]
+
+
+def uploaded(state):
+    state["tables"]["V"].update(source_id="two", snapshot_id="separate", table="entries")
+    state["tables"]["W"] = {**deepcopy(state["tables"]["V"]), "source_id": "three", "snapshot_id": "other"}
+    return state
+
+
+def labeled():
+    return uploaded(study(
+        "U 是实际明细，业务日：work_day，业务键：plot（样方）、round_no（轮次）。"
+        "V 是独立应报清单，业务日：visit_day，业务键：cycle（轮次）、stake（样方）。",
+        ["work_day", "plot", "round_no"], ["visit_day", "stake", "cycle"], "巡查地块"))
+
+
+def test_separate_uploads_shared_table_name_and_isomorphic_third_relation():
+    state = uploaded(survey())
+    assert not binding(state)[0]
+    verify(state, claim(state, "V cycle 对应 U round_no", "identity", "identity", table="V", field="cycle"))
+    omitted = {**state["proposal"], "roster": None}
+    from app.tally.host.learn_review import anchors
+    book = Sources(state)
+    control, references = learn_evidence.documented_control(book, omitted, lambda s: True, needs=anchors(book))
+    assert control == state["proposal"]["roster"]
+    assert references and all(book.read(p) for p in references)
+    state["tables"]["V"]["snapshot_id"] = None
+    assert binding(state)[0]
+    with pytest.raises(agent.Repair):
+        verify(state)
+
+
+def test_semantic_labels_bind_columns_not_catalog_order():
+    from app.tally.host.learn_review import anchors
+
+    state = labeled()
+    assert not binding(state)[0]
+    verify(state, claim(state, "业务键：cycle（轮次）、stake（样方）", "identity", "identity",
+                        field="cycle", table="V"))
+    book = Sources(state)
+    control, _ = learn_evidence.documented_control(book, {**state["proposal"], "roster": None},
+                                                   lambda s: True, needs=anchors(book))
+    assert control == state["proposal"]["roster"]
+    for text, side in (("业务日：visit_day", "roster"), ("业务日：work_day", "fact")):
+        i = book.text.index(text)
+        assert learn_evidence.declared_side(book, i, i + len(text)) == side
+    state["proposal"]["roster"]["keys"].reverse()
+    with pytest.raises(agent.Repair):
+        verify(state)
+
+
+def test_duplicate_labels_cannot_disambiguate_or_recover_an_omitted_control():
+    from app.tally.host.learn_review import anchors
+
+    state = labeled()
+    state["materials"] = state["materials"].replace("cycle（轮次）", "cycle（样方）")
+    book = Sources(state)
+    assert binding(state)[0]
+    assert not learn_evidence.documented_control(book, {**state["proposal"], "roster": None},
+                                                  lambda s: True, needs=anchors(book))
+    with pytest.raises(agent.Repair):
+        verify(state)
+
+
+def test_only_fact_has_a_grain_another_upload_column_spelling_is_not_proof():
+    state = uploaded(parcels())
+    state["materials"] = state["materials"].replace("业务日 send_day。业务键 bag", "U 业务日 send_day。U 业务键 bag")
+    assert binding(state)[0]
+    with pytest.raises(agent.Repair):
+        verify(state)
+    state["materials"] += "双方按业务日 send_day 和 bag 一一对应。"
+    assert not binding(state)[0]
+    verify(state)
