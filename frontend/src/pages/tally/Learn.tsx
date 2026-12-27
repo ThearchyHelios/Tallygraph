@@ -264,7 +264,7 @@ export function Learn({ sources, refresh, reload, review }: {
           {item.progress.offer.comparison.different
             ? `有 ${item.progress.offer.comparison.different} 个对象日的计算结果或计入范围不同。`
             : '这批数据未见成员差异，仍须区分候选规则的含义。'}
-        </p>
+        </p>}
         {item.progress.offer.variants.map((v: Data, i: number) => <div className="tg-note" key={i}>
           <Explanation value={v} index={i} />
           {item.progress.offer.execution?.[i] && <p>原版执行条件　{item.progress.offer.execution[i].summary}</p>}
