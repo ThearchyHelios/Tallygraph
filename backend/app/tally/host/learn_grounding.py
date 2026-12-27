@@ -160,6 +160,8 @@ def _projection(book, prop, rule, claim, needs):
     for n in needs:
         if n.end <= lo or hi <= n.start:
             continue
+        if n.span and not (lo <= n.span[0] and n.span[1] <= hi):
+            continue
         visible = prose(n.text(book))[max(lo-n.start, 0):hi-n.start]
         if claim["kind"] == "axis":
             if (n.kind == "axis" and n.slot == slot and n.value in prop["axes"]

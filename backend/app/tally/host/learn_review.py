@@ -14,7 +14,7 @@ from ..tsm import predicates
 from ..tsm.predicates import INVERSE
 from . import agent
 from .learn_logic import equivalent as equivalent, relation, unsupported
-from .learn_logic_text import ADMIT, OP, Formula, assemble, before_connector, continuation, operand, quantified
+from .learn_logic_text import ADMIT, OP, Formula, _GLUE, assemble, before_connector, continuation, operand, quantified
 from .learn_sources import (
     CHOICE, CURRENT, HISTORICAL, HYPOTHETICAL, LIMIT, MISSING, NEGATIVE, NON_RULE, OBSERVED, OPTIONAL,
     QUOTED, RETIRED, ROLES, Sources, clauses, mentions, prose, ref, related, roles, root,
@@ -171,9 +171,10 @@ _TYPE = re.compile(r"\s*(?:列|字段|类型|的数据类型)?\s*(?:是|为|属�
 
 
 _LABEL = re.compile(r"^(?:(?:编[码号]|代码|字面值|枚举值|code|value)(?:\s*[:：]\s*|\s+|(?=[“‘\"'])))", re.I)
-_DECLARATION = re.compile(
+_DECLARATION_TERM = (
     r"(?:本表的?|该表的?|独立的?|逐日的?|联合的?|组合的?|复合的?|唯一的?|共同的?|统计的?|对应的?)*"
-    r"(?:应报(?:依据|表|清单|名册)|控制清单|业务键|标识(?:列|符)?|键(?:列)?|主键|身份|业务日|业务日期|日期列|分组列|分类列|分析轴|维度|分区)\s*$")
+    r"(?:应报(?:依据|表|清单|名册)|控制清单|业务键|标识(?:列|符)?|键(?:列)?|主键|身份|业务日期|业务日|日期列|分组列|分类列|分析轴|维度|分区)")
+_DECLARATION = re.compile(_DECLARATION_TERM + r"\s*$")
 
 
 _LIST_SEP = re.compile(r"\s*(?:、|或者?|\bor\b)\s*", re.I)
@@ -444,6 +445,53 @@ _QUALIFICATION = re.compile(r"资格|范围|纳入条件|筛选条件|\beligibil
 _REDUCTION = re.compile(SUM, re.I)
 _MEMBERS = re.compile(r"\s*[、,，]\s*")
 _OPEN = {"(": ")", "（": "）", "[": "]", "{": "}"}
+_COLUMN_ROLE = re.compile(rf"{_DECLARATION_TERM}|{_KEY.pattern}|{ROLES['time']}|{_AXIS.pattern}", re.I)
+_AXIS_BINDING = re.compile(r"分组|分析轴|维度|切分|分层|按.+分类|分区|group by|dimension", re.I)
+
+
+def _column_uses(body, visible, fields):
+    """Attach explicit role nouns to occurrences, including genuine lists.
+
+    A column already consumed by a predicate is unavailable here. A second
+    occurrence of the same column remains available, even in this clause.
+    """
+    direct = {}
+    for marker in _COLUMN_ROLE.finditer(visible):
+        if _AXIS.search(marker[0]):
+            kind = "axis"
+        elif "time" in roles(marker[0]):
+            kind = "day"
+        elif _KEY.search(marker[0]) or "identity" in roles(marker[0]):
+            kind = "key"
+        else:
+            continue
+        attached = []
+        for i, field in enumerate(fields):
+            if field.end() <= marker.start():
+                gap = body[field.end():marker.start()].strip()
+            elif marker.end() <= field.start():
+                gap = body[marker.end():field.start()].strip()
+            else:
+                continue
+            if not gap or gap.lower() in ("为", "是", "is", "：", ":"):
+                attached.append(i)
+        if len(attached) == 1:
+            direct[attached[0]] = kind, marker
+    uses = dict(direct)
+    for i, (kind, marker) in direct.items():
+        if kind == "day":
+            continue
+        step = 1 if marker.end() <= fields[i].start() else -1
+        j = i + step
+        while 0 <= j < len(fields) and j not in direct:
+            left, right = sorted((j, j-step))
+            gap = body[fields[left].end():fields[right].start()].strip()
+            join = _GLUE.fullmatch(gap)
+            if not (_MEMBERS.fullmatch(gap) or join and join.lastgroup == "all"):
+                break
+            uses[j] = kind, marker
+            j += step
+    return uses
 
 
 def _listed(text):
@@ -657,25 +705,11 @@ def _anchors(book, links, narrative):
                 yield need("scope", "scope")
             if "roster" in local and not re.search(r"无需|没有|缺少|暂无", body):
                 yield need("roster", "roster")
-            if (axis and fields and len(fields) == 1 and not _RECORD.fullmatch(body) and not re.search(r"不(?:作|用|按|是|需要)|可选", body)
-                    and re.search(r"分组|分析轴|维度|切分|分层|按.+分类|分区|group by|dimension", body, re.I)):
-                yield need("axes." + fields[0], "axis", fields[0])
             grain = bool(fields and _GRAIN.search(body) and not explicit and not axis and not
                          re.search(r"[<>=≠]|等于|且|或者|计入|满足|仅限|只计", body))
             key_declared = ("identity" in local or grain) and not assignment
             side = declared_side(book, a, b) if declared_side and fields and (key_declared or "time" in local) else None
             roster = side == "roster" if side is not None else "roster" in local
-            if key_declared and fields and not optional and not re.search(
-                    r"重复|不唯一|冲突|\bduplicate", body, re.I):
-                for col in fields:
-                    yield need("roster" if roster else "identity", "key", col)
-            if "time" in local and fields and "identity" not in local:
-                # One date role can be checked. Several mentioned dates are
-                # possible alternatives, not multiple required date columns.
-                candidates = [f for f in fields if any(
-                    "DATE" in str(t["columns"].get(f, "")).upper() for t in book.tables.values())]
-                if len(candidates or fields) == 1 and not re.search(r"[<>]=?", body):
-                    yield need("roster" if roster else "time", "day", (candidates or fields)[0])
 
             if not background and not choice:
                 for use in _ACTION.finditer(visible):
@@ -753,6 +787,41 @@ def _anchors(book, links, narrative):
                     continue
                 tests.append(replace(need((role or "condition") + "." + field, "test", raw, operator),
                                      alternatives=more, span=(a+match.start(), a+last_end)))
+            # Keep the complete occurrence list until predicate positions
+            # and the separate column declarations have both been consumed.
+            free = [m for m in book.names.finditer(visible)
+                    if not any(t.span[0] <= a+m.start() < t.span[1] for t in tests)]
+            attached = _column_uses(body, visible, free)
+            kinds = {k for k, _ in attached.values()}
+            remaining = [i for i in range(len(free)) if i not in attached]
+            if axis and "axis" not in kinds and len(remaining) == 1 and not key_declared:
+                attached[remaining[0]] = "axis", None
+            if key_declared and "key" not in kinds:
+                for i in remaining:
+                    attached[i] = "key", None
+            if "time" in local and "identity" not in local and "day" not in kinds:
+                candidates = [i for i in remaining if any(
+                    "DATE" in str(t["columns"].get(free[i][0], "")).upper() for t in book.tables.values())]
+                if len(candidates or remaining) == 1 and not re.search(r"[<>]=?", body):
+                    attached[(candidates or remaining)[0]] = "day", None
+            for i, (kind, marker) in sorted(attached.items()):
+                col = free[i]
+                if kind == "axis":
+                    if (_RECORD.fullmatch(body) or re.search(r"不(?:作|用|按|是|需要)|可选", body)
+                            or not _AXIS_BINDING.search(visible)):
+                        continue
+                    slot = "axes." + col[0]
+                elif kind == "key":
+                    if not key_declared or optional or re.search(r"重复|不唯一|冲突|\bduplicate", body, re.I):
+                        continue
+                    slot = "roster" if roster else "identity"
+                else:
+                    slot = "roster" if roster else "time"
+                item = replace(need(slot, kind, col[0]), span=(a+col.start(), a+col.end()))
+                if marker and (tests or len(kinds) > 1 or _REDUCTION.search(visible)):
+                    item = replace(item, start=a+min(marker.start(), col.start()),
+                                   end=a+max(marker.end(), col.end()))
+                yield item
             syntax = _predicate_text(visible, explicit)
             comparison = syntax if _REDUCTION.search(visible) and len(fields) == 1 else visible
             if not tests and re.search(r"[<>=≠≥≤]", comparison) and (role or re.search(LIMIT, visible, re.I)):
@@ -776,13 +845,15 @@ def _anchors(book, links, narrative):
             projected = None
             for op, marker in [("sum", SUM), ("count", COUNT)]:
                 if re.search(marker, visible, re.I):
-                    used = {m.group() for m in book.names.finditer(visible)
-                            if not any(t.span[0] <= a+m.start() < t.span[1] for t in tests)}
+                    used = [m for i, m in enumerate(free) if i not in attached]
                     if op == "sum" and len(used) == 1:
-                        projected = next(iter(used))
+                        projected = used[0][0]
                         if not (choice or background or tests):
                             summand = b
-                    yield need(reduction, "input", projected if op == "sum" and projected else "", op)
+                    item = need(reduction, "input", projected if op == "sum" and projected else "", op)
+                    if op == "sum" and projected:
+                        item = replace(item, span=(a+used[0].start(), a+used[0].end()))
+                    yield item
             limited = re.search(LIMIT, visible, re.I) or (
                 explicit and (re.search(FILTER, visible, re.I)
                               or (role == "population" and any(f != projected for f in fields))))
