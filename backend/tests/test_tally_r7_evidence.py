@@ -98,3 +98,40 @@ def test_joint_references_do_not_prove_independent_generation():
     with pytest.raises(agent.Repair):
         duties.verify(*study(extra="N5 是 M3 的副本。"), [])
     assert duties.verify(*study(extra="旧版 N5 是 M3 的副本。"), [])
+
+
+def test_relation_output_uses_the_same_filtered_source_and_only_commits_on_success():
+    book, prop = study(nursery=True)
+    relation = {}
+    def select(section):
+        return "N5" not in section.body
+
+    assert evidence.source_binding(book, prop, select, needs=anchors(book))[0]
+    with pytest.raises(agent.Repair):
+        duties.verify(book, prop, [], needs=anchors(book), usable=select, relation=relation)
+    assert relation == {}
+    with pytest.raises(agent.Repair):
+        duties.verify(book, prop, [claim(book, "M3", "lot", "bed")], relation=relation)
+    assert relation == {}
+    assert duties.verify(book, prop, [], needs=anchors(book), usable=lambda section: True, relation=relation)
+    assert relation == binding(book, prop)[1]
+    relation = {}
+    assert duties.verify(book, dict(prop, roster=None), [], relation=relation)
+    assert relation == {}
+
+
+def test_only_a_current_counterexample_can_authorize_an_optional_key_for_both_paths():
+    book, prop = study(extra="可考虑 aux 共同标识。")
+    original = evidence.identity(prop)
+    for side in ("fact", "roster"):
+        prop[side]["keys"].append("aux")
+    excluded = dict(pair=original, kind="counterexample", current=True, effect="check", ref="result")
+    relation = {}
+    with pytest.raises(agent.Repair):
+        duties.verify(book, prop, [], exclusions=[dict(excluded, current=False)], relation=relation)
+    assert not relation
+    assert duties.verify(book, prop, [], exclusions=[excluded], relation=relation)
+    gap, ordinary = evidence.source_binding(book, prop, lambda section: True, needs=anchors(book),
+                                            exclusions=[excluded])
+    assert not gap and relation == ordinary
+    assert relation["supplement"]["failed"] == excluded["effect"]

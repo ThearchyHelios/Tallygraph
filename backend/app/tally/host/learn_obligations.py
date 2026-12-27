@@ -16,10 +16,10 @@ def _usable(section):
     return not NONBINDING.search(prose(section.body))
 
 
-def _locate(book, prop, needs):
+def _locate(book, prop, needs, usable=_usable):
     from .learn_review import anchors
 
-    return evidence._Endpoints(book, prop, _usable, anchors(book, links=[]) if needs is None else needs)
+    return evidence._Endpoints(book, prop, usable, anchors(book, links=[]) if needs is None else needs)
 
 
 def _premises(book, prop, located=None):
@@ -83,11 +83,17 @@ def _supports(book, claim, item):
     return lo <= a and hi >= b
 
 
-def verify(book, prop, claims, *, needs=None) -> list[dict]:
-    """Check quoted occurrences first, then the proposal against the complete index."""
+def verify(book, prop, claims, *, needs=None, usable=None, exclusions=(), relation=None) -> list[dict]:
+    """Check citations and the full proposal against one Host-selected index.
+
+    A supplied empty relation receives the ordinary binding only on success.
+    Pending support retains exactly the same meaning as in source_binding.
+    """
     from .learn_review import matches
 
-    located = _locate(book, prop, needs)
+    if usable is None:
+        usable = _usable
+    located = _locate(book, prop, needs, usable)
     items = list(_premises(book, prop, located))
     for claim in claims:
         if claim["kind"] not in ("source", "identity", "requirement"):
@@ -112,12 +118,14 @@ def verify(book, prop, claims, *, needs=None) -> list[dict]:
         if not matches(need, prop, prop["variants"][0], book, {}):
             raise agent.Repair(f"原件区间 {need.cite(book)[:2]} 的独立分组列未在候选中保留。")
     if prop.get("roster"):
-        gap, _ = evidence._relation(book, prop, _usable, located, ())
+        gap, checked = evidence._relation(book, prop, usable, located, exclusions)
         if gap:
             raise agent.Repair(gap)
         for item in items:
             if item.get("check") == "unresolved" and item["slot"] == "roster" and "field" not in item:
                 raise agent.Repair(f"应报原件区间 {item['ref'][:2]} 的日期、数量或完整联合身份未能逐项定位。")
+        if relation is not None:
+            relation.update(checked)
     elif issues := evidence._objections(prop, located.withdrawn):
         # Preserve the ordinary missing-control recovery path.
         raise agent.Repair(issues[0]["reason"])
