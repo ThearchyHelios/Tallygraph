@@ -90,10 +90,8 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
   const [start, from] = useState(''), [end, until] = useState('')
   const path = '/learning/' + item.id
   const f = item.trial?.feedback
-  // Only the Host grants eligibility. Reject an incomplete or contradictory response.
-  const canSubmit = item.progress?.can_submit === true && item.progress.status === 'review' &&
-    !item.progress.open?.length && !item.progress.conflicts?.length && !item.question &&
-    !item.proposal.question && !item.proposal.unresolved.length && item.proposal.variants.length === 1
+  // Submit and preview recheck the same revision in the Host transaction.
+  const canSubmit = item.progress?.can_submit === true && item.progress.status === 'review'
   const sources: Data[] = Object.values(item.trial?.vector || {})
   const fixed = sources.length > 0 && sources.every(v => v.snapshot && v.sha)
   const invalid = !!start !== !!end || (!!start && start >= end)
@@ -119,7 +117,7 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
           <Field label="截止日（不含）"><input className="field" type="date" value={end} onChange={e => until(e.target.value)} /></Field>
         </div>
         {invalid && <p className="tg-warn">请同时填入两端日期，截止日晚于起日。</p>}
-        <div><button className="btn" disabled={blocked || invalid} onClick={() => run(() =>
+        <div><button className="btn" disabled={blocked || invalid || item.progress?.verification?.trial_basis === false} onClick={() => run(() =>
           manual(path + '/trial', { revision: item.revision, period: start ? { start, end } : null }))}>
           同批数据试算全部解释</button></div>
       </div>

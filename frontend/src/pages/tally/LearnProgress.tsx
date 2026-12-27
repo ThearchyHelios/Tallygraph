@@ -132,6 +132,25 @@ const stages: Record<string, string> = {
   budget: '已达使用上限', trial: '待核对试算', review: '待人工复核',
 }
 
+function Verification({ check }: { check: Data }) {
+  const range = (ref: Data) => [ref[0], ref[1]].join('–')
+  return <details className="tg-details">
+    <summary>本版核验依据 · {check.support.length} 处引用 · {check.decisions.length} 项决定</summary>
+    <dl className="tg-grid-list">
+      <dt>取值探查</dt><dd>{check.probe_basis ? '已有分享授权和剩余额度，执行前复核' : '当前缺少探查授权、额度或有操作在途'}</dd>
+      <dt>本地试算</dt><dd>{check.trial_basis ? '具备核对对象，读取前复核权限' : '当前无可用的试算依据'}</dd>
+      <dt>模型反馈</dt><dd>取值{check.share_values ? '已授权' : '关闭'} · 试算摘要{check.share_trial ? '已授权' : '关闭'}</dd>
+      <dt>送审</dt><dd>{check.submit ? '可提交待审副本，正式使用仍需审核' : '尚未满足本版送审条件'}</dd>
+    </dl>
+    {check.gaps.map((g: Data, i: number) => <p className="tg-warn" key={i}>{g.slot} · {g.reason}</p>)}
+    {check.revoked.map((r: Data, i: number) => <p className="tg-warn" key={i}>{r.table} · {r.reason}</p>)}
+    {check.support.length > 0 && <p>位置按原文从零开始计数，截止位置不含在内。引文只标明依据，效力取决于本版核验。</p>}
+    {check.support.map((v: Data, i: number) => <p key={i}>{v.slot} · {range(v.ref)}
+      {v.opposition.length > 0 && <> · 相反依据 {v.opposition.map(range).join('、')}</>}
+      {v.conflicts.length > 0 && <> · 有分歧的原文 {v.conflicts.map(range).join('、')}</>}</p>)}
+  </details>
+}
+
 export function Progress({ item }: { item: Data }) {
   const p = item.progress
   return <section className="tg-note tg-stack" aria-label="学习进度">
@@ -155,6 +174,7 @@ export function Progress({ item }: { item: Data }) {
           return <Raw key={i} title={title || label + ' ' + (i + 1)} data={v} />
         })}
       </details>)}
+    {p?.verification && <Verification check={p.verification} />}
     {p?.checks?.length > 0 && <Raw title="核对学习建议、取证与后续动作" data={p.checks} />}
     {p?.manual && <Raw title="核对本次手动试算依据" data={p.manual} />}
     {item.resources && <Resources data={item.resources} />}

@@ -206,3 +206,29 @@ def current(task, *, assessment=None):
         return False
     return (not blocked(state, task=task, assessment=assessment) and grounded(state)
             and state.get("review_basis") == material_basis(state))
+
+
+def projection(task):
+    """Display the same evidence used for admission. This grants no lasting permission."""
+    from . import learn_evidence
+    from .learning_turn import prior_method
+    state = task.state
+    if prior_method(state):
+        return False, None
+    report = assess(state)
+    submit = current(task, assessment=report)
+    proposal = state.get("proposal") or {}
+    resources = state.get("resources", {})
+    remaining = resources.get("remaining", {})
+    ready = not getattr(task, "in_flight", False)
+    revoked = learn_evidence.source_revocations(state) if proposal.get("roster") else []
+    report.update(
+        study_revision=task.revision, method=resources.get("method"),
+        period=(state.get("trial") or {}).get("feedback", {}).get("period"),
+        trial_basis=bool(ready and proposal.get("roster") and not revoked),
+        share_values=bool(resources.get("share_values")), share_trial=bool(resources.get("share_trial")),
+        probe_basis=bool(ready and resources.get("share_values") and remaining.get("reads")
+                         and remaining.get("steps") and remaining.get("turns") and remaining.get("seconds")),
+        submit=submit, revoked=revoked, resume=state["progress"].get("resume", ""),
+    )
+    return submit, report

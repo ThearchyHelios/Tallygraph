@@ -405,9 +405,8 @@ class Session:
     async def verify_mapping(self, part, prop):
         """Show evidence for *columns*, without choosing a business rule or inferring missing values."""
         names = set(part.fields)
-        probes = [p for p in self.work["probes"] if p.get("status") == "observed"
-                  and p.get("tool") == "profile" and names <= set(p.get("summary", {}))
-                  and (not prop or p["table"] == prop["fact"]["table"])]
+        owners = {prop["fact"]["table"]} if prop else self.book.tables.keys()
+        probes = list(learn_path.profiles(self.work, names, owners))
         if not prop and len({p.get("table") for p in probes}) > 1:
             return self.repair(("mapping_source", part.start), "先按资料定位目标事实表和待核列，不能用另一来源的画像。",
                                Stop("material", "多个来源均有候选列。", "核对原文中的事实表及用途。"))
@@ -420,6 +419,8 @@ class Session:
             context = {"observations": receipts}
         elif probes and self.turn.share_values:
             values = {field: probes[-1]["summary"][field] for field in part.fields}
+            if any(values[k] != scan["summary"][k] for scan in probes[:-1] for k in values):
+                return Stop("data", "同一位置的完整查证互相矛盾。", "核对查证版本和授权范围后再试。")
             context = {"probe": probes[-1]}
         else:
             lookup = self.memory.issue("condition", "fact", part.body, refs=[self.book.reference(part)],
@@ -494,9 +495,10 @@ class Session:
     async def observed_codes(self, table, field, *, optional=False):
         """Reuse authorised current evidence across all code checks."""
         def observed():
-            return next((p["summary"][field] for p in self.work["probes"]
-                         if p.get("status") == "observed" and p.get("tool") == "profile"
-                         and p.get("table") == table and field in p.get("summary", {})), None)
+            hits = [p["summary"][field] for p in learn_path.profiles(self.work, {field}, {table})]
+            if hits and any(h != hits[0] for h in hits):
+                return Stop("data", "本次列值查证结果冲突。", "核对原列与来源版本后重查。")
+            return hits[0] if hits else None
         summary = observed()
         if summary is None:
             profile = next((t for t in self.tools if t.name == "profile"), None)
@@ -1214,8 +1216,7 @@ class Session:
         col = item["slot"].partition(".")[2]
         fields = {col} if col else set(self.book.fields(item.get("question", "")))
         sources = [k for k, t in self.book.tables.items() if fields and fields <= t["columns"].keys()]
-        seen = any(p.get("table") in sources and p.get("tool") == "profile" and p.get("status") == "observed"
-                   and fields <= (p.get("summary") or {}).keys() for p in self.work["probes"])
+        seen = any(learn_path.profiles(self.work, fields, sources))
         return len(sources) != 1, seen, item["slot"], tuple(sorted(fields)), item["id"]
 
     async def fetch(self, row, *, mapping=None, table=None):
@@ -1247,9 +1248,7 @@ class Session:
             return problem("probe_unavailable", row)
         args = {"table": matches[0], "columns": fields}
         key = ("profile", digest(args))
-        seen = any(probe.get("table") == matches[0] and probe.get("tool") == "profile"
-                   and probe.get("status") == "observed" and set(fields) <= (probe.get("summary") or {}).keys()
-                   for probe in self.work["probes"])
+        seen = any(learn_path.profiles(self.work, set(fields), matches))
         if seen and not self.turn.share_values:
             return Stop("permission", "已有查证记录，值未获准反馈。", "补充原始映射依据或授权分享探查摘要。", row)
         if key in self.attempts or seen:

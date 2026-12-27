@@ -31,6 +31,12 @@ def references(state, book, ledger, prop):
         if (type(left) is not int or type(right) is not int or not 0 <= left < right <= len(material)
                 or digest(material[left:right]) != event.get("digest")):
             yield dict(slot="goal", reason="原件和答复记录的区间无法复核。")
+    probes = state.get("probes") or []
+    probe = next((e["value"] for e in reversed(ledger.get("events", ()))
+                  if e["kind"] == "probe" and e["revision"] == ledger["revision"]), None)
+    if ((probe or probes) and (not probe or probe.get("receipt") != digest(probes)
+                             or probe.get("source") != ledger["source"])):
+        yield dict(slot="source", reason="查证结果与本次授权版本下的原始回执不一致。")
     plans = effects(prop)
     claims = ledger.get("claims", ())
     if not plans or len(plans) != len(claims):
@@ -108,6 +114,9 @@ def assess(state):
                     refs[slot, tuple(pointer)] = pointer
         for pointer in (view.get("relation") or {}).get("references", ()):
             refs["roster", tuple(pointer)] = pointer
+        for binding in view.get("bindings", {}).values():
+            pointer = binding["ref"]
+            refs[binding["slot"], tuple(pointer)] = pointer
         for (slot, _), pointer in refs.items():
             if book.read(pointer):
                 result["support"].append(dict(slot=slot, **book.disposition(*pointer[:2])))
