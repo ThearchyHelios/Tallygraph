@@ -171,10 +171,11 @@ _TYPE = re.compile(r"\s*(?:列|字段|类型|的数据类型)?\s*(?:是|为|属�
 
 
 _LABEL = re.compile(r"^(?:(?:编[码号]|代码|字面值|枚举值|code|value)(?:\s*[:：]\s*|\s+|(?=[“‘\"'])))", re.I)
-_DECLARATION_TERM = (
-    r"(?:本表的?|该表的?|独立的?|逐日的?|联合的?|组合的?|复合的?|唯一的?|共同的?|统计的?|对应的?)*"
+_DECLARATION_PREFIX = (
+    r"(?:本表的?|该表的?|独立的?|逐日的?|联合的?|组合的?|复合的?|唯一的?|共同的?|统计的?|对应的?)*")
+_ROLE_HEAD = (
     r"(?:应报(?:依据|表|清单|名册)|控制清单|业务键|标识(?:列|符)?|键(?:列)?|主键|身份|业务日期|业务日|日期列|分组列|分类列|分析轴|维度|分区)")
-_DECLARATION = re.compile(_DECLARATION_TERM + r"\s*$")
+_DECLARATION = re.compile(_DECLARATION_PREFIX + _ROLE_HEAD + r"\s*$")
 
 
 _LIST_SEP = re.compile(r"\s*(?:、|或者?|\bor\b)\s*", re.I)
@@ -445,7 +446,9 @@ _QUALIFICATION = re.compile(r"资格|范围|纳入条件|筛选条件|\beligibil
 _REDUCTION = re.compile(SUM, re.I)
 _MEMBERS = re.compile(r"\s*[、,，]\s*")
 _OPEN = {"(": ")", "（": "）", "[": "]", "{": "}"}
-_COLUMN_ROLE = re.compile(rf"{_DECLARATION_TERM}|{_KEY.pattern}|{ROLES['time']}|{_AXIS.pattern}", re.I)
+# A declaration prefix can introduce an entire list. Only the role head
+# itself is an adjacency anchor for a single column.
+_COLUMN_ROLE = re.compile(rf"{_ROLE_HEAD}|{_KEY.pattern}|{ROLES['time']}|{_AXIS.pattern}", re.I)
 _AXIS_BINDING = re.compile(r"分组|分析轴|维度|切分|分层|按.+分类|分区|group by|dimension", re.I)
 _COLUMN_LABEL = re.compile(r"^\s*(?:\([^()（）<>=≠≥≤]+\)|（[^()（）<>=≠≥≤]+）)")
 
@@ -1089,9 +1092,17 @@ class Review:
         self.needs = list(_anchors(book, links, narrative))
         # Reverse checks must not re-introduce an inactive role by searching
         # the unfiltered document after its predicates have been excluded.
-        self.support_text = "\n".join(
-            narrative[part.start:part.end] for paragraph in book.parts for part in _statements(book, paragraph)
-            if _active(book, part) and not memory.unusable(book.reference(part)))
+        active = [part for paragraph in book.parts for part in _statements(book, paragraph)
+                  if _active(book, part) and not memory.unusable(book.reference(part))]
+        self.support_text = "\n".join(narrative[p.start:p.end] for p in active)
+        # A column may be both a filter and a measure, but a filter's operand
+        # alone does not identify a separate value to sum.
+        covered = {n.span[0] for n in self.needs if n.kind == "test" and n.span}
+        self.filter_only = {n.field for n in self.needs if n.kind == "test" and not n.background}
+        for p in active:
+            for occurrence in book.names.finditer(prose(narrative[p.start:p.end])):
+                if p.start + occurrence.start() not in covered:
+                    self.filter_only.discard(occurrence[0])
         self.gaps = []
         self.claims = []
         self.restricted = []
@@ -1388,7 +1399,9 @@ class Review:
             if not term or not term.get("field"):
                 continue
             field = term["field"]
-            if not mentions(self.support_text, field) and side not in basis and not re.search(SUM, body, re.I):
+            if field in self.filter_only:
+                self.gap(i, side, "筛选列缺少独立的求和对象依据。", loc)
+            elif not mentions(self.support_text, field) and side not in basis and not re.search(SUM, body, re.I):
                 self.gap(i, side, "求和列未与原文对应，请用 basis 补充原句", loc)
             elif side in basis:
                 refs[side].append(basis[side])
