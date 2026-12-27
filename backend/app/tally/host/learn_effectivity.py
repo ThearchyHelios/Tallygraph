@@ -28,8 +28,15 @@ def _subject(book, need, raw):
 
 def _action(book, row, need):
     """Use the existing complete speech frame and original operand offsets."""
+    from .learn_knowledge import ASIDE
+
     original = book.text[row.start:row.end]
     raw = _CORRECTION.sub("", original.strip())
+    # The existing nonbinding frame must govern the entire proposition.
+    # A quoted value or an adjacent clause cannot qualify this operand.
+    reported = ASIDE.match(prose(raw))
+    if reported:
+        raw = raw[reported.end():].strip()
     pieces = parse(raw)
     if len(pieces) != 1:
         return
@@ -52,7 +59,7 @@ def _action(book, row, need):
         return
     local = replace(need, span=(lo-start, hi-start))
     if affirmative(replace(piece, act="statement", body=body), [local]):
-        return act
+        return "reference" if reported else act
 
 
 def _declarations(book, rows):
@@ -83,7 +90,10 @@ def resolve(book):
     rows = book._statements.copy()
     groups = defaultdict(dict)
     for key, index, act, need in _declarations(book, rows):
-        groups[key][index] = act, need
+        if act == "reference":
+            rows[index] = replace(rows[index], kind="reference")
+        else:
+            groups[key][index] = act, need
     boundary = book.text.find("\n业务方补充或纠正（最新）：")
 
     def spans(indices):
@@ -113,23 +123,28 @@ def resolve(book):
                 negatives[atom].add(i)
                 rows[i] = replace(rows[i], kind="history", currency="retired")
             elif act == "change":
-                changes[family(need.op)].add(i)
+                changes[atom].add(i)
             elif act == "restore":
                 renewed[atom].add(i)
             else:
                 claims[atom].add(i)
 
         for atom, notices in negatives.items():
-            targets = claims.pop(atom, set())
+            # An amendment can itself be withdrawn. Preserve its effect on
+            # the former rule: annulment alone cannot restore that rule.
+            targets = claims.pop(atom, set()) | changes.get(atom, set())
             for i in targets:
                 rows[i] = rows[i].retired_by(*spans(notices))
             for i in renewed.get(atom, ()):
                 rows[i] = replace(rows[i], opposition=spans(notices))
 
-        for axis, edits in changes.items():
+        for axis in dict.fromkeys(family(atom[0]) for atom in changes):
+            revised = [atom for atom in changes if family(atom[0]) == axis]
+            edits = set().union(*(changes[k] for k in revised))
             targets = [atom for atom in claims if family(atom[0]) == axis]
-            if len(targets) > 1 or len(edits) > 1:
-                dispute(edits.union(*(claims[k] for k in targets)), ambiguous=True)
+            if len(targets) > 1 or len(revised) > 1:
+                affected = edits.union(*(claims[k] for k in targets))
+                dispute({i for i in affected if rows[i].kind == "rule"}, ambiguous=True)
             elif targets:
                 for i in claims[targets[0]]:
                     rows[i] = rows[i].retired_by(*spans(edits))

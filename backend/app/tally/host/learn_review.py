@@ -1243,10 +1243,51 @@ class Review:
         # occurrence can still justify precisely the selected execution.
         return need not in self.exempt or (need.choice and self.memory.selected(need.slot, rule))
 
+    def _source_disputes(self, live, questions):
+        """Intersect document links with the occurrences still operative this turn.
+
+        A conflict persists on the original after an interview. Only its
+        remaining endpoints participate here, never the superseded option.
+        An ambiguous edit, by contrast, has one unresolved target with
+        several possible antecedents, not a vote per pair of sentences.
+        """
+        if not hasattr(self.book, "disposition"):
+            return set()
+        current = {tuple(n.cite(self.book)): n for n in (*live, *questions)
+                   if n.kind == "test" and n.span and n.logic and len(n.logic.atoms) == 1}
+        grouped = set()
+        for pointer, need in current.items():
+            if pointer in grouped:
+                continue
+            info = self.book.disposition(*pointer[:2])
+            peers = [tuple(p) for p in info["conflicts"] if tuple(p) in current
+                     and current[tuple(p)].slot == need.slot]
+            if not peers:
+                continue
+            if info["kind"] == "unresolved":
+                members = sorted({pointer, *peers})
+                grouped.update(members)
+                self.memory.issue(need.slot, "decision", refs=members,
+                                  reason="修订与原条件无法唯一对应，请核对原件位置及适用范围。")
+                self.conflicts.extend(current[p] for p in members)
+            elif info["active"]:
+                for other in peers:
+                    if pointer < other and not current[other].choice:
+                        self._conflict(need, current[other])
+        return grouped
+
+    def _conflict(self, first, second):
+        pair = first.slot, first.start, first.end, second.start, second.end
+        if pair not in self._reported:
+            self._reported.add(pair)
+            self.conflicts.extend((first, second))
+            self.memory.conflict(first.slot, first.cite(self.book), second.cite(self.book))
+
     def discover(self, aside):
         # "Background" is a limited use of evidence, not deletion. Strong
         # current declarations cannot be waived by supplying a plausible reason.
-        live = []
+        live, questions = [], []
+        self._reported = set()
         # Descriptive measurements are not normative alternatives, even
         # when the sample lies exactly on a selected comparison boundary.
         grouped = {n.start: items[0].slot for _, items in self.groups for n in items}
@@ -1278,7 +1319,7 @@ class Review:
                            "非现行规范，仅保留原文依据")
             else:
                 if need.kind == "unclear" or need.choice:
-                    self.memory.ambiguity(grouped.get(need.start, need.slot), loc)
+                    questions.append(need)
                 else:
                     live.append(need)
                 continue
@@ -1287,9 +1328,16 @@ class Review:
             if need.kind == "test":
                 record["condition"] = need.occurrence(self.book)
             self.restricted.append(record)
+        ambiguous = self._source_disputes(live, questions)
+        for need in questions:
+            loc = need.cite(self.book)
+            if tuple(loc) not in ambiguous:
+                self.memory.ambiguity(grouped.get(need.start, need.slot), loc)
+        # Keep the original checks for units, days, reductions and predicates
+        # outside the set of independently located document links.
         for x, y in conflict_pairs(live):
-            self.conflicts.extend((x, y))
-            self.memory.conflict(x.slot, x.cite(self.book), y.cite(self.book))
+            self._conflict(x, y)
+        self.conflicts = list(dict.fromkeys(self.conflicts))
         # A later statement may contradict a resolved choice even when the
         # original text expressed a question rather than two declarations.
         if self.memory.new and self.memory.last and self.memory.new["state"] in ("lead", "fact"):
