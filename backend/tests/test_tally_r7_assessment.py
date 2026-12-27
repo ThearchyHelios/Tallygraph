@@ -27,6 +27,7 @@ async def test_projection_and_receipt_replay_are_read_only(example):
 
 @pytest.mark.parametrize("attribute", [
     "independence", "claim", "head", "lost_probe", "probe_change", "reference", "snapshot", "receipt",
+    "log_actor", "version", "support", "other_study",
 ])
 async def test_resealing_a_stale_claim_or_self_consistent_digest_is_insufficient(example, attribute):
     _, study, *_ = await example([("AA", "XX"), ("BB", "AA")], mapping=True)
@@ -47,15 +48,23 @@ async def test_resealing_a_stale_claim_or_self_consistent_digest_is_insufficient
         state["probes"][0]["table"] = "T2"
     elif attribute == "reference":
         state["source_log"][0]["end"] -= 1
+    elif attribute == "log_actor":
+        state["source_log"][0]["actor"] = "another"
+    elif attribute == "version":
+        ledger.pop("version")
+    elif attribute == "support":
+        ledger["claims"][0]["support"] = {}
     elif attribute == "snapshot":
         for record in trial["receipts"]:
             record["snapshot"] = "other"
         for source in trial["vector"].values():
             source["snapshot"] = "other"
-    else:
+    elif attribute == "receipt":
         trial["receipts"][0]["truncated"] = True
     from types import SimpleNamespace
     task = SimpleNamespace(id=study["id"], revision=study["revision"], state=state)
+    if attribute == "other_study":
+        task.id = "another"
     trial["binding"] = trials._binding(task, trial)
     state["review_basis"] = gate.material_basis(state)
     assert gate.blocked(state, task=task)

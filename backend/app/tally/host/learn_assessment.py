@@ -18,12 +18,13 @@ def usable(book, answers, part):
             and not unusable(answers, book.reference(part)))
 
 
-def references(state, book, ledger, prop):
+def references(state, book, ledger, prop, task):
     """Pair an execution with this revision's operands, not just a rule hash."""
     material = state["materials"]
     if (ledger.get("material") != [len(material), digest(material)]
             or ledger.get("source") != digest([state["tables"], state.get("zone")])):
         yield dict(slot="goal", reason="原件版本、来源或业务日历已变更。")
+    originals = {}
     for event in state.get("source_log", ()):
         if event.get("kind") == "release":
             continue
@@ -31,6 +32,20 @@ def references(state, book, ledger, prop):
         if (type(left) is not int or type(right) is not int or not 0 <= left < right <= len(material)
                 or digest(material[left:right]) != event.get("digest")):
             yield dict(slot="goal", reason="原件和答复记录的区间无法复核。")
+        revision = event["revision"]
+        if (revision in originals or not event["actor"] or
+                task is not None and ledger["scope"] != digest([
+                    task.id, event["actor"], state["object"], state.get("previous")])):
+            yield dict(slot="goal", reason="原件、答复人或所属任务与本版学习记录不一致。")
+        originals[revision] = event
+    if ledger["revision"] not in originals:
+        yield dict(slot="goal", reason="缺少本版学习的输入记录。")
+    for answer in ledger["answers"]:
+        item = originals.get(answer["revision"])
+        if (not item or item["actor"] != answer["actor"] or item["scope"] != answer["scope"]
+                or item["kind"] != answer["kind"] or answer["ref"][:2] != [item["start"], item["end"]]
+                or not book.read(answer["ref"])):
+            yield dict(slot="goal", reason="答复与本版保存的原话、身份或范围不一致。")
     probes = state.get("probes") or []
     probe = next((e["value"] for e in reversed(ledger.get("events", ()))
                   if e["kind"] == "probe" and e["revision"] == ledger["revision"]), None)
@@ -39,6 +54,10 @@ def references(state, book, ledger, prop):
         yield dict(slot="source", reason="查证结果与本次授权版本下的原始回执不一致。")
     plans = effects(prop)
     claims = ledger.get("claims", ())
+    recorded = next((e for e in reversed(ledger["events"]) if e["kind"] == "claims"), None)
+    if (not recorded or recorded["revision"] != ledger["revision"]
+            or recorded["value"] != claims or set(recorded["dependencies"]) != set(ledger["bindings"])):
+        yield dict(slot="goal", reason="当前主张、支持位置或绑定与该修订的原记录不一致。")
     if not plans or len(plans) != len(claims):
         yield dict(slot="goal", reason="当前执行方案没有逐项对应的原文依据。")
     for claim, plan in zip(claims, plans):
@@ -74,14 +93,17 @@ def source_gap(book, ledger, prop):
         return "来源对应所用的原件区间已失效。"
 
 
-def assess(state):
+def assess(state, *, task=None):
     """Expose supporting and opposing ranges without copying their literal values."""
     ledger = state.get("knowledge") or {}
     proposal = state.get("proposal")
     result = dict(revision=ledger.get("revision"), basis=ledger.get("material"),
                   support=[], gaps=[], decisions=[])
     gaps = result["gaps"]
-    if not ledger.get("version"):
+    if ledger.get("version") != 1:
+        if ledger and ("events" in ledger or "version" in ledger or "claims" in ledger
+                       or any(e.get("action") for e in state.get("source_log", ()))):
+            gaps.append(dict(slot="goal", reason="学习记录版本缺失或无法复核。"))
         # Unversioned historical material has its own read-only inspection
         # path. No current claims can be minted from it.
         return result
@@ -104,7 +126,7 @@ def assess(state):
         if not proposal:
             return result
         gaps.extend(decision_gaps(state, book=book))
-        gaps.extend(references(state, book, view, proposal))
+        gaps.extend(references(state, book, view, proposal, task))
         if reason := source_gap(book, view, proposal):
             gaps.append(dict(slot="roster", reason=reason))
         refs = {}

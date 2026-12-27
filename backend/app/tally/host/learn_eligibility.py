@@ -136,7 +136,7 @@ def blocked(state, *, task=None, assessment=None):
     if progress.get("status") != "review":
         return "pending_knowledge"
     if assessment is None:
-        assessment = assess(state)
+        assessment = assess(state, task=task)
     if not settled(state, assessment=assessment):
         return "pending_knowledge"
     if not verified(state, assessment=assessment) or not receipts_match(trial):
@@ -187,7 +187,7 @@ def certify(state, task):
     progress = state.get("progress")
     state.pop("review_basis", None)
     if progress:
-        assessment = assess(state)
+        assessment = assess(state, task=task)
         reason = blocked(state, task=task, assessment=assessment)
         window = progress.get("needs_window") or progress.get("retry_verified_basis")
         if grounded(state) and (not reason or window and settled(state, assessment=assessment)):
@@ -215,7 +215,7 @@ def projection(task):
     state = task.state
     if prior_method(state):
         return False, None
-    report = assess(state)
+    report = assess(state, task=task)
     submit = current(task, assessment=report)
     proposal = state.get("proposal") or {}
     resources = state.get("resources", {})
