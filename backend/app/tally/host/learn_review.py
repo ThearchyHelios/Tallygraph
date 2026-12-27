@@ -12,7 +12,6 @@ from dataclasses import dataclass, replace
 from ..contracts import Refusal, digest
 from ..tsm import predicates
 from ..tsm.predicates import INVERSE
-from .learn_evidence import projection_subject
 from .learn_logic import equivalent as equivalent, relation, unsupported
 from .learn_logic_text import ADMIT, OP, Formula, assemble, before_connector, continuation, operand, quantified
 from .learn_sources import (
@@ -572,6 +571,11 @@ def anchors(book: Sources, *, links=None):
 
 
 def _anchors(book, links, narrative):
+    # Source declarations may depend on review helpers. Resolve at use time,
+    # retaining the legacy role cues when there is no declared owner.
+    from . import learn_evidence
+    declared_side = getattr(learn_evidence, "declared_side", None)
+
     uses = defaultdict(list)
     declarations = set()
     for target, source, name in predicate_links(book) if links is None else links:
@@ -654,17 +658,19 @@ def _anchors(book, links, narrative):
             grain = bool(fields and _GRAIN.search(body) and not explicit and not axis and not
                          re.search(r"[<>=≠]|等于|且|或者|计入|满足|仅限|只计", body))
             key_declared = ("identity" in local or grain) and not assignment
+            side = declared_side(book, a, b) if declared_side and fields and (key_declared or "time" in local) else None
+            roster = side == "roster" if side is not None else "roster" in local
             if key_declared and fields and not optional and not re.search(
                     r"重复|不唯一|冲突|\bduplicate", body, re.I):
                 for col in fields:
-                    yield need("roster" if "roster" in local else "identity", "key", col)
+                    yield need("roster" if roster else "identity", "key", col)
             if "time" in local and fields and "identity" not in local:
                 # One date role can be checked. Several mentioned dates are
                 # possible alternatives, not multiple required date columns.
                 candidates = [f for f in fields if any(
                     "DATE" in str(t["columns"].get(f, "")).upper() for t in book.tables.values())]
                 if len(candidates or fields) == 1 and not re.search(r"[<>]=?", body):
-                    yield need("roster" if "roster" in local else "time", "day", (candidates or fields)[0])
+                    yield need("roster" if roster else "time", "day", (candidates or fields)[0])
 
             if not background and not choice:
                 for use in _ACTION.finditer(visible):
@@ -777,7 +783,7 @@ def _anchors(book, links, narrative):
                     # binding. A row predicate, value or extra condition remains.
                     if (not role and len(fields) == 1 and limited.start() == 0 and
                             not QUOTED.search(body) and not re.search(FILTER, visible, re.I)
-                            and projection_subject(book, visible[limited.end():].strip(), fields[0])):
+                            and learn_evidence.projection_subject(book, visible[limited.end():].strip(), fields[0])):
                         continue
                 if re.fullmatch(r"\s*(?:例外|限制|条件|exceptions?)\s*[:：]?\s*", body, re.I):
                     continue

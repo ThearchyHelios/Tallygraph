@@ -4,10 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.tally.host import agent
+from app.tally.host import agent, learn_evidence
 from app.tally.host.learn_grounding import bind
 from app.tally.host.learn_knowledge import Knowledge
-from app.tally.host.learn_review import Review
+from app.tally.host.learn_review import Review, anchors
 from app.tally.host.learn_sources import Sources, ref
 from app.tally.host.learning import validate_proposal
 
@@ -219,3 +219,97 @@ def test_legacy_basis_can_include_a_reduction_before_a_pending_predicate():
     checks = [atom("水压", 18, op) for op in ("ge", "gt")]
     book, prop = study(text, {"水压": "INT"}, *(variant(text, t) for t in checks))
     assert not review_gaps(book, prop, {"left.水压": book.cite(text)})
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_occurrence_is_paired_with_its_peers_even_after_branch_reordering(reverse):
+    clauses = ["渠型=A且水压>=12", "渠型=A且水压<3"]
+    text = "第一项（" + "）或（".join(clauses) + "）。"
+    shape = atom("渠型", "A")
+    bounds = [atom("水压", 12, "ge"), atom("水压", 3, "lt")]
+    order = [1, 0] if reverse else [0, 1]
+    expr = {"any": [{"all": [shape, bounds[j]]} for j in order]}
+    book, prop = study(text, {"水压": "INT", "渠型": "TEXT"}, variant(text, expr))
+    claims = [condition(test, clauses[j], branch=i) for i, j in enumerate(order, 1)
+              for test in (shape, bounds[j])]
+    assert not review_gaps(book, prop)
+    assert bind(book, prop, claims)
+    with pytest.raises(agent.Repair):
+        bind(book, prop, [dict(claims[0], quote=claims[2]["quote"]), *claims[1:]])
+    with pytest.raises(agent.Repair):
+        bind(book, prop, [condition(shape, clauses[0]), claims[1], claims[3]])
+
+
+def test_distributed_operand_and_reversed_bound():
+    text = "第一项渠型=A且（12<=水压或水压<3）。"
+    shape = atom("渠型", "A")
+    high, low = atom("水压", 12, "ge"), atom("水压", 3, "lt")
+    expr = {"all": [shape, {"any": [low, high]}]}
+    book, prop = study(text, {"水压": "INT", "渠型": "TEXT"}, variant(text, expr))
+    claims = [condition(shape, "渠型=A"), condition(high, "12<=水压"), condition(low, "水压<3")]
+    assert bind(book, prop, claims)
+    assert not review_gaps(book, prop)
+    with pytest.raises(agent.Repair):
+        bind(book, prop, [dict(claims[0], branch=1), *claims[1:]])
+    _, wrong = study(text, {"水压": "INT", "渠型": "TEXT"}, variant(text, {"all": [shape, low, high]}))
+    assert review_gaps(book, wrong)
+    with pytest.raises(agent.Repair):
+        bind(book, wrong, claims)
+
+
+def test_equivalent_set_and_disjunction_preserve_all_members():
+    options = [atom("介质", "P"), atom("介质", "Q")]
+    both = dict(field="介质", op="in", values=["Q", "P"])
+    text = "第一项介质为[P,Q]。"
+    book, prop = study(text, {"介质": "TEXT"}, variant(text, {"any": options}))
+    assert not review_gaps(book, prop)
+    assert bind(book, prop, [condition(test, text) for test in options])
+    text = "第一项介质=P或介质=Q。"
+    book, prop = study(text, {"介质": "TEXT"}, variant(text, both))
+    assert not review_gaps(book, prop)
+    assert bind(book, prop, [condition(both, text)])
+    with pytest.raises(agent.Repair):
+        bind(book, prop, [condition(both, "介质=P")])
+
+
+def test_sum_count_axis_require_their_own_active_quoted_operations_and_fields():
+    text = "分子合计水量。分母计数。按渠型分组。旧版分子合计水量。样本按渠型分组。"
+    book, prop = study(text, {"水量": "INT", "渠型": "TEXT"},
+                       variant("分子合计水量", left=dict(op="sum", field="水量"), right=dict(op="count")),
+                       axes={"渠型": "类型"})
+    total = dict(slot="left", kind="measure", field="水量", quote="分子合计水量", start=0)
+    count = dict(slot="right", kind="measure", quote="分母计数")
+    axis = dict(slot="axes.渠型", kind="axis", quote="按渠型分组", start=text.index("按渠型分组"))
+    assert bind(book, prop, [axis, total, count])
+    for invalid in (dict(axis, slot="axes.水量"), dict(axis, start=text.rindex("按渠型分组")),
+                    dict(axis, quote="按渠型"), dict(axis, field="水量"), dict(count, slot="left"),
+                    dict(total, quote="分子合计"), dict(total, field="渠型"),
+                    dict(total, start=text.rindex("分子合计水量")), dict(total, table="T2")):
+        with pytest.raises(agent.Repair):
+            bind(book, prop, [invalid])
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_day_and_key_follow_explicit_source_ownership_with_legacy_fallback(monkeypatch, declared):
+    text = "明细的卷号是业务键。明细的入馆日是业务日。核对表的册号是业务键。核对表的校验日是业务日。"
+    tables = {"T1": dict(columns={"卷号": "TEXT", "入馆日": "DATE"}, name="档案", table="明细"),
+              "T2": dict(columns={"册号": "TEXT", "校验日": "DATE"}, name="档案", table="核对表")}
+    book = Sources(dict(materials=text, tables=tables))
+    if declared:
+        def side(source, start, end):
+            assert source is book
+            clause = source.text[start:end]
+            return "roster" if clause.startswith("核对表") else "fact" if clause.startswith("明细") else None
+
+        monkeypatch.setattr(learn_evidence, "declared_side", side, raising=False)
+    else:
+        monkeypatch.delattr(learn_evidence, "declared_side", raising=False)
+    actual = [(n.slot, n.value) for n in anchors(book) if n.kind in ("key", "day")]
+    assert actual == [("identity", "卷号"), ("time", "入馆日"),
+                      ("roster" if declared else "identity", "册号"),
+                      ("roster" if declared else "time", "校验日")]
+    if declared:
+        obj = dict(name="档案", unit="", fact=dict(table="T1", keys=["卷号"], day="入馆日"),
+                   roster=dict(table="T2", keys=["册号"], day="校验日"), axes={},
+                   variants=[variant("明细的卷号是业务键")])
+        assert not review_gaps(book, validate_proposal(obj, tables, text)["proposal"])

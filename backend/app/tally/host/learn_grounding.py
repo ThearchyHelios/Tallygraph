@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from functools import cache
 
+from ..contracts import Refusal
 from . import agent
-from .learn_review import COUNT, SUM, _AXIS, _compare, _single, anchors, terms
+from .learn_review import COUNT, SUM, _AXIS, _compare, _domain, anchors, terms
 from .learn_sources import OBSERVED, Sources, prose, ref, root
 
 
@@ -67,7 +69,50 @@ def _on_side(need, role, rule):
     return source == role or source in ("condition", "goal") and role == "left" and not rule.get("right")
 
 
-def _condition(book, prop, rule, claim, needs):
+def _members(book, prop, field, op, values):
+    """Pair each literal with its column and effective operator after NOT."""
+    spec = _domain(field, book, prop)
+    if spec is None:
+        raise agent.Repair("该列不在本次事实表内。")
+    family = {"eq": "in", "ne": "not_in"}.get(op, op)
+    return {(field, family, spec.read(v, literal=True)) for v in values} or {(field, family, None)}
+
+
+def _routes(book, prop, logic, groups):
+    """Prove a clause on its own atoms, then join occurrences to DNF rows.
+
+    Source and candidate branch order can differ. Intersecting members
+    permits set/disjunction rewrites only after a whole three-valued proof.
+    Independent clauses remain the responsibility of Review.check.
+    """
+    try:
+        atoms = [_members(book, prop, *atom) for atom in logic.atoms]
+    except (Refusal, agent.Repair):
+        return {}
+    allowed = set().union(*atoms)
+    projected, rows = [], []
+    for group in groups:
+        selected, members = [], set()
+        for test in group:
+            keys = _members(book, prop, **test)
+            if keys <= allowed:
+                selected.append(test)
+                members.update(keys)
+        projected.append(selected)
+        rows.append(members)
+    if not all(projected) or _compare(logic.groups(), projected, book, prop) != "equal":
+        return {}
+    supported = {}
+    for row, members in enumerate(rows, 1):
+        for branch in logic.branches:
+            if all(atoms[index] & members for index in branch):
+                for index in branch:
+                    supported[row, index] = atoms[index] & members
+    return supported
+
+
+def _condition(book, prop, variant, claim, needs, routes):
+    rule = prop["variants"][variant-1]
     role, _, field = claim["slot"].partition(".")
     op = claim.get("op")
     values = claim.get("values")
@@ -89,8 +134,14 @@ def _condition(book, prop, rule, claim, needs):
             if test["field"] != field or op is not None and (
                     op != test["op"] or _values(values) != _values(test["values"])):
                 continue
-            matches = [n for n in sources if _compare(_single(n), [[test]], book, prop) == "equal"]
-            if _supported(book, matches):
+            wanted = _members(book, prop, **test)
+            matches, supported = [], set()
+            for n in sources:
+                members = routes(variant, role, n.logic).get((row, n.index))
+                if members and members & wanted:
+                    matches.append(n)
+                    supported.update(members)
+            if wanted <= supported and _supported(book, matches):
                 found.add((role, row, index))
     if not found:
         raise agent.Repair(f'{claim["slot"]} 的引文未证实该位置、分支、运算和完整原值。')
@@ -125,6 +176,11 @@ def _projection(book, prop, rule, claim, needs):
 def bind(book: Sources, prop: dict, claims: list[dict]) -> list[dict]:
     """Return sealed, quote-free claims without changing the proposal or notes."""
     rules = prop["variants"]
+
+    @cache
+    def routes(variant, role, logic):
+        return _routes(book, prop, logic, dict(terms(rules[variant-1]))[role])
+
     needs = [n for n in anchors(book) if n.kind in ("test", "input", "axis")]
     missing = {(i, role, row, index) for i, rule in enumerate(rules, 1)
                for role, groups in terms(rule) for row, group in enumerate(groups, 1)
@@ -143,7 +199,7 @@ def bind(book: Sources, prop: dict, claims: list[dict]) -> list[dict]:
             raise agent.Repair("主张没有指向本次事实表。")
         for i in variants:
             if kind in ("condition", "exception"):
-                for occurrence in _condition(book, prop, rules[i-1], claim, needs):
+                for occurrence in _condition(book, prop, i, claim, needs, routes):
                     missing.discard((i, *occurrence))
             elif kind in ("measure", "axis"):
                 _projection(book, prop, rules[i-1], claim, needs)
