@@ -20,12 +20,12 @@ def _premises(book, prop):
     needs = [n for n in anchors(book, links=[]) if n.kind in ("key", "day")
              and not n.background and not n.choice and book.authority(n.start, n.end)["active"]]
     fact, roster = prop["fact"], prop.get("roster")
+    operands = []
     if roster:
-        gap, relation = evidence.source_binding(book, prop, usable, needs=needs)
+        gap, relation = evidence._binding(book, prop, usable, needs, (), operands)
         if gap:
             raise agent.Repair(gap)
         roles = relation["roles"]
-        refs = relation["references"]
     else:
         # Keep the ordinary missing-control recovery path available. No
         # claim can certify a control that is absent from this proposal.
@@ -34,33 +34,18 @@ def _premises(book, prop):
             raise agent.Repair(issues[0]["reason"])
         roles = [dict(table=t, role=r, ref=p) for t, r, p in evidence._declarations(
             book, evidence._current(book, usable), events)]
-        refs = []
+        for need in needs:
+            owners = evidence.named(prose(need.text(book)), book.tables)
+            if (need.slot != "roster" and not owners - {fact["table"]}
+                    and need.value in (fact["day"], *fact["keys"])):
+                operands.append(dict(kind="identity", slot="time" if need.value == fact["day"] else "identity",
+                                     table=fact["table"], field=need.value, ref=need.cite(book)))
     for item in roles:
         slot = item["role"]
         if slot in ("fact", "roster") and prop.get(slot) and item["table"] == prop[slot]["table"]:
             yield dict(kind="source", slot=slot, table=item["table"], ref=item["ref"])
 
-    for slot, link in (("fact", fact), ("roster", roster)):
-        if not link:
-            continue
-        table = link["table"]
-        for need in needs:
-            text = prose(need.text(book))
-            owners = evidence.named(text, book.tables)
-            if owners and table not in owners or not owners and (need.slot == "roster") != (slot == "roster"):
-                continue
-            if need.value in (link["day"], *link["keys"]) and not NONBINDING.search(text):
-                yield dict(kind="identity", slot="time" if need.value == link["day"] else "identity",
-                           table=table, field=need.value, ref=need.cite(book))
-        # Only links already verified as complete, directional correspondences
-        # may support an alias. Occurrence in a catalog or sample is immaterial.
-        for pointer in refs:
-            body = prose(book.read(pointer))
-            if evidence._MAP.search(body):
-                for field in book.fields(body):
-                    if field in (link["day"], *link["keys"]):
-                        yield dict(kind="identity", slot="time" if field == link["day"] else "identity",
-                                   table=table, field=field, ref=pointer)
+    yield from operands
     if roster:
         for item in requirements(book, prop):
             if item["kind"] == "unresolved":
@@ -96,7 +81,8 @@ def _supports(book, claim, item):
         return (evidence.named(excerpt, book.tables) == {name}
                 and (lo <= a and hi >= b or evidence._designation(excerpt, name, book.tables[name]) == slot))
     if item["kind"] == "identity":
-        return item["field"] in book.fields(excerpt)
+        named = evidence.named(excerpt, book.tables)
+        return (not named or item["table"] in named) and item["field"] in book.fields(excerpt)
     return lo <= a and hi >= b
 
 

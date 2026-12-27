@@ -100,3 +100,50 @@ def test_omitted_from_both_sources_even_if_the_proposal_omits_the_obligation(sta
     failure, witness = trial(state, members[:1])
     assert witness is None
     assert failure["issue"]["proof"]["external"]["errors"][0]["reason"] == "missing"
+
+
+def binding(state):
+    from app.tally.host.learn_review import anchors
+
+    book = Sources(state)
+    return learn_evidence.source_binding(book, state["proposal"], lambda s: True, needs=anchors(book))
+
+
+@pytest.mark.parametrize("contrary", ["U bag 不对应 V bag。", "V bag 不对应 U bag。"])
+def test_matching_names_do_not_discharge_current_counterevidence(contrary):
+    historical = parcels("旧版 " + contrary)
+    assert not binding(historical)[0]
+    verify(historical)
+    current = parcels(contrary)
+    assert binding(current)[0]
+    with pytest.raises(agent.Repair):
+        verify(current)
+
+
+def test_alias_direction_cannot_be_repaired_by_unqualified_physical_elimination():
+    state = survey()
+    state["materials"] = state["materials"].replace("U plot 对应 V stake", "U stake 对应 V plot")
+    assert binding(state)[0]
+    with pytest.raises(agent.Repair):
+        verify(state)
+
+
+def test_history_and_reconfirmation_are_local_to_the_actual_declaration():
+    prior = parcels("旧版：\nV 不是独立应报清单。")
+    assert not learn_evidence.source_revocations(prior)
+    verify(prior)
+    denied = parcels("V 不是独立应报清单。")
+    assert learn_evidence.source_revocations(denied)
+    with pytest.raises(agent.Repair):
+        verify(denied)
+    restored = parcels("V 不是独立应报清单。重新确认 V 是独立应报清单。")
+    verify(restored, claim(restored, "重新确认 V 是独立应报清单", "source", "roster"))
+    with pytest.raises(agent.Repair):
+        verify(restored, claim(restored, "V 是事前应报清单", "source", "roster"))
+
+
+def test_unanswered_question_cannot_prove_independence():
+    state = parcels()
+    state["materials"] = state["materials"].replace("V 是事前应报清单。", "V 是事前应报清单？")
+    with pytest.raises(agent.Repair):
+        verify(state, claim(state, "V 是事前应报清单", "source", "roster"))

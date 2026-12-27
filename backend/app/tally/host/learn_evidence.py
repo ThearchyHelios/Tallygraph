@@ -74,11 +74,16 @@ def projection_subject(book, text, field):
 
 
 def _current(book, usable):
+    from .learn_review import _ATTRIBUTION, _OPINION
+
     for part in book.parts:
         if part.background:
             continue
         for section in book.statements(part):
-            if (not section.background and not section.choice and usable(section)
+            text = prose(section.body).strip()
+            if (not section.background and not section.choice
+                    and book.text[section.end:section.end+1] not in ("?", "？")
+                    and not _ATTRIBUTION.match(text) and not _OPINION.search(text) and usable(section)
                     and book.authority(section.start, section.end)["active"]):
                 yield part, section
 
@@ -291,7 +296,7 @@ def _source_events(book):
                 continue
             scope = book.authority(part.start, part.end)
             pieces = parse(raw)
-            if len(pieces) != 1 or scope["kind"] in ("hypothesis", "observation", "unresolved"):
+            if len(pieces) != 1 or not (scope["active"] or scope["currency"] == "retired"):
                 continue
             piece, = pieces
             direct = piece.act == "withdraw"
@@ -445,7 +450,10 @@ def _declarations(book, sections, events):
     withdrawn, restored = events
     for name, role, pointer in _assertions(book, sections):
         side = "roster" if role in ("register", "roster", "schedule", "independence", "obligation") else "fact"
-        if (name, side) not in withdrawn:
+        # A new affirmative premise restores only its own authority. The
+        # older, revoked occurrence stays readable but cannot be cited again.
+        renewed = restored.get((name, side))
+        if (name, side) not in withdrawn and (not renewed or pointer[0] > renewed[0]):
             yield name, role, pointer
     for (name, role), pointer in restored.items():
         yield name, role, pointer
@@ -535,16 +543,18 @@ def _mapping(book, sections, a, b, fk, rk):
     One-to-one labels are directional. Equal counts, a sentence mentioning
     two key columns, or physical column order cannot supply the missing link.
     """
+    from .active_learning import _NEGATED_ACTION
+
     links, labeled, definitions, spans = [], [], [], set()
+    expected = set(zip(fk, rk))
     for part, section in sections:
         text = prose(section.body)
-        if _DISCLAIMER.search(text):
-            continue
         tables = named(text, book.tables) or named(prose(part.body), book.tables)
         if tables - {a, b}:
             continue
         fields = list(section.fields)
-        if (not tables or tables == {a}) and set(fields) == set(fk) and "identity" in section.roles:
+        if (not _DISCLAIMER.search(text) and (not tables or tables == {a})
+                and set(fields) == set(fk) and "identity" in section.roles):
             definitions.append((text, section))
         join = _MAP.search(text)
         if not join or not fields:
@@ -552,6 +562,12 @@ def _mapping(book, sections, a, b, fk, rk):
         left, right = text[:join.start()], text[join.end():]
         x, y = book.fields(left), book.fields(right)
         if not x:
+            continue
+        suffix = left.rpartition(x[-1])[2]
+        if _DISCLAIMER.search(text) or _NEGATED_ACTION.search(suffix) or _DENY_ROLE.search(suffix):
+            if (any((p in x and q in y) or (q in x and p in y) for p, q in expected)
+                    or not y and BOTH.search(left) and set(x).intersection(fk, rk)):
+                return None
             continue
         if (not y and not right.strip() and set(x) == set(fk) == set(rk)
                 and BOTH.search(left)
@@ -572,14 +588,18 @@ def _mapping(book, sections, a, b, fk, rk):
             continue
         # Require the correspondence operator to belong to the fields.
         # An intervening assertion (or a negation) is not a positive link.
-        if not re.fullmatch(r"\s*(?:列|字段)?\s*", left.rpartition(x[-1])[2]):
+        if not re.fullmatch(r"\s*(?:列|字段)?\s*", suffix):
             continue
         if len(x) != len(y) or len(x) > 1 and not re.search(r"分别|依次|逐项|一一|\brespectively\b", text, re.I):
             return None
-        if named(left, book.tables) == {b} or (not set(x) <= set(fk) and set(y) <= set(fk)):
+        # An explicit owner cannot be overridden by an apparently unique
+        # catalog match. Resolve direction before comparing ordered pairs.
+        first, second = named(left, book.tables), named(right, book.tables)
+        if (first == second and len(first) == 1) or len(first) > 1 or len(second) > 1:
+            return None
+        if first == {b} or second == {a} or (
+                not (first or second) and not set(x) <= set(fk) and set(y) <= set(fk)):
             x, y = y, x
-        if not (set(x) & set(fk) or set(y) & set(rk)):
-            continue
         links.extend((col, other, section) for col, other in zip(x, y))
         spans.add((section.start, section.end))
     for assignment, statement in labeled:
@@ -592,11 +612,10 @@ def _mapping(book, sections, a, b, fk, rk):
                     links.extend(((name, target, definition), (name, target, statement)))
     if labeled and not links:
         return None
-    expected = set(zip(fk, rk))
     supplied = {(x, y) for x, y, _ in links}
     if supplied - expected or any(x != y and (x, y) not in supplied for x, y in expected):
         return None
-    return [book.reference(s) for s in dict.fromkeys(section for _, _, section in links)], spans
+    return links, spans
 
 
 def _direction(book, sections, declarations, a, b, cols, fk, rk, cross_source):
@@ -647,6 +666,11 @@ def _direction(book, sections, declarations, a, b, cols, fk, rk, cross_source):
 
 def source_binding(book, proposal, usable, *, needs=(), exclusions=()):
     """Check source purposes, ordered roles and the full required projection."""
+    return _binding(book, proposal, usable, needs, exclusions, None)
+
+
+def _binding(book, proposal, usable, needs, exclusions, audit):
+    """Optionally collect each verified operand, without changing the stored relation."""
     catalog = book.tables
     fact, control = proposal["fact"], proposal.get("roster")
     if not control:
@@ -678,7 +702,8 @@ def source_binding(book, proposal, usable, *, needs=(), exclusions=()):
     mapping = _mapping(book, sections, a, b, fk, rk)
     if not mapping:
         return "当前键序、日期或角色配对缺少独立对应依据，须核对异名列间的关系。", {}
-    links, mapping_spans = mapping
+    pairs, mapping_spans = mapping
+    links = [book.reference(s) for s in dict.fromkeys(section for _, _, section in pairs)]
     references.extend(p for p in links if p not in references)
     # A bijection on some columns is not a declaration of the grain.
     # Check both sides against the original, excluding explicit alignment
@@ -712,6 +737,16 @@ def source_binding(book, proposal, usable, *, needs=(), exclusions=()):
         return "不同来源须分别指明日期、身份与逐项对应依据，再按本版完整向量试算。", {}
     if not pending and not set(fk) <= supported and references:
         pending = "需定位业务日期和各身份字段的原件依据，物理列相同不能独立证明键义。"
+    if audit is not None:
+        for index, (name, link) in enumerate(((a, fact), (b, control))):
+            operands = [(n.value, n.cite(book)) for n in sides[name]]
+            for pair in pairs:
+                field, section = pair[index], pair[2]
+                if field in section.fields:
+                    operands.append((field, book.reference(section)))
+            for field, pointer in operands:
+                audit.append(dict(kind="identity", slot="time" if field == link["day"] else "identity",
+                                  table=name, field=field, ref=pointer))
     return None, dict(pair=identity(proposal), sources={k: digest(catalog[k]) for k in (a, b)},
                       references=references, projection=sorted(cols), supplement=supplement,
                       control_projection=rk, pending=pending,
