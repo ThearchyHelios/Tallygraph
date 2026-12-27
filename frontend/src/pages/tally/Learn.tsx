@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { ApiError } from '../../api/http'
-import { actionKey, read, send, useJob, useRemote, type Data } from './api'
+import { actionKey, periodText, read, send, useJob, useRemote, type Data } from './api'
 import { ErrorLine, Field, Raw } from './common'
 import { BeginRecovery, Progress, RecentActions, Recovery } from './LearnProgress'
 import { LearnTrial, Types } from './LearnTrial'
@@ -259,6 +259,12 @@ export function Learn({ sources, refresh, reload, review }: {
       {answerKind === 'decision' && item.progress?.offer && <fieldset className="tg-stack">
         <legend>第 {item.progress.offer.revision} 版提问时的选项</legend>
         <p>{item.progress.offer.question}</p>
+        {item.progress.offer.comparison && <p>
+          提问时的试算期为{periodText(item.progress.offer.comparison.period)}，
+          {item.progress.offer.comparison.different
+            ? `有 ${item.progress.offer.comparison.different} 个对象日的计算结果或计入范围不同。`
+            : '这批数据未见成员差异，仍须区分候选规则的含义。'}
+        </p>
         {item.progress.offer.variants.map((v: Data, i: number) => <div className="tg-note" key={i}>
           <Explanation value={v} index={i} />
           {item.progress.offer.execution?.[i] && <p>原版执行条件　{item.progress.offer.execution[i].summary}</p>}

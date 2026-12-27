@@ -176,6 +176,28 @@ async def study(s, p, uid, revision=None):
     return row
 
 
+def _original_comparison(ledger, offer):
+    """Only the sealed trial for the offered executable order can explain that interview."""
+    order = [choice["id"] for choice in offer.get("execution", ())]
+    if len(order) < 2:
+        return
+    matches = []
+    for entry in ledger.get("events", ()):
+        if (entry["kind"] != "trial" or entry["revision"] != offer["revision"]
+                or entry["dependencies"] != order or entry["scope"] != ledger["scope"]
+                or entry["source"] != ledger["source"]):
+            continue
+        evidence = entry["value"]
+        if (evidence.get("effects") == order and evidence.get("period")
+                and evidence.get("status") == "evaluated"
+                and evidence.get("results") == ["computed"] * len(order)
+                and type(evidence.get("different")) is int
+                and entry["id"] == digest({k: v for k, v in entry.items() if k != "id"})):
+            matches.append(dict(trial=entry["id"], period=evidence["period"], different=evidence["different"]))
+    if len(matches) == 1:
+        return matches[0]
+
+
 def view(row):
     result = {"id": row.id, "revision": row.revision, **row.state}
     result.setdefault("resources", {"history": "unknown"})
@@ -190,6 +212,8 @@ def view(row):
         elif progress.get("issue_id"):
             from .learn_knowledge import offered_choices
             if offer := offered_choices(result, progress["issue_id"], include_execution=True):
+                if comparison := _original_comparison(result["knowledge"], offer):
+                    offer["comparison"] = comparison
                 progress["offer"] = offer
         result["progress"] = progress
     return result

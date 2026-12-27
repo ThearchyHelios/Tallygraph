@@ -84,3 +84,20 @@ async def test_earlier_manual_request_returns_the_original_receipt_without_renew
             await trials.decide(session, p, uid, trials.Decision(
                 revision=saved["revision"], index=0, basis="复看", independent=True, request_id=new_id()))
         assert stale.value.status == 409
+
+
+def test_original_comparison_never_uses_a_newer_or_ambiguous_trial():
+    offer = dict(revision=1, execution=[dict(id="a"), dict(id="b")])
+    event = dict(kind="trial", scope="s", source="v", revision=1, dependencies=["a", "b"],
+                 value=dict(status="evaluated", period={"start": "2036-01-10", "end": "2036-01-11"},
+                            effects=["a", "b"], results=["computed", "computed"], different=2))
+    original = dict(event, id=digest(event))
+    later = dict(event, revision=2, value={**event["value"], "different": 0})
+    later["id"] = digest(later)
+    ledger = dict(scope="s", source="v", events=[original, later])
+    assert learning._original_comparison(ledger, offer)["different"] == 2
+    assert learning._original_comparison(ledger, dict(offer, revision=2))["different"] == 0
+    assert not learning._original_comparison(ledger, dict(offer, execution=offer["execution"][::-1]))
+    assert not learning._original_comparison(dict(ledger, events=[original, original]), offer)
+    original["value"]["different"] = 0
+    assert not learning._original_comparison(ledger, offer)
