@@ -10,60 +10,47 @@ from .learn_authority_coverage import requirements
 from .learn_sources import prose
 
 
-def _premises(book, prop):
+def _usable(section):
     from .learn_knowledge import NONBINDING
-    from .learn_review import anchors, matches
 
-    def usable(section):
-        return not NONBINDING.search(prose(section.body))
+    return not NONBINDING.search(prose(section.body))
 
-    needs = [n for n in anchors(book, links=[]) if n.kind in ("key", "day", "axis")
-             and not n.background and not n.choice and book.authority(n.start, n.end)["active"]]
+
+def _locate(book, prop, needs):
+    from .learn_review import anchors
+
+    return evidence._Endpoints(book, prop, _usable, anchors(book, links=[]) if needs is None else needs)
+
+
+def _premises(book, prop, located=None):
+    """Enumerate inspectable operands even if the full pair cannot yet be used."""
+    located = located or _locate(book, prop, None)
     fact, roster = prop["fact"], prop.get("roster")
-    operands = []
-    if roster:
-        gap, relation = evidence._binding(book, prop, usable, needs, (), operands)
-        if gap:
-            raise agent.Repair(gap)
-        roles = relation["roles"]
-    else:
-        # Keep the ordinary missing-control recovery path available. No
-        # claim can certify a control that is absent from this proposal.
-        events = evidence._source_events(book)
-        if issues := evidence._objections(prop, events[0]):
-            raise agent.Repair(issues[0]["reason"])
-        roles = [dict(table=t, role=r, ref=p) for t, r, p in evidence._declarations(
-            book, evidence._current(book, usable), events)]
-        for need in needs:
-            if need.kind == "axis":
-                continue
-            owners = evidence.named(prose(need.text(book)), book.tables)
-            if (need.slot != "roster" and not owners - {fact["table"]}
-                    and need.value in (fact["day"], *fact["keys"])):
-                operands.append(dict(kind="identity", slot="time" if need.value == fact["day"] else "identity",
-                                     table=fact["table"], field=need.value, ref=need.cite(book)))
-    # Use the same resolved occurrences and axis membership as Review. A
-    # grouping column must not disappear when it is no longer parsed as a key.
-    selected = {link["table"] for link in (fact, roster) if link}
-    for need in needs:
-        if need.kind != "axis":
-            continue
-        owner = evidence._owner(book, need.start, need.end)
-        names = evidence.named(prose(need.text(book)), book.tables)
-        if (owner and owner not in selected) or (names and not names & selected):
-            continue
-        if not matches(need, prop, prop["variants"][0], book, {}):
-            raise agent.Repair("原件中的独立分组列未在候选中保留。")
-    for item in roles:
-        slot = item["role"]
-        if slot in ("fact", "roster") and prop.get(slot) and item["table"] == prop[slot]["table"]:
-            yield dict(kind="source", slot=slot, table=item["table"], ref=item["ref"])
+    for table, slot, pointer in located.declarations:
+        if slot in ("fact", "roster") and prop.get(slot) and table == prop[slot]["table"]:
+            yield dict(kind="source", slot=slot, table=table, ref=pointer)
 
-    yield from operands
+    fk = [fact["day"], *fact["keys"]]
+    for x, y, section in located.pairs:
+        if x in prop.get("axes", {}) and x not in fk:
+            yield dict(kind="requirement", slot="axes." + x, table=fact["table"], field=x, peer=y,
+                       check="same", ref=book.reference(section))
+    for index, link in enumerate((fact, roster)):
+        if not link:
+            continue
+        name = link["table"]
+        operands = {(n.value, n.start, n.end): n.cite(book) for n in located.sides[name]
+                    if n.value in (link["day"], *link["keys"])}
+        for pair in located.pairs:
+            field, section = pair[index], pair[2]
+            if pair[0] in fk and field in section.fields:
+                operands[field, section.start, section.end] = book.reference(section)
+        for (field, _, _), pointer in operands.items():
+            yield dict(kind="identity", slot="time" if field == link["day"] else "identity",
+                       table=name, field=field, ref=pointer)
+
     if roster:
         for item in requirements(book, prop):
-            if item["kind"] == "unresolved":
-                raise agent.Repair("应报原件的日期、数量或完整联合身份未能逐项定位。")
             yield dict(kind="requirement", slot="roster", table=roster["table"], ref=item["ref"],
                        check=item["kind"])
     for item in book.domain_checks():
@@ -96,9 +83,12 @@ def _supports(book, claim, item):
     return lo <= a and hi >= b
 
 
-def verify(book, prop, claims) -> list[dict]:
-    """Use A's sealed ranges, never model-supplied lists, to test assertions."""
-    items = list(_premises(book, prop))
+def verify(book, prop, claims, *, needs=None) -> list[dict]:
+    """Check quoted occurrences first, then the proposal against the complete index."""
+    from .learn_review import matches
+
+    located = _locate(book, prop, needs)
+    items = list(_premises(book, prop, located))
     for claim in claims:
         if claim["kind"] not in ("source", "identity", "requirement"):
             if claim.get("table", prop["fact"]["table"]) != prop["fact"]["table"]:
@@ -110,5 +100,25 @@ def verify(book, prop, claims) -> list[dict]:
                 claim["kind"] == "requirement" and force["kind"] == "domain")
                 or any(k in claim for k in ("branch", "op", "values"))
                 or not any(_supports(book, claim, item) for item in items)):
-            raise agent.Repair("引文自身未能证实当前来源、用途或身份对应，请核对原件位置及列名。")
+            raise agent.Repair(f"引文区间 {pointer[:2]} 未能证实 {claim['slot']} 的来源、用途或身份对应。")
+
+    for need in located.needs:
+        if need.kind != "axis":
+            continue
+        owner = evidence._owner(book, need.start, need.end)
+        names = evidence.named(prose(need.text(book)), book.tables)
+        if (owner and owner not in located.sides) or (names and not names & located.sides.keys()):
+            continue
+        if not matches(need, prop, prop["variants"][0], book, {}):
+            raise agent.Repair(f"原件区间 {need.cite(book)[:2]} 的独立分组列未在候选中保留。")
+    if prop.get("roster"):
+        gap, _ = evidence._relation(book, prop, _usable, located, ())
+        if gap:
+            raise agent.Repair(gap)
+        for item in items:
+            if item.get("check") == "unresolved" and item["slot"] == "roster" and "field" not in item:
+                raise agent.Repair(f"应报原件区间 {item['ref'][:2]} 的日期、数量或完整联合身份未能逐项定位。")
+    elif issues := evidence._objections(prop, located.withdrawn):
+        # Preserve the ordinary missing-control recovery path.
+        raise agent.Repair(issues[0]["reason"])
     return items

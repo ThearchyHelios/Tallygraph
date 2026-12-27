@@ -996,13 +996,56 @@ def _direction(book, sections, declarations, a, b, cols, fk, rk, cross_source):
     return references, pending
 
 
+class _Endpoints:
+    """A local index of located occurrences. Building it does not approve a relation."""
+
+    def __init__(self, book, proposal, usable, needs):
+        self.sections = list(_current(book, usable))
+        events = _source_events(book)
+        self.declarations = list(_declarations(book, self.sections, events))
+        self.withdrawn = events[0]
+        self.needs = [n for n in needs if n.kind in ("key", "day", "axis")
+                      and not (n.background or n.choice) and book.authority(n.start, n.end)["active"]]
+        fact, control = proposal["fact"], proposal.get("roster")
+        a, b = fact["table"], control and control["table"]
+        self.sides = {link["table"]: [] for link in (fact, control) if link}
+        self.mapping = None
+        if b and a != b and self.sides.keys() <= book.tables.keys():
+            self.mapping = _mapping(book, self.sections, a, b, [fact["day"], *fact["keys"]],
+                                    [control["day"], *control["keys"]], proposal.get("axes", ()))
+        self.pairs, spans = self.mapping or ([], set())
+        for n in self.needs:
+            if n.kind == "axis" or any((s.start, s.end) in spans for s in book._overlapping(n.start, n.end)):
+                continue
+            owner = _owner(book, n.start, n.end)
+            names = named(prose(n.text(book)), book.tables)
+            if owner or len(names) == 1:
+                targets = {owner} if owner else names
+            elif not names and n.slot == "roster":
+                targets = {b}
+            elif not names or names == self.sides.keys():
+                # A shared declaration governs the same operand on both sides.
+                # An alias requires its own directed link. Retain the very same
+                # occurrence on both endpoints; never mint a second citation.
+                targets = {a}
+                if b and n.value in book.tables.get(b, {}).get("columns", {}) and (
+                        not any(x == n.value and y != x for x, y, _ in self.pairs)):
+                    targets.add(b)
+            else:
+                continue
+            for name in targets & self.sides.keys():
+                self.sides[name].append(n)
+
+
 def source_binding(book, proposal, usable, *, needs=(), exclusions=()):
     """Check source purposes, ordered roles and the full required projection."""
-    return _binding(book, proposal, usable, needs, exclusions, None)
+    if not proposal.get("roster"):
+        return None, {}
+    return _relation(book, proposal, usable, _Endpoints(book, proposal, usable, needs), exclusions)
 
 
-def _binding(book, proposal, usable, needs, exclusions, audit):
-    """Optionally collect each verified operand, without changing the stored relation."""
+def _relation(book, proposal, usable, located, exclusions):
+    """Check an already enumerated pair without creating or altering any of its premises."""
     catalog = book.tables
     fact, control = proposal["fact"], proposal.get("roster")
     if not control:
@@ -1022,73 +1065,51 @@ def _binding(book, proposal, usable, needs, exclusions, audit):
     snapshots = [catalog[k].get("snapshot_id") for k in (a, b)]
     if (cross and not all(snapshots)) or (not cross and catalog[a].get("source_id") and snapshots[0] != snapshots[1]):
         return "事实与清单缺少可核对的同版快照，不能借用其他批次的证据。", {}
-    events = _source_events(book)
-    if issues := _objections(proposal, events[0]):
-        return " ".join(i["table"] + " " + i["reason"] for i in issues), {}
-    sections = list(_current(book, usable))
-    declarations = list(_declarations(book, sections, events))
-    direction = _direction(book, sections, declarations, a, b, cols, fk, rk, cross)
+    if issues := _objections(proposal, located.withdrawn):
+        return " ".join(f'{i["table"]} {i["reason"]} 原件区间 {i["ref"][:2]}。' for i in issues), {}
+    declarations = located.declarations
+    direction = _direction(book, located.sections, declarations, a, b, cols, fk, rk, cross)
     if not direction:
-        return "原件与目录未能唯一支持当前事实和独立清单的方向。请核对来源角色、独立性与字段对应。", {}
+        actual, controls, _, _ = _roles(declarations)
+        missing = [label for label, supported, name in ((f"{a} 事实", actual, a), (f"{b} 独立清单", controls, b))
+                   if supported != {name}]
+        return f"{'、'.join(missing) or a + ' 与 ' + b} 的来源角色或独立性缺少唯一有效依据。", {}
     references, pending = direction
-    mapping = _mapping(book, sections, a, b, fk, rk, proposal.get("axes", ()))
-    if not mapping:
-        return "当前键序、日期或角色配对缺少独立对应依据，须核对异名列间的关系。", {}
-    pairs, mapping_spans = mapping
+    if not located.mapping:
+        return f"{a} 与 {b} 的日期、键序或归属配对有冲突或缺少对应依据。", {}
+    pairs, sides = located.pairs, located.sides
     links = [book.reference(s) for s in dict.fromkeys(section for _, _, section in pairs)]
     references.extend(p for p in links if p not in references)
     # A bijection on some columns is not a declaration of the grain.
     # Check both sides against the original, excluding explicit alignment
     # clauses that name columns from both relations.
-    requirements = [n for n in needs if n.kind in ("key", "day") and not (n.background or n.choice)
-                    and book.authority(n.start, n.end)["active"]
-                    and not any((s.start, s.end) in mapping_spans for s in book._overlapping(n.start, n.end))]
     supplement = None
-    sides = {name: [] for name in (a, b)}
-    common = set()
-    for n in requirements:
-        source = named(prose(n.text(book)), catalog)
-        owner = _owner(book, n.start, n.end)
-        if (source and not source & {a, b}) or (owner and owner not in sides):
-            continue
-        if not owner and (not source and n.slot != "roster" or source == {a, b}):
-            common.add(n.value)
-        side = owner or (b if source == {b} or (not source and n.slot == "roster") else a)
-        sides[side].append(n)
-    for name, link in ((a, fact), (b, control)):
+    for index, (name, link) in enumerate(((a, fact), (b, control))):
         here = sides[name]
         keys = {n.value for n in here if n.kind == "key"} - {link["day"]}
         dates = {n.value for n in here if n.kind == "day"}
+        if keys:
+            keys.update(pair[index] for pair in pairs if pair[0] in fk[1:])
         if keys and keys != set(link["keys"]):
             supplement = _supplement(book, usable, proposal, keys, exclusions)
         if (keys and keys != set(link["keys"]) and not supplement) or (dates and dates != {link["day"]}):
-            return "当前日期或联合身份与原件声明的粒度不一致，不能以两侧同时改键证明对应。", {}
+            return f"{name} 日期或联合身份与原件声明的粒度不一致，请核对原件区间 {here[0].cite(book)[:2]}。", {}
         for n in here:
             where = n.cite(book)
             if where not in references:
                 references.append(where)
-    mapped = {x for x, _, _ in pairs if x in fk}
-    supported = {n.value for n in sides[a]} | mapped
-    if supplement:
-        supported.update(book.fields(book.read(supplement["option"])))
-    if cross and not set(fk) <= supported & (mapped | common | {n.value for n in sides[b]}):
-        return "不同来源须分别指明日期、身份与逐项对应依据，再按本版完整向量试算。", {}
-    if not pending and not set(fk) <= supported and references:
-        pending = "需定位业务日期和各身份字段的原件依据，物理列相同不能独立证明键义。"
-    if audit is not None:
-        for x, y, section in pairs:
-            if x in proposal.get("axes", {}) and x not in fk:
-                audit.append(dict(kind="requirement", slot="axes." + x, table=a, field=x, peer=y,
-                                  check="same", ref=book.reference(section)))
-        for index, (name, link) in enumerate(((a, fact), (b, control))):
-            operands = {(n.value, n.start, n.end): n.cite(book) for n in sides[name]}
-            for pair in pairs:
-                field, section = pair[index], pair[2]
-                if pair[0] in fk and field in section.fields:
-                    operands[field, section.start, section.end] = book.reference(section)
-            for (field, _, _), pointer in operands.items():
-                audit.append(dict(kind="identity", slot="time" if field == link["day"] else "identity",
-                                  table=name, field=field, ref=pointer))
+    for index, (name, vector) in enumerate(((a, fk), (b, rk))):
+        supported = {n.value for n in sides[name]} | {p[index] for p in pairs if p[0] in fk}
+        if supplement:
+            supported.update(book.fields(book.read(supplement["option"])))
+        missing = [("日期" if i == 0 else f"身份第{i}列") + " " + col
+                   for i, col in enumerate(vector) if col not in supported]
+        if missing:
+            reason = f"{name} 缺少{'、'.join(missing)}的原件依据，须核对对应关系。"
+            if cross:
+                return reason, {}
+            if not pending and references:
+                pending = reason
     return None, dict(pair=identity(proposal), sources={k: digest(catalog[k]) for k in (a, b)},
                       references=references, projection=sorted(cols), supplement=supplement,
                       control_projection=rk, pending=pending,
