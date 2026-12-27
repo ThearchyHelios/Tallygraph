@@ -833,14 +833,14 @@ class Session:
         if not gap and relation and not relation.get("pending"):
             return candidate, [*cited[fact["table"]], *cited[other], self.book.reference(declarations[0])]
 
-    async def missing_control(self, prop):
+    async def missing_control(self, prop, *, documented=None):
         """Look for a testable control hypothesis, never nominate independence from shape."""
         stopped = Stop("material", "尚未建立独立逐日应报依据。", "补充独立清单或标明对应关系。",
                        self.memory.issue("roster", "material", reason="独立来源尚未绑定"))
         if self.repairing or ("control",) in self.attempts:
             return self.failed or stopped
         fact = prop["fact"]
-        if recovery := self.documented_pair(prop):
+        if recovery := documented or self.documented_pair(prop):
             self.control_link, refs = recovery
             self.repairing = (effects(prop), "missing_control")
             self.failed = stopped
@@ -1004,6 +1004,11 @@ class Session:
             return self.repair("protected", "须保留未涉及的原规则及已选解释，恢复这些位置：" + "、".join(protected),
                                Stop("semantic", "草案改变了未授权修改的位置。", "仅修订已指明的 " + "、".join(protected[:5])))
         if gaps:
+            # A declared day/key on the missing side is a recovery obligation.
+            # Pin the unmodified operands before giving the verified correspondence to the peer.
+            if (not prop.get("roster") and not self.repairing and all(g["slot"] == "roster" for g in gaps)
+                    and (documented := self.documented_pair(prop))):
+                return await self.missing_control(prop, documented=documented)
             detail = [f"{g['variant']+1}/{g['slot']} {g['problem']}「{self.book.read(g['ref'])[:52]}」" for g in gaps[:4]]
             if any(g["kind"] == "exclusive" for g in gaps):
                 detail.insert(0, "先核对互斥条件，以材料的列和值为准。必要时用画像区分原值与释义：" +
