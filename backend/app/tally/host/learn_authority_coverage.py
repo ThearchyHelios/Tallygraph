@@ -137,6 +137,24 @@ def coverage_basis(state):
     if not prop.get("roster") or not (_ROSTER.search(text) or "清单" in text):
         return []
     book = Sources(state)
+    obligations = requirements(book, prop)
+    if not obligations:
+        return []
+    # Rebind only the two physical identities and their authorization context.
+    # Trial._key additionally binds the complete typed projection and period.
+    relation = {k: prop[k] for k in ("fact", "roster")}
+    pins = {link["table"]: state["tables"][link["table"]] for link in relation.values()}
+    binding = digest([state.get("zone"), relation, pins])
+    size = _size(book) if any(o.get("ordinal") for o in obligations) else None
+    for test in obligations:
+        test["binding"] = binding
+        if test.get("ordinal"):
+            test["window"] = size
+    return obligations
+
+
+def requirements(book, prop):
+    """Read the same independent premises during proposal review and trial."""
     width = len(prop["fact"]["keys"])
     obligations = []
     prior = None
@@ -172,18 +190,6 @@ def coverage_basis(state):
             elif len(days) > 1:
                 test = dict(kind="unresolved")
             obligations.append(dict(ref=book.reference(section), days=days, daily=daily, **test))
-    if not obligations:
-        return []
-    # Rebind only the two physical identities and their authorization context.
-    # Trial._key additionally binds the complete typed projection and period.
-    relation = {k: prop[k] for k in ("fact", "roster")}
-    pins = {link["table"]: state["tables"][link["table"]] for link in relation.values()}
-    binding = digest([state.get("zone"), relation, pins])
-    size = _size(book) if any(o.get("ordinal") for o in obligations) else None
-    for test in obligations:
-        test["binding"] = binding
-        if test.get("ordinal"):
-            test["window"] = size
     return obligations
 
 
