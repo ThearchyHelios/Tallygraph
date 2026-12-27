@@ -110,7 +110,7 @@ def offered_choices(state, issue_id, *, include_execution=False):
     prop = display["value"]
     order = [digest(plan) for plan in effects(prop)]
     question = asked["value"]
-    if (len(order) != question["options"] or description_conflicts(prop, state["tables"])
+    if (len(order) != question["options"] or description_conflicts(prop, state["tables"], focus=question["paths"])
             or question["order"] and question["order"] != order):
         return
     offer = {"revision": asked["revision"], "question": question["question"], "variants": prop["variants"]}
@@ -636,9 +636,12 @@ class Knowledge:
                 continue
             plans = effects(prop)
             if (len(plans) != asked["options"] or not distinguishable(plans, asked["paths"])
-                    or description_conflicts(prop, self.book.tables)
                     or asked["order"] and asked["order"] != [digest(v) for v in plans]
                     or not asked["order"] and prop.get("question") != asked["question"]):
+                continue
+            if errors := description_conflicts(prop, self.book.tables, focus=asked["paths"]):
+                row.update(state="open", reason="、".join(errors))
+                self.actions.append("原展示未绑定。请更正" + row["reason"])
                 continue
             append_event(self.ledger, "options", prop, dependencies=[row["interview"]])
             row["subject"].update(offer=alternative_key(plans, asked["paths"]),
@@ -1140,11 +1143,15 @@ class Knowledge:
             if item and live(item):
                 item.update(state="limited", reason="答复有额外适用范围，不能扩为长期定义")
             return
-        if (indirect_withdrawal(pieces)
-                or mentions_withdrawal(text) and re.search(rf"{REFERENCE}|{DENIED}", prose(text), re.I)):
+        if mentions_withdrawal(text) and re.search(rf"{REFERENCE}|{DENIED}", prose(text), re.I):
             record.update(state="partial", no_change=True, act="reference")
             return
+        # A signed document can lose force in a passive report; that is a
+        # different object from the respondent's own choice.
         if kind in ("fact", "correction", "decision") and self.withdraw_document(text, record, item if explicit else None):
+            return
+        if indirect_withdrawal(pieces):
+            record.update(state="partial", no_change=True, act="reference")
             return
         replacing = False
         if kind in ("correction", "decision") and pieces:
@@ -1186,7 +1193,7 @@ class Knowledge:
             return
         asked = self.interview(item)
         display = self.display(item) if asked and asked["options"] and linked_display(item, asked) else None
-        if display and description_conflicts(display, self.book.tables):
+        if display and description_conflicts(display, self.book.tables, focus=asked["paths"]):
             record["state"] = "unbound"
             if live(item):
                 item.update(state="open", reopened=self.rev, reason="原展示说明与实际计算冲突，须更正候选。")
@@ -1508,7 +1515,15 @@ class Knowledge:
     def protect(self, proposal, repair_paths=()):
         """Preserve the chosen alternatives, unaffected siblings and branch context."""
         plans = effects(proposal)
-        errors = description_conflicts(proposal, self.book.tables)
+        order = [digest(plan) for plan in plans]
+        focus = set()
+        for row in self.issues:
+            asked = self.interview(row)
+            if asked and asked["order"] and asked["order"] == order:
+                focus.update(asked["paths"])
+            elif len(order) == 1 and (vote := self.current_vote(row)) and vote.get("choice_id") == order[0]:
+                focus.update(vote["applies"])
+        errors = description_conflicts(proposal, self.book.tables, focus=focus)
         restore = {}
         changes = []
         for row in self.issues:
@@ -1571,7 +1586,7 @@ class Knowledge:
 
     def withdraw_document(self, text, record, item):
         """Suspend only a referenced report, not an unrelated approval or decision."""
-        if not re.search(VOID, text, re.I) or re.search(
+        if not re.search(VOID, prose(text), re.I) or re.search(
                 rf"{NARROW}|是否|[?？]|{DENIED}",
                 record["scope"] + " " + text, re.I):
             return False

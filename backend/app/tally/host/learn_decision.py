@@ -350,7 +350,7 @@ def named_indices(text, options, book):
             if label and name == _unquote(label)}
 
 
-def _description_error(text, prop, index, paths, tables):
+def _description_error(text, prop, index, paths, tables, focus):
     """Check assertions in the label. A bare title is never evidence for a rule."""
     rule = prop["variants"][index]
     source = Sources({"materials": text, "tables": tables})
@@ -359,7 +359,9 @@ def _description_error(text, prop, index, paths, tables):
     if len(fields) == 1 and not source.fields(text) and OP.match(text):
         source = Sources({"materials": next(iter(fields)) + " " + text, "tables": tables})
     for need in anchors(source):
-        if need.background or need.kind not in ("test", "connective", "input", "ratio", "unit", "structure"):
+        # A parser diagnostic is not a contrary assertion. Review checks
+        # evidence for the actual rule independently of the display label.
+        if need.background or need.kind not in ("test", "connective", "input", "ratio", "unit"):
             continue
         if root(need.slot) == "condition":
             # A fixed condition in another role cannot rescue a false explanation.
@@ -376,16 +378,22 @@ def _description_error(text, prop, index, paths, tables):
         if include is None:
             continue
         axis = _endpoint_family(piece.payload)
+        # An implicit endpoint refers to the contrast actually interviewed.
+        # No pair, no bound position, or multiple distinct endpoints gives
+        # no proof that a generic title contradicts a particular predicate.
         delta = contrast(prop, paths, index)
-        flags = {t["op"] in ("ge", "le") for path, t in candidates(rule)
-                 if (not piece.side or root(path) == piece.side)
-                 and (not delta or atom_key(t) in delta.get(path, {}).get("required", ()))
-                 and family(t["op"]) in ((axis,) if axis else ("lower", "upper"))}
-        if flags != {include}:
-            return piece.side or "condition"
+        endpoints = {(path, family(t["op"]), digest(t["values"]), t["op"] in ("ge", "le"))
+                     for path, t in candidates(rule)
+                     if (root(path) == piece.side if piece.side else path in focus)
+                     and (not delta or atom_key(t) in delta.get(path, {}).get("required", ()))
+                     and family(t["op"]) in ((axis,) if axis else ("lower", "upper"))}
+        if len(endpoints) == 1:
+            path, _, _, inclusive = endpoints.pop()
+            if inclusive != include:
+                return path
 
 
-def description_conflicts(prop, tables):
+def description_conflicts(prop, tables, *, focus):
     """Never let a label or a numbered explanation reverse a displayed calculation."""
     paths = differing(effects(prop))
     descriptions = [(i, v["meaning"]) for i, v in enumerate(prop["variants"])]
@@ -396,7 +404,7 @@ def description_conflicts(prop, tables):
             if index is not None:
                 descriptions.append((index, piece.body[number.end():].strip(" ：:（()）")))
     return [f"候选 {i+1} 说明与执行不一致（{slot}）" for i, text in descriptions
-            if (slot := _description_error(text, prop, i, paths, tables))]
+            if (slot := _description_error(text, prop, i, paths, tables, focus))]
 
 
 def boundary_indices(piece, options, paths, recorded, required):
