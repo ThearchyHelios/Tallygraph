@@ -182,13 +182,17 @@ _VALUE_END = re.compile(rf"或|的(?:记录|对象)|不计|计入|除外|{CHOICE
                         rf"(?:时|则|才)+(?={ADMIT}|{COUNT}|{SUM})|{COUNT}|{SUM}", re.I)
 
 
-def _raw_value(value, book=None):
+def _raw_value(value, book=None, *, verbal=False):
     if value.group(1):
         return value.group(1)[1:-1], value.end()
     word = value.group(2)
     if book:
         word = before_connector(value.string, word, book.names)
     word = _VALUE_END.split(word, 1)[0].removesuffix(".")
+    # In a verbal comparison the unquoted complement can modify a noun
+    # or introduce a consequent. Keep quoted values and symbolic codes opaque.
+    if verbal:
+        word = re.split(r"(?<=.)[的才则](?=.)", word, 1)[0]
     return word, len(word)
 
 
@@ -209,7 +213,7 @@ def scalar(word):
     return str(_DIGITS[span])
 
 
-def _enumerated(tail, start, book):
+def _enumerated(tail, start, book, *, verbal):
     """A value list is scoped to one atom. Never treat the next predicate as another literal."""
     offset = start
     values = []
@@ -217,7 +221,7 @@ def _enumerated(tail, start, book):
         right = tail[sep.end():]
         if not (literal := VALUE.match(right)):
             break
-        value, length = _raw_value(literal, book)
+        value, length = _raw_value(literal, book, verbal=verbal)
         if not literal[1] and (not value or re.match(r"同时|还须|且|并且|以及|非\s*[(（]|\bnot\b", right, re.I)
                                or value in book.columns or OP.match(right[length:]) or re.search(UNCERTAIN, value, re.I)
                                or any(not right[length:m.start()].strip() and OP.match(right[m.end():])
@@ -724,7 +728,8 @@ def _anchors(book, links, narrative):
                         yield need((role or "condition") + "." + field, "structure", "枚举原值或括号不完整")
                         continue
                 elif value:
-                    raw, length = _raw_value(value, book)
+                    verbal = op[0].strip().isalpha()
+                    raw, length = _raw_value(value, book, verbal=verbal)
                     if operator in ("lt", "le", "gt", "ge") and not value.group(1):
                         raw = scalar(raw)
                     if not value[1] and (not raw or re.search(
@@ -734,7 +739,7 @@ def _anchors(book, links, narrative):
                         yield need((role or "condition") + "." + field, "structure", "比较值未能完整定位")
                         continue
                     if operator in ("eq", "ne"):
-                        more, length = _enumerated(tail, length, book)
+                        more, length = _enumerated(tail, length, book, verbal=verbal)
                 else:
                     if explicit or re.search(r"[<>=≠≥≤]", op[0]):
                         yield need((role or "condition") + "." + field, "structure", "缺少可核验的完整比较值")
