@@ -1238,6 +1238,11 @@ class Review:
         """Occurrence set for this attempt, after decisions, exclusions and corrections."""
         return tuple(need for need in self.needs if need not in self.exempt)
 
+    def supports_rule(self, need, rule):
+        # A resolved question stops being an obligation. Its original
+        # occurrence can still justify precisely the selected execution.
+        return need not in self.exempt or (need.choice and self.memory.selected(need.slot, rule))
+
     def discover(self, aside):
         # "Background" is a limited use of evidence, not deletion. Strong
         # current declarations cannot be waived by supplying a plausible reason.
@@ -1650,7 +1655,7 @@ class Review:
             n = replacements.get(source, source)
             # Selected, now superseded alternatives retain their documentary
             # support only for the decision which actually picked them.
-            if n in self.exempt and not (n.choice and self.memory.selected(n.slot, rule)):
+            if not self.supports_rule(n, rule):
                 continue
             if source in replacements:
                 new = n

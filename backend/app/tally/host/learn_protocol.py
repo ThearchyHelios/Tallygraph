@@ -65,11 +65,11 @@ def validate(book, answer, raw):
     return finish(book, answer, prepare(book, answer["proposal"], raw))
 
 
-def finish(book, answer, prepared):
+def finish(book, answer, prepared, *, review=None):
     """Only literals may be normalized by evidence between source and rule checks."""
     prop = answer["proposal"]
     located, duties, occurrences = prepared
-    bound = learn_grounding.check(book, prop, located, occurrences)
+    bound = learn_grounding.check(book, prop, located, occurrences, review)
     learn_grounding.align(book, answer, bound)
     return dict(version=1, rule=digest(prop), material=digest(book.text), claims=bound, duties=duties)
 

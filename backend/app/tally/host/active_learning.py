@@ -1010,7 +1010,7 @@ class Session:
         binding = None
         if prepared is not None:
             try:
-                binding = learn_protocol.finish(self.book, answer, prepared)
+                binding = learn_protocol.finish(self.book, answer, prepared, review=self.review)
             except agent.Repair as exc:
                 return self.grounding_error(exc)
         gaps = self.review.check(answer, basis)

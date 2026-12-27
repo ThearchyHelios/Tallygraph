@@ -188,7 +188,7 @@ def bind(book: Sources, prop: dict, claims: list[dict]) -> list[dict]:
     return check(book, prop, locate(book, claims), anchors(book))
 
 
-def check(book, prop, located, occurrences):
+def check(book, prop, located, occurrences, review=None):
     """Return sealed, quote-free claims without changing the proposal or notes."""
     rules = prop["variants"]
 
@@ -196,7 +196,12 @@ def check(book, prop, located, occurrences):
     def routes(variant, role, logic):
         return _routes(book, prop, logic, dict(terms(rules[variant-1]))[role])
 
-    needs = [n for n in occurrences if n.kind in ("test", "input", "axis")]
+    @cache
+    def supporting(i):
+        return [n for n in (review.needs if review else occurrences)
+                if n.kind in ("test", "input", "axis")
+                and (not review or review.supports_rule(n, rules[i-1]))]
+
     missing = {(i, role, row, index) for i, rule in enumerate(rules, 1)
                for role, groups in terms(rule) for row, group in enumerate(groups, 1)
                for index in range(len(group))}
@@ -212,10 +217,10 @@ def check(book, prop, located, occurrences):
             raise agent.Repair("主张没有指向本次事实表。")
         for i in variants:
             if kind in ("condition", "exception"):
-                for occurrence in _condition(book, prop, i, claim, needs, routes):
+                for occurrence in _condition(book, prop, i, claim, supporting(i), routes):
                     missing.discard((i, *occurrence))
             elif kind in ("measure", "axis"):
-                _projection(book, prop, rules[i-1], claim, needs)
+                _projection(book, prop, rules[i-1], claim, supporting(i))
             else:
                 raise agent.Repair("主张类型无效。")
     if missing:
