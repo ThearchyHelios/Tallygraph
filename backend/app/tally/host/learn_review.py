@@ -746,7 +746,8 @@ def _anchors(book, links, narrative):
             previous = force
             force = _force(visible, following, previous, book, a)
             dependent = (summand is not None and previous == force
-                         and re.fullmatch(r"\s*[,，]\s*", narrative[summand:a]))
+                         and re.fullmatch(r"\s*[,，]\s*", narrative[summand.end:a]))
+            owner = summand.slot if dependent else None
             summand = None
             background = force not in ("rule", "unresolved")
             if background != (previous not in ("rule", "unresolved")):
@@ -924,9 +925,17 @@ def _anchors(book, links, narrative):
             # to sum. No reduction belongs to the population itself.
             reduction = next((side for side in ("left", "right") if side in local),
                              role if role in ("left", "right") else "goal")
-            if tests and not role and _record_scope(visible, a, tests, dependent):
-                role = "population"
-                tests = [replace(t, slot=role + "." + t.field) for t in tests]
+            # A population mentioned as the source of a component's summand
+            # does not own a dependent qualification. An independent row
+            # subject or an explicit new heading still sets its own scope.
+            inherited = role == "population" and not explicit and owner in ("left", "right")
+            if tests and (not role or inherited):
+                if _record_scope(visible, a, tests, dependent):
+                    role = "population"
+                elif inherited:
+                    role = owner
+                if role:
+                    tests = [replace(t, slot=role + "." + t.field) for t in tests]
             tests, connective, error = assemble(sorted(tests, key=lambda n: n.span), syntax, a)
             if error:
                 yield need(role or "condition", "structure", error)
@@ -940,11 +949,11 @@ def _anchors(book, links, narrative):
                     used = [m for i, m in enumerate(free) if i not in attached]
                     if op == "sum" and len(used) == 1:
                         projected = used[0][0]
-                        if not (choice or background or tests):
-                            summand = b
                     item = need(reduction, "input", projected if op == "sum" and projected else "", op)
                     if op == "sum" and projected:
                         item = replace(item, span=(a+used[0].start(), a+used[0].end()))
+                        if not (choice or background or tests or {"left", "right"} <= set(local)):
+                            summand = item
                     yield item
             limited = re.search(LIMIT, visible, re.I) or (
                 explicit and (re.search(FILTER, visible, re.I)

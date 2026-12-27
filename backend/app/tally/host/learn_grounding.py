@@ -11,7 +11,7 @@ from functools import cache
 
 from ..contracts import Refusal
 from . import agent
-from .learn_review import COUNT, SUM, _AXIS, _compare, _domain, anchors, atom_key, terms
+from .learn_review import COUNT, _AXIS, _compare, _domain, anchors, atom_key, terms
 from .learn_sources import OBSERVED, Sources, prose, ref, root
 
 
@@ -170,10 +170,14 @@ def _projection(book, prop, rule, claim, needs):
                 matches.append(n)
         elif (n.kind == "input" and slot in ("left", "right") and _on_side(n, slot, rule)
               and (term := rule.get(slot)) and term["op"] == n.op
-              and claim.get("field", term.get("field")) == term.get("field")
-              and re.search(SUM if n.op == "sum" else COUNT, visible, re.I)
-              and (n.op == "count" or n.value == term["field"] and n.value in book.fields(visible))):
-            matches.append(n)
+              and claim.get("field", term.get("field")) == term.get("field")):
+            # A sum has an exact operand span in an independently parsed
+            # operation. The locator must contain that occurrence. Counts
+            # have no column operand, so still require the operation itself.
+            if n.op == "sum" and n.span and book.text[slice(*n.span)] == n.value == term["field"]:
+                matches.append(n)
+            elif n.op == "count" and re.search(COUNT, visible, re.I):
+                matches.append(n)
     if not _supported(book, matches):
         raise agent.Repair(f"{slot} 的引文未证实该输入的聚合或分组列。")
 
