@@ -165,10 +165,12 @@ def _role_excerpt(book, item, start, end):
     a, b, _ = item["ref"]
     text = prose(book.text[a:b])
     table = item["table"]
+    if start <= a and end >= b:
+        # The occurrence can also be the whole second premise of a
+        # uniquely attributed register. Only a named head can be shortened.
+        return True
     if named(text, book.tables) != {table}:
         return False
-    if start <= a and end >= b:
-        return True
     i, width, _ = _operands(book, {table}, text)[0]
     left, right = text[:i], text[i+width:]
     if right.strip():
@@ -380,8 +382,11 @@ def _source_events(book):
                     child, asserted = edge
                     focus.add(child)
                     if asserted:
-                        role = "fact" if child in declared["fact"] else "roster"
-                        revoke(child, role, book.reference(part))
+                        # Provenance constrains the dependent table, even
+                        # when its proposed use is declared later. Only the
+                        # selected role is projected by _objections.
+                        for role in ("fact", "roster"):
+                            revoke(child, role, book.reference(part))
                 continue
             name = next(iter(names), None)
             obj = text
@@ -601,7 +606,7 @@ def declared_side(book, start, end):
 
 
 def documented_control(book, prop, usable, *, needs=()):
-    """Find a fully documented alias vector, then apply the ordinary binding gate."""
+    """Resolve each position independently, then verify the full cross-upload relation."""
     fact = prop["fact"]
     a = fact["table"]
     actual, controls, _, _ = source_roles(book, usable)
@@ -616,11 +621,14 @@ def documented_control(book, prop, usable, *, needs=()):
     if not mapping:
         return
     pairs, _ = mapping
-    candidates = [{y for x, y, _ in pairs if x == field} for field in fk]
+    # A matching name is only a candidate. The cross-source check below
+    # also needs an applicable occurrence on each endpoint, including
+    # for mixed vectors of common and explicitly mapped operands.
+    candidates = [{y for x, y, _ in pairs if x == field} or {field} for field in fk]
     if any(len(targets) != 1 for targets in candidates):
         return
     rk = [next(iter(targets)) for targets in candidates]
-    if fk == rk or len(set(rk)) != len(rk):
+    if len(set(rk)) != len(rk):
         return
     candidate = dict(table=b, day=rk[0], keys=rk[1:])
     gap, relation = source_binding(book, {**prop, "roster": candidate}, usable, needs=needs)
@@ -973,27 +981,33 @@ def _direction(book, sections, declarations, a, b, cols, fk, rk, cross_source):
         if controls != {b} or owners - {b} != {a} or records - {a}:
             return
         pending = "待核实事实来源，独立清单本身不能证明另一张表的用途。"
-    if not controls and not (schedules == {b} and records == {a} and projected):
+    independence = []
+    if controls == {b}:
+        for name, role, pointer in declarations:
+            if name == b and role in ("roster", "independence", "obligation") and pointer not in independence:
+                independence.append(pointer)
+    else:
         # For an unnamed role, require the original measurement and a
         # separately described registry. A matching shape alone is insufficient.
-        independence = [book.reference(s) for _, s in sections if _INDEPENDENT.search(s.body)
-                        and _REGISTER.search(s.body) and not _DISCLAIMER.search(s.body)
+        independence = [book.reference(s) for _, s in sections if _INDEPENDENT.search(prose(s.body))
+                        and _REGISTER.search(prose(s.body)) and not _DISCLAIMER.search(prose(s.body))
                         and not named(prose(s.body), book.tables)]
-        choices = {key for key, t in book.tables.items() if key != a and set(rk) <= t["columns"].keys()}
-        if not projected or choices != {b} or any(role == "register" and name != b
-                                                    for name, role, _ in declarations):
-            return
-        if not independence:
-            # An explicitly typed grain may be published with role-labelled
-            # tables. Require both labels and independent documentary operands.
-            labels = [str(book.tables[name].get("table", "")).replace("_", " ") for name in (a, b)]
-            grain = {field for _, s in sections if {"time", "identity"} & set(s.roles) for field in s.fields}
-            if not (_FACT_ROLE.search(labels[0]) and "roster" in roles(labels[1]) and set(fk) <= grain):
+        if not (schedules == {b} and records == {a} and projected):
+            choices = {key for key, t in book.tables.items() if key != a and set(rk) <= t["columns"].keys()}
+            if not projected or choices != {b} or any(role == "register" and name != b
+                                                       for name, role, _ in declarations):
                 return
+            if not independence:
+                # Preserve the original structural trial boundary. Neither
+                # catalog labels nor a successful trial supply independence.
+                labels = [str(book.tables[name].get("table", "")).replace("_", " ") for name in (a, b)]
+                grain = {field for _, s in sections if {"time", "identity"} & set(s.roles) for field in s.fields}
+                if not (_FACT_ROLE.search(labels[0]) and "roster" in roles(labels[1]) and set(fk) <= grain):
+                    return
         references.extend(independence)
     for name in (a, b):
         references.extend(p for p in cited.get(name, ()) if p not in references)
-    return references, pending
+    return references, pending, independence
 
 
 class _Endpoints:
@@ -1074,7 +1088,7 @@ def _relation(book, proposal, usable, located, exclusions):
         missing = [label for label, supported, name in ((f"{a} 事实", actual, a), (f"{b} 独立清单", controls, b))
                    if supported != {name}]
         return f"{'、'.join(missing) or a + ' 与 ' + b} 的来源角色或独立性缺少唯一有效依据。", {}
-    references, pending = direction
+    references, pending, independence = direction
     if not located.mapping:
         return f"{a} 与 {b} 的日期、键序或归属配对有冲突或缺少对应依据。", {}
     pairs, sides = located.pairs, located.sides
@@ -1089,7 +1103,23 @@ def _relation(book, proposal, usable, located, exclusions):
         keys = {n.value for n in here if n.kind == "key"} - {link["day"]}
         dates = {n.value for n in here if n.kind == "day"}
         if keys:
-            keys.update(pair[index] for pair in pairs if pair[0] in fk[1:])
+            # A field alignment can carry an existing key role across
+            # endpoints. It cannot extend an already declared key vector.
+            opposite = {n.value for n in sides[a if index else b] if n.kind == "key"}
+            keys.update(pair[index] for pair in pairs if pair[0] in fk[1:] and pair[1-index] in opposite)
+        # One ordered joint identity governs the fact key. Separately
+        # issued statements do not impose their document order. A registry
+        # may list its own columns in a different order via explicit links.
+        if not index:
+            groups = {}
+            for n in here:
+                if n.value in keys and n.kind == "key" and n.span:
+                    for statement in book._overlapping(*n.span):
+                        groups.setdefault((statement.start, statement.end), []).append((n.span, n.value))
+            for (lo, hi), operands in groups.items():
+                order = list(dict.fromkeys(col for _, col in sorted(operands)))
+                if len(order) > 1 and order != [col for col in link["keys"] if col in order]:
+                    return f"{name} 联合身份顺序与原件区间 {[lo, hi]} 不一致。", {}
         if keys and keys != set(link["keys"]):
             supplement = _supplement(book, usable, proposal, keys, exclusions)
         if (keys and keys != set(link["keys"]) and not supplement) or (dates and dates != {link["day"]}):
@@ -1099,7 +1129,8 @@ def _relation(book, proposal, usable, located, exclusions):
             if where not in references:
                 references.append(where)
     for index, (name, vector) in enumerate(((a, fk), (b, rk))):
-        supported = {n.value for n in sides[name]} | {p[index] for p in pairs if p[0] in fk}
+        supported = {n.value for n in sides[name] if (n.kind == "day") == (n.value == vector[0])}
+        supported.update(p[index] for p in pairs if p[0] in fk)
         if supplement:
             supported.update(book.fields(book.read(supplement["option"])))
         missing = [("日期" if i == 0 else f"身份第{i}列") + " " + col
@@ -1112,7 +1143,7 @@ def _relation(book, proposal, usable, located, exclusions):
                 pending = reason
     return None, dict(pair=identity(proposal), sources={k: digest(catalog[k]) for k in (a, b)},
                       references=references, projection=sorted(cols), supplement=supplement,
-                      control_projection=rk, pending=pending,
+                      control_projection=rk, pending=pending, independence=independence,
                       roles=[dict(table=k, role=role, ref=loc) for k, role, loc in declarations if k in (a, b)])
 
 

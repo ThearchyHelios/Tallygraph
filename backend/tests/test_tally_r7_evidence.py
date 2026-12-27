@@ -135,3 +135,89 @@ def test_only_a_current_counterexample_can_authorize_an_optional_key_for_both_pa
                                             exclusions=[excluded])
     assert not gap and relation == ordinary
     assert relation["supplement"]["failed"] == excluded["effect"]
+
+
+@pytest.mark.parametrize("edge, child, side", [
+    ("M3 是 N5 的副本。", "M3", "fact"),
+    ("N5 的镜像是 M3。", "M3", "fact"),
+    ("N5 是 M3 的副本。", "N5", "roster"),
+])
+def test_identify_the_dependent_endpoint_before_or_after_its_designation(edge, child, side):
+    for roles in (ROLES + edge, edge + ROLES):
+        book, prop = study(roles=roles)
+        assert binding(book, prop)[0]
+        state = dict(tables=book.tables, materials=book.text, proposal=prop)
+        [issue] = evidence.source_revocations(state)
+        assert issue["table"] == child and issue["role"] == side
+        assert book.read(issue["ref"]) == edge[:-1]
+        with pytest.raises(agent.Repair):
+            duties.verify(book, prop, [])
+
+
+def test_a_declared_key_order_cannot_be_rewritten_on_both_sides():
+    book, prop = study(nursery=True)
+    for link in ("fact", "roster"):
+        prop[link]["keys"].reverse()
+    assert binding(book, prop)[0]
+    with pytest.raises(agent.Repair):
+        duties.verify(book, prop, [])
+
+
+def test_an_extra_link_does_not_extend_a_declared_identity():
+    book, prop = study(extra="M3 aux 对应 N5 aux。")
+    for link in ("fact", "roster"):
+        prop[link]["keys"].append("aux")
+    assert binding(book, prop)[0]
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_cross_upload_recovery_with_separate_day_and_identity_proofs(alias):
+    book, prop = study(nursery=True)
+    tables = deepcopy(book.tables)
+    text = book.text
+    if alias:
+        tables["N5"]["columns"]["batch"] = tables["N5"]["columns"].pop("lot")
+        prop["roster"]["keys"][-1] = "batch"
+        text += "N5 batch 对应 M3 lot。"
+    book = Sources(dict(materials=text, tables=tables))
+    assert duties.verify(book, prop, [])
+    omitted = dict(prop, roster=None)
+    result = evidence.documented_control(book, omitted, lambda s: True, needs=anchors(book))
+    assert result and result[0] == prop["roster"]
+    assert all(book.read(pointer) for pointer in result[1])
+    partial, _ = study(nursery=True, grain="M3 业务日 check_day。M3 联合身份 bed、lot。")
+    assert not evidence.documented_control(partial, omitted, lambda s: True, needs=anchors(partial))
+
+
+def test_no_independent_control_by_coincidental_catalog_labels():
+    book, prop = study(roles="", extra="第一项合计 amount。")
+    tables = deepcopy(book.tables)
+    tables["M3"]["table"] = "actual"
+    tables["N5"]["table"] = "expected"
+    tables["M3"]["columns"]["amount"] = "INTEGER"
+    prop["variants"][0]["left"].update(op="sum", field="amount")
+    # The structural trial remains possible. Submission requires independent
+    # current references even if both catalog labels look like role names.
+    for table in tables.values():
+        table.pop("source_id")
+    for source in (None, "single"):
+        if source:
+            for table in tables.values():
+                table["source_id"] = source
+        gap, proof = binding(Sources(dict(materials=book.text, tables=tables)), prop)
+        assert not gap and proof["independence"] == []
+        documented = Sources(dict(materials=ROLES + book.text, tables=tables))
+        gap, proof = binding(documented, prop)
+        assert not gap and [documented.read(p) for p in proof["independence"]] == ["N5 是独立应报清单"]
+
+
+def test_an_independent_origin_can_support_a_separately_named_register():
+    book, prop = study(roles="M3 是实际明细。N5 是应报名册。按独立清单核对。")
+    pointer = book.cite("按独立清单核对")
+    linked = dict(kind="source", slot="roster", table="N5", ref=pointer)
+    proof = {}
+    assert duties.verify(book, prop, [linked], relation=proof)
+    assert pointer in proof["references"]
+    assert pointer in proof["independence"]
+    with pytest.raises(agent.Repair):
+        duties.verify(book, prop, [dict(linked, ref=book.cite("核对"))])

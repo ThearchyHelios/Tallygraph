@@ -26,7 +26,8 @@ def _premises(book, prop, located=None):
     """Enumerate inspectable operands even if the full pair cannot yet be used."""
     located = located or _locate(book, prop, None)
     fact, roster = prop["fact"], prop.get("roster")
-    for table, slot, pointer in located.declarations:
+    for table, role, pointer in located.declarations:
+        slot = "roster" if role in ("independence", "obligation") else role
         if slot in ("fact", "roster") and prop.get(slot) and table == prop[slot]["table"]:
             yield dict(kind="source", slot=slot, table=table, ref=pointer)
 
