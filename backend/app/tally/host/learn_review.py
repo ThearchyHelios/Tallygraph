@@ -451,6 +451,7 @@ _OPEN = {"(": ")", "（": "）", "[": "]", "{": "}"}
 _COLUMN_ROLE = re.compile(rf"{_ROLE_HEAD}|{_KEY.pattern}|{ROLES['time']}|{_AXIS.pattern}", re.I)
 _AXIS_BINDING = re.compile(r"分组|分析轴|维度|切分|分层|按.+分类|分区|group by|dimension", re.I)
 _COLUMN_LABEL = re.compile(r"^\s*(?:\([^()（）<>=≠≥≤]+\)|（[^()（）<>=≠≥≤]+）)")
+_ORDER = re.compile(r"分别|依次|逐项|一一|\brespectively\b", re.I)
 
 
 def _after_column(gap):
@@ -459,22 +460,73 @@ def _after_column(gap):
     return _COLUMN_LABEL.sub("", gap, count=1).strip()
 
 
+def _members(gap):
+    join = _GLUE.fullmatch(gap)
+    return _MEMBERS.fullmatch(gap) or join and join.lastgroup == "all"
+
+
+def _role_markers(visible, fields):
+    for marker in _COLUMN_ROLE.finditer(visible):
+        if any(f.start() < marker.end() and marker.start() < f.end() for f in fields):
+            continue
+        if _AXIS.search(marker[0]):
+            yield "axis", marker
+        elif "time" in roles(marker[0]):
+            yield "day", marker
+        elif _KEY.search(marker[0]) or "identity" in roles(marker[0]):
+            yield "key", marker
+
+
+def _runs(body, items):
+    run = []
+    for label, match in items:
+        if run and not _members(_after_column(body[run[-1][1].end():match.start()])):
+            yield run
+            run = []
+        run.append((label, match))
+    if run:
+        yield run
+
+
+def _ordered_uses(body, fields, markers):
+    """Zip adjacent lists in source order, never in catalog or proposal order."""
+    from . import learn_evidence
+
+    uses = {}
+    runs = [(run, True) for run in _runs(body, enumerate(fields))]
+    runs.extend((run, False) for run in _runs(body, markers))
+    runs.sort(key=lambda pair: pair[0][0][1].start())
+    for (left, columns_first), (right, columns_last) in zip(runs, runs[1:]):
+        if columns_first == columns_last or len(left) == len(right) == 1:
+            continue
+        gap = _after_column(body[left[-1][1].end():right[0][1].start()])
+        suffix = body[right[-1][1].end():].lstrip()
+        ordered = _ORDER.search(gap) or _ORDER.match(suffix)
+        if not ordered and not (min(len(left), len(right)) > 1 and learn_evidence._MAP.fullmatch(gap)):
+            continue
+        link = _ORDER.sub("", gap).strip()
+        if (not ordered or len(left) != len(right) or
+                not (learn_evidence._MAP.fullmatch(link) or learn_evidence._LINK.fullmatch(link))):
+            raise ValueError("列与用途缺少可核验的逐项对应")
+        columns, purposes = (left, right) if columns_first else (right, left)
+        for (i, _), (kind, _) in zip(columns, purposes):
+            if i in uses:
+                raise ValueError("同一列位置有多组用途对应")
+            # The entire declaration proves the order. A substring from one
+            # field to its role can omit the other members of either list.
+            uses[i] = kind, None
+    return uses
+
+
 def _column_uses(body, visible, fields):
     """Attach explicit role nouns to occurrences, including genuine lists.
 
     A column already consumed by a predicate is unavailable here. A second
     occurrence of the same column remains available, even in this clause.
     """
-    direct = {}
-    for marker in _COLUMN_ROLE.finditer(visible):
-        if _AXIS.search(marker[0]):
-            kind = "axis"
-        elif "time" in roles(marker[0]):
-            kind = "day"
-        elif _KEY.search(marker[0]) or "identity" in roles(marker[0]):
-            kind = "key"
-        else:
-            continue
+    markers = list(_role_markers(visible, fields))
+    direct = _ordered_uses(body, fields, markers)
+    for kind, marker in markers:
         attached = []
         for i, field in enumerate(fields):
             if field.end() <= marker.start():
@@ -485,19 +537,18 @@ def _column_uses(body, visible, fields):
                 continue
             if not gap or gap.lower() in ("为", "是", "is", "：", ":"):
                 attached.append(i)
-        if len(attached) == 1:
+        if len(attached) == 1 and attached[0] not in direct:
             direct[attached[0]] = kind, marker
     uses = dict(direct)
     for i, (kind, marker) in direct.items():
-        if kind == "day":
+        if kind == "day" or marker is None:
             continue
         step = 1 if marker.end() <= fields[i].start() else -1
         j = i + step
         while 0 <= j < len(fields) and j not in direct:
             left, right = sorted((j, j-step))
             gap = _after_column(body[fields[left].end():fields[right].start()])
-            join = _GLUE.fullmatch(gap)
-            if not (_MEMBERS.fullmatch(gap) or join and join.lastgroup == "all"):
+            if not _members(gap):
                 break
             uses[j] = kind, marker
             j += step
@@ -801,9 +852,13 @@ def _anchors(book, links, narrative):
             # and the separate column declarations have both been consumed.
             free = [m for m in book.names.finditer(visible)
                     if not any(t.span[0] <= a+m.start() < t.span[1] for t in tests)]
-            attached = _column_uses(body, visible, free)
+            try:
+                attached = _column_uses(body, visible, free)
+                remaining = [i for i in range(len(free)) if i not in attached]
+            except ValueError as error:
+                yield need("roster" if roster else "identity", "structure", str(error))
+                attached, remaining = {}, []
             kinds = {k for k, _ in attached.values()}
-            remaining = [i for i in range(len(free)) if i not in attached]
             if axis and "axis" not in kinds and len(remaining) == 1 and not key_declared:
                 attached[remaining[0]] = "axis", None
             if key_declared and "key" not in kinds:
