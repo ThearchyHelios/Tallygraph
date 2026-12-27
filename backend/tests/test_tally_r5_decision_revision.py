@@ -161,3 +161,53 @@ def test_neither_an_ambiguous_attribute_nor_a_different_assertion_can_decide(dom
     _, mem, _ = resume(state, text, issue=key, discover=True)
     assert not mem.new["applies"] and mem.new["state"] != "decision"
     assert mem.pending() and not mem.ledger["excluded"]
+
+
+
+@pytest.mark.parametrize("domain", DOMAINS)
+def test_scoped_compound_representation_does_not_create_an_extra_unlocated_requirement(domain):
+    _, field, a, b = domain
+    state, key = joined(domain, goal="计算占比。分子计数。分母计数。")
+    text = f"我选择 {field}!={a}；我选择 {field}!={b}"
+    data, mem, review = resume(state, text, issue=key, scope="left."+field, discover=True)
+    assert not mem.pending()
+    where = [[predicate(field, "ne", x) for x in (a, b)]]
+    counted = dict(op="count", field=None, where=[])
+    quote = state["materials"]
+    proposed = dict(draft(dict(left=dict(counted, where=where), right=counted, population=[],
+                               meaning="仅剔除已决定的两种情形", quote=quote)), unit="")
+    assert not mem.protect(proposed)
+    gaps = review.check(dict(proposal=proposed, locations=[mem.book.cite(quote)[:2]]), {})
+    assert not gaps, gaps
+    assert {n["slot"] for n in review.claims[0]["conditions"]} == {"left."+field}
+    wrong = deepcopy(proposed)
+    wrong["variants"][0]["left"]["where"][0].pop()
+    assert mem.protect(wrong)
+    saved = store(data, mem, review, proposed)
+    _, restored, _ = resume(saved, discover=True)
+    assert not restored.pending() and restored.protect(wrong)
+
+
+@pytest.mark.parametrize("domain", DOMAINS)
+@pytest.mark.parametrize("mismatch", ["interview", "applies", "assertion", "basis", "issue", "support"])
+def test_no_borrowing_from_an_adjacent_vote_on_the_same_column(domain, mismatch):
+    _, field, a, b = domain
+    state, key = joined(domain, goal="计算占比。分子计数。分母计数。")
+    _, mem, review = resume(state, f"我选择 {field}!={a}；我选择 {field}!={b}",
+                            issue=key, scope="left."+field, discover=True)
+    first, second = mem.answer_parts()
+    assert len(review.decided_occurrences()[0]) == 2
+    row = next(item for item in mem.issues if item["id"] == first["issue_id"])
+    if mismatch == "interview":
+        first["interview"] = "different"
+    elif mismatch == "applies":
+        first["applies"] = ["right."+field]
+    elif mismatch == "issue":
+        first["issue_id"] = "unlinked"
+    elif mismatch == "support":
+        row["support"] = next(item["support"] for item in mem.issues if item["id"] == second["issue_id"])
+    else:
+        first[mismatch] = second[mismatch]
+    checked, echoed = review.decided_occurrences()
+    assert len(checked) == len(echoed) == 1
+    assert list(checked.values()) == [second["basis"]]

@@ -481,3 +481,39 @@ async def test_widening_catalog_does_not_release_proven_participant_pair(example
     await reload_and_check(person, state, ok)
     if ok:
         await submit_and_reopen(person, state)
+
+
+@pytest.mark.parametrize("kind", ["inline", "bound", "conform", "separate", "inactive", "one", "quoted", "extra"])
+async def test_axis_role_uses_the_bound_column_and_joint_subject(example, request, kind):
+    _, _, axis = request.node.callspec.params["example"]
+    common = f"该对象的归属由 {axis} 表示。"
+    notice = {
+        "inline": f"T1 和 T2 中每个对象都须落在相同的 {axis} 下。",
+        "separate": f"两表依据业务日和标识对应。T1 每个对象归入 {axis}。",
+        "inactive": f"旧规则中两表按 {axis} 归集。仅 T1 按 {axis} 分组。",
+        "one": f"两表依日及标识对应，仅 T1 采用 {axis}。",
+        "quoted": f"两表标识中不能出现“{axis}”。仅 T1 采用 {axis}。",
+    }.get(kind, "两表按同日同一标识对应，" + common)
+    matched = kind == "conform"
+    check = kind in {"inline", "bound", "conform", "extra"}
+    person, state, _, _, _ = await example([("AA", "a"), ("CC", "b")], notice=notice,
+                                            assignment=["a", "b"] if matched else ["a", "c"], spare=kind == "extra")
+    assert state.get("trial"), (state["progress"], state["knowledge"]["gaps"])
+    first, = state["trial"]["feedback"]["results"]
+    ok = not check or matched
+    if not ok:
+        assert first["issue"]["code"] == "population_gap"
+        record = first["issue"]["proof"]["checks"]
+        assert not record["complete"] and record["errors"][0]["reason"] == "assignment"
+    elif check:
+        assert first["proof"]["checks"]["complete"] and first["proof"]["checks"]["checked"]
+    else:
+        assert "checks" not in first["proof"]
+    await reload_and_check(person, state, ok)
+    async with SessionLocal() as session:
+        repeated = await trials.trial(session, person, state["id"],
+                                      trials.Trial(revision=state["revision"], period=PERIOD))
+        assert repeated["trial"]["feedback"]["results"] == [first]
+        await reload_and_check(person, repeated, ok)
+    if ok:
+        await submit_and_reopen(person, repeated)

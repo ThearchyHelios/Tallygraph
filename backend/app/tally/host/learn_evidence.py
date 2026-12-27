@@ -50,6 +50,29 @@ _FACT_HEAD = re.compile(r"[\w ()（）-]*?(?:" + _FACT_ROLE.pattern +
 _INDIRECT = re.compile(r"建议|可能|假如|如果|考虑|拟议|关于|用于|提及|对照|核对|比较|替代|参考|说明|标签|字段|不|非")
 
 
+def projection_subject(book, text, field):
+    """Recognize a complete relation -> projection binding after a focus modifier.
+
+    An actual column in a catalog relation is required on the right of a
+    binding operator. An operand, qualification or unknown tail cannot be
+    discarded as part of the binding.
+    """
+    owners = named(text, book.tables)
+    if len(owners) != 1 or not text.endswith(field):
+        return False
+    tag, = owners
+    meta = book.tables[tag]
+    if field not in meta["columns"]:
+        return False
+    subject = text[:-len(field)].strip()
+    for name in (tag, meta.get("table"), meta.get("name")):
+        if name and subject.startswith(name):
+            link = subject[len(name):].strip()
+            if link and (_END.fullmatch(link) or _ASSIGN.fullmatch(link)):
+                return True
+    return False
+
+
 def _current(book, usable):
     for part in book.parts:
         if part.background:

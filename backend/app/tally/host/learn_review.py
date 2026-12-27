@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from ..contracts import Refusal, digest
 from ..tsm import predicates
 from ..tsm.predicates import INVERSE
+from .learn_evidence import projection_subject
 from .learn_logic import equivalent as equivalent, relation, unsupported
 from .learn_logic_text import ADMIT, OP, Formula, assemble, continuation, operand, quantified
 from .learn_sources import (
@@ -765,8 +766,15 @@ def _anchors(book, links, narrative):
                 explicit and (re.search(FILTER, visible, re.I)
                               or (role == "population" and any(f != projected for f in fields))))
             if limited and not tests and not re.search(CLEAR, body, re.I):
-                if not explicit and (assignment or axis) and not re.search(NEGATIVE, body, re.I):
-                    continue
+                if not explicit and not re.search(NEGATIVE, body, re.I):
+                    if assignment or axis:
+                        continue
+                    # Scope the focus to a named projection only for a complete
+                    # binding. A row predicate, value or extra condition remains.
+                    if (not role and len(fields) == 1 and limited.start() == 0 and
+                            not QUOTED.search(body) and not re.search(FILTER, visible, re.I)
+                            and projection_subject(book, visible[limited.end():].strip(), fields[0])):
+                        continue
                 if re.fullmatch(r"\s*(?:例外|限制|条件|exceptions?)\s*[:：]?\s*", body, re.I):
                     continue
                 if not fields and not local and _PURPOSE.fullmatch(body):
@@ -1373,10 +1381,52 @@ class Review:
             row[j] = _single(need)[0][0]
         return groups
 
+    def decided_occurrences(self):
+        """Join a scoped assertion to a single original operand and its reply.
+
+        Two affirmations of different operands can both be mandatory. The
+        binding comes from the interview, not their shared column or operator.
+        An explicit predicate in the corresponding reply is supporting evidence
+        for the original, not another free-standing predicate on a new input.
+        """
+        from .learn_claims import signature
+        decisions, echoed = {}, set()
+        for item in self.memory.issues:
+            if item["state"] != "decided" or len(item.get("support") or ()) != 1:
+                continue
+            answer = self.memory.answer_for(item)
+            if not answer or answer["state"] != "decision" or not answer.get("assertion"):
+                continue
+            if not self.memory.interview(item) or item["interview"] != answer.get("interview"):
+                continue
+            source = self.memory.locate(item["support"][0])
+            basis = answer.get("basis")
+            if (not source or source not in self.needs or source.background or not source.choice
+                    or source.kind != "test" or source in self.exempt or source in self.conflicts
+                    or root(source.slot) not in INPUTS or answer["applies"] != [source.slot]
+                    or signature(source) != answer["assertion"] or not basis or not self.book.read(basis)
+                    or not (source.end <= answer["ref"][0] <= basis[0] < basis[1] <= answer["ref"][1])):
+                continue
+            located = [n for n in self.needs if n.kind == "test" and n.span
+                       and basis[0] <= n.span[0] and n.span[1] <= basis[1]]
+            if len(located) != 1:
+                continue
+            reply, = located
+            if (reply.choice or reply.background or reply in self.exempt or reply in echoed
+                    or reply.field != source.field or root(reply.slot) not in ("condition", root(source.slot))
+                    or signature(replace(reply, slot=source.slot)) != answer["assertion"]
+                    or any(n.logic and len(n.logic.atoms) > 1 for n in (reply, source))):
+                continue
+            decisions[source] = basis
+            echoed.add(reply)
+        return decisions, echoed
+
     def conditions(self, i, prop, rule, loc, basis, refs, uses, corrections):
         """A proof per role, once for each variant, on the entire expression."""
         per_role = defaultdict(lambda: defaultdict(list))
         replacements, consumed = self.revised_occurrences(i)
+        decisions, echoed = self.decided_occurrences()
+        consumed = set(consumed) | echoed
         applied = {}
         for source in self.needs:
             if source.kind != "test" or source.background or source in consumed:
@@ -1399,7 +1449,8 @@ class Review:
                         continue
                     role = "left"
                 # Several alternatives in one question are distinct proposals.
-                key = (source.start, source.logic or source.span, n.choice or n in self.conflicts)
+                optional = (n.choice or n in self.conflicts) and source not in decisions
+                key = (source.start, source.logic or source.span, optional)
                 per_role[role][key].append(n)
 
         occurrences = []
@@ -1469,6 +1520,8 @@ class Review:
                 slot = role + "." + n.field
                 citation = n.cite(self.book)
                 refs[n.slot].append(citation)
+                if n in decisions:
+                    refs[n.slot].append(decisions[n])
                 if slot != n.slot:
                     refs[slot].append(citation)
                 if n in self.mapped:

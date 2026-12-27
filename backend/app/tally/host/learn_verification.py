@@ -9,7 +9,6 @@ from ..contracts import Refusal, digest, exact
 from ..tse import calendar, qualified
 from ..tsm import predicates
 from .learn_evidence import BOTH, named, source_roles
-from .learn_review import _AXIS
 from .learn_sources import Sources, prose
 
 
@@ -44,7 +43,10 @@ def _common_axes(book, prop, sides):
                 owners = explicit or (both if resolved else None)
                 premise = book.reference(section)
             fields = axes.intersection(section.fields)
-            if owners not in (None, both) or not fields or not _AXIS.search(text):
+            # The axis is already typed by the proposal. A positively scoped
+            # joint occurrence creates a duty to compare, never an inference
+            # that the two columns agree. Do not parse the role a second time.
+            if owners not in (None, both) or not fields:
                 continue
             for field in sorted(fields):
                 yield dict(kind="same" if owners else "unresolved", field=field,
