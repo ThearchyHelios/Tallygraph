@@ -183,7 +183,8 @@ export function Learn({ sources, refresh, reload, review }: {
     remember(attempt)
     confirm(''); pickBegin('')
     try {
-      return await send<Data>(path, payload)
+      const result = await send<Data>(path, payload)
+      return result.historical ? await read<Data>('/learning/' + encodeURIComponent(result.id)) : result
     } finally {
       checkActions(true)
       reload()

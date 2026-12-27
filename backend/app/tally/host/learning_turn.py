@@ -249,7 +249,7 @@ class Turn:
 
     @_exclusive
     async def reserve(self):
-        from .learning import study, view
+        from .learning import replay
         s = self.s
         manager(self.p)
         require(self.record is None, "already_dispatched", "操作已登记，请勿重复派发。", status=409)
@@ -267,7 +267,7 @@ class Turn:
             require(earlier.intent == intent, "intent_changed", "请求编号已用于其他学习内容。", status=409)
             require(earlier.status == "saved", "already_dispatched", "操作已登记，请查询操作记录，勿重复派发。",
                     status=409, action=earlier.id, state=earlier.status)
-            return view(await study(s, self.p, earlier.study_id, earlier.revision))
+            return await replay(s, self.p, earlier)
 
         if self.fresh:
             # Two clients can independently create request IDs for the same first submission.

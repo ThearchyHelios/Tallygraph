@@ -246,6 +246,8 @@ def public_context(state, memory, turn, steps):
         snapshot["原草案"] = "过长，请按依据位置检索，未涉部分不可更改。"
     ctx.update(snapshot, 步数上限=steps, 剩余访谈=turn.interviews_left, 时区=state.get("zone"),
                允许模型读取探查值=turn.share_values, 允许模型读取试算摘要=turn.share_trial)
+    if learn_protocol.latest(memory.ledger):
+        ctx["当前提议协议"] = "grounding v1，完整候选须逐项保留和核对引文。"
     if summary := prior_feedback(state, memory, turn):
         memory.ledger["shared_data"] = True
         ctx["原候选试算差异（仅原版，不能裁决规范）"] = summary

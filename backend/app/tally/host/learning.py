@@ -5,7 +5,7 @@ from copy import deepcopy
 from typing import Literal
 
 from pydantic import Field, StrictBool
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from app.data.engine import masked_columns
 from app.db.base import new_id
@@ -189,7 +189,7 @@ def view(row):
                             resume="保留原记录，核实来源并重新学习后再送审。")
         elif progress.get("issue_id"):
             from .learn_knowledge import offered_choices
-            if offer := offered_choices(result, progress["issue_id"]):
+            if offer := offered_choices(result, progress["issue_id"], include_execution=True):
                 progress["offer"] = offer
         result["progress"] = progress
     return result
@@ -223,6 +223,33 @@ def restore_prior(current, details):
     result["materials"] = result["materials"][:change["characters"]]
     require(change["before"] == digest(result), "study_history", "无法复原原修订依据。")
     return deepcopy(result)
+
+
+async def replay(s, p, action):
+    """Return a prior action only to its current authorized reader, without reviving a stale offer."""
+    row = await study(s, p, action.study_id)
+    if row.revision == action.revision:
+        return view(row)
+    require(row.revision > action.revision, "study_history", "操作早于可复核的修订。", status=409)
+    events = await s.scalars(select(TallyEvent.details).where(
+        TallyEvent.subject_id == row.id, TallyEvent.actor_id == identity(p),
+        TallyEvent.kind == "study_revision"))
+    history = {}
+    for entry in events:
+        revision = entry["revision"]
+        require(revision not in history, "study_history", "修订记录不唯一。", status=409)
+        history[revision] = entry
+    state = row.state
+    for revision in range(row.revision - 1, action.revision - 1, -1):
+        require(revision in history, "study_history", "修订记录不完整。", status=409)
+        state = restore_prior(state, history[revision])
+    require(state.get("resources", {}).get("action") == action.id,
+            "study_history", "无法对应原操作。", status=409)
+    await learning_turn.scope(s, p, state)
+    progress = dict(state.get("progress", {}), can_submit=False, status="history", issue_id="",
+                    reason="这是先前操作的只读回执。", resume="请刷新当前修订后再继续。")
+    progress.pop("offer", None)
+    return {**state, "id": row.id, "revision": action.revision, "historical": True, "progress": progress}
 
 
 async def save(s, p, row, state, *, turn=None):

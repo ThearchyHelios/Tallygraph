@@ -7,7 +7,7 @@ from sqlalchemy import select
 from app.db.base import SessionLocal, new_id
 from app.db.models_tally import TallyDraft, TallyEvent
 from app.tally.contracts import Refusal, digest
-from app.tally.host import governance, learn_protocol, trials
+from app.tally.host import governance, learn_protocol, learning, trials
 from tests.test_tally_r4_guard_models import wire  # noqa: F401
 from tests.test_tally_r5_flow import example  # noqa: F401
 
@@ -58,3 +58,29 @@ def test_grounded_receipt_tracks_exact_interpretation():
     broken = deepcopy(state)
     broken["knowledge"]["events"][0]["value"]["claims"][0]["ref"] = [2, 3]
     assert not learn_protocol.applicable(broken)
+
+
+async def test_earlier_manual_request_returns_the_original_receipt_without_renewing_it(example):
+    p, item, transport, _, _ = await example([("AA", "J"), ("BB", "K")])
+    uid = item["id"]
+    first = trials.Trial(revision=item["revision"], request_id=new_id())
+    async with SessionLocal() as session:
+        saved = await trials.trial(session, p, uid, first)
+        assert saved["progress"]["can_submit"]
+        latest = await trials.trial(session, p, uid, trials.Trial(
+            revision=saved["revision"], request_id=new_id()))
+        assert latest["revision"] > saved["revision"]
+    async with SessionLocal() as session:
+        original = await trials.trial(session, p, uid, first)
+        for key in ("id", "revision", "trial", "resources", "knowledge"):
+            assert original[key] == saved[key]
+        assert not original["progress"]["can_submit"] and original["historical"]
+        assert learning.view(await learning.study(session, p, uid)) == latest
+        assert len(transport.requests) == 1
+        with pytest.raises(Refusal) as changed:
+            await trials.trial(session, p, uid, first.model_copy(update={"revision": latest["revision"]}))
+        assert changed.value.code == "intent_changed"
+        with pytest.raises(Refusal) as stale:
+            await trials.decide(session, p, uid, trials.Decision(
+                revision=saved["revision"], index=0, basis="复看", independent=True, request_id=new_id()))
+        assert stale.value.status == 409
