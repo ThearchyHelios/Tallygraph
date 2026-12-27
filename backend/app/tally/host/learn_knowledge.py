@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
+from dataclasses import replace
 from functools import cached_property
 
 from ..contracts import digest, require
@@ -13,7 +14,8 @@ from .learn_claims import (
     publish, question_terms, replay, same_subject, signature, statements,
 )
 from .learn_decision import (
-    affirmative, boundary, ordinal, parse, position, references, selector_spans, withdrawal, withdrawal_owner,
+    affirmative, boundary, components, ordinal, parse, position, positioned, references, selector_spans,
+    withdrawal, withdrawal_owner,
 )
 from .learn_review import (
     INPUTS, MEASURE, SLOTS, UNCERTAIN, anchors, atom_key, candidates, covers, differing, effects, facets, guess,
@@ -649,8 +651,6 @@ class Knowledge:
                 continue
             if previous is not None and answer.get("choice") != previous:
                 continue
-            if piece.act == "change" and not self.display(item):
-                continue
             if speaker and not any((n := self.locate(p)) and re.match(
                     r"^\s*" + re.escape(speaker) + r"\s*(?:建议|提议|主张|认为|称)", n.text(self.book))
                     for p in item.get("support", ())):
@@ -658,6 +658,45 @@ class Knowledge:
             targets.append(item)
         if len(targets) == 1:
             return targets[0]
+
+    def reselection(self, text, pieces, record, explicit):
+        """Identify a change of vote before treating a predicate as a new edit.
+
+        A reference can point to a display even when its qualifier contradicts
+        it. Never retry such a failed vote as a free-standing correction.
+        """
+        requested = pieces[0].act == "change" and (
+            record["kind"] == "decision" or not statements(text, self.book))
+        targets = []
+        for row in self.issues:
+            if row["state"] != "decided" or explicit and row["id"] != explicit:
+                continue
+            asked, prior = self.interview(row), self.answer_for(row)
+            if (not asked or not asked["options"] or not prior or prior["state"] != "decision"
+                    or prior.get("interview") != row["interview"] or prior["actor"] != self.turn.actor):
+                continue
+            display = self.display(row)
+            if not display or not linked_display(row, asked):
+                continue
+            options, paths = display["variants"], asked["paths"]
+            acts = components(positioned(pieces, options, paths, self.book))
+            act = next((p for p in acts if p.act not in ("context", "position")), None)
+            if not act or act.act != "change":
+                continue
+            selector = ordinal(act.payload, len(options))
+            if selector is None and choose(text, display, paths, self.book, recorded=self.sources(row)) is None:
+                continue
+            requested = True
+            if not (all(scoped(p, record["scope"], text, self.book) for p in paths)
+                    or position(record["scope"], options, paths, self.book) == ""):
+                continue
+            if act.side and act.side not in {root(p) for p in paths}:
+                continue
+            targets.append(row)
+        if len(targets) > 1:
+            targets = [r for r in targets if choose(text, self.display(r), self.interview(r)["paths"],
+                                                    self.book, recorded=self.sources(r)) is not None]
+        return requested, targets[0] if len(targets) == 1 else None
 
     def correct(self, text, record, explicit):
         record["state"] = "partial"
@@ -803,6 +842,21 @@ class Knowledge:
                 return False
             n, = needs
             key = signature(n)
+            if root(n.slot) == "condition":
+                # Only the role may be implicit. Retain operator, typed
+                # operand, period and branch identity of the original claim.
+                linked = []
+                for candidate in targets:
+                    if len(supports.get(candidate, ())) != 1:
+                        continue
+                    original = self.locate(supports[candidate][0])
+                    if (original and root(original.slot) in INPUTS and original.field == n.field
+                            and signature(replace(n, slot=original.slot)) == candidate
+                            and scoped(original.slot, record["scope"], piece.body, self.book)):
+                        linked.append((candidate, original))
+                if len(linked) != 1:
+                    return False
+                key, n = linked[0]
             if key not in targets or len(supports[key]) != 1 or root(n.slot) not in INPUTS:
                 return False
             if limited or piece.act == "reject" or not scoped(n.slot, record["scope"], piece.body, self.book):
@@ -904,9 +958,10 @@ class Knowledge:
                 pieces = pieces[1:]
                 text = text[pieces[0].start:]
                 replacing = pieces[0].act in ("change", "choose")
-            elif first.act == "change" and (kind == "decision" or not statements(text, self.book)):
-                item = self.withdrawal_target(first, record, explicit)
-                replacing = True
+            else:
+                replacing, target = self.reselection(text, pieces, record, explicit)
+                if replacing:
+                    item = target
             if not replacing and re.search(r"撤回|撤销|取消原决定|作废|收回", text):
                 record.update(state="partial", no_change=True, act="reference")
                 return
@@ -961,7 +1016,32 @@ class Knowledge:
         record.update(state="partial")
         if not replacing:
             item.update(state="partial", reason="答复未唯一确定待选解释")
-        if re.search(UNDECIDED, text, re.I):
+        if display and re.search(UNDECIDED, text, re.I):
+            # An ordinal, its address and its explanation can be separate
+            # clauses. Keep the entire contiguous act for choose() to prove.
+            clauses = parse(text)
+            active = [p for p in clauses if not re.search(UNDECIDED, p.body, re.I)]
+            if not active:
+                return
+            start, end = active[0].start, active[-1].end
+            for p in clauses:
+                if p in active:
+                    continue
+                if start < p.start < end or re.search(HISTORICAL, p.body, re.I):
+                    return
+                other = guess(p.body, self.book, "")
+                if not other or any(slot_match(other, path) for path in asked["paths"]):
+                    return
+                cited = {signature(n) for n in statements(p.body, self.book) if n.kind == "test"}
+                siblings = [r for r in self.pending() if r is not item and r["since"] <= asked["revision"]
+                            and slot_match(other, r["slot"]) and r["refs"]
+                            and cited <= set(r["subject"].get("premises", ()))]
+                if len(siblings) != 1:
+                    return
+            offset = pointer[1] - len(text)
+            record.update(partial=True, basis=ref(self.book.text, offset+start, offset+end))
+            text = text[start:end]
+        elif re.search(UNDECIDED, text, re.I):
             # A deferment must itself be locatable outside the decided part.
             parts = list(re.finditer(r"[^，,。；;\n]+", text))
             signals = [p for p in parts if answer_signal(p.group(), item["slot"], self.book)]
@@ -1046,7 +1126,7 @@ class Knowledge:
                 record.update(choice=index, named=display["variants"][index]["meaning"] == text.strip(" 。"))
                 span, addresses = selector_spans(text, index, display["variants"], paths, self.book)
                 if span:
-                    offset = record.get("basis", pointer)[0] if not replacing else pointer[1]-len(text)
+                    offset = record["basis"][0] if "basis" in record else pointer[1]-len(text)
                     record["selector"] = ref(self.book.text, offset+span[0], offset+span[1])
                     if addresses:
                         record["positions"] = [ref(self.book.text, offset+a, offset+b) for a, b in addresses]

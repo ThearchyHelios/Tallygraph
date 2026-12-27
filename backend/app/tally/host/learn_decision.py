@@ -155,7 +155,7 @@ def positioned(pieces, options, paths, book):
     present, and every original position still has to match the same offer.
     """
     for piece in pieces:
-        if piece.act not in ("statement", "choose"):
+        if piece.act not in ("statement", "choose", "change"):
             yield piece
             continue
         body = piece.body
@@ -169,10 +169,11 @@ def positioned(pieces, options, paths, book):
             if verb or target.startswith(("：", ":")):
                 selector = rest[verb.end():].lstrip("：: ") if verb else rest
                 if ordinal(selector, len(options)) is not None:
-                    yield replace(piece, act="choose", payload=selector, addressed=True)
+                    action = "change" if verb and verb[0].startswith("改") else "choose"
+                    yield replace(piece, act=action, payload=selector, addressed=True)
                     continue
         subject = _consume(_ACTOR, body)
-        if piece.act == "choose" and _CHOOSE.match(subject):
+        if piece.act in ("choose", "change") and _CHOOSE.match(subject):
             target = position(_consume(_CHOOSE, subject), options, paths, book)
             if target and ordinal(target, len(options)) is not None:
                 yield replace(piece, payload=target, addressed=True)
