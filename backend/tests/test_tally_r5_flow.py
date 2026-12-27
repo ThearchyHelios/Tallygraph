@@ -12,9 +12,12 @@ import pytest
 from app.api.deps import Principal
 from app.db.base import SessionLocal, new_id
 from app.db.models import DataSource, Provider, SourceSnapshot
+from app.db.models_tally import TallyDraft
 from app.providers import factory
 from app.tally.contracts import Refusal, digest
 from app.tally.host import agent, learn_eligibility, learn_path, learning, trials
+from app.tally.host import governance
+from app.tally.tsm import graph
 from tests.test_tally_r4_guard_models import reply, wire  # noqa: F401
 
 DAY = "2037-03-11"
@@ -34,14 +37,19 @@ async def example(request, tmp_path, monkeypatch, scratch_source, wire):
         await session.refresh(provider)
         consent = agent.Consent(provider=provider.id, destination=agent.destination(provider), approved=True)
 
-        async def make(pairs, *, notice="", mapping=False, values=True, wrong=False, extra=None, control=True):
+        async def make(pairs, *, notice="", mapping=False, values=True, wrong=False, extra=None, control=True,
+                       assignment=None):
             db_file = tmp_path / (new_id() + ".sqlite")
             with closing(sqlite3.connect(db_file)) as db, db:
                 db.execute(f"CREATE TABLE details (stamp TEXT, serial TEXT, {x} TEXT, {y} TEXT)")
-                db.execute("CREATE TABLE schedule (stamp TEXT, serial TEXT)")
+                db.execute(f"CREATE TABLE schedule (stamp TEXT, serial TEXT{f', {y} TEXT' if assignment else ''})")
                 rows = [(DAY, f"K{i}", a, b) for i, (a, b) in enumerate(pairs)]
                 db.executemany("INSERT INTO details VALUES (?,?,?,?)", rows)
-                db.executemany("INSERT INTO schedule VALUES (?,?)", [r[:2] for r in rows])
+                if assignment:
+                    db.executemany("INSERT INTO schedule VALUES (?,?,?)",
+                                   [(*r[:2], v) for r, v in zip(rows, assignment, strict=True)])
+                else:
+                    db.executemany("INSERT INTO schedule VALUES (?,?)", [r[:2] for r in rows])
             sid = await scratch_source(new_id(), db_file, schema=True)
             src = await session.get(DataSource, sid)
             snap = SourceSnapshot(id=new_id(), source_id=sid, schema_cache=src.schema_cache, db_path=str(db_file),
@@ -59,6 +67,8 @@ async def example(request, tmp_path, monkeypatch, scratch_source, wire):
                         axes={}, variants=[dict(quote=quote, meaning="符合条件的记录数",
                                                left=dict(op="count", field=None, where=dict(
                                                    field=x, op="eq", values=["AA"])))])
+            if assignment:
+                plan["axes"] = {y: "组别"}
             body = learning.Begin(materials=text, sources=sources, consent=consent, zone="UTC", share_values=values)
             first = deepcopy(plan)
             if wrong:
@@ -90,6 +100,20 @@ async def reload_and_check(p, view, valid):
             with pytest.raises(Refusal):
                 await trials.decide(session, p, task.id, body)
         return saved
+
+
+async def submit_and_reopen(p, state):
+    async with SessionLocal() as session:
+        decision = trials.Decision(revision=state["revision"], index=0, independent=True, basis="复核本次合成投影")
+        row = await trials.decide(session, p, state["id"], decision)
+        uid, fingerprint = row.id, row.fingerprint
+    async with SessionLocal() as session:
+        draft = await session.get(TallyDraft, uid)
+        assert draft.id == uid and digest(draft.definition) == draft.fingerprint == fingerprint
+        compiled = graph.decode(draft.definition)
+        assert compiled.program.study == state["id"] and compiled.program.revision == state["revision"]
+        assert compiled.program.evidence["feedback"] == state["trial"]["feedback"]
+        await governance._current_learning(session, compiled, pending=True)
 
 
 @pytest.mark.parametrize("mode", ["support", "substitute", "missing", "other_day", "background"])
@@ -276,3 +300,100 @@ async def test_separate_authorized_profiles_cover_the_same_pinned_columns(exampl
     restricted[1]["args"]["where"] = {}
     assert not join(restricted, fields, "T1", table)
     assert not join([scans[0], dict(scans[1], status="permission")], fields, "T1", table)
+
+
+@pytest.mark.parametrize("kind", ["same", "swapped", "outside", "empty", "unrelated"])
+async def test_group_obligations_are_checked_for_each_key_before_filters(example, request, kind):
+    _, _, y = request.node.callspec.params["example"]
+    notice = f"两表按 {y} 分组，编码含义相同。" if kind != "unrelated" else f"仅 T1 按 {y} 分组。"
+    assignment = {"same": ["a", "b"], "outside": ["a", "c"], "empty": ["a", None]}.get(kind, ["b", "a"])
+    person, study, wire, body, _ = await example([("AA", "a"), ("CC", "b")], notice=notice, assignment=assignment)
+    ok = kind in ("same", "unrelated")
+    assert study.get("trial"), study["progress"]
+    first, = study["trial"]["feedback"]["results"]
+    assert study["progress"]["can_submit"] == ok
+    if ok:
+        assert first["value"] == "1"
+        assert ("checks" in first["proof"]) == (kind == "same")
+    else:
+        assert first["issue"]["code"] == "population_gap"
+        assert first["issue"]["proof"]["checks"]["errors"]
+    await reload_and_check(person, study, ok)
+    assert len(wire.requests) == 1
+    async with SessionLocal() as session:
+        again = await trials.trial(session, person, study["id"],
+                                   trials.Trial(revision=study["revision"], period=PERIOD))
+        assert again["trial"]["feedback"]["results"] == [first]
+        await reload_and_check(person, again, ok)
+    if ok:
+        await submit_and_reopen(person, again)
+
+
+@pytest.mark.parametrize("mode", ["good", "outside", "empty", "permitted_empty", "past", "above"])
+async def test_domain_is_data_evidence_not_row_qualification(example, request, mode):
+    _, x, y = request.node.callspec.params["example"]
+    notice = f"T1 的 {y} 字典允许值为 A 和 B。"
+    if mode == "past":
+        notice = "历史说明：" + notice
+    if mode in {"empty", "good", "outside"}:
+        notice += f"T1 的 {y} 不得为空。"
+    if mode == "above":
+        notice = f"T1 的 {y} 必须非空。"
+    value = {"good": "B", "outside": "C", "past": "C"}.get(mode)
+    person, study, wire, body, _ = await example([("AA", "A"), ("CC", value)], notice=notice)
+    ok = mode in {"good", "permitted_empty", "past"}
+    assert study.get("trial"), study["progress"]
+    first, = study["trial"]["feedback"]["results"]
+    assert study["progress"]["can_submit"] == ok, study["progress"]
+    if ok:
+        assert first["value"] == "1"
+        assert ("checks" in first["proof"]) == (mode != "past")
+    else:
+        assert first["issue"]["code"] == "population_gap"
+        expected = "outside_domain" if mode == "outside" else "missing"
+        assert first["issue"]["proof"]["checks"]["errors"][0]["reason"] == expected
+    await reload_and_check(person, study, ok)
+    if ok:
+        await submit_and_reopen(person, study)
+
+
+async def test_revocation_does_not_reuse_a_successful_trial(example):
+    person, first, wire, body, plan = await example([("AA", "a")])
+    await reload_and_check(person, first, True)
+    async with SessionLocal() as session:
+        event = learning.Continue(revision=first["revision"], answer_kind="correction",
+                                  response="撤回 T2 是独立应报清单的说明。T2 不再独立。",
+                                  consent=body.consent, share_values=body.share_values)
+        second = await learning.respond(session, person, first["id"], event)
+        await reload_and_check(person, second, False)
+        assert not second.get("trial")
+        with pytest.raises(Refusal) as e:
+            await trials.trial(session, person, first["id"],
+                               trials.Trial(revision=second["revision"], period=PERIOD))
+        assert e.value.code in {"source_revoked", "no_proposal"}
+        await reload_and_check(person, second, False)
+
+
+@pytest.mark.parametrize("mode", ["present", "missing", "unresolved", "multiple", "named", "other"])
+async def test_column_is_checked_on_the_required_side(example, request, mode):
+    _, _, y = request.node.callspec.params["example"]
+    notice = {
+        "present": f"独立核查 T2 的 {y} 列必须同时包含 R1 和 R2。",
+        "missing": f"独立核查 T1 的 {y} 列必须同时包含 R1 和 R2。",
+        "unresolved": f"T1 的 {y} 的码域须单独核查。",
+        "multiple": f"{y} 的字典允许值为 R1 和 R2。",
+        "named": f"T2 的 {y} 的字典允许值为 R1 和 R2。",
+        "other": f"T1 的 {y} 的字典允许值为 R1 和 R2。",
+    }[mode]
+    p, view, *_ = await example([("AA", "R1"), ("CC", "R3")], notice=f"仅 T1 按 {y} 分组。" + notice,
+                               assignment=["R1", "R2"])
+    ok = mode in {"present", "named"}
+    assert view.get("trial"), view["progress"]
+    result, = view["trial"]["feedback"]["results"]
+    if ok:
+        assert result["proof"]["checks"]["complete"]
+        await submit_and_reopen(p, view)
+    else:
+        reason = {"other": "outside_domain", "missing": "unobserved"}.get(mode, "unresolved")
+        assert result["issue"]["proof"]["checks"]["errors"][0]["reason"] == reason
+    await reload_and_check(p, view, ok)

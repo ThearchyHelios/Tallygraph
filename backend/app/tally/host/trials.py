@@ -12,7 +12,7 @@ from ..editions import active
 from ..tse import calendar, qualified, reader
 from ..tsm.binding import Calendar
 from ..tsm.graph import compile_rule
-from . import governance, learn_eligibility, learn_evidence, learning
+from . import governance, learn_eligibility, learn_evidence, learn_verification, learning
 from .access import authorize, validate_actor
 from .learning_checks import read_projection
 
@@ -40,6 +40,8 @@ async def trial(s, p, uid, body):
 async def _plan(s, p, task):
     state = task.state
     require(state.get("proposal"), "no_proposal", "请先补充业务材料。")
+    revoked = learn_evidence.source_revocations(state)
+    require(not revoked, "source_revoked", "当前提议依赖的来源依据已撤回，请先重新查证。", evidence=revoked)
     defs = [compile_rule(task, i, p.username or "工作区") for i in range(len(state["proposal"]["variants"]))]
     if state.get("zone"):
         for d in defs:
@@ -59,17 +61,22 @@ async def _plan(s, p, task):
         for name, link in d.program.links().items():
             fields = sorted(set(link.fields.values()) | (set(links[name].fields.values()) if name in links else set()))
             links[name] = link.model_copy(update={"fields": {f"v{i}": col for i, col in enumerate(fields)}})
-    return defs, links, old
+    checks = learn_verification.obligations(state)
+    learn_verification.extend(links, checks)
+    return defs, links, old, checks
 
 
-def _key(state, period, method, *, basis=None):
+def _key(state, period, method, *, basis=None, checks=None):
     # A clarification or reworded quote can reuse a computation. Bind the full
     # proposal and its exact evidence separately when attaching it to the study.
     prop = state["proposal"]
     rules = [{k: v[k] for k in ("population", "left", "right")} for v in prop["variants"]]
     if basis is None:
         basis = learn_evidence.coverage_basis(state)
+    if checks is None:
+        checks = learn_verification.obligations(state)
     return {**({"coverage": digest(basis)} if basis else {}),
+            **({"checks": digest(checks)} if checks else {}),
             "version": 1, "method": method, "zone": state.get("zone"), "previous": state.get("previous"),
             "period": period, "tables": digest(state["tables"]),
             "rule": digest([prop["unit"], prop["fact"], prop.get("roster"), prop["axes"], prop.get("types"), rules])}
@@ -208,8 +215,8 @@ def _feedback(defs, old, results, witnesses, period):
             "changed_batch_or_mapping": bool(old and not has_prior)}
 
 
-def _trial_key(state, period, method, defs, links, *, basis=None):
-    key = _key(state, period, method, basis=basis)
+def _trial_key(state, period, method, defs, links, *, basis, checks):
+    key = _key(state, period, method, basis=basis, checks=checks)
     key["projection"] = digest({k: link.wire() for k, link in links.items()})
     variants = state["proposal"]["variants"]
     if len(variants) > 1 and not state.get("previous"):
@@ -218,11 +225,12 @@ def _trial_key(state, period, method, defs, links, *, basis=None):
         key["choices"] = {}
         for i, (d, option) in enumerate(zip(defs, variants)):
             projection = d.program.links()
+            learn_verification.extend(projection, checks)
             if any(set(link.fields.values()) != set(links[k].fields.values())
                    for k, link in projection.items()):
                 continue
             selection = {**state, "proposal": {**state["proposal"], "variants": [option]}}
-            key["choices"][str(i)] = _key(selection, period, method, basis=basis)["rule"]
+            key["choices"][str(i)] = _key(selection, period, method, basis=basis, checks=checks)["rule"]
     return key
 
 
@@ -238,10 +246,10 @@ def single_result(value, index):
 async def evaluate(s, p, state, turn, period=None):
     """Evaluate even an unsettled proposal. Only the host persists a study revision."""
     task = SimpleNamespace(id=turn.uid, revision=turn.revision, state=state)
-    defs, links, old = await _plan(s, p, task)
+    defs, links, old, checks = await _plan(s, p, task)
     method = active("observation", True)["fingerprint"]
     basis = learn_evidence.coverage_basis(state)
-    key = _trial_key(state, period.wire() if period else None, method, defs, links, basis=basis)
+    key = _trial_key(state, period.wire() if period else None, method, defs, links, basis=basis, checks=checks)
 
     async def read():
         raw, receipts, vector = await read_projection(s, p, links)
@@ -257,6 +265,9 @@ async def evaluate(s, p, state, turn, period=None):
             if basis:
                 for i in range(current):
                     runs[i] = learn_evidence.check_coverage(basis, window.wire(), *runs[i])
+            if checks:
+                for i in range(current):
+                    runs[i] = learn_verification.verify(state, checks, defs[i], raw, window, *runs[i])
             results, witnesses = zip(*runs)
             feedback = _feedback(defs, old, list(results), witnesses, window)
         return {"feedback": feedback, "receipts": receipts, "vector": vector}
@@ -337,7 +348,7 @@ async def decide(s, p, uid, body, *, preview=False):
             "请确认独立应报依据与同批次快照，正式发布要求可固定版本。")
     # Re-resolve exactly the union projection used in the trial, including the
     # prior if compared. Never run another customer query at decision time.
-    _, links, old = await _plan(s, p, task)
+    _, links, old, _ = await _plan(s, p, task)
     current = await reader.describe_sources(s, links, p)
     await validate_actor(s, p)
     require(current["vector"] == vector, "trial_changed", "来源、快照或可见范围已变化，请重新核对。", status=409)

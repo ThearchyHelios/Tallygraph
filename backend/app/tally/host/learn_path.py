@@ -89,8 +89,9 @@ def coverage_feedback(trial):
     """Report the limited consequence of this particular trial, never a policy conclusion."""
     feedback = trial.get("feedback") or {}
     errors = [(r.get("issue") or {}).get("code") for r in feedback.get("results", ())]
-    external = [r.get("proof", {}).get("external") or (r.get("issue") or {}).get("proof", {}).get("external")
-                for r in feedback.get("results", ())]
-    return dict(binding=trial.get("binding"), period=feedback.get("period"),
+    proofs = [r.get("proof") or (r.get("issue") or {}).get("proof", {}) for r in feedback.get("results", ())]
+    external = [d.get("external") for d in proofs]
+    checks = [digest(d["checks"]) for d in proofs if d.get("checks")]
+    return dict(**({"checks": checks} if checks else {}), binding=trial.get("binding"), period=feedback.get("period"),
                 issues=[e for e in errors if e], external=[digest(e) for e in external if e],
                 comparisons=[c["status"] for c in feedback.get("comparisons", ()) if "status" in c])

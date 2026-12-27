@@ -38,7 +38,11 @@ def settled(state):
 
 def consistent(state, result, period):
     """The same executable roles and scope must still support a later manual trial."""
-    from . import learn_evidence
+    from . import learn_evidence, learn_verification
+    if learn_evidence.source_revocations(state):
+        return False
+    if not learn_verification.supports(state, result.get("proof", {}), period):
+        return False
     knowledge = state.get("knowledge") or {}
     relation = knowledge.get("relation") or {}
     if relation:
@@ -147,7 +151,8 @@ def grounded(state):
 
 def trial_permission(state):
     """Selecting a window may not repair a semantic failure or promote a pre-R4 study."""
-    if not grounded(state) or not settled(state):
+    from . import learn_evidence
+    if not grounded(state) or not settled(state) or learn_evidence.source_revocations(state):
         return False
     progress = state.get("progress") or {}
     if not state.get("trial") and not state.get("knowledge"):

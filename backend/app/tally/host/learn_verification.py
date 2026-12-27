@@ -1,0 +1,165 @@
+"""Local proof obligations beyond the day and identity already checked by TSE.
+
+No raw values or new data requests leave the existing trial. A published
+program is not rewritten. These checks apply to the learning revision only.
+"""
+from __future__ import annotations
+
+import re
+
+from ..contracts import Refusal, digest, exact
+from ..tse import calendar, qualified
+from ..tsm import predicates
+from .learn_evidence import named
+from .learn_review import _AXIS
+from .learn_sources import Sources, prose
+
+
+_BOTH = re.compile(r"两(?:张)?表|双方|两侧|二者|两份|\bboth\b", re.I)
+
+
+def _common_axes(book, prop, sides):
+    """Require a shared role, not a column that merely exists on both sides."""
+    axes = set(prop.get("axes", ()))
+    if not axes:
+        return
+    both = set(sides.values())
+    for part in book.parts:
+        if not axes.intersection(part.fields):
+            continue
+        for section in book.statements(part):
+            fields = axes.intersection(section.fields)
+            if not fields or not book.authority(section.start, section.end)["active"]:
+                continue
+            text = prose(section.body)
+            owners = named(text, book.tables)
+            if not owners:
+                owners = named(prose(part.body), book.tables)
+            if owners and owners != both:
+                continue
+            if not (owners == both or (len(book.tables) == 2 and _BOTH.search(text))):
+                continue
+            if not _AXIS.search(text) or section.choice:
+                continue
+            for field in sorted(fields):
+                yield dict(kind="same", field=field, sides=list(sides), ref=book.reference(section))
+
+
+def obligations(state):
+    prop = state.get("proposal") or {}
+    if not prop.get("roster") or not state.get("materials"):
+        return []
+    book = Sources(state)
+    sides = {side: prop[role]["table"] for side, role in (("base", "fact"), ("expected", "roster"))}
+    checks = list(_common_axes(book, prop, sides))
+    for constraint in book.domain_checks():
+        # An unnamed column cannot be attributed by the choice of projection.
+        owners = set(constraint["tables"])
+        if not owners:
+            candidates = [name for name, meta in book.tables.items()
+                          if constraint["field"] in meta["columns"]]
+            if len(candidates) == 1:
+                owners.add(candidates[0])
+        selected = [side for side, tag in sides.items() if tag in owners]
+        if constraint["kind"] == "unresolved" or len(selected) != len(owners):
+            selected = []
+        checks.append(dict(constraint, sides=selected))
+    for rule in checks:
+        if not rule["sides"] or any(rule["field"] not in book.tables[sides[k]]["columns"] for k in rule["sides"]):
+            rule.update(kind="unresolved", sides=[])
+    return checks
+
+
+def extend(links, checks):
+    """Only authorized catalog columns for the previously selected relations."""
+    for side, link in links.items():
+        extra = {c["field"] for c in checks if side in c["sides"]}
+        missing = extra - set(link.fields.values()) - {link.date_column, *link.key}
+        if missing:
+            fields = sorted(set(link.fields.values()) | missing)
+            links[side] = link.model_copy(update={"fields": {f"v{i}": name for i, name in enumerate(fields)}})
+
+
+def _constant(domain, raw):
+    value = domain.read(raw, literal=True)
+    if domain.kind == "number":
+        return exact(value)
+    if domain.kind == "boolean":
+        return "true" if value else "false"
+    return str(value)
+
+
+def _validate(rule, values, domains):
+    if rule["kind"] == "unresolved":
+        return "unresolved"
+    if rule["kind"] in {"required", "same"}:
+        if any(v is None or not v.strip() for column in values for v in column):
+            return "missing"
+        if rule["kind"] == "same" and values[0] != values[1]:
+            return "assignment"
+        return None
+    if rule["kind"] not in {"allowed", "contains"} or not rule.get("values"):
+        return "unresolved"
+    for spec, column in zip(domains, values, strict=True):
+        # Apply the column's declared interpretation to both operands. In
+        # particular '02' is distinct from '2' in an opaque code domain.
+        expected = {_constant(spec, v) for v in rule["values"]}
+        present = {v for v in column if v is not None and v.strip()}
+        if rule["kind"] == "allowed" and present - expected:
+            return "outside_domain"
+        if rule["kind"] == "contains" and expected - present:
+            return "unobserved"
+
+
+def verify(state, checks, definition, raw, period, result, witness):
+    if not checks or result.get("issue"):
+        return result, witness
+    pg = definition.program
+    clock = calendar.resolve(period, definition.binding.calendar)
+    indices = {}
+    for side, relation, domains in (("base", pg.fact, pg.domains), ("expected", pg.roster, pg.control)):
+        indices[side], duplicates = qualified.index_rows(raw[side], relation, clock,
+                                                          definition.binding.calendar, domains)
+        if duplicates or indices[side].keys() != witness.keys():
+            raise Refusal("trial_changed", "归属核验与完整身份凭据不一致。")
+    keys = sorted(witness)
+    refs, errors, checked = [], [], []
+    for rule in checks:
+        refs.append(rule["ref"])
+        column = rule["field"]
+        values, types = [], []
+        try:
+            for side in rule["sides"]:
+                relation = pg.fact if side == "base" else pg.roster
+                physical = state["tables"][relation.table]["columns"][column]
+                domain = (pg.domains if side == "base" else pg.control).get(column)
+                if not domain:
+                    domain = predicates.domain(physical)
+                types.append(domain)
+                values.append([domain.key(indices[side][k]["row"][column]) for k in keys])
+            error = _validate(rule, values, types)
+        except Refusal as exc:
+            error = exc.code
+        if error:
+            errors.append(dict(reason=error, ref=rule["ref"]))
+        else:
+            checked.append(digest([rule, values]))
+    record = dict(basis=digest(checks), period=period.wire(), keys=result["proof"]["keys"],
+                  refs=refs, checked=checked, complete=not errors)
+    proof = dict(result["proof"], checks=record)
+    if errors:
+        record["errors"] = errors
+        proof["complete"] = False
+        return {"issue": Refusal("population_gap", "同版对象的归属或列约束未获逐项证实。", proof=proof).wire()}, None
+    return {**result, "proof": proof}, witness
+
+
+def supports(state, proof, period):
+    checks = obligations(state)
+    record = proof.get("checks")
+    if not checks:
+        return record is None
+    return bool(record and record.get("complete") is True and not record.get("errors")
+                and record.get("period") == period and record.get("basis") == digest(checks)
+                and record.get("keys") == proof.get("keys") and proof.get("keys")
+                and len(record.get("checked", ())) == len(checks))

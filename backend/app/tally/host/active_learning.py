@@ -920,6 +920,10 @@ class Session:
         self.steps[-1]["proposal"] = digest(prop) if prop else None
         question = answer.get("question", "")
         if prop and prop.get("roster"):
+            revoked = learn_evidence.source_revocations({**self.work, "proposal": prop})
+            if revoked:
+                learn_path.findings(self.work, self.turn.revision, "relation", "revoked",
+                                    refs=[entry["ref"] for entry in revoked])
             gap, relation = self.binding(prop)
             if gap:
                 for i, loc in enumerate(answer["locations"]):
@@ -1098,6 +1102,13 @@ class Session:
             trace["status"] = "failed"
             code = issues[0]
             self.failed = problem(code)
+            records = [r.get("issue", {}).get("proof", {}).get("checks", {}) for r in results]
+            errors = [e for record in records for e in record.get("errors", ())]
+            if errors:
+                missing = any(e["reason"] == "unresolved" for e in errors)
+                self.failed = Stop("material" if missing else "data",
+                                   "未能定位列约束对应的表和列。" if missing else "逐成员归属或取值约束核对未通过。",
+                                   "提供列与来源的明确对应。" if missing else "对照试算中的原文位置核实该批次的数据或绑定。")
             repairable = code in {"numeric_type", "boolean_type", "not_numeric", "physical_type",
                                   "invalid_date", "null_identity", "duplicate_fact"} or (
                 code == "population_gap" and any(x["kind"] == "counterexample" and x["revision"] == self.turn.revision
