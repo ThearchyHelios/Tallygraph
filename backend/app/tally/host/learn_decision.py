@@ -393,8 +393,8 @@ def _description_error(text, prop, index, paths, tables, focus):
                 return path
 
 
-def description_conflicts(prop, tables, *, focus):
-    """Never let a label or a numbered explanation reverse a displayed calculation."""
+def description_differences(prop, tables, *, focus):
+    """Keep the option and execution position available to downstream checks."""
     paths = differing(effects(prop))
     descriptions = [(i, v["meaning"]) for i, v in enumerate(prop["variants"])]
     for piece in parse(prop.get("question", "")):
@@ -403,8 +403,15 @@ def description_conflicts(prop, tables, *, focus):
             index = ordinal(number[0], len(prop["variants"]))
             if index is not None:
                 descriptions.append((index, piece.body[number.end():].strip(" ：:（()）")))
-    return [f"候选 {i+1} 说明与执行不一致（{slot}）" for i, text in descriptions
-            if (slot := _description_error(text, prop, i, paths, tables, focus))]
+    for i, text in descriptions:
+        if slot := _description_error(text, prop, i, paths, tables, focus):
+            yield i, slot
+
+
+def description_conflicts(prop, tables, *, focus):
+    """Never let a label or a numbered explanation reverse a displayed calculation."""
+    return [f"候选 {i+1} 说明与执行不一致（{slot}）"
+            for i, slot in description_differences(prop, tables, focus=focus)]
 
 
 def boundary_indices(piece, options, paths, recorded, required):

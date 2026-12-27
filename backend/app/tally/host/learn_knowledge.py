@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import replace
 from functools import cached_property
 
-from ..contracts import digest, require
+from ..contracts import Refusal, digest, require
 from .learn_claim_evidence import dependencies, project_evidence, stale
 from .learn_claim_guard import atoms, contrast, edit_for, exact_atom, family, protected, required_endpoint, satisfies
 from .learn_claims import (
@@ -14,7 +14,7 @@ from .learn_claims import (
     publish, question_terms, replay, same_subject, signature, statements,
 )
 from .learn_decision import (
-    affirmative, boundary, components, description_conflicts, executable_choices, indirect_withdrawal,
+    affirmative, boundary, components, description_conflicts, description_differences, executable_choices, indirect_withdrawal,
     mentions_withdrawal, named_indices, ordinal, parse, position, positioned, previous_vote, references,
     selector_spans, withdrawal, withdrawal_owner,
 )
@@ -210,6 +210,78 @@ def holds(need, required, proposal, rule, book):
             for branch in expr for t in branch)
     return bool(expr) and all(any(t["field"] == need.field and len(t["values"]) <= 1 and covers(t, need)
                                   for t in branch) for branch in expr)
+
+
+def _occurrences(needs):
+    # Two comparisons in one clause share offsets but have different indices.
+    out = {}
+    for need in needs:
+        if not need.background and need.kind in ("test", "input", "unit", "day", "key"):
+            out.setdefault(need.start, []).append(need)
+    return out
+
+
+def _locate(occurrences, book, support):
+    pointer, index = support
+    group = occurrences.get(pointer[0], [])
+    if 0 <= index < len(group) and group[index].cite(book) == pointer:
+        return group[index]
+
+
+def _matches_decision(row, proposal, plans, book, locate):
+    if not all(satisfies(row, plan, rule) for plan, rule in zip(plans, proposal["variants"])):
+        return False
+    if "polar" in row:
+        need = locate(row["support"][0]) if row.get("support") else None
+        return all(holds(need, row["polar"], proposal, rule, book) for rule in proposal["variants"])
+    return True
+
+
+def decision_gaps(state) -> list[dict]:
+    """Replay accepted answers against the actual draft without opening a turn.
+
+    Held drafts have no current effect. Pending items (including challenged
+    votes) are reported separately by the existing interview projection.
+    """
+    prop = state.get("proposal")
+    ledger = dict(state.get("knowledge") or {})
+    if not prop or not prop.get("variants") or not ledger:
+        return []
+    try:
+        replay(ledger)  # Replaces only top-level views on the private copy.
+    except Refusal:
+        return [dict(slot=r["slot"], issue_id=r["id"], reason="决定事件或引用顺序不一致，请恢复原访谈记录。")
+                for r in ledger.get("issues", ()) if r["state"] == "decided" and not live(r)]
+    rows = [r for r in ledger.get("issues", ()) if r["state"] == "decided" and not live(r)]
+    if not rows:
+        return []
+    answers = {(part["issue_id"], part["revision"]): part for answer in ledger["answers"]
+               for part in answer.get("parts", (answer,)) if part["state"] == "decision"}
+    events = {e["id"]: e for e in ledger.get("events", ())}
+    plans = effects(prop)
+    book = Sources(state)
+    occurrences = _occurrences(anchors(book)) if any("polar" in r for r in rows) else {}
+    focus = {path for r in rows for path in r["paths"] or [r["slot"]]}
+    differences = list(description_differences(prop, book.tables, focus=focus))
+    gaps = []
+    for row in rows:
+        answer = answers.get((row["id"], row.get("answer")))
+        interview = events.get(answer.get("interview")) if answer else None
+        paths = answer["applies"] if answer else row["paths"]
+        gap = dict(slot=paths[0] if len(paths) == 1 else row["slot"], issue_id=row["id"])
+        if answer:
+            gap["ref"] = list(answer.get("basis", answer["ref"]))
+        if (not interview or interview["kind"] != "asked" or interview["value"]["actor"] != answer["actor"]
+                or not book.read(answer["ref"]) or not book.read(gap["ref"])):
+            gap["reason"] = "当前决定无法对应原访谈、答复人或原话，请恢复该版记录后重核。"
+        elif not _matches_decision(row, prop, plans, book, lambda s: _locate(occurrences, book, s)):
+            gap["reason"] = "执行条件与当前决定不一致，请恢复所选条件或基于原访谈明确修订。"
+        elif any(slot_match(slot, p) for _, slot in differences for p in paths):
+            gap["reason"] = "候选说明与该项决定的执行条件不一致，请按实际执行内容更正说明。"
+        else:
+            continue
+        gaps.append(gap)
+    return gaps
 
 
 def scoped(slot, scope, response, book):
@@ -701,20 +773,10 @@ class Knowledge:
 
     @cached_property
     def obligations(self):
-        # Index only the authorized material. Two comparisons in one clause
-        # share offsets but have different occurrence numbers.
-        out = {}
-        for need in self.subjects.needs:
-            if need.background or need.kind not in ("test", "input", "unit", "day", "key"):
-                continue
-            out.setdefault(need.start, []).append(need)
-        return out
+        return _occurrences(self.subjects.needs)
 
     def locate(self, support):
-        pointer, index = support
-        group = self.obligations.get(pointer[0], [])
-        if 0 <= index < len(group) and group[index].cite(self.book) == pointer:
-            return group[index]
+        return _locate(self.obligations, self.book, support)
 
     def sources(self, item):
         # Evidence available when the interview actually occurred. A later
@@ -1528,12 +1590,8 @@ class Knowledge:
         changes = []
         for row in self.issues:
             if row["state"] == "decided":
-                if not all(satisfies(row, p, v) for p, v in zip(plans, proposal["variants"])):
+                if not _matches_decision(row, proposal, plans, self.book, self.locate):
                     errors.append(row["slot"])
-                if "polar" in row:
-                    need = self.locate(row["support"][0])
-                    if not all(holds(need, row["polar"], proposal, v, self.book) for v in proposal["variants"]):
-                        errors.append(row["slot"])
             # Selecting from the originally shown alternatives remains possible
             # after an intermediate draft containing only one of them.
             display = self.display(row)
