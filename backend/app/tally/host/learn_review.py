@@ -13,7 +13,7 @@ from ..contracts import Refusal, digest
 from ..tsm import predicates
 from ..tsm.predicates import INVERSE
 from .learn_logic import equivalent as equivalent, relation, unsupported
-from .learn_logic_text import Formula, assemble, continuation, operand, quantified
+from .learn_logic_text import ADMIT, Formula, assemble, continuation, operand, quantified
 from .learn_sources import (
     CHOICE, CURRENT, HISTORICAL, HYPOTHETICAL, LIMIT, MISSING, NEGATIVE, NON_RULE, OBSERVED, OPTIONAL,
     QUOTED, RETIRED, ROLES, Sources, clauses, mentions, prose, ref, related, roles, root,
@@ -24,7 +24,7 @@ INPUTS = ("population", "left", "right")
 SUM = r"(?:求|总|之)和|加总|合计|累加|累计(?!次数|个数|条数)|\bsum\b"
 COUNT = r"计数|条数|个数|次数|按.+?计次|\bcount\b"
 RATIO = r"比率|比例|占比|百分比|(?<!排)除以(?![上前下后])|\b(?:ratio|divided by|percentage)\b"
-FILTER = r"条件|资格|限定|纳入|计入|筛选|排除|限制|\b(?:filter|eligible|include)\w*\b"
+FILTER = rf"条件|资格|限定|{ADMIT}|筛选|排除|限制|\b(?:filter|eligible)\w*\b"
 MEASURE = rf"{SUM}|{COUNT}|{RATIO}|计算|业务量|指标|定义|含义|统计|\b(?:metric|calculate|measure)\b"
 CLEAR = r"不(?:受限|限制|限|设条件)|无(?:限制|条件|需筛选)|全量|全部计|一律计|\bunrestricted\b"
 COMPARISONS = {
@@ -471,7 +471,7 @@ def _record_heading(head):
     return _ROW_NOUN.search(head) and _QUALIFICATION.search(head)
 
 
-def _record_scope(body, start, tests):
+def _record_scope(body, start, tests, dependent):
     """Attach a relative clause to its row subject before inspecting any plan.
 
     The noun alone is insufficient. Bind either an admission heading or an
@@ -484,8 +484,10 @@ def _record_scope(body, start, tests):
         return True
     if _ROW_NOUN.search(left) and (_ADMISSION.search(right) or _ADMISSION.search(left)):
         return True
+    # A record *object* of the preceding reduction's action does not
+    # introduce a new subject. A record heading or subject above still does.
     return bool(_ROW_NOUN.search(right) and (_ADMISSION.search(left) or _ADMISSION.search(right))
-                and not _REDUCTION.search(left + right))
+                and not (dependent or _REDUCTION.search(left + right)))
 
 
 def _predicate_text(visible, explicit):
@@ -527,6 +529,11 @@ def _sections(part, book):
         last = None
         for heading in _HEAD.finditer(visible):
             before = visible[start:heading.start()]
+            if (last in ("left", "right") and heading.lastgroup == "population"
+                    and _REDUCTION.search(before) and not book.fields(before)):
+                # A sum still needs its operand. The population can name
+                # its source without opening a new predicate.
+                continue
             if last and last != heading.lastgroup and (
                     book.fields(before) or re.search(rf"{COUNT}|{SUM}|{CLEAR}", before, re.I)):
                 end = re.sub(r"(?:且|同时|并且|以及|而|\band\b)\s*$", "", before, flags=re.I)
@@ -595,11 +602,15 @@ def _anchors(book, links, narrative):
             continue
         force = _force(part.context, "", "rule") if part.context else "rule"
         alternate = bool(_ALTERNATIVE.search(part.body))
+        summand = None
         for offset, body, following in _sections(part, book):
             visible = prose(body)
             a, b = part.start + offset, part.start + offset + len(body)
             previous = force
             force = _force(visible, following, previous, book, a)
+            dependent = (summand is not None and previous == force
+                         and re.fullmatch(r"\s*[,，]\s*", narrative[summand:a]))
+            summand = None
             background = force not in ("rule", "unresolved")
             if background != (previous not in ("rule", "unresolved")):
                 role = None  # An inactive heading cannot scope a new rule.
@@ -636,7 +647,7 @@ def _anchors(book, links, narrative):
                     yield need("unit", "unit", normalized_unit(raw))
             elif re.search(r"百分(?:数|比)|以\s*[%％]\s*(?:表示|计)|\bpercent(?:age)?\b", visible, re.I):
                 yield need("unit", "unit", "%")
-            if re.search(RATIO, visible, re.I) or role == "right":
+            if re.search(RATIO, visible, re.I) or role == "right" or "right" in local:
                 yield need("right", "ratio")
             if (period and explicit) or ("scope" in local and re.search(
                     r"\d{4}|开始|以前|之后|截至|仅限|\b(?:from|until)\b", body, re.I)):
@@ -731,30 +742,39 @@ def _anchors(book, links, narrative):
                 last_end = len(body) - len(tail) + length
                 tests.append(replace(need((role or "condition") + "." + field, "test", raw, operator),
                                      alternatives=more, span=(a+match.start(), a+last_end)))
-            if not tests and re.search(r"[<>=≠≥≤]", visible) and (role or re.search(LIMIT, visible, re.I)):
+            syntax = _predicate_text(visible, explicit)
+            comparison = syntax if _REDUCTION.search(visible) and len(fields) == 1 else visible
+            if not tests and re.search(r"[<>=≠≥≤]", comparison) and (role or re.search(LIMIT, visible, re.I)):
                 yield need(role or "condition", "structure", "比较条件没有可唯一定位的列与原值")
             if tests and {"left", "right"} <= set(local) and "population" not in local:
                 yield need("condition", "structure", "同时指向两个输入，须明确按共同总体还是分别限定输入")
             # The same clause can restrict the records and name the quantity
             # to sum. No reduction belongs to the population itself.
-            reduction = role if role in ("left", "right") else "goal"
-            if tests and not role and _record_scope(visible, a, tests):
+            reduction = next((side for side in ("left", "right") if side in local),
+                             role if role in ("left", "right") else "goal")
+            if tests and not role and _record_scope(visible, a, tests, dependent):
                 role = "population"
                 tests = [replace(t, slot=role + "." + t.field) for t in tests]
-            tests, connective, error = assemble(sorted(tests, key=lambda n: n.span), _predicate_text(visible, explicit), a)
+            tests, connective, error = assemble(sorted(tests, key=lambda n: n.span), syntax, a)
             if error:
                 yield need(role or "condition", "structure", error)
             yield from tests
             if connective:
                 yield replace(need(role or "condition", "connective", connective),
                               alternatives=tuple(dict.fromkeys(t.field for t in tests)), logic=tests[0].logic)
+            projected = None
             for op, marker in [("sum", SUM), ("count", COUNT)]:
                 if re.search(marker, visible, re.I):
                     used = {m.group() for m in book.names.finditer(visible)
                             if not any(t.span[0] <= a+m.start() < t.span[1] for t in tests)}
-                    yield need(reduction, "input", next(iter(used)) if op == "sum" and len(used) == 1 else "", op)
+                    if op == "sum" and len(used) == 1:
+                        projected = next(iter(used))
+                        if not (choice or background or tests):
+                            summand = b
+                    yield need(reduction, "input", projected if op == "sum" and projected else "", op)
             limited = re.search(LIMIT, visible, re.I) or (
-                explicit and (re.search(FILTER, visible, re.I) or (role == "population" and fields)))
+                explicit and (re.search(FILTER, visible, re.I)
+                              or (role == "population" and any(f != projected for f in fields))))
             if limited and not tests and not re.search(CLEAR, body, re.I):
                 if not explicit and (assignment or axis) and not re.search(NEGATIVE, body, re.I):
                     continue

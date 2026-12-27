@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from ..contracts import Refusal
 from ..tse.request import parse
 from ..tsm.predicates import normalize
-from .learn_sources import NEGATIVE, prose
+from .learn_sources import LIMIT, NEGATIVE, prose
 
 _GLUE = re.compile(
     r"(?P<invalid>除非|否则|异或|当且仅当|\b(?:unless|xor|iff)\b)"
@@ -24,6 +24,7 @@ _QUANTIFIER = re.compile(r"(?P<any>任(?:意)?一|至少一|\bany of\b)|(?P<all>
 _SUBJECT = re.compile(r"(?:的(?:记录|对象|行|项)|者|时|均|全部|一律)[\s，,]*$")
 _BREAK = re.compile(r"但(?:是)?|\bbut\b", re.I)
 _EXCEPTION = re.compile(r"除外\s*\.?\s*$")
+ADMIT = r"纳入|计入|\binclude\w*\b"
 _CARDINALITY = re.compile(r"(?:至少|任意?|恰好|至多)\s*(?:[两二三四五六七八九十]|[2-9]\d*)\s*(?:个|条|项)")
 
 
@@ -31,10 +32,15 @@ def quantified(text):
     return bool(_QUANTIFIER.search(text))
 
 
+def _admission(text):
+    return re.search(ADMIT, text, re.I) and not re.search(rf"{NEGATIVE}|{LIMIT}", text, re.I)
+
+
 def continuation(before, after):
     """A separated predicate of a subject, or an exception to that subject."""
     return (_SUBJECT.search(before) and re.fullmatch(rf"\s*(?:{NEGATIVE})入?\s*", after, re.I)
-            or _BREAK.match(after.lstrip()) and _EXCEPTION.search(after))
+            or _BREAK.match(after.lstrip()) and (
+                _EXCEPTION.search(after) or re.search(NEGATIVE, before, re.I) and _admission(after)))
 
 
 @dataclass(frozen=True)
@@ -134,6 +140,8 @@ def _tokens(tests, body, start):
                 tokens.append(quantifier.lastgroup)
             elif _BREAK.search(gap) and _EXCEPTION.search(tail):
                 tokens.insert(boundary, "except")
+            elif (contrast := _BREAK.search(gap)) and _admission(gap[contrast.end():] + tail):
+                tokens.insert(boundary, "restore")
             elif "exclude" in tokens or "neg" in tokens:
                 tokens.insert(boundary, "all")
             else:
@@ -155,6 +163,15 @@ def _phrase(items):
     predicate. An explicit exception separates two predicates. Ordinary
     conjunction and disjunction still have no implicit relative precedence.
     """
+    if "restore" in items:
+        # An independently admitted class overrides this exclusion only.
+        # Keep both predicates grouped, including UNKNOWN on either side.
+        boundary = items.index("restore")
+        if items[0] not in ("govern", "exclude") or items.count("restore") != 1 or "break" in items:
+            raise ValueError
+        left = _phrase(items[:boundary])
+        right = _phrase(items[boundary+1:])
+        return ["open", *left, "close", "or", "open", *right, "close"]
     if "except" in items:
         boundary = items.index("except")
         if not boundary or items.count("except") != 1 or items[-1] not in ("post", "whole"):
