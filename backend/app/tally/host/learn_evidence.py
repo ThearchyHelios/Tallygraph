@@ -73,8 +73,10 @@ def _designation(text, tag, meta):
     # A qualifier can occur inside a nominal designation. Match the entire
     # directed relation, including its head. A column about the artifact or
     # an operation on another artifact does not confer the artifact's role.
-    if _SUBJECT.fullmatch(_CORRECTION.sub("", left.strip())) and (link := _ASSIGN.match(right)):
-        phrase = right[link.end():].strip()
+    if _SUBJECT.fullmatch(_CORRECTION.sub("", left.strip())):
+        # A catalog heading may directly name a qualified nominal role.
+        # Consume a linking verb when present, then check the same full head.
+        phrase = _ASSIGN.sub("", right).strip()
     elif not right.strip() and _END.search(left)[0].strip():
         phrase = subject
     else:
@@ -355,6 +357,7 @@ def _supplement(book, usable, proposal, fixed, exclusions):
                     "period": item.get("period")}
 
 
+BOTH = re.compile(r"两(?:张)?表|双方|两侧|二者|两份|\bboth\b", re.I)
 _MAP = re.compile(r"(?:分别|依次|逐项|一一)?(?:对应(?:于|到)?|映射(?:到|至|为)?|等同于)|"
                   r"↔|→|->|\b(?:maps? to|corresponds? to)\b", re.I)
 
@@ -384,7 +387,7 @@ def _mapping(book, sections, a, b, fk, rk):
         if not x:
             continue
         if (not y and not right.strip() and set(x) == set(fk) == set(rk)
-                and re.search(r"两(?:张)?表|双方|两侧|二者|两份|\bboth\b", left, re.I)
+                and BOTH.search(left)
                 and re.search(r"按|依据|基于|以|\bby\b", left, re.I)
                 and not re.search(r"[不未无]\s*$", left)):
             dates = {field for field in x if re.search(
