@@ -13,7 +13,7 @@ from ..contracts import Refusal, digest
 from ..tsm import predicates
 from ..tsm.predicates import INVERSE
 from .learn_logic import equivalent as equivalent, relation, unsupported
-from .learn_logic_text import ADMIT, Formula, assemble, continuation, operand, quantified
+from .learn_logic_text import ADMIT, OP, Formula, assemble, continuation, operand, quantified
 from .learn_sources import (
     CHOICE, CURRENT, HISTORICAL, HYPOTHETICAL, LIMIT, MISSING, NEGATIVE, NON_RULE, OBSERVED, OPTIONAL,
     QUOTED, RETIRED, ROLES, Sources, clauses, mentions, prose, ref, related, roles, root,
@@ -27,17 +27,6 @@ RATIO = r"比率|比例|占比|百分比|(?<!排)除以(?![上前下后])|\b(?:r
 FILTER = rf"条件|资格|限定|{ADMIT}|筛选|排除|限制|\b(?:filter|eligible)\w*\b"
 MEASURE = rf"{SUM}|{COUNT}|{RATIO}|计算|业务量|指标|定义|含义|统计|\b(?:metric|calculate|measure)\b"
 CLEAR = r"不(?:受限|限制|限|设条件)|无(?:限制|条件|需筛选)|全量|全部计|一律计|\bunrestricted\b"
-COMPARISONS = {
-    "ge": r">=|≥|大于或?等于|至少|不(?:低|小|少)于|at least|greater than or equal to",
-    "le": r"<=|≤|小于或?等于|最多|不(?:高|大|多)于|不超过|at most|less than or equal to",
-    "present": r"非空|不为空|不是空值?|is not null\b",
-    "is_null": r"为空|缺值|是空值?|is null\b",
-    "ne": r"!=|<>|≠|不等于|不是|不为|不属于|不在|排除|not equal to|not in\b|is not\b",
-    "gt": r">|高于|大于|超过|greater than",
-    "lt": r"<|低于|小于|少于|less than",
-    "eq": r"==?|＝|等于|为|是|属于|equals?\b|is\b|in\b",
-}
-OP = re.compile(r"\s*(?:严格(?=[<>大高低小]))?(?:" + "|".join(f"(?P<{k}>{v})" for k, v in COMPARISONS.items()) + r")\s*", re.I)
 _REVERSED = re.compile(r"(?<![A-Za-z0-9_.+/-])([+-]?(?:\d{4}-\d\d-\d\d|\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?))"
                        r"\s*(<=|>=|<|>|≥|≤)\s*$")
 _DIRECTION = {"<=": "ge", "≥": "le", ">=": "le", "≤": "ge", ">": "lt", "<": "gt"}

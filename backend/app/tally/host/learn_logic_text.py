@@ -13,6 +13,18 @@ from ..tse.request import parse
 from ..tsm.predicates import normalize
 from .learn_sources import LIMIT, NEGATIVE, prose
 
+COMPARISONS = {
+    "ge": r">=|≥|大于或?等于|至少|不(?:低|小|少)于|at least|greater than or equal to",
+    "le": r"<=|≤|小于或?等于|最多|不(?:高|大|多)于|不超过|at most|less than or equal to",
+    "present": r"非空|不为空|不是空值?|is not null\b",
+    "is_null": r"为空|缺值|是空值?|is null\b",
+    "ne": r"!=|<>|≠|不等于|不是|不为|不属于|不在|排除|not equal to|not in\b|is not\b",
+    "gt": r">|高于|大于|超过|greater than",
+    "lt": r"<|低于|小于|少于|less than",
+    "eq": r"==?|＝|等于|为|是|属于|equals?\b|is\b|in\b",
+}
+OP = re.compile(r"\s*(?:严格(?=[<>大高低小]))?(?:" + "|".join(f"(?P<{k}>{v})" for k, v in COMPARISONS.items()) + r")\s*", re.I)
+
 _GLUE = re.compile(
     r"(?P<invalid>除非|否则|异或|当且仅当|\b(?:unless|xor|iff)\b)"
     r"|(?P<neg>并非|并不是|不满足|不符合|非(?!空)|!(?!=)|\bnot\b)"

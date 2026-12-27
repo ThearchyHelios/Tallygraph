@@ -139,18 +139,19 @@ _GOVERNING = re.compile(r"现行(?:规定|要求|口径|规则)|正式(?:规定|
 _OPEN = re.compile(rf"{CHOICE}|待核|待查|待审|尚未确认|\bpending\b", re.I)
 _AFTER = re.compile(rf"\s*(?:以上|上述|此项|该条|这)?(?:仅|只)?(?:为|是|属)?"
                     rf"(?:{NON_RULE}|{OBSERVED}|{_DEFAULT.pattern})\s*", re.I)
-# Only a complete, affirmative anaphoric predicate can retire an antecedent.
+# Only a complete, affirmative predicate can retire an antecedent.
 # A named subject, a question and an intervening assertion break the link.
 _RETIRE = re.compile(
     r"\s*(?:上述|以上|该|此|这|前述|前一|上一|原)(?:一)?(?:条|项)?(?:的)?"
     r"(?:规定|规则|限制|要求|条件|口径|条款|决定|约束|做法|说明|政策)?\s*"
     r"(?:现(?:在)?|目前)?(?:已(?:经)?(?:被)?(?:撤回|撤销|废止|失效|作废|废弃|取消)|不再(?:适用|生效|执行|有效))\s*")
-_INPUT = re.compile(rf"{ROLES['left']}|{ROLES['right']}|{ROLES['population']}|"
-                    r"计入|只计|仅计|纳入|排除|剔除|才(?:计|算|统计)|只(?:算|统计)|\b(?:include|exclude)\b", re.I)
+_MEMBERSHIP = re.compile(r"计入|只计|仅计|纳入|排除|剔除|才(?:计|算|统计)|只(?:算|统计)|\b(?:include|exclude)\b", re.I)
+_INPUT = re.compile(rf"{ROLES['left']}|{ROLES['right']}|{ROLES['population']}|{_MEMBERSHIP.pattern}", re.I)
 _REFERENCE = re.compile(
     r"(?:仅|只)(?:供|用(?:于|作|来)|作为?|做)?(?:备查|查考|留档|留存|存档|追溯|核对|核查|备注|参考|审计)(?:使用|用)?\s*$")
+_CHECK = re.compile(r"(?:单独|独立|另行)(?:核查|核对|验证|核验|检查)")
 _QUALITY = re.compile(r"数据质量|(?:数据|字段|代码|编码)?字典|码域|值域|枚举值|允许值|合法(?:值|码)|"
-                      r"(?:单独|独立|另行)(?:核查|核对|验证|核验|检查)|\b(?:data quality|allowed values)\b", re.I)
+                      rf"{_CHECK.pattern}|\b(?:data quality|allowed values)\b", re.I)
 _PRESENCE = re.compile(r"(?:(?:不(?:得|能|可|允许)|禁止)(?:为|是|留)?空|必填|(?:必须|务必|须|要求|应)(?:为)?(?:非空|有值)|"
                        r"\b(?:not null|required)\b)", re.I)
 _SET = re.compile(
@@ -188,6 +189,51 @@ class _Statement:
     kind: str
     currency: str
     basis: tuple[tuple[int, int], ...]
+
+
+def _retirement(raw):
+    # Match the whole original assertion. Masking a quoted subject here
+    # would turn its own retirement into a waiver of the previous rule.
+    return _RETIRE.fullmatch(raw) or _AFTER.fullmatch(raw) and re.search(RETIRED, raw, re.I)
+
+
+def _check_subject(text):
+    """An independent check naming an object but still lacking its predicate."""
+    head = _CHECK.match(text.lstrip())
+    return head and not (_QUALITY.search(head.string, head.end()) or _CONSTRAINT.search(text)
+                         or _SET.search(text) or _PRESENCE.search(text) or _CONTAINS.search(text))
+
+
+def _retire(book, sequence, start, end):
+    """Trace only coordinated dependents of the immediately preceding subject."""
+    from .learn_logic_text import OP, continuation
+
+    def predicate(clause):
+        return any(OP.match(clause, name.end()) for name in book.names.finditer(clause))
+
+    text = book.text
+    if not sequence or not re.fullmatch(r"[，,。；;\s]+", text[sequence[-1].end:start]):
+        return
+    i = len(sequence) - 1
+    while True:
+        old = sequence[i]
+        sequence[i] = replace(old, kind="history", currency="retired", basis=old.basis + ((start, end),))
+        if not i:
+            break
+        parent = sequence[i-1]
+        if old.kind != parent.kind or not re.fullmatch(r"\s*[,，]\s*", text[parent.end:old.start]):
+            break
+        before = prose(text[parent.start:parent.end])
+        current = prose(text[old.start:old.end])
+        if old.kind == "domain":
+            if (parent.start, parent.end) not in old.basis or not _check_subject(before):
+                break
+        elif (old.kind != "rule" or roles(current) or re.search(CURRENT, current, re.I)
+              or not (continuation(before, current)
+                      or _JOIN.match(current) and predicate(before) and predicate(current))):
+            break
+        i -= 1
+    return sequence[i].start
 
 
 def _statement(text, start, end, prior, qualifier):
@@ -257,19 +303,14 @@ class Sources:
             question = body.endswith(("?", "？"))
             for i, (lo, hi) in enumerate(spans):
                 after = spans[i + 1] if i + 1 < len(spans) else None
-                tail = after if after and not question and _AFTER.fullmatch(prose(self.text[slice(*after)])) else None
+                raw_tail = self.text[slice(*after)] if after and not question else ""
+                tail = after if _AFTER.fullmatch(raw_tail) and not _retirement(raw_tail) else None
                 item = _statement(self.text, lo, hi, prior, tail)
-                if not question and _RETIRE.fullmatch(prose(self.text[lo:hi])):
+                if not question and _retirement(self.text[lo:hi]):
                     item = replace(item, kind="history", currency="retired")
-                    sequence = group or self._statements
-                    if sequence and re.fullmatch(r"[，,。；;\s]+", self.text[sequence[-1].end:lo]):
-                        old = sequence[-1]
-                        sequence[-1] = replace(old, kind="history", currency="retired",
-                                               basis=old.basis + ((lo, hi),))
-                        if not group:
-                            last = self.parts[-1]
-                            if last.start == old.start:
-                                self.parts[-1] = replace(last, background=True)
+                    first = _retire(self, group or self._statements, lo, hi)
+                    if not group and first is not None and first == self.parts[-1].start:
+                        self.parts[-1] = replace(self.parts[-1], background=True)
                 prior = self._purpose(item, prior) if item.kind == "rule" and not question else item
                 group.append(prior)
             self._statements.extend(group)
@@ -297,7 +338,9 @@ class Sources:
     def _purpose(self, item, prior):
         """Separate a rule about the stored data from a rule selecting records."""
         text = prose(self.text[item.start:item.end])
-        if _INPUT.search(text):
+        target = _INPUT.search(text)
+        check = _CHECK.search(text)
+        if target and not (check and check.start() < target.start() and not _MEMBERSHIP.search(text)):
             return item
         fields = self.fields(text)
         if fields and _REFERENCE.search(text):
@@ -305,10 +348,17 @@ class Sources:
         quality = _QUALITY.search(text)
         if not (quality or _PRESENCE.search(text) or _CONSTRAINT.search(text) or _CONTAINS.search(text)):
             return item
-        if prior and _INPUT.search(prose(self.text[prior.start:prior.end])) and _JOIN.match(text) and not quality:
+        before = prose(self.text[prior.start:prior.end]) if prior else ""
+        if prior and prior.kind == "rule" and _INPUT.search(before) and _JOIN.match(text) and not quality:
             return item
-        if not fields and prior and prior.kind == "domain":
-            return replace(item, kind="domain", basis=item.basis + prior.basis)
+        if prior and prior.kind == "domain" and (
+                not fields or not quality and _check_subject(before) and self.fields(before) == fields):
+            from .learn_evidence import named
+
+            # A new owner is a new obligation, even on a homonymous key.
+            owners = named(text, self.tables)
+            if not owners or owners == named(before, self.tables):
+                return replace(item, kind="domain", basis=item.basis + prior.basis)
         if not fields and not (quality or re.search(r"字段|栏位|列", text)):
             return item
         return replace(item, kind="domain")
@@ -318,11 +368,15 @@ class Sources:
         from .learn_evidence import named
 
         checks = []
+        subjects = {span for item in self._statements if item.kind == "domain" for span in item.basis[1:]}
         for item in self._statements:
             if item.kind != "domain":
                 continue
             body = self.text[item.start:item.end]
             text = prose(body)
+            if (item.start, item.end) in subjects and _check_subject(text):
+                # The dependent check carries this exact object in its basis.
+                continue
             source = " ".join(prose(self.text[lo:hi]) for lo, hi in item.basis)
             fields = self.fields(source)
             tables = sorted(named(source, self.tables))
