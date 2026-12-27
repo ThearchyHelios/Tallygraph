@@ -64,6 +64,10 @@ def obligations(state):
     for constraint in book.domain_checks():
         # An unnamed column cannot be attributed by the choice of projection.
         owners = set(constraint["tables"])
+        if owners and owners.isdisjoint(sides.values()):
+            # An explicit assertion about a different relation has no
+            # bearing on an identically named column of this pair.
+            continue
         if not owners:
             candidates = [name for name, meta in book.tables.items()
                           if constraint["field"] in meta["columns"]]

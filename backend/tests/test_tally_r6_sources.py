@@ -162,6 +162,31 @@ def test_count_list_and_scope_are_all_binding():
         verify(parcels("每日应报3个成员：K13、K14。"))
 
 
+def test_revoking_a_named_alias_binds_only_that_correspondence_on_replay():
+    state = uploaded(survey())
+    state["materials"] += "撤回 U plot 对应 V stake 的声明。"
+    assert binding(state)[0]
+    assert learn_evidence.source_revocations(state)
+    with pytest.raises(agent.Repair):
+        verify(state)
+    state["materials"] += "重新确认 U plot 对应 V stake。"
+    assert not learn_evidence.source_revocations(state)
+    assert not binding(state)[0]
+    verify(state, claim(state, "重新确认 U plot 对应 V stake", "identity", "identity", field="stake"))
+    with pytest.raises(agent.Repair):
+        verify(state, claim(state, "U plot 对应 V stake", "identity", "identity", field="stake"))
+
+
+def test_a_third_relation_column_duty_does_not_attach_to_the_pair():
+    from app.tally.host import learn_verification
+
+    state = uploaded(parcels("W 的 bag 必填。"))
+    assert not learn_verification.obligations(state)
+    state["materials"] += "V 的 bag 必填。"
+    [check] = learn_verification.obligations(state)
+    assert check["kind"] == "required" and check["sides"] == ["expected"]
+
+
 def test_list_must_not_end_at_a_clause_boundary():
     state = parcels("每日应报成员为 K13，K14。")
     assert trial(state, [("K13",), ("K14",)])[0]["proof"]["external"]["complete"]

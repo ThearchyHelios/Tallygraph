@@ -296,10 +296,17 @@ def _source_events(book):
                 continue
             scope = book.authority(part.start, part.end)
             pieces = parse(raw)
-            if len(pieces) != 1 or not (scope["active"] or scope["currency"] == "retired"):
+            if len(pieces) != 1:
                 continue
             piece, = pieces
             direct = piece.act == "withdraw"
+            # A present withdrawal may refer to a past assertion. Only
+            # temporal language inside its object has that interpretation;
+            # a historical heading or a report cannot withdraw anything.
+            past_object = (direct and scope["currency"] == "historical"
+                           and _PAST.search(prose(piece.payload)) and len(scope["basis"]) == 1)
+            if not (scope["active"] or scope["currency"] == "retired" or past_object):
+                continue
             text = (QUOTED.sub(lambda m: m[0][1:-1], piece.payload) if direct else prose(raw))
             names = named(text, book.tables)
             if len(names) > 1:
@@ -369,7 +376,17 @@ def source_revocations(state):
     if not state.get("materials") or not state.get("tables") or not state.get("proposal"):
         return []
     from .learn_sources import Sources
-    return _objections(state["proposal"], _source_events(Sources(state))[0])
+    book, prop = Sources(state), state["proposal"]
+    issues = _objections(prop, _source_events(book)[0])
+    if all(prop.get(side) and prop[side].get("keys") and prop[side].get("day")
+           for side in ("fact", "roster")):
+        fact, control = prop["fact"], prop["roster"]
+        events = _pair_events(book, fact["table"], control["table"])
+        for pair in zip([fact["day"], *fact["keys"]], [control["day"], *control["keys"]]):
+            if pair in events and not events[pair]["active"]:
+                issues.append(dict(role="identity", table=control["table"], ref=events[pair]["ref"],
+                                   reason="该日期或身份对应的原件依据已撤回。"))
+    return issues
 
 
 def _affirmed_role(book, names, text):
@@ -604,6 +621,50 @@ _MAP = re.compile(r"(?:分别|依次|逐项|一一)?(?:对应(?:于|到)?|映射
                   r"↔|→|->|\b(?:maps? to|corresponds? to)\b", re.I)
 
 
+def _pair_events(book, a, b):
+    """Track only explicit acts on a named pair, separately from source roles."""
+    from .active_learning import _CONTINGENT
+    from .learn_decision import parse
+
+    events = {}
+    if not _MAP.search(book.text):
+        return events
+    for sentence in book.parts:
+        if sentence.body.endswith(("?", "？")):
+            continue
+        for section in book.statements(sentence):
+            raw = _CORRECTION.sub("", section.body.strip())
+            if not _MAP.search(raw) or _CONTINGENT.search(prose(raw)):
+                continue
+            pieces = parse(raw)
+            if len(pieces) != 1:
+                continue
+            piece, = pieces
+            force = book.authority(section.start, section.end)
+            retiring = piece.act == "withdraw" or bool(_END_ACT.search(raw))
+            if not (force["active"] or retiring and force["currency"] == "retired"):
+                continue
+            if not retiring and not _REINSTATE.match(raw):
+                continue
+            text = (QUOTED.sub(lambda m: m[0][1:-1], piece.payload)
+                    if piece.act == "withdraw" else prose(raw))
+            link = _MAP.search(text)
+            if not link or _DENY_ROLE.search(text):
+                continue
+            left, right = text[:link.start()], text[link.end():]
+            first, second = named(left, book.tables), named(right, book.tables)
+            if first == {b} and second == {a}:
+                left, right = right, left
+            elif first != {a} or second != {b}:
+                continue
+            x, y = book.fields(left), book.fields(right)
+            if len(x) == len(y) == 1:
+                key = x[0], y[0]
+                if retiring or key in events:
+                    events[key] = dict(active=not retiring, ref=book.reference(section))
+    return events
+
+
 def _labeled_columns(book, sections, a, b):
     """Index explicit business labels on each side, without using column order."""
     from .learn_review import _DECLARATION, _LABELLED, _TYPE
@@ -721,6 +782,11 @@ def _mapping(book, sections, a, b, fk, rk):
         y, = right[label]
         for section in left[label][x] + right[label][y]:
             links.append((x, y, section))
+    events = _pair_events(book, a, b)
+    if any(pair in expected and not item["active"] for pair, item in events.items()):
+        return None
+    links = [(x, y, part) for x, y, part in links if (x, y) not in events
+             or events[x, y]["active"] and part.start >= events[x, y]["ref"][0]]
     supplied = {(x, y) for x, y, _ in links}
     if rk and (supplied - expected or any(x != y and (x, y) not in supplied for x, y in expected)):
         return None
