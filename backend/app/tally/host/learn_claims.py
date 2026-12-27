@@ -124,7 +124,7 @@ class Subjects:
             return digest([paths, alternatives])
         return ""
 
-    def dispute(self, slot, question, refs, paths, options):
+    def dispute(self, slot, question, refs, paths, options, *, unusable=None):
         """Prove a bijection between a source conflict and the displayed effects.
 
         Unlike proposed alternatives, neither declaration is a choice. Derive
@@ -136,7 +136,10 @@ class Subjects:
                 or set(self.book.fields(question)) - {slot.partition(".")[2]}
                 or set(roles(question)).intersection(INPUTS) - {root(slot)}):
             return
-        needs = [n for n in self.needs if n.slot == slot and n.kind == "test"]
+        # A withdrawn answer can repeat one of the two old operands verbatim.
+        # It is not another declaration or a second possible source pair.
+        needs = [n for n in self.needs if n.slot == slot and n.kind == "test"
+                 and not (unusable and unusable(n.cite(self.book)))]
         pairs = list(conflict_pairs(needs))
         if not pairs:
             return

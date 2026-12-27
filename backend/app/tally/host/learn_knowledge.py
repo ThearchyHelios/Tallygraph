@@ -212,6 +212,18 @@ def scoped(slot, scope, response, book):
                              + re.escape(field), scope, re.I))
 
 
+def covers_paths(paths, scope, text, book, display):
+    return bool(paths) and (all(scoped(path, scope, text, book) for path in paths)
+                            or bool(display) and position(scope, display["variants"], paths, book) == "")
+
+
+def same_predicate(need, original):
+    """An omitted role may be supplied by the cited occurrence, nothing else."""
+    return (original and original.kind == need.kind == "test" and root(original.slot) in INPUTS
+            and original.field == need.field and slot_match(original.slot, need.slot)
+            and signature(replace(need, slot=original.slot)) == signature(original))
+
+
 def requests_evidence(text):
     """Conservative fallback for an unlabelled reply. Never infers a decision."""
     if re.search(r"不用|无需|不需要|不必|无须|不要求|\b(?:no need|do not|don't)\b", text, re.I):
@@ -334,7 +346,8 @@ class Knowledge:
                 conflict in r.get("conflicts", ()) or not r["asked"]
                 and r.get("subject", {}).get("dispute", {}).get("pair") == conflict)]
         else:
-            proof = self.subjects.dispute(slot, question, refs, paths, options) if kind == "decision" else None
+            proof = (self.subjects.dispute(slot, question, refs, paths, options, unusable=self.unusable)
+                     if kind == "decision" else None)
             found = []
             if proof:
                 subject["dispute"] = proof
@@ -634,20 +647,36 @@ class Knowledge:
     def withdrawal_target(self, piece, record, explicit):
         """Check every provided reference against the still-active answer."""
         speaker = withdrawal_owner(piece)
-        previous = ordinal(piece.payload, 5) if piece.act == "withdraw" else None
+        previous = ordinal(piece.payload, 5)
         if not (explicit or piece.payload):
             return None
+        claim = None
+        if not withdrawal(piece):
+            # A complete predicate may name the old choice. It cannot serve
+            # as evidence for the new choice, or name an unselected option.
+            parts = parse(piece.payload)
+            needs = statements(piece.payload, self.book)
+            if (len(parts) != 1 or parts[0].act != "statement" or len(needs) != 1
+                    or needs[0].kind != "test" or not affirmative(parts[0], needs)):
+                return None
+            claim, = needs
         targets = []
         for item in self.issues:
             if item["state"] != "decided" or explicit and item["id"] != explicit:
                 continue
-            if not scoped(item["slot"], record["scope"], piece.body, self.book):
+            answer = self.answer_for(item)
+            if not answer or answer["state"] != "decision" or answer["actor"] != self.turn.actor:
                 continue
-            paths = item["paths"] or [item["slot"]]
+            if not any(e["kind"] == "asked" and e["id"] == answer.get("interview") and e["source"] == self.source
+                       for e in self.ledger.get("events", ())):
+                continue
+            paths = answer["applies"]
+            if not covers_paths(paths, record["scope"], piece.body, self.book, self.display(item)):
+                continue
             if piece.side and piece.side not in {root(p) for p in paths}:
                 continue
-            answer = self.answer_for(item)
-            if not answer or answer["actor"] != self.turn.actor:
+            if claim and (item.get("polar") is False or not any(
+                    same_predicate(claim, self.locate(p)) for p in item.get("support", ()))):
                 continue
             if previous is not None and answer.get("choice") != previous:
                 continue
@@ -687,8 +716,7 @@ class Knowledge:
             if selector is None and choose(text, display, paths, self.book, recorded=self.sources(row)) is None:
                 continue
             requested = True
-            if not (all(scoped(p, record["scope"], text, self.book) for p in paths)
-                    or position(record["scope"], options, paths, self.book) == ""):
+            if not covers_paths(paths, record["scope"], text, self.book, display):
                 continue
             if act.side and act.side not in {root(p) for p in paths}:
                 continue
@@ -850,8 +878,7 @@ class Knowledge:
                     if len(supports.get(candidate, ())) != 1:
                         continue
                     original = self.locate(supports[candidate][0])
-                    if (original and root(original.slot) in INPUTS and original.field == n.field
-                            and signature(replace(n, slot=original.slot)) == candidate
+                    if (same_predicate(n, original) and signature(original) == candidate
                             and scoped(original.slot, record["scope"], piece.body, self.book)):
                         linked.append((candidate, original))
                 if len(linked) != 1:
@@ -945,7 +972,7 @@ class Knowledge:
         replacing = False
         if kind in ("correction", "decision") and pieces:
             first = pieces[0]
-            if withdrawal(first) and not re.search(r"[?？]", text):
+            if first.act == "withdraw" and not re.search(r"[?？]", text):
                 item = self.withdrawal_target(first, record, explicit)
                 if not item:
                     record["state"] = "unbound"
@@ -958,6 +985,10 @@ class Knowledge:
                 pieces = pieces[1:]
                 text = text[pieces[0].start:]
                 replacing = pieces[0].act in ("change", "choose")
+                if not replacing:
+                    record.update(state="partial", no_change=True)
+                    return
+                record["basis"] = ref(self.book.text, pointer[1]-len(text), pointer[1])
             else:
                 replacing, target = self.reselection(text, pieces, record, explicit)
                 if replacing:
@@ -973,8 +1004,7 @@ class Knowledge:
         if display and (kind == "decision" or replacing):
             # A generic question slot is intentionally compatible with many
             # input positions. The immutable offer says which were asked.
-            applies = (all(scoped(path, scope, text, self.book) for path in asked["paths"])
-                       or position(scope, display["variants"], asked["paths"], self.book) == "")
+            applies = covers_paths(asked["paths"], scope, text, self.book, display)
         else:
             applies = not item or scoped(item["slot"], scope, text, self.book)
         if not applies:
