@@ -3,7 +3,8 @@ from copy import deepcopy
 
 import pytest
 
-from app.tally.host.learn_knowledge import decision_gaps
+from app.tally.host.learn_knowledge import decision_gaps, unusable
+from app.tally.host.learn_sources import Sources, ref
 from tests.test_tally_r6_decision import (
     asked, atom, commit_vote, offer, paired_interview, reply, save, turn,
 )
@@ -15,6 +16,9 @@ def check(state, *slots):
     assert [g["slot"] for g in gaps] == list(slots), gaps
     assert all(g["issue_id"] and "请" in g["reason"] for g in gaps)
     assert decision_gaps(state) == gaps
+    book = Sources(state)
+    assert decision_gaps(state, book=book) == gaps
+    assert not book.calls and not book.shown
     assert state == before
     return gaps
 
@@ -68,22 +72,40 @@ def test_ratio_only_the_effective_answer_part_has_authority(partial):
     memory, state = reply(paired_interview(), text)
     current = ratio()
     assert memory.new["state"] == "decision" and not memory.protect(current)
-    save(memory, dict_state := dict(state, proposal=current))
-    check(dict_state)
+    saved = save(memory, dict(state, proposal=current))
+    check(saved)
     wrong = deepcopy(current)
     wrong["variants"][0]["right"]["where"] = []
-    gaps = check(dict(dict_state, proposal=wrong), *([] if partial else ["right.重量"]))
+    gaps = check(dict(saved, proposal=wrong), *([] if partial else ["right.重量"]))
     if gaps:
         assert gaps[0]["issue_id"] == memory.issues[1]["id"]
         assert memory.book.read(gaps[0]["ref"]) == "分母重量 > 3"
     else:
         assert memory.pending() == [memory.issues[1]]
-    withdrawn, work = reply(dict_state, "撤回之前的决定", kind="correction",
+    withdrawn, work = reply(saved, "撤回之前的决定", kind="correction",
                             issue_id=memory.issues[0]["id"], scope="left")
     assert withdrawn.new["state"] == "withdrawal"
     work["proposal"]["variants"][0]["left"]["where"] = []
     check(save(withdrawn, work))
-    check(dict_state)
+    check(saved)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_invalid_answer_spans_use_one_filter_on_save_and_replay(partial):
+    left = "分子温度 >= 6"
+    right = "分母暂缓" if partial else "分母重量 > 3"
+    memory, state = reply(paired_interview(), left+"，"+right)
+    saved = save(memory, state)
+    withdrawn, work = reply(saved, "撤回原决定", kind="correction", issue_id=memory.issues[0]["id"])
+    for study, data, retired in ((memory, saved, False), (withdrawn, save(withdrawn, work), True)):
+        before = deepcopy(data)
+        start, end, _ = study.answers[0]["ref"]
+        for pointer, expected in ((study.book.reference(study.book.parts[0]), False),
+                                  (ref(study.book.text, start, start+len(left)), retired),
+                                  (ref(study.book.text, end-len(right), end), partial)):
+            assert unusable(data["knowledge"]["answers"], pointer) is expected
+            assert study.unusable(pointer) is expected
+        assert data == before
 
 
 def test_challenge_is_pending_not_a_second_decision_gap():

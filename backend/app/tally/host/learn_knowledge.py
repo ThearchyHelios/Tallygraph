@@ -77,6 +77,18 @@ def live(issue):
     return bool(issue.get("concern")) or issue["state"] not in CLOSED
 
 
+def unusable(answers, pointer):
+    """Only the active span of an answer can support a claim at this citation."""
+    for answer in answers:
+        if not overlaps(answer["ref"], pointer):
+            continue
+        if not any(a["state"] in ("fact", "lead", "decision", "correction", "received")
+                   and overlaps(a.get("basis", a["ref"]), pointer)
+                   for a in answer.get("parts", (answer,))):
+            return True
+    return False
+
+
 def linked_display(item, asked):
     """Only an independently grounded pair may expose a conflict as choices."""
     if not item.get("conflicts"):
@@ -260,7 +272,7 @@ def _matches_decision(row, proposal, plans, book, locate, vote, display):
     return True
 
 
-def decision_gaps(state) -> list[dict]:
+def decision_gaps(state, *, book=None) -> list[dict]:
     """Replay accepted answers against the actual draft without opening a turn.
 
     Held drafts have no current effect. Pending items (including challenged
@@ -282,7 +294,8 @@ def decision_gaps(state) -> list[dict]:
                for part in answer.get("parts", (answer,)) if part["state"] == "decision"}
     events = {e["id"]: e for e in ledger.get("events", ())}
     plans = effects(prop)
-    book = Sources(state)
+    if book is None:
+        book = Sources(state)
     occurrences = _occurrences(anchors(book)) if any("polar" in r for r in rows) else {}
     focus = {path for r in rows for path in r["paths"] or [r["slot"]]}
     differences = list(description_differences(prop, book.tables, focus=focus))
@@ -1528,14 +1541,7 @@ class Knowledge:
         item.update(state="decided", decision_end=pointer[1], answer=self.rev, reason="本任务业务决定，仍需正式审核")
 
     def unusable(self, pointer):
-        for answer in self.answers:
-            if not overlaps(answer["ref"], pointer):
-                continue
-            if not any(a["state"] in ("fact", "lead", "decision", "correction", "received")
-                       and overlaps(a.get("basis", a["ref"]), pointer)
-                       for a in answer.get("parts", (answer,))):
-                return True
-        return False
+        return unusable(self.answers, pointer)
 
     def answer_part(self, part, slot):
         return any(a["state"] in ("decision", "correction", "fact")
