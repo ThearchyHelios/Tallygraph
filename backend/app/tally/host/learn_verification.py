@@ -8,6 +8,7 @@ from __future__ import annotations
 from ..contracts import Refusal, digest, exact
 from ..tse import calendar, qualified
 from ..tsm import predicates
+from .learn_authority_coverage import _witness_matches
 from .learn_evidence import BOTH, _MAP, axis_links, named, source_roles
 from .learn_sources import Sources, prose
 
@@ -89,6 +90,8 @@ def obligations(state):
         if not owners:
             candidates = [name for name, meta in book.tables.items()
                           if constraint["field"] in meta["columns"]]
+            if candidates and set(candidates).isdisjoint(sides.values()):
+                continue
             if len(candidates) == 1:
                 owners.add(candidates[0])
         selected = [side for side, tag in sides.items() if tag in owners]
@@ -142,10 +145,22 @@ def _validate(rule, values, domains):
             return "unobserved"
 
 
+def _receipt(state, proof, record):
+    """Keep only digests of the observed columns, scoped to this pair and key domain."""
+    prop = state["proposal"]
+    pair = [prop[role] for role in ("fact", "roster")]
+    pins = [state["tables"][link["table"]] for link in pair]
+    return digest([state.get("zone"), pair, pins, prop.get("types"), proof.get("membership"),
+                   proof.get("expected"), proof.get("observed"), record["basis"], record["period"],
+                   record["keys"], record["refs"], record["checked"]])
+
+
 def verify(state, checks, definition, raw, period, result, witness):
     if not checks or result.get("issue"):
         return result, witness
     pg = definition.program
+    if not _witness_matches(result.get("proof", {}), witness, len(pg.fact.keys)):
+        raise Refusal("trial_changed", "归属核验与实收成员凭据不一致。")
     clock = calendar.resolve(period, definition.binding.calendar)
     indices = {}
     for side, relation, domains in (("base", pg.fact, pg.domains), ("expected", pg.roster, pg.control)):
@@ -184,6 +199,7 @@ def verify(state, checks, definition, raw, period, result, witness):
         record["errors"] = errors
         proof["complete"] = False
         return {"issue": Refusal("population_gap", "同版对象的归属或列约束未获逐项证实。", proof=proof).wire()}, None
+    record["receipt"] = _receipt(state, proof, record)
     return {**result, "proof": proof}, witness
 
 
@@ -192,7 +208,10 @@ def supports(state, proof, period):
     record = proof.get("checks")
     if not checks:
         return record is None
-    return bool(record and record.get("complete") is True and not record.get("errors")
+    return bool(isinstance(record, dict) and record.get("complete") is True and not record.get("errors")
+                and proof.get("complete") is True and proof.get("membership")
                 and record.get("period") == period and record.get("basis") == digest(checks)
                 and record.get("keys") == proof.get("keys") and proof.get("keys")
-                and len(record.get("checked", ())) == len(checks))
+                and record.get("refs") == [item["ref"] for item in checks]
+                and isinstance(record.get("checked"), list) and len(record["checked"]) == len(checks)
+                and record.get("receipt") == _receipt(state, proof, record))

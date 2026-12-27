@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.tally.contracts import Period
-from app.tally.host import learn_evidence as evidence, learn_obligations, trials
+from app.tally.host import learn_evidence as evidence, learn_obligations, learn_verification as checks, trials
 from app.tally.host.learn_sources import Sources
 from app.tally.tsm.graph import compile_rule
 from tests.test_tally_r7_evidence import study
@@ -100,3 +100,47 @@ def test_containment_and_signed_exclusion_are_independent_of_exact_cardinality()
     assert compare(state, [("T1",), ("T2",)])[1]
     for bad in ([("T1",)], [("T1",), ("Z9",)], [("T2",), ("T3",)]):
         assert compare(state, bad)[1] is None
+
+
+def test_only_columns_outside_the_pair_create_no_check():
+    state = scenario("remote_code 必填。")
+    state["tables"]["W7"] = dict(table="spare", columns={"remote_code": "TEXT"})
+    assert not checks.obligations(state)
+
+
+def assignment(swap=False):
+    state = scenario("双方按 aux 分组。")
+    state["proposal"]["axes"] = {"aux": "区域"}
+    rules = checks.obligations(state)
+    assert [r["kind"] for r in rules] == ["same"]
+    definition = compile_rule(SimpleNamespace(id="local", revision=1, state=state), 0, "synthetic")
+    raw = {}
+    for side in ("base", "expected"):
+        raw[side] = [dict(query_id=side, index=i, row=dict(gate_day=WINDOW.start.isoformat(),
+                     ticket=f"T{i}", aux=str(1-i if swap and side == "expected" else i))) for i in range(2)]
+    raw["expected"].reverse()
+    result, members = trials._result(definition, raw, WINDOW)
+    assert result["proof"]["complete"]
+    verified, _ = checks.verify(state, rules, definition, raw, WINDOW, result, members)
+    return state, verified
+
+
+def test_assignment_is_measured_on_the_corresponding_member():
+    _, result = assignment(swap=True)
+    assert result["issue"]["proof"]["checks"]["errors"][0]["reason"] == "assignment"
+
+
+@pytest.mark.parametrize("fault", ["snapshot", "receipt", "membership", "ref"])
+def test_assignment_receipts_are_bound_to_the_specific_read(fault):
+    state, result = assignment()
+    proof = result["proof"]
+    assert checks.supports(state, proof, WINDOW.wire())
+    if fault == "snapshot":
+        state["tables"]["N5"]["snapshot_id"] = "changed"
+    elif fault == "receipt":
+        proof["checks"]["checked"][0] = "changed"
+    elif fault == "membership":
+        proof["membership"] = "changed"
+    else:
+        proof["checks"]["refs"] = []
+    assert not checks.supports(state, proof, WINDOW.wire())
