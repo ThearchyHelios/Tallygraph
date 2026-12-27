@@ -12,7 +12,7 @@ from langchain_core.tools import tool
 from pydantic import Field, ValidationError
 
 from ..contracts import Contract, Period, Refusal, digest
-from . import agent, learn_eligibility, learn_evidence, learn_path, learning, trials
+from . import agent, learn_eligibility, learn_evidence, learn_path, learn_protocol, learning, trials
 from .learn_knowledge import NONBINDING, Knowledge, proposal_input
 from .learn_review import (
     FILTER, MEASURE, SLOTS, Review, candidates, code_references, declared_codes, differing, effects, guess, slot_match,
@@ -45,6 +45,10 @@ where 只放该输入自己的计入条件，不能把总体和局部互换。�
 下列扩展只在需要时使用。issues 数组可逐项写 {"slot":"right","quote":"原文","question":"具体问题","kind":"decision"}，
 kind 可为 decision 业务裁决、fact 事实、material 资料。slot 可为 goal/identity/time/roster/unit/population/left/right/scope/types/axes，条件可加 .原列名。
 原文与列名不同可加 basis 字典 {位置:连续原句}。无关示例可用 aside 数组 [{quote:原句,reason:不适用原因}]。不确定的保留待核，勿漏报。
+在完整提议顶层提交 grounding={"version":1,"claims":[...]}。逐项从资料列出原文主张，交叉核对所有解释共同遗漏的限定和应报要求。
+每项写 kind（condition、exception、measure、axis、identity、source、requirement）、slot、quote（完整连续原文，多处重复可用零基字符 start 定位）。
+每项条件或例外注明 population.列、left.列或 right.列，写明与实际原子一致的 op 和 values。按需标从 1 起的 variant 和规范化 branch，省略 variant 表示所有解释共用。
+来源用途写 fact 或 roster 和 table，身份及日期用 identity 或 time 和 field，核查义务用 goal。保留有争议的选项，不以观察、历史、转述自作决定。修订时仍需覆盖保留的主张。
 """
 
 
@@ -151,6 +155,7 @@ class Aside(Contract):
 
 
 class Notes(Contract):
+    grounding: object | None = None
     issues: list[Issue] = Field(default_factory=list, max_length=16)
     basis: dict[str, str] = Field(default_factory=dict, max_length=40)
     aside: list[Aside] = Field(default_factory=list, max_length=24)
@@ -270,6 +275,8 @@ class Session:
         self.book = Sources(self.work)
         self.memory = Knowledge(state, turn, self.book)
         self.initial_issues = deepcopy(self.memory.issues)
+        self.requires_grounding = learn_protocol.latest(self.memory.ledger) is not None
+        self.bindings = {}
         self.review = Review(self.book, self.memory)
         self.review.discover([])
         self.tools = []
@@ -911,10 +918,13 @@ class Session:
             # A request to see the consequences changes no rule. Revalidate
             # the stored alternatives against current materials and catalog.
             obj = proposal_input(self.memory.last)
+            if original := learn_protocol.references(self.memory.ledger, self.book):
+                obj["grounding"] = original
         if set(obj) == {"membership"}:
             obj = self.verify_membership(obj["membership"])
         elif self.membership:
             raise agent.Repair("尚有具体对象的在场性待核实。按原文和完整联合键域提交 membership，不能静默撤项。")
+        self.requires_grounding |= "grounding" in obj
         answer, basis = self.parse(obj)
         prop = answer.get("proposal")
         self.steps[-1]["proposal"] = digest(prop) if prop else None
@@ -972,6 +982,14 @@ class Session:
         stop = (None if self.control_link else await self.verify_literals(prop)) or await self.verify_codes(prop)
         if stop:
             return stop
+        binding = None
+        if self.requires_grounding:
+            try:
+                binding = learn_protocol.validate(self.book, prop, obj.get("grounding"))
+            except agent.Repair as exc:
+                self.steps[-1]["rejected"] = "grounding"
+                return self.repair(("grounding", str(exc)), str(exc),
+                                   Stop("semantic", str(exc), "按原件核对引文及对应的执行条件。"))
         gaps = self.review.check(answer, basis)
         if self.repairing:
             protected = self.memory.protect(prop, repair_paths=self.repair_paths(self.repairing[1]))
@@ -1007,6 +1025,9 @@ class Session:
                 return await self.fetch(lookup)
             return self.repair(("coverage", digest(gaps)), reason + "。逐项核对并修正，无法表达则报告必要缺口。", fallback)
 
+        if binding:
+            self.bindings[binding["rule"]] = binding
+            self.steps[-1]["grounding"] = digest(binding)
         self.memory.document_basis(prop, self.review)
         self.memory.check_reports(prop)
         plans = effects(prop)
@@ -1308,6 +1329,8 @@ class Session:
             work["question"] = issue["question"]
             memory.asked(issue, issue["question"])
             memory.actions.append("已就必要的业务差异发起一次访谈。")
+        if self.requires_grounding:
+            learn_protocol.record(memory.ledger, self.bindings.get(digest(work.get("proposal"))))
         memory.save(work, self.review)
         if self.work["probes"]:
             memory.actions.append(f"本轮受控查证记录 {len(work['probes'])} 项。")

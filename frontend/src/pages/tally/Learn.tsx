@@ -260,6 +260,7 @@ export function Learn({ sources, refresh, reload, review }: {
         <p>{item.progress.offer.question}</p>
         {item.progress.offer.variants.map((v: Data, i: number) => <div className="tg-note" key={i}>
           <Explanation value={v} index={i} />
+          {item.progress.offer.execution?.[i] && <p>原版执行条件　{item.progress.offer.execution[i].summary}</p>}
           <button type="button" className="btn" disabled={blocked || !!text.trim()}
             onClick={() => edit(`选择第${i + 1}个`)}>填入解释 {i + 1}</button>
         </div>)}

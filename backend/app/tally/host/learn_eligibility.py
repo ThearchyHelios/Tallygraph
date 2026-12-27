@@ -10,6 +10,7 @@ from app.db.models_tally import TallyLearningAction
 
 from ..contracts import digest
 from .learn_knowledge import live
+from .learn_protocol import applicable
 
 
 def reservation(uid):
@@ -29,7 +30,7 @@ def settled(state):
     ledger = state.get("knowledge") or {}
     proposal = state.get("proposal") or {}
     progress = state.get("progress") or {}
-    return bool(proposal and not (
+    return bool(proposal and applicable(state) and not (
         state.get("question") or proposal.get("question") or proposal.get("unresolved")
         or ledger.get("gaps") or ledger.get("pending_membership") or any(live(item) for item in ledger.get("issues", ()))
         or progress.get("conflicts") or progress.get("open")
