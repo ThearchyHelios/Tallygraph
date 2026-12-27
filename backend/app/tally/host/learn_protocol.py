@@ -46,7 +46,8 @@ class Grounding(Contract):
     claims: list[Claim] = Field(min_length=1, max_length=96)
 
 
-def validate(book, prop, raw):
+def validate(book, answer, raw):
+    prop = answer['proposal']
     try:
         claims = Grounding.model_validate(raw).model_dump(exclude_none=True)["claims"]
     except ValidationError as exc:
@@ -55,6 +56,7 @@ def validate(book, prop, raw):
         raise agent.Repair(f"grounding 的 {at} 结构错误，请核对版本、类型、原列、原值和连续原文。") from None
     bound = learn_grounding.bind(book, prop, claims)
     duties = learn_obligations.verify(book, prop, bound)
+    learn_grounding.align(book, answer, bound)
     return dict(version=1, rule=digest(prop), material=digest(book.text), claims=bound, duties=duties)
 
 

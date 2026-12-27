@@ -992,7 +992,7 @@ class Session:
         binding = None
         if self.requires_grounding:
             try:
-                binding = learn_protocol.validate(self.book, prop, obj.get("grounding"))
+                binding = learn_protocol.validate(self.book, answer, obj.get("grounding"))
             except agent.Repair as exc:
                 self.steps[-1]["rejected"] = "grounding"
                 return self.repair(("grounding", str(exc)), str(exc),
