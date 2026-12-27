@@ -73,16 +73,12 @@ def _supports(book, claim, item):
         return False
     lo, hi, _ = claim["ref"]
     a, b, _ = item["ref"]
-    excerpt = prose(book.text[max(lo, a):min(hi, b)])
-    if not excerpt.strip():
+    if hi <= a or lo >= b:
         return False
     if item["kind"] == "source":
-        name = item["table"]
-        return (evidence.named(excerpt, book.tables) == {name}
-                and (lo <= a and hi >= b or evidence._designation(excerpt, name, book.tables[name]) == slot))
+        return evidence._role_excerpt(book, item, lo, hi)
     if item["kind"] == "identity":
-        named = evidence.named(excerpt, book.tables)
-        return (not named or item["table"] in named) and item["field"] in book.fields(excerpt)
+        return evidence._field_excerpt(book, item, lo, hi)
     return lo <= a and hi >= b
 
 

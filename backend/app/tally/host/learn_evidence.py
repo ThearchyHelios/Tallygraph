@@ -134,12 +134,74 @@ def _designation(text, tag, meta):
     return None
 
 
+def _declarations_in(book, part):
+    """Separate complete, affirmative subjects without splitting provenance."""
+    from .active_learning import _CONTINGENT
+    from .learn_knowledge import NONBINDING
+    from .learn_sources import _JOIN
+
+    text = prose(part.body)
+    names = named(text, book.tables)
+    if (len(names) == 2 and not part.background and not part.choice and not part.fields
+            and not (_DERIVATION.search(text) or _DISCLAIMER.search(text) or _INDIRECT.search(text)
+                     or _MAP.search(text) or _CONTINGENT.search(text) or NONBINDING.search(text))):
+        for join in _JOIN.finditer(text):
+            left, right = text[:join.start()], text[join.end():]
+            first, second = named(left, book.tables), named(right, book.tables)
+            if len(first) != 1 or second != names - first:
+                continue
+            a, = first
+            b, = second
+            pair = {_designation(left, a, book.tables[a]), _designation(right, b, book.tables[b])}
+            if pair == {"fact", "roster"}:
+                yield book._part(part.start, part.start + join.start(), False)
+                yield book._part(part.start + join.end(), part.end, False)
+                return
+    yield part
+
+
+def _role_excerpt(book, item, start, end):
+    """A located excerpt may omit the subject, but must include its predicate."""
+    a, b, _ = item["ref"]
+    text = prose(book.text[a:b])
+    table = item["table"]
+    if named(text, book.tables) != {table}:
+        return False
+    if start <= a and end >= b:
+        return True
+    i, width, _ = _operands(book, {table}, text)[0]
+    left, right = text[:i], text[i+width:]
+    if right.strip():
+        predicate = _ASSIGN.sub("", right).strip()
+        offset = i + width + right.index(predicate)
+    else:
+        predicate = _END.sub("", left).strip()
+        offset = left.index(predicate)
+    return bool(predicate and start <= a + offset and end >= a + offset + len(predicate))
+
+
+def _field_excerpt(book, item, start, end):
+    """Intersect original column tokens, without lexing a truncated identifier."""
+    a, b, _ = item["ref"]
+    text = prose(book.text[a:b])
+    join = _MAP.search(text)
+    for hit in book.names.finditer(text):
+        if hit[0] != item["field"] or start > a + hit.start() or end < a + hit.end():
+            continue
+        if join:
+            owner = named(text[:join.start()] if hit.end() <= join.start() else text[join.end():], book.tables)
+            if owner and item["table"] not in owner:
+                continue
+        return True
+    return False
+
+
 def _assertions(book, sections):
     """Bind one current table declaration to its original subject and location."""
     from .learn_review import SUM
 
     artifacts, independent, duties, measurements = [], [], {}, []
-    for sentence, part in sections:
+    for sentence, part in ((s, p) for s, original in sections for p in _declarations_in(book, original)):
         text = prose(part.body)
         if _DISCLAIMER.search(text):
             continue
@@ -290,7 +352,7 @@ def _source_events(book):
         if sentence.body.endswith(("?", "？")):
             continue
         focus = None
-        for part in book.statements(sentence):
+        for part in (p for original in book.statements(sentence) for p in _declarations_in(book, original)):
             raw = _CORRECTION.sub("", part.body.strip())
             if not raw:
                 continue
