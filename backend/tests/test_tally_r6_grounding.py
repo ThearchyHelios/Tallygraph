@@ -54,7 +54,7 @@ def test_archive_count_preserves_locations_literals_and_wire():
         bind(book, prop, [])
 
 
-@pytest.mark.parametrize("status", ["假设", "旧版", "样本", "历史规则"])
+@pytest.mark.parametrize("status", ["假设", "旧版", "样本", "历史规则", "样本待确认"])
 def test_non_rules_cannot_borrow_authority(status):
     text = f"{status}第一项介质=A，现行第一项介质=A。"
     test = atom("介质", "A")
@@ -90,3 +90,28 @@ def test_all_source_claims_are_exact_and_sealed(kind, slot):
     assert bind(book, prop, [claim]) == [dict(kind=kind, slot=slot, ref=ref(text, 0, len(text)))]
     with pytest.raises(agent.Repair):
         bind(book, prop, [dict(claim, quote="档案明细。 按流水 记录。")])
+
+
+@pytest.mark.parametrize("text,quotes", [
+    ("第一项介质=A还是介质=B？", ("介质=A", "介质=B")),
+    ("待确认第一项介质=A。待确认第一项介质=B。", ("待确认第一项介质=A", "待确认第一项介质=B")),
+    ("方案甲：第一项介质=A。方案乙：第一项介质=B。", ("方案甲：第一项介质=A", "方案乙：第一项介质=B")),
+])
+def test_alternatives_and_single_revision_keep_the_original_option_refs(text, quotes):
+    tests = [atom("介质", value) for value in ("A", "B")]
+    variants = [variant(quote, test) for quote, test in zip(quotes, tests)]
+    book, prop = study(text, {"介质": "TEXT"}, *variants)
+    claims = [condition(t, q, variant=i) for i, (q, t) in enumerate(zip(quotes, tests), 1)]
+    bound = bind(book, prop, claims)
+    assert [book.read(c["ref"]) for c in bound] == list(quotes)
+    with pytest.raises(agent.Repair):
+        bind(book, prop, [dict(claims[0], quote=quotes[1]), claims[1]])
+    with pytest.raises(agent.Repair):
+        bind(book, prop, [condition(t, q) for q, t in zip(quotes, tests)])
+    for i in range(2):
+        _, revision = study(text, {"介质": "TEXT"}, variants[i])
+        claim = condition(tests[i], quotes[i])
+        result, = bind(book, revision, [claim])
+        assert result == {k: v for k, v in bound[i].items() if k != "variant"}
+        with pytest.raises(agent.Repair):
+            bind(book, revision, [dict(claim, quote=quotes[1-i])])

@@ -9,8 +9,8 @@ import re
 from collections import Counter
 
 from . import agent
-from .learn_review import COUNT, SUM, _AXIS, _compare, _single, anchors, root, terms
-from .learn_sources import Sources, prose, ref
+from .learn_review import COUNT, SUM, _AXIS, _compare, _single, anchors, terms
+from .learn_sources import OBSERVED, Sources, prose, ref, root
 
 
 def _locate(text, claim):
@@ -34,6 +34,17 @@ def _variants(claim, count):
     if type(variant) is not int or not 1 <= variant <= count:
         raise agent.Repair("主张的候选号超出本次提议范围。")
     return (variant,)
+
+
+def _candidate_source(book, loc):
+    status = book.authority(*loc[:2])
+    if status["active"]:
+        return True
+    # A question can evidence options, including the original of a later
+    # selected option. Only the decision ledger can establish a selection.
+    # An observation framed as a question remains an observation.
+    return status["kind"] == "unresolved" and not any(
+        re.search(OBSERVED, prose(book.read(pointer)), re.I) for pointer in status["basis"])
 
 
 def _values(values):
@@ -115,8 +126,8 @@ def bind(book: Sources, prop: dict, claims: list[dict]) -> list[dict]:
         if kind in ("source", "identity", "requirement"):
             # Source, identity and obligation checks consume these same refs.
             continue
-        if not book.authority(*claim["ref"][:2])["active"]:
-            raise agent.Repair("该位置没有现行规则效力，请核对原文自身的用途和时态。")
+        if not _candidate_source(book, claim["ref"]):
+            raise agent.Repair("该位置不能支持候选规则，请核对原文自身的用途和时态。")
         if claim.get("table", prop["fact"]["table"]) != prop["fact"]["table"]:
             raise agent.Repair("主张没有指向本次事实表。")
         for i in variants:
