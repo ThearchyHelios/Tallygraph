@@ -313,3 +313,53 @@ def test_day_and_key_follow_explicit_source_ownership_with_legacy_fallback(monke
                    roster=dict(table="T2", keys=["册号"], day="校验日"), axes={},
                    variants=[variant("明细的卷号是业务键")])
         assert not review_gaps(book, validate_proposal(obj, tables, text)["proposal"])
+
+
+def test_position_can_recover_a_repeated_reference_but_cannot_waive_an_omission():
+    phrase = "介质=Q3"
+    text = f"旧版第一项{phrase}。现行第一项{phrase}。"
+    test = atom("介质", "Q3")
+    rule = variant("现行第一项", test)
+    book, prop = study(text, {"介质": "TEXT"}, rule)
+    assert review_gaps(book, prop, {"left.介质": book.cite(phrase)})
+    claim = condition(test, phrase, start=text.rindex(phrase))
+    exact, = bind(book, prop, [claim])
+    assert not review_gaps(book, prop, {exact["slot"]: exact["ref"]})
+    extra, prop = study(text + "第一项存期>=5。", {"介质": "TEXT", "存期": "INT"}, rule)
+    assert bind(extra, prop, [claim]) == [exact]
+    assert any(gap["slot"] == "left.存期" for gap in review_gaps(extra, prop, {exact["slot"]: exact["ref"]}))
+
+
+def test_nullary_predicate_and_typed_claim_values():
+    text = "第一项装订=true且介质非空。"
+    flag = atom("装订", True)
+    present = dict(field="介质", op="present", values=[])
+    book, prop = study(text, {"装订": "BOOL", "介质": "TEXT"}, variant(text, {"all": [flag, present]}))
+    claims = [condition(t, text) for t in (flag, present)]
+    assert bind(book, prop, claims)
+    for invalid in (dict(claims[0], values=[1]), dict(claims[1], op="is_null"),
+                    {k: v for k, v in claims[1].items() if k != "values"}):
+        with pytest.raises(agent.Repair):
+            bind(book, prop, [*claims, invalid])
+
+
+def test_a_single_unqualified_exception_cannot_identify_two_distinct_tests():
+    text = "第一项排除（介质=F或介质=G）。"
+    tests = [atom("介质", v, "ne") for v in ("F", "G")]
+    book, prop = study(text, {"介质": "TEXT"}, variant(text, {"all": tests}))
+    claim = dict(kind="exception", slot="left.介质", quote=text)
+    assert bind(book, prop, [dict(claim, quote="介质=F"), dict(claim, quote="介质=G")])
+    with pytest.raises(agent.Repair):
+        bind(book, prop, [claim])
+
+
+def test_a_source_index_window_must_not_silently_end_a_value():
+    text = "第一项介质=" + "Z" * 600 + "。"
+    columns = {"介质": "TEXT"}
+    book = Sources(dict(materials=text, tables={"T1": dict(columns=columns)}))
+    prefix = book.parts[0].body
+    truncated = atom("介质", prefix.split("=")[1])
+    book, prop = study(text, columns, variant("第一项介质", truncated))
+    assert review_gaps(book, prop)
+    with pytest.raises(agent.Repair):
+        bind(book, prop, [condition(truncated, prefix)])

@@ -740,6 +740,11 @@ def _anchors(book, links, narrative):
                         yield need((role or "condition") + "." + field, "structure", "缺少可核验的完整比较值")
                     continue
                 last_end = len(body) - len(tail) + length
+                # A retrieval window may end in the middle of a bare code.
+                # A prefix ending at that offset is not a verified literal.
+                if a + last_end == part.end and VALUE.match(narrative, part.end):
+                    yield need((role or "condition") + "." + field, "structure", "原值跨越了原文片段边界，未能完整定位")
+                    continue
                 tests.append(replace(need((role or "condition") + "." + field, "test", raw, operator),
                                      alternatives=more, span=(a+match.start(), a+last_end)))
             syntax = _predicate_text(visible, explicit)

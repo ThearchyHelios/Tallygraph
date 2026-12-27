@@ -11,7 +11,7 @@ from functools import cache
 
 from ..contracts import Refusal
 from . import agent
-from .learn_review import COUNT, SUM, _AXIS, _compare, _domain, anchors, terms
+from .learn_review import COUNT, SUM, _AXIS, _compare, _domain, anchors, atom_key, terms
 from .learn_sources import OBSERVED, Sources, prose, ref, root
 
 
@@ -145,6 +145,8 @@ def _condition(book, prop, variant, claim, needs, routes):
                 found.add((role, row, index))
     if not found:
         raise agent.Repair(f'{claim["slot"]} 的引文未证实该位置、分支、运算和完整原值。')
+    if op is None and len({atom_key(groups[row-1][index]) for _, row, index in found}) > 1:
+        raise agent.Repair("例外指向多个不同条件，请逐项核对原文位置或给出对应运算与完整原值。")
     return found
 
 
