@@ -10,7 +10,7 @@ import re
 from copy import deepcopy
 
 from ..contracts import digest, require
-from .learn_review import INPUTS, anchors, atom_key, differing, exclusive_groups, slot_match
+from .learn_review import INPUTS, anchors, atom_key, conflict_pairs, differing, exclusive_groups, slot_match
 from .learn_sources import CHOICE, Sources, prose, roles, root
 
 
@@ -123,6 +123,46 @@ class Subjects:
         if all(branches) and len(alternatives) == len(options):
             return digest([paths, alternatives])
         return ""
+
+    def dispute(self, slot, question, refs, paths, options):
+        """Prove a bijection between a source conflict and the displayed effects.
+
+        Unlike proposed alternatives, neither declaration is a choice. Derive
+        the pair independently of registration order. Neither a shared quote
+        nor an effect on the same field identifies the other side of a dispute.
+        """
+        if (len(options) != 2 or paths != [slot] or differing(options) != paths
+                or not question or root(slot) not in INPUTS or "." not in slot
+                or set(self.book.fields(question)) - {slot.partition(".")[2]}
+                or set(roles(question)).intersection(INPUTS) - {root(slot)}):
+            return
+        needs = [n for n in self.needs if n.slot == slot and n.kind == "test"]
+        pairs = list(conflict_pairs(needs))
+        if not pairs:
+            return
+        cited = [n for n in question_terms(question, self.book) if n.kind == "test"]
+        candidates = []
+        for first, second in pairs:
+            pair = [n.cite(self.book) for n in (first, second)]
+            if first.period != second.period or any(
+                    not slot_match(n.slot, slot) or n.alternatives
+                    or not source_keys(n).intersection(source_keys(first) | source_keys(second)) for n in cited):
+                continue
+            if refs and (
+                    not all(any(overlaps(p, r) for r in refs) for p in pair)
+                    or not all(any(overlaps(p, r) for p in pair) for r in refs)):
+                continue
+            matches = []
+            for n in (first, second):
+                keys = {digest([k])[:24] for k in source_keys(n)}
+                matches.append([i for i, plan in enumerate(options) if plan.get(slot) in keys])
+            if matches not in ([[0], [1]], [[1], [0]]):
+                continue
+            ordered = [first, second] if matches[0] == [0] else [second, first]
+            candidates.append(dict(pair=pair, claims=[signature(n) for n in ordered],
+                                   order=[digest(v) for v in options]))
+        if len(candidates) == 1:
+            return candidates[0]
 
     def source(self, slot, pointer):
         """Collapse parser companions (ratio, unclear) of one source assertion."""

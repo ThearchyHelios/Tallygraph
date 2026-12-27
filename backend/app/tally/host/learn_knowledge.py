@@ -70,17 +70,26 @@ def live(issue):
     return issue["state"] not in CLOSED
 
 
+def linked_display(item, asked):
+    """Only an independently grounded pair may expose a conflict as choices."""
+    if not item.get("conflicts"):
+        return True
+    proof = asked.get("subject", {}).get("dispute")
+    return (bool(proof) and [proof["pair"]] == item["conflicts"] and proof["order"] == asked["order"]
+            and asked["options"] == 2 and all(p in asked["refs"] for p in proof["pair"]))
+
+
 def offered_choices(state, issue_id):
     """Derive the response controls from the exact interview, never a later draft."""
     ledger = state.get("knowledge") or {}
     item = next((i for i in ledger.get("issues", ()) if i["id"] == issue_id), None)
     if (not item or item.get("kind") != "decision" or item["state"] not in ("asked", "partial")
-            or not item.get("interview") or item.get("conflicts")):
+            or not item.get("interview")):
         return
     events = ledger.get("events", ())
     asked = next((e for e in events if e["id"] == item["interview"] and e["kind"] == "asked"), None)
     if (not asked or asked["value"]["issue_id"] != issue_id or asked["revision"] < item.get("reopened", 0)
-            or asked["source"] != ledger.get("source")):
+            or asked["source"] != ledger.get("source") or not linked_display(item, asked["value"])):
         return
     displays = [e for e in events if e["kind"] == "options" and e["dependencies"] == [asked["id"]]]
     if len(displays) != 1:
@@ -292,7 +301,8 @@ class Knowledge:
         """Find the obligation, independently of the latest proposal's ordering."""
         return self._issue(slot, kind, question, reason=reason, refs=refs, impact=impact, paths=paths, options=options)
 
-    def _issue(self, slot, kind, question="", *, reason="", refs=(), impact="", paths=(), options=(), assertion=None):
+    def _issue(self, slot, kind, question="", *, reason="", refs=(), impact="", paths=(), options=(),
+               assertion=None, conflict=None):
         paths = sorted(set(paths or (differing(options) if options else ())))
         if options and question and len(paths) > 1:
             focused = self.subjects.focus(slot, question, paths)
@@ -305,10 +315,23 @@ class Knowledge:
         subject, refs = self.subjects.describe(slot, question, refs, paths, options)
         if assertion:
             subject.update(assertions=[assertion], premises=[assertion])
-        found = [i for i in self.issues if same_subject(i, slot, kind, question, subject, refs, paths)]
+        if conflict:
+            # One shared clause may belong to several independent pairs.
+            found = [r for r in self.issues if r["slot"] == slot and (
+                conflict in r.get("conflicts", ()) or not r["asked"]
+                and r.get("subject", {}).get("dispute", {}).get("pair") == conflict)]
+        else:
+            proof = self.subjects.dispute(slot, question, refs, paths, options) if kind == "decision" else None
+            found = []
+            if proof:
+                subject["dispute"] = proof
+                found = [i for i in self.issues if i.get("conflicts") == [proof["pair"]] and i["slot"] == slot]
+            if not found:
+                found = [i for i in self.issues if not (options and i.get("conflicts"))
+                         and same_subject(i, slot, kind, question, subject, refs, paths)]
         if not found and paths and not refs and kind == "decision":
             found = self.option_rows(paths, subject, options)
-        if not found and question and not refs and self.new and self.new.get("conflicting"):
+        if not found and question and not refs and not options and self.new and self.new.get("conflicting"):
             found = [r for r in self.pending() if r.get("reopened") == self.rev and r.get("conflicts")
                      and slot_match(slot, r["slot"]) and self.new["ref"][0] < r["conflicts"][-1][1][1]]
         identity = digest([self.ledger["scope"], slot, kind, subject, refs, paths,
@@ -347,7 +370,8 @@ class Knowledge:
         result = []
         for row in self.issues:
             prior = row.get("subject", {})
-            if (row["kind"] != "decision" or not row["refs"] or prior.get("offer") and subject["offer"]
+            if (row["kind"] != "decision" or row.get("conflicts") or not row["refs"]
+                    or prior.get("offer") and subject["offer"]
                     or not any(slot_match(row["slot"], p) for p in paths)):
                 continue
             needs = [n for n in self.subjects.needs if n.choice and n.kind in ("test", "input")
@@ -436,7 +460,7 @@ class Knowledge:
                 self._record_interview(row)
             asked = self.interview(row)
             prop = work.get("proposal")
-            if not asked or not asked["options"] or not prop:
+            if not asked or not asked["options"] or not prop or not linked_display(row, asked):
                 continue
             plans = effects(prop)
             if (len(plans) != asked["options"] or not distinguishable(plans, asked["paths"])
@@ -467,7 +491,7 @@ class Knowledge:
                     and old_need.period == n.period for old_need in basis for n in affected):
                 return None
         else:
-            row = self.issue(slot, "decision", refs=[old, new])
+            row = self._issue(slot, "decision", refs=[old, new], conflict=[old, new])
         pair = [old, new]
         known = row.setdefault("conflicts", [])
         if pair not in known:
@@ -879,7 +903,7 @@ class Knowledge:
             self.correct(text, record, explicit)
             return
         asked = self.interview(item)
-        display = self.display(item) if asked and asked["options"] else None
+        display = self.display(item) if asked and asked["options"] and linked_display(item, asked) else None
         if display and (kind == "decision" or replacing):
             # A generic question slot is intentionally compatible with many
             # input positions. The immutable offer says which were asked.
@@ -1125,7 +1149,13 @@ class Knowledge:
             if not asked or not any(overlaps(pointer, p) for p in asked["refs"]):
                 continue
             if any(pointer in pair for pair in item.get("conflicts", [])):
-                return True
+                proof = asked["subject"].get("dispute")
+                if not proof:
+                    return True
+                # The selected declaration remains mandatory evidence. Only
+                # the competing claim loses force, never its clause siblings.
+                return (signature(need) in proof["claims"]
+                        and not any(need == self.locate(p) for p in item["support"]))
             if answer.get("assertion") and not any(overlaps(pointer, p) for p in item["refs"]):
                 continue
             claims = item["subject"].get("assertions") or asked["subject"].get("premises")
