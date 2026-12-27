@@ -423,3 +423,32 @@ async def test_joint_axis_follows_subject_within_one_statement(example, request,
     await reload_and_check(person, state, valid)
     if valid:
         await submit_and_reopen(person, state)
+
+
+@pytest.mark.parametrize("role", ["both", "policy", "attribute", "opposite"])
+async def test_only_affected_dependencies_expire_on_a_multi_source_event(example, request, role):
+    _, _, y = request.node.callspec.params["example"]
+    merges = {
+        "both": "T2 为 T1 的副本，T2 不具备独立性。此前的独立性声明作废。",
+        "policy": "T2 从 T1 复制，不再是独立清单。",
+        "attribute": f"撤销关于 T2 的 {y} 列的说明。",
+        "opposite": "T2 没有复制 T1，T2 仍为独立应报清单。",
+    }
+    person, first, wire, body, plan = await example([("AA", "a")])
+    await reload_and_check(person, first, True)
+    async with SessionLocal() as session:
+        event = learning.Continue(revision=first["revision"], answer_kind="correction",
+                                  response=merges[role], consent=body.consent, share_values=body.share_values)
+        second = await learning.respond(session, person, first["id"], event)
+        valid = role in {"attribute", "opposite"}
+        assert second["progress"]["can_submit"] == valid, (
+            second["progress"]["reason"], second["knowledge"].get("gaps"), second["knowledge"]["answers"][-1])
+        await reload_and_check(person, second, valid)
+        if valid:
+            await submit_and_reopen(person, second)
+        else:
+            assert not second.get("trial")
+            with pytest.raises(Refusal) as e:
+                await trials.trial(session, person, first["id"],
+                                   trials.Trial(revision=second["revision"], period=PERIOD))
+            assert e.value.code in {"source_revoked", "no_proposal"}

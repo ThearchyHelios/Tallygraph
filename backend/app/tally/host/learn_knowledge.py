@@ -288,6 +288,17 @@ class Knowledge:
             self.issue(guess(self.carry, book), "decision", self.carry, reason="旧版待核，未推断访谈历史")
         if turn.incoming:
             self.receive(turn.incoming, state.get("progress", {}).get("issue_id"))
+            if (self.new["kind"] == "correction" and self.new["state"] == "partial"
+                    and not self.new["issue_id"] and not self.new["scope"] and not self.pending()
+                    and state.get("review_basis") and state.get("proposal")
+                    and (state.get("knowledge") or {}).get("source") == self.source):
+                # A pure restatement cannot authorize a replacement, resolve
+                # an unrelated decision or bring back expired trial evidence.
+                from .learn_evidence import identity, source_confirmation
+                relation = self.ledger.get("relation", {})
+                if (relation.get("pair") == identity(self.last) and not relation.get("pending")
+                        and source_confirmation(book, self.last, self.new["ref"])):
+                    self.new.update(state="confirmation", no_change=True, relation=digest(relation))
             if self.new["kind"] in ("correction", "decision") and self.new["state"] in (
                     "partial", "limited", "out_of_scope", "unbound") and not self.pending() and not self.new.get("no_change"):
                 slot = guess(turn.incoming["response"], self.book)
