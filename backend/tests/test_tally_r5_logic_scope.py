@@ -128,3 +128,24 @@ def test_sum_does_not_erase_a_real_dangling_connective_or_unknown_operand(item):
     for phrase in (f"{t.a} 和", f"{t.a} 或 missing=extra", f"{t.a} 且 ({t.b}", f"{t.a} 且 {t.b} 或 {t.a}"):
         text = f"分子对 {phrase} 的 {t.value} 求和。"
         assert any(g["kind"] == "structure" for g in inspect(t, text, left=[[t.A]])[0].gaps)
+
+
+def test_a_true_second_input_is_preserved_without_a_display_selector(item):
+    t = item
+    text = f"第一项合计 {t.value}。第二项对 {t.b} 的 {t.other} 求和。"
+    valid, _ = inspect(t, text, right=[[t.B]])
+    assert not valid.gaps
+    assert valid.claims[0]["conditions"][0]["slot"] == "right." + t.category
+    assert inspect(t, text)[0].gaps
+    assert inspect(t, text, population=[[t.B]], right=[])[0].gaps
+
+
+def test_reference_only_checks_cannot_supply_a_filter_or_invent_a_denominator(item):
+    t = item
+    text = (f"仅供参考的独立核查：第二项要求 {t.b} 且 {t.other} 非空。"
+            f"现行只纳入 {t.a} 的记录。合计 {t.value}。")
+    valid, _ = inspect(t, text, population=[[t.A]])
+    assert not valid.gaps
+    assert len([r for r in valid.restricted if "condition" in r]) == 2
+    assert inspect(t, text, population=[[t.A]], right=[])[0].gaps
+    assert inspect(t, text, population=[[t.A]], left=[[t.B]])[0].gaps

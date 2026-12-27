@@ -540,9 +540,13 @@ def _sections(part, book):
 def _force(visible, following, previous, book=None, start=0):
     if hasattr(book, "authority"):
         status = book.authority(start, start + len(visible))
-        if status.get("purpose") == "domain" and not status["active"]:
-            return "domain"
-        return "rule" if status["active"] else status["kind"]
+        if status["active"]:
+            return "rule"
+        # A binding requirement may govern documentation or column checks
+        # without defining membership. Preserve that use in the audit.
+        if status["kind"] == "rule" or status.get("purpose") == "domain":
+            return status.get("purpose") or "reference"
+        return status["kind"]
     # A bare trailing qualification applies to the preceding assertion. A
     # new historical example with its own operands never waives that assertion.
     if re.fullmatch(rf"\s*(?:以上|上述|此项|该条|这)?(?:仅|只)?(?:为|是|属)?(?:{NON_RULE})\s*", following, re.I):
@@ -563,6 +567,10 @@ def anchors(book: Sources, *, links=None):
     Track headings over fragments. Never carry a local numerator condition
     into another input, or a historical example into the present domain.
     """
+    yield from _anchors(book, links, book.text)
+
+
+def _anchors(book, links, narrative):
     uses = defaultdict(list)
     declarations = set()
     for target, source, name in predicate_links(book) if links is None else links:
@@ -570,6 +578,8 @@ def anchors(book: Sources, *, links=None):
         declarations.add((source.start, name, target.field))
     heading, introduced = None, False
     for part in book.parts:
+        if narrative is not book.text:
+            part = replace(part, body=narrative[part.start:part.end])
         # A standalone input heading can introduce the immediately following
         # qualification. Do not carry the role across another assertion.
         role = heading if introduced or re.match(rf"\s*(?:{LIMIT}|{FILTER})", part.body, re.I) else None
@@ -951,7 +961,21 @@ class Review:
         links = [(use, source, name) for use, source, name in predicate_links(book)
                  if not memory.unusable(book.reference(source)) and not memory.unusable(use.cite(book))
                  and not memory.superseded(use)]
-        self.needs = list(anchors(book, links=links))
+        # An ordinal may also be a name for an input. The decision ledger
+        # locates the exact selector used against the original display.
+        # Shield only those characters, retaining any attached qualification.
+        narrative = book.text
+        for answer in memory.answer_parts():
+            selector = answer.get("selector")
+            if answer["state"] == "decision" and selector and book.read(selector):
+                a, b, _ = selector
+                narrative = narrative[:a] + " " * (b-a) + narrative[b:]
+        self.needs = list(_anchors(book, links, narrative))
+        # Reverse checks must not re-introduce an inactive role by searching
+        # the unfiltered document after its predicates have been excluded.
+        self.support_text = "\n".join(
+            narrative[part.start:part.end] for paragraph in book.parts for part in _statements(book, paragraph)
+            if _active(book, part) and not memory.unusable(book.reference(part)))
         self.gaps = []
         self.claims = []
         self.restricted = []
@@ -1221,18 +1245,18 @@ class Review:
             stale = bool(re.search(NON_RULE, prose(body), re.I))
         if not informative or self.memory.unusable(loc) or stale:
             self.gap(i, "goal", "引文不能支持本次业务主张", loc)
-        if prop["unit"] and not refs.get("unit") and not mentions(self.book.text, prop["unit"]) and not (
-                prop["unit"] == "%" and re.search(RATIO, self.book.text, re.I)):
+        if prop["unit"] and not refs.get("unit") and not mentions(self.support_text, prop["unit"]) and not (
+                prop["unit"] == "%" and re.search(RATIO, self.support_text, re.I)):
             self.gap(i, "unit", "单位缺乏业务依据", loc)
         if rule.get("right") and not any(r == "right" for r in refs) and not re.search(
-                rf"{RATIO}|{ROLES['right']}|[%％/]", self.book.text, re.I):
+                rf"{RATIO}|{ROLES['right']}|[%％/]", prose(self.support_text), re.I):
             self.gap(i, "right", "原文未定位分母或比率依据", loc)
         for side in ("left", "right"):
             term = rule.get(side)
             if not term or not term.get("field"):
                 continue
             field = term["field"]
-            if not mentions(self.book.text, field) and side not in basis and not re.search(SUM, body, re.I):
+            if not mentions(self.support_text, field) and side not in basis and not re.search(SUM, body, re.I):
                 self.gap(i, side, "求和列未与原文对应，请用 basis 补充原句", loc)
             elif side in basis:
                 refs[side].append(basis[side])
