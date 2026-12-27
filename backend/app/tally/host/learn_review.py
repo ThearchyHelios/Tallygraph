@@ -452,6 +452,8 @@ _COLUMN_ROLE = re.compile(rf"{_ROLE_HEAD}|{_KEY.pattern}|{ROLES['time']}|{_AXIS.
 _AXIS_BINDING = re.compile(r"分组|分析轴|维度|切分|分层|按.+分类|分区|group by|dimension", re.I)
 _COLUMN_LABEL = re.compile(r"^\s*(?:\([^()（）<>=≠≥≤]+\)|（[^()（）<>=≠≥≤]+）)")
 _ORDER = re.compile(r"分别|依次|逐项|一一|\brespectively\b", re.I)
+_COLUMN_META = re.compile(r"^\s*(?:列|字段)|(?:列|字段)\s*$")
+_COPULA = ("为", "是", "is", "：", ":")
 
 
 def _after_column(gap):
@@ -460,7 +462,14 @@ def _after_column(gap):
     return _COLUMN_LABEL.sub("", gap, count=1).strip()
 
 
+def _role_gap(gap):
+    # Strip only metadata adjoining a column/role. Never normalize an
+    # operand or remove a comparison, negation or connector in the gap.
+    return _COLUMN_META.sub("", gap).strip()
+
+
 def _members(gap):
+    gap = _role_gap(gap)
     join = _GLUE.fullmatch(gap)
     return _MEMBERS.fullmatch(gap) or join and join.lastgroup == "all"
 
@@ -499,14 +508,20 @@ def _ordered_uses(body, fields, markers):
     for (left, columns_first), (right, columns_last) in zip(runs, runs[1:]):
         if columns_first == columns_last or len(left) == len(right) == 1:
             continue
-        gap = _after_column(body[left[-1][1].end():right[0][1].start()])
-        suffix = body[right[-1][1].end():].lstrip()
-        ordered = _ORDER.search(gap) or _ORDER.match(suffix)
-        if not ordered and not (min(len(left), len(right)) > 1 and learn_evidence._MAP.fullmatch(gap)):
+        gap = _role_gap(_after_column(body[left[-1][1].end():right[0][1].start()]))
+        suffix = _role_gap(body[right[-1][1].end():])
+        ordered = _ORDER.search(gap) or _ORDER.fullmatch(suffix)
+        parallel = min(len(left), len(right)) > 1 and (
+            learn_evidence._MAP.fullmatch(gap) or len(runs) == 2 and gap.lower() in _COPULA)
+        if not ordered and not parallel:
             continue
-        link = _ORDER.sub("", gap).strip()
-        if (not ordered or len(left) != len(right) or
-                not (learn_evidence._MAP.fullmatch(link) or learn_evidence._LINK.fullmatch(link))):
+        prefix = body[:left[0][1].start()].rstrip()
+        denied = re.search(rf"(?:{learn_evidence._DENY_ROLE.pattern}|{learn_evidence._DISCLAIMER.pattern}"
+                           rf"|{NEGATIVE})$", prefix, re.I)
+        link = _ORDER.sub("", gap, count=1).strip()
+        if (denied or not ordered or len(left) != len(right) or
+                not (link.lower() in _COPULA or learn_evidence._MAP.fullmatch(link)
+                     or learn_evidence._LINK.fullmatch(link))):
             raise ValueError("列与用途缺少可核验的逐项对应")
         columns, purposes = (left, right) if columns_first else (right, left)
         for (i, _), (kind, _) in zip(columns, purposes):
@@ -525,7 +540,7 @@ def _column_uses(body, visible, fields):
     occurrence of the same column remains available, even in this clause.
     """
     markers = list(_role_markers(visible, fields))
-    direct = _ordered_uses(body, fields, markers)
+    direct = {}
     for kind, marker in markers:
         attached = []
         for i, field in enumerate(fields):
@@ -535,10 +550,12 @@ def _column_uses(body, visible, fields):
                 gap = body[marker.end():field.start()].strip()
             else:
                 continue
-            if not gap or gap.lower() in ("为", "是", "is", "：", ":"):
+            gap = _role_gap(gap)
+            if not gap or gap.lower() in _COPULA:
                 attached.append(i)
-        if len(attached) == 1 and attached[0] not in direct:
+        if len(attached) == 1:
             direct[attached[0]] = kind, marker
+    direct.update(_ordered_uses(body, fields, markers))
     uses = dict(direct)
     for i, (kind, marker) in direct.items():
         if kind == "day" or marker is None:
