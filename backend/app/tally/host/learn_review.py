@@ -447,6 +447,13 @@ _MEMBERS = re.compile(r"\s*[、,，]\s*")
 _OPEN = {"(": ")", "（": "）", "[": "]", "{": "}"}
 _COLUMN_ROLE = re.compile(rf"{_DECLARATION_TERM}|{_KEY.pattern}|{ROLES['time']}|{_AXIS.pattern}", re.I)
 _AXIS_BINDING = re.compile(r"分组|分析轴|维度|切分|分层|按.+分类|分区|group by|dimension", re.I)
+_COLUMN_LABEL = re.compile(r"^\s*(?:\([^()（）<>=≠≥≤]+\)|（[^()（）<>=≠≥≤]+）)")
+
+
+def _after_column(gap):
+    # A parenthetical label belongs to its own operand. Consume it only
+    # while testing adjacency, never in the literal or predicate scanner.
+    return _COLUMN_LABEL.sub("", gap, count=1).strip()
 
 
 def _column_uses(body, visible, fields):
@@ -468,7 +475,7 @@ def _column_uses(body, visible, fields):
         attached = []
         for i, field in enumerate(fields):
             if field.end() <= marker.start():
-                gap = body[field.end():marker.start()].strip()
+                gap = _after_column(body[field.end():marker.start()])
             elif marker.end() <= field.start():
                 gap = body[marker.end():field.start()].strip()
             else:
@@ -485,7 +492,7 @@ def _column_uses(body, visible, fields):
         j = i + step
         while 0 <= j < len(fields) and j not in direct:
             left, right = sorted((j, j-step))
-            gap = body[fields[left].end():fields[right].start()].strip()
+            gap = _after_column(body[fields[left].end():fields[right].start()])
             join = _GLUE.fullmatch(gap)
             if not (_MEMBERS.fullmatch(gap) or join and join.lastgroup == "all"):
                 break
