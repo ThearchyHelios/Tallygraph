@@ -236,6 +236,10 @@ def same_subject(row, slot, kind, question, subject, refs, paths):
     if old.get("periods") and subject["periods"] and old["periods"] != subject["periods"]:
         return False
     if old.get("offer") and subject["offer"]:
+        # A projection can recur at distinct source obligations. An omitted
+        # citation can still be resolved by the offer, a disjoint one cannot.
+        if row["refs"] and refs and not shared:
+            return False
         return old["offer"] == subject["offer"] or bool(
             old.get("choice_key") and old["choice_key"] == subject["choice_key"])
     if not slot_match(slot, row["slot"]) and not (

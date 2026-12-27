@@ -114,7 +114,7 @@ def edit_for(prior, path, need, *, bound=()):
     for rule in prior["variants"] if prior else ():
         old.update(atoms(rule, path))
     targets = {key: test for key, test in old.items()
-               if (key in bound if bound else family(test["op"]) == family(need.op))}
+               if (not bound or key in bound) and family(test["op"]) == family(need.op)}
     if any(exact_atom(test, need) for test in targets.values()):
         return {"path": path, "unchanged": True}
     if len(targets) > 1:

@@ -46,12 +46,23 @@ def _summary(rule):
     return "。".join(parts)
 
 
-def executable_choices(prop):
+def choice_paths(plans, paths, index):
+    """A third alternative can conceal a contrast in the branch structure."""
+    selected = plans[index]
+    result = list(paths)
+    for other in plans:
+        if other != selected and all(selected.get(k) == other.get(k) for k in result):
+            result.extend(p for p in differing([selected, other]) if p.endswith(".$logic")
+                          and any(root(p) == root(k) for k in paths))
+    return result
+
+
+def executable_choices(prop, *, focus=()):
     """Project the normalized offer using the very same effect IDs as the ledger."""
     plans = effects(prop)
-    paths = differing(plans)
-    return [dict(id=digest(plan), number=i, summary=_summary(rule), paths=list(paths))
-            for i, (rule, plan) in enumerate(zip(prop["variants"], plans), 1)]
+    paths = focus or differing(plans)
+    return [dict(id=digest(plan), number=i+1, summary=_summary(rule), paths=choice_paths(plans, paths, i))
+            for i, (rule, plan) in enumerate(zip(prop["variants"], plans))]
 
 
 _ACTOR = re.compile(
@@ -398,27 +409,28 @@ def _description_error(text, prop, index, paths, tables, focus):
                 return path
 
 
-def description_differences(prop, tables, *, focus):
+def description_differences(prop, tables, *, focus, question=""):
     """Keep the option and execution position available to downstream checks."""
     # After selection the contrast is no longer present in a singleton
     # draft. Resolve an omitted role from the original interview then.
     paths = differing(effects(prop)) or sorted(focus)
     descriptions = [(i, v["meaning"]) for i, v in enumerate(prop["variants"])]
-    for piece in parse(prop.get("question", "")):
-        number = _OPTION.match(piece.body)
-        if number and piece.body[number.end():].lstrip().startswith(("：", ":", "（", "(")):
-            index = ordinal(number[0], len(prop["variants"]))
-            if index is not None:
-                descriptions.append((index, piece.body[number.end():].strip(" ：:（()）")))
+    for prompt in dict.fromkeys((prop.get("question", ""), question)):
+        for piece in parse(prompt):
+            number = _OPTION.match(piece.body)
+            if number and piece.body[number.end():].lstrip().startswith(("：", ":", "（", "(")):
+                index = ordinal(number[0], len(prop["variants"]))
+                if index is not None:
+                    descriptions.append((index, piece.body[number.end():].strip(" ：:（()）")))
     for i, text in descriptions:
         if slot := _description_error(text, prop, i, paths, tables, focus):
             yield i, slot
 
 
-def description_conflicts(prop, tables, *, focus):
+def description_conflicts(prop, tables, *, focus, question=""):
     """Never let a label or a numbered explanation reverse a displayed calculation."""
     return [f"候选 {i+1} 说明与执行不一致（{slot}）"
-            for i, slot in description_differences(prop, tables, focus=focus)]
+            for i, slot in description_differences(prop, tables, focus=focus, question=question)]
 
 
 def boundary_indices(piece, options, paths, recorded, required):

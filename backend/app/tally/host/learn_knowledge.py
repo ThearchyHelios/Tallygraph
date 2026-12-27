@@ -14,8 +14,8 @@ from .learn_claims import (
     publish, question_terms, replay, same_subject, signature, statements,
 )
 from .learn_decision import (
-    affirmative, boundary, components, description_conflicts, description_differences, executable_choices, indirect_withdrawal,
-    mentions_withdrawal, named_indices, ordinal, parse, position, positioned, previous_vote, references,
+    affirmative, boundary, choice_paths, components, description_conflicts, description_differences, executable_choices,
+    indirect_withdrawal, mentions_withdrawal, named_indices, ordinal, parse, position, positioned, previous_vote, references,
     selector_spans, withdrawal, withdrawal_owner,
 )
 from .learn_review import (
@@ -122,12 +122,13 @@ def offered_choices(state, issue_id, *, include_execution=False):
     prop = display["value"]
     order = [digest(plan) for plan in effects(prop)]
     question = asked["value"]
-    if (len(order) != question["options"] or description_conflicts(prop, state["tables"], focus=question["paths"])
+    if (len(order) != question["options"] or description_conflicts(
+            prop, state["tables"], focus=question["paths"], question=question["question"])
             or question["order"] and question["order"] != order):
         return
     offer = {"revision": asked["revision"], "question": question["question"], "variants": deepcopy(prop["variants"])}
     if include_execution:
-        offer["execution"] = executable_choices(prop)
+        offer["execution"] = executable_choices(prop, focus=question["paths"])
     return offer
 
 
@@ -258,7 +259,43 @@ def _selected_rule(row, vote, display):
     return display["variants"][index]
 
 
+def _applied_revision(row, answer):
+    return (row["state"] == "evidenced" and row["kind"] == "decision" and answer is not None
+            and answer["state"] == "correction" and bool(answer.get("replaces"))
+            and row.get("report") == row.get("answer") == answer["revision"])
+
+
+def _matches_report(row, answer, proposal, book):
+    """Check a statement at its own position, including a menu-free decision."""
+    text = book.read(answer.get("basis", answer["ref"]))
+    if not text:
+        return False
+    addressed = (row["kind"] == "decision" and answer["state"] in ("decision", "correction")
+                 and len(answer["applies"]) == 1)
+    slot = answer["applies"][0] if addressed else row["slot"]
+    needs = [n for n in statements(text, book) if slot_match(n.slot, slot)]
+    if not needs or any(n.choice or n.background or n.period for n in needs):
+        return False
+    if answer["state"] == "fact" and not Knowledge.report_target(row, needs):
+        return False
+    source = Sources({"materials": text, "tables": book.tables})
+    for need in needs:
+        if addressed and need.kind == "test" and root(need.slot) == "condition" and root(slot) in INPUTS:
+            need = replace(need, slot=root(slot)+"."+need.field)
+        if not all(report_matches(need, proposal, v, source) for v in proposal["variants"]):
+            return False
+    if root(slot) in ("identity", "time", "roster"):
+        link = proposal.get("roster" if root(slot) == "roster" else "fact")
+        return bool(link and all(n.kind == "key" and n.value in link["keys"]
+                                 or n.kind == "day" and n.value == link["day"] for n in needs))
+    return True
+
+
 def _matches_decision(row, proposal, plans, book, locate, vote, display):
+    if not vote:
+        return False
+    if _applied_revision(row, vote) or "selected" not in row and "polar" not in row:
+        return _matches_report(row, vote, proposal, book)
     original = None
     if "selected" in row:
         original = _selected_rule(row, vote, display)
@@ -282,16 +319,20 @@ def decision_gaps(state, *, book=None) -> list[dict]:
     ledger = dict(state.get("knowledge") or {})
     if not prop or not prop.get("variants") or not ledger:
         return []
+    damaged = False
     try:
         replay(ledger)  # Replaces only top-level views on the private copy.
     except Refusal:
+        damaged = True
+    answers = {(part["issue_id"], part["revision"]): part for answer in ledger.get("answers", ())
+               for part in answer.get("parts", (answer,)) if part["state"] in ("decision", "correction")}
+    rows = [r for r in ledger.get("issues", ()) if not live(r)
+            and (r["state"] == "decided" or _applied_revision(r, answers.get((r["id"], r.get("answer")))))]
+    if damaged:
         return [dict(slot=r["slot"], issue_id=r["id"], reason="决定事件或引用顺序不一致，请恢复原访谈记录。")
-                for r in ledger.get("issues", ()) if r["state"] == "decided" and not live(r)]
-    rows = [r for r in ledger.get("issues", ()) if r["state"] == "decided" and not live(r)]
+                for r in rows]
     if not rows:
         return []
-    answers = {(part["issue_id"], part["revision"]): part for answer in ledger["answers"]
-               for part in answer.get("parts", (answer,)) if part["state"] == "decision"}
     events = {e["id"]: e for e in ledger.get("events", ())}
     plans = effects(prop)
     if book is None:
@@ -306,14 +347,17 @@ def decision_gaps(state, *, book=None) -> list[dict]:
     gaps = []
     for row in rows:
         answer = answers.get((row["id"], row.get("answer")))
-        interview = events.get(answer.get("interview")) if answer else None
+        interview = events.get(answer.get("interview", row.get("interview"))) if answer else None
         display = events.get(answer.get("display")) if answer else None
         paths = answer["applies"] if answer else row["paths"]
         gap = dict(slot=paths[0] if len(paths) == 1 else row["slot"], issue_id=row["id"])
         if answer:
             gap["ref"] = list(answer.get("basis", answer["ref"]))
         if (not interview or interview["kind"] != "asked" or interview["value"]["actor"] != answer["actor"]
-                or not book.read(answer["ref"]) or not book.read(gap["ref"])):
+                or interview["revision"] >= answer["revision"] or not book.read(answer["ref"])
+                or not book.read(gap["ref"]) or not answer["ref"][0] <= gap["ref"][0] < gap["ref"][1] <= answer["ref"][1]
+                or display and (display["kind"] != "options" or display["dependencies"] != [interview["id"]]
+                                or display["source"] != interview["source"] or display["revision"] != interview["revision"])):
             gap["reason"] = "当前决定无法对应原访谈、答复人或原话，请恢复该版记录后重核。"
         elif not _matches_decision(row, prop, plans, book, locate, answer, display and display["value"]):
             gap["reason"] = "执行条件与当前决定不一致，请恢复所选条件或基于原访谈明确修订。"
@@ -509,6 +553,11 @@ class Knowledge:
                    "impact": impact or IMPACT[root(slot)], "reason": reason, "paths": []}
             self.issues.append(row)
         if live(row):
+            if (options and question and row["asked"] and row["asked"][-1]["revision"] < self.rev
+                    and (prior := self.interview(row)) and prior["options"] and not self.display(row)):
+                # A contradictory or unbound display gave no usable order.
+                # Preserve that event and allow a corrected comparison.
+                row["reopened"] = self.rev
             if (options and question and self.new and self.new["state"] == "withdrawal"
                     and row["id"] == self.new["issue_id"]):
                 # A fresh comparison after withdrawal has its own revision.
@@ -613,10 +662,13 @@ class Knowledge:
 
     def current_vote(self, row):
         """An unresolved challenge suspends use without erasing the original act."""
-        if not row or not row.get("answer") or row["state"] != "decided" and not row.get("concern"):
+        if not row or not row.get("answer"):
             return
         prior = self.answer_for(row)
-        if prior and prior["state"] == "decision" and prior["actor"] == self.turn.actor:
+        if not prior or prior["actor"] != self.turn.actor:
+            return
+        if (prior["state"] == "decision" and (row["state"] == "decided" or row.get("concern"))
+                or _applied_revision(row, prior) and prior.get("interview")):
             return prior
 
     def prior_match(self, row, prior, display, text, claims):
@@ -762,9 +814,9 @@ class Knowledge:
                     or asked["order"] and asked["order"] != [digest(v) for v in plans]
                     or not asked["order"] and prop.get("question") != asked["question"]):
                 continue
-            if errors := description_conflicts(prop, self.book.tables, focus=asked["paths"]):
-                row.update(state="open", reason="、".join(errors))
-                self.actions.append("原展示未绑定。请更正" + row["reason"])
+            if errors := description_conflicts(prop, self.book.tables, focus=asked["paths"], question=asked["question"]):
+                row.update(state="open", reason="、".join(errors)+"，请更正说明后重新展示原问题。")
+                self.actions.append("原展示未绑定。" + row["reason"])
                 continue
             append_event(self.ledger, "options", prop, dependencies=[row["interview"]])
             row["subject"].update(offer=alternative_key(plans, asked["paths"]),
@@ -1034,7 +1086,8 @@ class Knowledge:
             # A separate objection can constrain an explicit change. choose()
             # will check every objection and qualifier against the same offer.
             act = next((p for p in acts if p.act not in ("context", "position", "reject")), None)
-            if not act or act.act != "change":
+            targeted = record["kind"] == "correction" and explicit == row["id"]
+            if not act or act.act != "change" and not (targeted and act.act in ("statement", "choose")):
                 continue
             selector = ordinal(act.payload, len(options))
             if selector is None and choose(text, display, paths, self.book, recorded=self.sources(row)) is None:
@@ -1115,6 +1168,8 @@ class Knowledge:
             prior = self.revoke(row, "有明确修订，须重新核对此项", "superseded")
             row.update(state="revised", report=self.rev)
             record.update(replaces=prior["revision"], issue_id=row["id"])
+            if prior.get("interview"):
+                record["interview"] = prior["interview"]
         else:
             record["issue_id"] = ""
         record.update(state="correction", applies=[slot])
@@ -1345,7 +1400,7 @@ class Knowledge:
             return
         asked = self.interview(item)
         display = self.display(item) if asked and asked["options"] and linked_display(item, asked) else None
-        if display and description_conflicts(display, self.book.tables, focus=asked["paths"]):
+        if display and description_conflicts(display, self.book.tables, focus=asked["paths"], question=asked["question"]):
             record["state"] = "unbound"
             if live(item):
                 item.update(state="open", reopened=self.rev, reason="原展示说明与实际计算冲突，须更正候选。")
@@ -1397,7 +1452,7 @@ class Knowledge:
             return
         record.update(state="partial")
         if not replacing:
-            item.update(state="partial", reason="答复未唯一确定待选解释")
+            item.update(state="partial", reason="答复未唯一确定待选解释，请对照原问题明确作用位置和执行条件。")
         if display and re.search(UNDECIDED, text, re.I):
             # An ordinal, its address and its explanation can be separate
             # clauses. Keep the entire contiguous act for choose() to prove.
@@ -1519,12 +1574,7 @@ class Knowledge:
             plan = plans[index]
             if "choice" in record:
                 record["choice_id"] = digest(plan)
-            # With three options a third field change can hide the fact that
-            # the other two differ only in how the same atoms are connected.
-            for other in plans:
-                if other != plan and all(plan.get(k) == other.get(k) for k in paths):
-                    paths.extend(p for p in differing([plan, other]) if p.endswith(".$logic")
-                                 and any(root(p) == root(k) for k in paths))
+            paths = choice_paths(plans, paths, index)
             item["selected"] = {k: plan.get(k) for k in paths}
             item["contrast"] = contrast(display, paths, index)
             item["support"] = self.choice_support(item, paths, index)
@@ -1676,8 +1726,9 @@ class Knowledge:
         changes = []
         for row in self.issues:
             display = self.display(row)
-            if row["state"] == "decided":
-                if not _matches_decision(row, proposal, plans, self.book, self.locate, self.answer_for(row), display):
+            vote = self.answer_for(row) if row.get("answer") else None
+            if row["state"] == "decided" or _applied_revision(row, vote):
+                if not _matches_decision(row, proposal, plans, self.book, self.locate, vote, display):
                     errors.append(row["slot"])
             # Selecting from the originally shown alternatives remains possible
             # after an intermediate draft containing only one of them.
@@ -1834,26 +1885,8 @@ class Knowledge:
                 continue
             answer = next((a for a in self.answers if a["revision"] == row.get("report")
                            and a["issue_id"] == row["id"] and a["state"] in ("fact", "correction")), None)
-            if not answer or not self.book.read(answer["ref"]):
-                continue
-            slot = row["slot"]
-            text = self.book.read(answer["ref"])
-            source = Sources({"materials": text, "tables": self.book.tables})
-            needs = [n for n in statements(text, self.book) if slot_match(n.slot, slot)]
-            if not needs or any(n.choice or n.background or n.period for n in needs):
-                continue
-            if row["state"] == "reported" and not self.report_target(row, needs):
-                continue
-            if any(not report_matches(n, proposal, v, source) for n in needs for v in proposal["variants"]):
-                continue
-            if root(slot) in ("identity", "time", "roster"):
-                link = proposal.get("roster" if root(slot) == "roster" else "fact")
-                if not link or any(n.kind not in ("day", "key") for n in needs):
-                    continue
-                if any(n.kind == "key" and n.value not in link["keys"] or n.kind == "day" and n.value != link["day"]
-                       for n in needs):
-                    continue
-            row.update(state="evidenced", reason="补充内容已与该项主张核对，未作审批", answer=answer["revision"])
+            if answer and _matches_report(row, answer, proposal, self.book):
+                row.update(state="evidenced", reason="补充内容已与该项主张核对，未作审批", answer=answer["revision"])
 
     @staticmethod
     def report_target(item, needs):
