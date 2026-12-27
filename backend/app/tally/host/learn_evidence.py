@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
-from dataclasses import replace
 
 from ..contracts import digest
 from ..tsm.knowledge import Proposal
@@ -887,30 +886,6 @@ def axis_links(book, prop):
     return [(x, y, section) for x, y, section in mapping[0] if x in prop["axes"]]
 
 
-def _grain_role(book, need):
-    """Distinguish separately labelled operands of a single enumeration."""
-    from .learn_authority_coverage import _LIST
-
-    if need.kind != "key":
-        return need.kind
-    text = prose(need.text(book))
-    if not {"axes", "time"}.intersection(roles(book.names.sub(" ", text))):
-        return need.kind
-    parts = _LIST.split(text)
-    # Unlabelled continuations remain keys. Never demote a key because the
-    # proposal also uses it as a grouping field.
-    if not any("identity" in roles(book.names.sub(" ", part)) and book.fields(part) for part in parts):
-        return need.kind
-    occurrences = [s for s in parts if need.value in book.fields(s)]
-    if len(occurrences) == 1 and book.fields(occurrences[0]) == (need.value,):
-        local = set(roles(book.names.sub(" ", occurrences[0]))) & {"identity", "time", "axes"}
-        if local == {"axes"}:
-            return "axis"
-        if local == {"time"}:
-            return "day"
-    return need.kind
-
-
 def _direction(book, sections, declarations, a, b, cols, fk, rk, cross_source):
     actual, controls, references, cited = _roles(declarations)
     if any(role == "derived" and name in {a, b} for name, role, _ in declarations):
@@ -1011,13 +986,6 @@ def _binding(book, proposal, usable, needs, exclusions, audit):
         owner = _owner(book, n.start, n.end)
         if (source and not source & {a, b}) or (owner and owner not in sides):
             continue
-        role = _grain_role(book, n)
-        if role == "axis":
-            if n.value not in proposal.get("axes", {}):
-                return "原件中的独立分组列未在候选中保留。", {}
-            continue
-        if role != n.kind:
-            n = replace(n, kind=role)
         if not owner and (not source and n.slot != "roster" or source == {a, b}):
             common.add(n.value)
         side = owner or (b if source == {b} or (not source and n.slot == "roster") else a)

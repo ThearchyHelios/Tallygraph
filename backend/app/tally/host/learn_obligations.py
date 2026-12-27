@@ -12,12 +12,12 @@ from .learn_sources import prose
 
 def _premises(book, prop):
     from .learn_knowledge import NONBINDING
-    from .learn_review import anchors
+    from .learn_review import anchors, matches
 
     def usable(section):
         return not NONBINDING.search(prose(section.body))
 
-    needs = [n for n in anchors(book, links=[]) if n.kind in ("key", "day")
+    needs = [n for n in anchors(book, links=[]) if n.kind in ("key", "day", "axis")
              and not n.background and not n.choice and book.authority(n.start, n.end)["active"]]
     fact, roster = prop["fact"], prop.get("roster")
     operands = []
@@ -35,11 +35,25 @@ def _premises(book, prop):
         roles = [dict(table=t, role=r, ref=p) for t, r, p in evidence._declarations(
             book, evidence._current(book, usable), events)]
         for need in needs:
+            if need.kind == "axis":
+                continue
             owners = evidence.named(prose(need.text(book)), book.tables)
             if (need.slot != "roster" and not owners - {fact["table"]}
                     and need.value in (fact["day"], *fact["keys"])):
                 operands.append(dict(kind="identity", slot="time" if need.value == fact["day"] else "identity",
                                      table=fact["table"], field=need.value, ref=need.cite(book)))
+    # Use the same resolved occurrences and axis membership as Review. A
+    # grouping column must not disappear when it is no longer parsed as a key.
+    selected = {link["table"] for link in (fact, roster) if link}
+    for need in needs:
+        if need.kind != "axis":
+            continue
+        owner = evidence._owner(book, need.start, need.end)
+        names = evidence.named(prose(need.text(book)), book.tables)
+        if (owner and owner not in selected) or (names and not names & selected):
+            continue
+        if not matches(need, prop, prop["variants"][0], book, {}):
+            raise agent.Repair("原件中的独立分组列未在候选中保留。")
     for item in roles:
         slot = item["role"]
         if slot in ("fact", "roster") and prop.get(slot) and item["table"] == prop[slot]["table"]:
