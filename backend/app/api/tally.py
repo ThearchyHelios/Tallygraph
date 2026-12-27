@@ -34,6 +34,7 @@ Actor = Annotated[Principal, Depends(current_principal)]
 
 
 class Submit(Contract):
+    request_id: Member | None = None
     definition: Definition
     previous: Member | None = None
 
@@ -157,7 +158,9 @@ async def draft_view(s: AsyncSession, draft: TallyDraft, *, full: bool = True) -
 
 @router.post("/drafts")
 async def draft(body: Submit, s: Session, p: Actor) -> Json:
-    return await draft_view(s, await governance.submit(s, body.definition, p, expected=body.previous))
+    operation = governance.submission(p, "definition", body)
+    row = await governance.submit(s, body.definition, p, expected=body.previous, operation=operation)
+    return await draft_view(s, row)
 
 
 @router.get("/drafts")

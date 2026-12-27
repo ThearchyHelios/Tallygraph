@@ -120,10 +120,10 @@ export function Modeling({ catalog, refresh, reload }: { catalog: Catalog; refre
   }
   const submit = () => job.run(async () => {
     const definition = JSON.parse(text)
-    if (!impact) setImpact(await send('/impact', definition))
+    if (!impact) setImpact({ ...await send<Data>('/impact', definition), requestId: actionKey() })
     else {
-      const row = await send<Data>('/drafts', { definition, previous: impact.previous })
-      setDraft(row.id); setTab('review'); reload()
+      const row = await send<Data>('/drafts', { definition, previous: impact.previous, request_id: impact.requestId })
+      setImpact(undefined); setDraft(row.id); setTab('review'); reload()
     }
   })
   const list = versions.data?.releases ?? []

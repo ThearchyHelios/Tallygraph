@@ -1,0 +1,60 @@
+"""Study retries, historical reads and structured grounding. No live providers."""
+from copy import deepcopy
+
+import pytest
+from sqlalchemy import select
+
+from app.db.base import SessionLocal, new_id
+from app.db.models_tally import TallyDraft, TallyEvent
+from app.tally.contracts import Refusal, digest
+from app.tally.host import governance, learn_protocol, trials
+from tests.test_tally_r4_guard_models import wire  # noqa: F401
+from tests.test_tally_r5_flow import example  # noqa: F401
+
+
+async def test_draft_intent_survives_session_boundary(example):
+    p, item, transport, _, _ = await example([("AA", "J"), ("BB", "K")], values=False)
+    uid = item["id"]
+    body = trials.Decision(revision=item["revision"], request_id=new_id(), independent=True,
+                           index=0, basis="当期核对独立来源及完整关联")
+    async with SessionLocal() as s:
+        assert (await trials.decide(s, p, uid, body, preview=True))["risk"] == "new"
+        key, intent = governance.submission(p, ["study", uid], body)
+        assert await s.get(TallyEvent, key) is None
+        row = await trials.decide(s, p, uid, body)
+        first, fingerprint = row.id, row.fingerprint
+    async with SessionLocal() as s:
+        retry = await trials.decide(s, p, uid, body)
+        assert (retry.id, retry.fingerprint) == (first, fingerprint)
+        assert not await governance.reviews(s, first)
+        receipt = await s.get(TallyEvent, key)
+        assert receipt.details == dict(intent=intent, draft=first, fingerprint=fingerprint)
+        for change in (dict(basis="新依据"), dict(independent=False), dict(revision=body.revision + 1)):
+            with pytest.raises(Refusal) as e:
+                await trials.decide(s, p, uid, body.model_copy(update=change))
+            assert e.value.status == 409 and e.value.code == "request_conflict"
+        assert list(await s.scalars(select(TallyDraft.id).where(TallyDraft.fingerprint == fingerprint))) == [first]
+        ids = {first}
+        for key in (new_id(), None, None):
+            other = await trials.decide(s, p, uid, body.model_copy(update=dict(request_id=key)))
+            assert other.id not in ids and not await governance.reviews(s, other.id)
+            ids.add(other.id)
+        assert len(ids) == 4 and len(transport.requests) == 1
+        with pytest.raises(Refusal):
+            await trials.decide(s, p, uid, body.model_copy(update=dict(request_id=new_id(), independent=False)))
+
+
+def test_grounded_receipt_tracks_exact_interpretation():
+    state = {"knowledge": {"events": [], "scope": "s", "revision": 1},
+             "tables": {"t": "v1"}, "materials": "A B", "proposal": {"op": "count"}}
+    ledger = state["knowledge"]
+    value = dict(version=1, rule=digest(state["proposal"]), material=digest(state["materials"]),
+                 claims=[{"ref": [0, 1]}], duties=[])
+    event = dict(scope="s", source=digest([state["tables"], None]), revision=1, kind="grounding", value=value)
+    ledger["events"].append(dict(event, id=digest(event)))
+    assert learn_protocol.applicable(state)
+    for key in ("materials", "tables", "proposal", "zone"):
+        assert not learn_protocol.applicable({**state, key: "changed"})
+    broken = deepcopy(state)
+    broken["knowledge"]["events"][0]["value"]["claims"][0]["ref"] = [2, 3]
+    assert not learn_protocol.applicable(broken)

@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Literal
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal
@@ -21,7 +22,7 @@ from ..tsm.binding import Definition, Tables
 from ..tsm.importer import signature
 from ..tsm import graph
 from . import learn_eligibility, native
-from .access import Release, definition, event, manager, signer, validate_actor
+from .access import Release, definition, event, identity, manager, signer, validate_actor
 
 
 def family(d: Definition) -> str:
@@ -170,13 +171,50 @@ async def _current_learning(s, d, *, pending=False):
     require(compiled.wire() == d.wire(), "stale_learning", "审批内容与原候选的实际执行条件不符。", status=409)
 
 
-async def submit(s: AsyncSession, d: Definition, p: Principal, *, expected: str | None) -> TallyDraft:
+def submission(p, target, body):
+    """An explicit operation belongs to one principal. Equal definitions need not be the same intent."""
+    if not body.request_id:
+        return None
+    return (digest(["draft_submit", identity(p), body.request_id])[:32],
+            digest([target, body.model_dump(mode="json", exclude={"request_id"})]))
+
+
+async def prior_submission(s, p, operation):
+    if not operation:
+        return None
+    manager(p)
+    key, intent = operation
+    receipt = await s.get(TallyEvent, key, populate_existing=True)
+    if receipt is None:
+        return None
+    require(receipt.kind == "draft_submit" and receipt.actor_id == identity(p)
+            and receipt.details.get("intent") == intent,
+            "request_conflict", "同一送审操作不能更改任务、修订或送审内容。", status=409)
+    draft = await s.get(TallyDraft, receipt.details["draft"], populate_existing=True)
+    require(draft and draft.actor_id == receipt.actor_id and draft.fingerprint == receipt.details["fingerprint"],
+            "draft_changed", "送审操作无法对应原草案。", status=409)
+    # This is an authorized historical read, never a renewed eligibility grant.
+    await approval_copy(s, p, draft)
+    return draft
+
+
+async def submit(s: AsyncSession, d: Definition, p: Principal, *, expected: str | None,
+                 operation=None) -> TallyDraft:
     uid = d.program.study if isinstance(d, graph.Scoped) else None
     async with learn_eligibility.reservation(uid):
-        return await _submit(s, d, p, expected)
+        if existing := await prior_submission(s, p, operation):
+            return existing
+        try:
+            return await _submit(s, d, p, expected, operation)
+        except IntegrityError:
+            # A concurrent winner owns both rows. Roll back the losing draft before reading its receipt.
+            await s.rollback()
+            if existing := await prior_submission(s, p, operation):
+                return existing
+            raise
 
 
-async def _submit(s, d, p, expected):
+async def _submit(s, d, p, expected, operation):
     await _current_learning(s, d, pending=True)
     report = await impact(s, d, p)
     require(report["previous"] == expected, "stale_head", "当前生效版本已改变，请重新预览影响。", status=409)
@@ -193,6 +231,13 @@ async def _submit(s, d, p, expected):
                      fingerprint=digest(data),
                      model_revision=old["model_revision"] if same_model else new_id(),
                      binding_revision=old["binding_revision"] if same_binding else new_id())
+    if operation:
+        key, intent = operation
+        row.id = new_id()
+        receipt = event(p, "operation-" + key, "draft_submit", intent=intent,
+                        draft=row.id, fingerprint=row.fingerprint)
+        receipt.id = key
+        s.add(receipt)
     s.add(row)
     await s.commit()
     return row

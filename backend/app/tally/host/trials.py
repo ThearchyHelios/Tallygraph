@@ -25,6 +25,7 @@ class Trial(Contract):
 
 
 class Decision(Contract):
+    request_id: Member | None = None
     revision: int
     index: int = Field(ge=0)
     basis: Label
@@ -325,6 +326,10 @@ def model_feedback(trial, *, share: bool) -> dict:
 
 
 async def decide(s, p, uid, body, *, preview=False):
+    operation = None if preview else governance.submission(p, ["study", uid], body)
+    if existing := await governance.prior_submission(s, p, operation):
+        await learning.study(s, p, uid)
+        return existing
     task = await learning.study(s, p, uid, body.revision)
     state = task.state
     trial = state.get("trial")
@@ -372,4 +377,4 @@ async def decide(s, p, uid, body, *, preview=False):
         d.binding.calendar = Calendar(zone=state["zone"])
     if preview:
         return await governance.impact(s, d, p)
-    return await governance.submit(s, d, p, expected=state.get("previous"))
+    return await governance.submit(s, d, p, expected=state.get("previous"), operation=operation)

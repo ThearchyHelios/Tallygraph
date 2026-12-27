@@ -1267,6 +1267,8 @@ class Session:
         if item["kind"] == "material":
             return Stop("material", "该项缺少独立材料。", "补充该位置的授权原件或独立映射。", item)
         if self.already_asked(item):
+            if item.get("concern"):
+                return Stop("stalled", item["reason"], "可针对原问题明确确认、改选或撤回原决定。", item)
             return Stop("stalled", "该项已经访谈，缺少足以改变结论的新依据。", "请针对原待决项补充明确决定或新证据。", item)
         if not item["question"]:
             return self.repair(("missing", item["id"]), "先处理未决位置 " + item["slot"]
