@@ -55,6 +55,21 @@ def continuation(before, after):
                 _EXCEPTION.search(after) or re.search(NEGATIVE, before, re.I) and _admission(after)))
 
 
+def before_connector(text, word, names):
+    """A conjunction can also be a character in an unquoted identifier.
+
+    Only cut there if a second operand starts at the other end.
+    """
+    for match in _GLUE.finditer(word):
+        if not match.start() or match.lastgroup not in ("all", "any", "exclude"):
+            continue
+        rest = text[match.end():].lstrip()
+        field = names.match(rest)
+        if rest.startswith(("(", "（")) or field and OP.match(rest, field.end()):
+            return word[:match.start()]
+    return word
+
+
 @dataclass(frozen=True)
 class Formula:
     """DNF references occurrence numbers. Never collapse these by field."""

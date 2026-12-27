@@ -14,7 +14,7 @@ from ..tsm import predicates
 from ..tsm.predicates import INVERSE
 from .learn_evidence import projection_subject
 from .learn_logic import equivalent as equivalent, relation, unsupported
-from .learn_logic_text import ADMIT, OP, Formula, assemble, continuation, operand, quantified
+from .learn_logic_text import ADMIT, OP, Formula, assemble, before_connector, continuation, operand, quantified
 from .learn_sources import (
     CHOICE, CURRENT, HISTORICAL, HYPOTHETICAL, LIMIT, MISSING, NEGATIVE, NON_RULE, OBSERVED, OPTIONAL,
     QUOTED, RETIRED, ROLES, Sources, clauses, mentions, prose, ref, related, roles, root,
@@ -31,7 +31,10 @@ CLEAR = r"不(?:受限|限制|限|设条件)|无(?:限制|条件|需筛选)|全�
 _REVERSED = re.compile(r"(?<![A-Za-z0-9_.+/-])([+-]?(?:\d{4}-\d\d-\d\d|\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?))"
                        r"\s*(<=|>=|<|>|≥|≤)\s*$")
 _DIRECTION = {"<=": "ge", "≥": "le", ">=": "le", "≤": "ge", ">": "lt", "<": "gt"}
-VALUE = re.compile(r"(" + QUOTED.pattern + r")|([+-]?[A-Za-z0-9_.%/-]+|[\u4e00-\u9fff]{1,48})")
+# A change of script, a symbol inside a code or the old scanner's length
+# limit is not an operand boundary. Leave grouping and operators to TSE.
+VALUE = re.compile(r"(" + QUOTED.pattern +
+                   r""")|((?:(?!&&|\|\|)[^\s,，、;；。!！?？≠＝=<>≥≤∧∨()（）\[\]{}"'“”‘’「」])+)""")
 UNIT = re.compile(r"(?:单位|(?i:\bunit\b))\s*(?:[：:=]|是|为|用|按|(?i:is))?\s*[“「\"']?([^\s，。；、：:\"”'」,;!?）)]+)")
 UNCERTAIN = rf"{CHOICE}|{MISSING}|待核|未明确|说法不一|冲突|矛盾"
 
@@ -176,16 +179,17 @@ _DECLARATION = re.compile(
 _LIST_SEP = re.compile(r"\s*(?:、|或者?|\bor\b)\s*", re.I)
 
 
-def _raw_value(value):
+_VALUE_END = re.compile(rf"或|的(?:记录|对象)|不计|计入|除外|{CHOICE}|"
+                        rf"(?:时|则|才)+(?={ADMIT}|{COUNT}|{SUM})|{COUNT}|{SUM}", re.I)
+
+
+def _raw_value(value, book=None):
     if value.group(1):
         return value.group(1)[1:-1], value.end()
-    word = re.split(r"时|则|并且|且|才|或|以及|除外|的(?:记录|对象)|不计|计入|同时|还是", value.group(2))[0].removesuffix(".")
-    # An unquoted adjectival value may qualify a noun. Preserve quoted
-    # identifiers literally, including those containing the same particle.
-    if "的" in word:
-        head, _, noun = word.partition("的")
-        if head and noun:
-            word = head
+    word = value.group(2)
+    if book:
+        word = before_connector(value.string, word, book.names)
+    word = _VALUE_END.split(word, 1)[0].removesuffix(".")
     return word, len(word)
 
 
@@ -214,7 +218,7 @@ def _enumerated(tail, start, book):
         right = tail[sep.end():]
         if not (literal := VALUE.match(right)):
             break
-        value, length = _raw_value(literal)
+        value, length = _raw_value(literal, book)
         if not literal[1] and (not value or re.match(r"同时|还须|且|并且|以及|非\s*[(（]|\bnot\b", right, re.I)
                                or value in book.columns or OP.match(right[length:]) or re.search(UNCERTAIN, value, re.I)
                                or any(not right[length:m.start()].strip() and OP.match(right[m.end():])
@@ -714,7 +718,7 @@ def _anchors(book, links, narrative):
                         yield need((role or "condition") + "." + field, "structure", "枚举原值或括号不完整")
                         continue
                 elif value:
-                    raw, length = _raw_value(value)
+                    raw, length = _raw_value(value, book)
                     if operator in ("lt", "le", "gt", "ge") and not value.group(1):
                         raw = scalar(raw)
                     if not value[1] and (not raw or re.search(
@@ -1557,7 +1561,16 @@ class Review:
                                 and n.slot in (role, "goal"))
                 if not evidence:
                     continue  # a reduction may cite a source even without a condition
-            if self.memory.unusable(linked) or not any(a < linked[1] and linked[0] < b for a, b in evidence):
+            # An optional field citation must contain the located operand.
+            # Mere overlap could endorse a prefix, even on a different code.
+            cited = (any(linked[0] <= a and b <= linked[1] for a, b in evidence) if name
+                     else any(a < linked[1] and linked[0] < b for a, b in evidence))
+            if name and hasattr(self.book, "authority"):
+                status = self.book.authority(*linked[:2])
+                cited &= bool(status["basis"]) and all(
+                    self.book.authority(*pointer[:2])["kind"] in ("rule", "unresolved")
+                    for pointer in status["basis"])
+            if self.memory.unusable(linked) or not cited:
                 self.gap(i, key, "补充引文没有指向本位置的适用依据", linked)
         source = defaultdict(list)
         for row in expected:

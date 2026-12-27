@@ -1,10 +1,13 @@
 """Fresh synthetic material only. Use the same wire normalization as the host."""
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
 from app.tally.host import agent
 from app.tally.host.learn_grounding import bind
+from app.tally.host.learn_knowledge import Knowledge
+from app.tally.host.learn_review import Review
 from app.tally.host.learn_sources import Sources, ref
 from app.tally.host.learning import validate_proposal
 
@@ -29,6 +32,15 @@ def atom(field, value, op="eq"):
 def condition(test, quote, role="left", **changes):
     return dict(dict(slot=role + "." + test["field"], kind="condition", quote=quote,
                      op=test["op"], values=test["values"]), **changes)
+
+
+def review_gaps(book, prop, basis=None):
+    turn = SimpleNamespace(uid="synthetic", actor="synthetic", revision=1, incoming=None)
+    memory = Knowledge(dict(object="synthetic", tables=book.tables), turn, book)
+    review = Review(book, memory)
+    review.discover([])
+    locations = [book.cite(rule["quote"])[:2] for rule in prop["variants"]]
+    return review.check(dict(proposal=prop, locations=locations), basis or {})
 
 
 def test_archive_count_preserves_locations_literals_and_wire():
@@ -139,3 +151,71 @@ def test_alternatives_and_single_revision_keep_the_original_option_refs(text, qu
         assert result == {k: v for k, v in bound[i].items() if k != "variant"}
         with pytest.raises(agent.Repair):
             bind(book, revision, [dict(claim, quote=quotes[1-i])])
+
+
+@pytest.mark.parametrize("value,prefix", [
+    ("纸A-7", "纸"), ("ZX+9", "ZX"), ("Q:2", "Q"), ("甲的乙", "甲"),
+    ("蓝" * 60, "蓝" * 48), ("X#甲", "X"), ("ABΩ", "AB"),
+])
+def test_bare_codes_are_complete_in_grounding_and_legacy_review(value, prefix):
+    text = f"第一项介质={value}。"
+    full = atom("介质", value)
+    truncated = atom("介质", prefix)
+    book, prop = study(text, {"介质": "TEXT"}, variant(text, full))
+    _, wrong = study(text, {"介质": "TEXT"}, variant(text, truncated))
+    assert review_gaps(book, wrong)
+    assert not review_gaps(book, prop)
+    assert bind(book, prop, [condition(full, text)])
+    with pytest.raises(agent.Repair):
+        bind(book, wrong, [condition(truncated, text)])
+    with pytest.raises(agent.Repair):
+        bind(book, prop, [condition(full, f"介质={prefix}")])
+
+
+def test_legacy_field_basis_must_cover_its_own_active_operand():
+    text = "现行第一项介质=Q3。旧版第一项介质=B。"
+    book, prop = study(text, {"介质": "TEXT"}, variant("现行第一项介质=Q3", atom("介质", "Q3")))
+    assert not review_gaps(book, prop, {"left.介质": book.cite("介质=Q3")})
+    assert review_gaps(book, prop, {"left.介质": book.cite("介质=Q")})
+    assert review_gaps(book, prop, {"left.介质": book.cite(text)})
+
+
+@pytest.mark.parametrize("connector", ["和", "与", "并且", "且", "同时", "以及", "&&", "∧"])
+def test_token_boundary_stops_at_a_real_connector(connector):
+    text = f"第一项水压>=12{connector}渠型=和田A号。"
+    high, shape = atom("水压", 12, "ge"), atom("渠型", "和田A号")
+    book, prop = study(text, {"水压": "INT", "渠型": "TEXT"}, variant(text, {"all": [high, shape]}))
+    assert not review_gaps(book, prop)
+    assert bind(book, prop, [condition(high, text), condition(shape, text)])
+
+
+@pytest.mark.parametrize("raw", ["ZX+9、蓝Ω-7或Q:2", "[ZX+9,蓝Ω-7,Q:2]", "“ZX+9”、“蓝Ω-7”或“Q:2”"])
+def test_every_list_member_is_bound_as_one_operand(raw):
+    text = f"第一项排除介质为{raw}。"
+    values = ["ZX+9", "蓝Ω-7", "Q:2"]
+    excluded = dict(field="介质", op="not_in", values=values)
+    claim = condition(excluded, text, kind="exception")
+    book, prop = study(text, {"介质": "TEXT"}, variant(text, excluded))
+    assert not review_gaps(book, prop)
+    assert bind(book, prop, [claim])
+    for changed in [values[:-1], ["ZX+9", "蓝", "Q:2"], ["ZX+9", "蓝Ω-7", "Q"]]:
+        _, other = study(text, {"介质": "TEXT"}, variant(text, dict(excluded, values=changed)))
+        assert review_gaps(book, other)
+        with pytest.raises(agent.Repair):
+            bind(book, other, [dict(claim, values=changed)])
+
+
+@pytest.mark.parametrize("expression", ["排除介质=准时", "介质=准时除外", "介质=准时的记录不计", "介质不为准时"])
+def test_reverse_expression_keeps_the_entire_value(expression):
+    text = f"第一项{expression}。"
+    test = atom("介质", "准时", "ne")
+    book, prop = study(text, {"介质": "TEXT"}, variant(text, test))
+    assert not review_gaps(book, prop)
+    assert bind(book, prop, [condition(test, text, kind="exception")])
+
+
+def test_legacy_basis_can_include_a_reduction_before_a_pending_predicate():
+    text = "第一输入计数，第一输入水压>=18还是水压>18待定。"
+    checks = [atom("水压", 18, op) for op in ("ge", "gt")]
+    book, prop = study(text, {"水压": "INT"}, *(variant(text, t) for t in checks))
+    assert not review_gaps(book, prop, {"left.水压": book.cite(text)})
