@@ -142,6 +142,7 @@ class Need:
     logic: Formula | None = None
     index: int = -1
     force: str = "rule"
+    axis_label: str = ""
 
     def cite(self, book):
         return ref(book.text, self.start, self.end)
@@ -500,7 +501,7 @@ def _ordered_uses(body, fields, markers):
     """Zip adjacent lists in source order, never in catalog or proposal order."""
     from . import learn_evidence
 
-    uses = {}
+    uses, labels = {}, {}
     runs = [(run, True) for run in _runs(body, enumerate(fields))]
     runs.extend((run, False) for run in _runs(body, markers))
     runs.sort(key=lambda pair: pair[0][0][1].start())
@@ -518,6 +519,13 @@ def _ordered_uses(body, fields, markers):
         denied = re.search(rf"(?:{learn_evidence._DENY_ROLE.pattern}|{learn_evidence._DISCLAIMER.pattern}"
                            rf"|{NEGATIVE})$", prefix, re.I)
         link = learn_evidence.ORDERED.sub("", gap, count=1).strip()
+        # A single purpose may name a list of distinct labels. Pair actual
+        # labels, never duplicate a lone purpose to fill a missing operand.
+        if columns_first and len(right) == 1 and right[0][0] == "axis" and len(left) > 1:
+            names = learn_evidence.ordered_labels(body[right[0][1].end():])
+            if len(names) == len(set(names)) == len(left) and all(names):
+                labels.update((i, name) for (i, _), name in zip(left, names))
+                right = right * len(names)
         if (denied or not ordered or len(left) != len(right) or
                 not (link.lower() in _COPULA or learn_evidence._MAP.fullmatch(link)
                      or learn_evidence._LINK.fullmatch(link))):
@@ -529,7 +537,7 @@ def _ordered_uses(body, fields, markers):
             # The entire declaration proves the order. A substring from one
             # field to its role can omit the other members of either list.
             uses[i] = kind, None
-    return uses
+    return uses, labels
 
 
 def _column_uses(body, visible, fields):
@@ -554,7 +562,8 @@ def _column_uses(body, visible, fields):
                 attached.append(i)
         if len(attached) == 1:
             direct[attached[0]] = kind, marker
-    direct.update(_ordered_uses(body, fields, markers))
+    ordered, labels = _ordered_uses(body, fields, markers)
+    direct.update(ordered)
     uses = dict(direct)
     for i, (kind, marker) in direct.items():
         if kind == "day" or marker is None:
@@ -568,7 +577,7 @@ def _column_uses(body, visible, fields):
                 break
             uses[j] = kind, marker
             j += step
-    return uses
+    return uses, labels
 
 
 def _listed(text):
@@ -869,11 +878,11 @@ def _anchors(book, links, narrative):
             free = [m for m in book.names.finditer(visible)
                     if not any(t.span[0] <= a+m.start() < t.span[1] for t in tests)]
             try:
-                attached = _column_uses(body, visible, free)
+                attached, labels = _column_uses(body, visible, free)
                 remaining = [i for i in range(len(free)) if i not in attached]
             except ValueError as error:
                 yield need("roster" if roster else "identity", "structure", str(error))
-                attached, remaining = {}, []
+                attached, remaining, labels = {}, [], {}
             kinds = {k for k, _ in attached.values()}
             if axis and "axis" not in kinds and len(remaining) == 1 and not key_declared:
                 attached[remaining[0]] = "axis", None
@@ -889,7 +898,7 @@ def _anchors(book, links, narrative):
                 col = free[i]
                 if kind == "axis":
                     if (_RECORD.fullmatch(body) or re.search(r"不(?:作|用|按|是|需要)|可选", body)
-                            or not _AXIS_BINDING.search(visible)):
+                            or (i not in labels and not _AXIS_BINDING.search(visible))):
                         continue
                     slot = "axes." + col[0]
                 elif kind == "key":
@@ -899,6 +908,8 @@ def _anchors(book, links, narrative):
                 else:
                     slot = "roster" if roster else "time"
                 item = replace(need(slot, kind, col[0]), span=(a+col.start(), a+col.end()))
+                if i in labels:
+                    item = replace(item, axis_label=labels[i])
                 if marker and (tests or len(kinds) > 1 or _REDUCTION.search(visible)):
                     item = replace(item, start=a+min(marker.start(), col.start()),
                                    end=a+max(marker.end(), col.end()))
@@ -1087,7 +1098,8 @@ def matches(need, proposal, rule, book, basis):
     if need.kind == "named":
         return False
     if need.kind == "axis":
-        return value in proposal.get("axes", {})
+        axes = proposal.get("axes", {})
+        return value in axes and (not need.axis_label or axes[value] == need.axis_label)
     if need.kind == "ratio":
         return bool(rule.get("right"))
     if need.kind == "unit":

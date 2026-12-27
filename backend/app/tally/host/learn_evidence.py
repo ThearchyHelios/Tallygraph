@@ -685,6 +685,11 @@ _MAP = re.compile(r"(?:分别|依次|逐项|一一)?(?:对应(?:于|到)?|映射
                   r"↔|→|->|\b(?:maps? to|corresponds? to)\b", re.I)
 
 
+def ordered_labels(text):
+    """Use one list boundary for explicit business labels on either side."""
+    return [item.strip() for item in re.split(r"、|及|和|\band\b", text)]
+
+
 def _denied_grain(book, text):
     """Check the governing position before each role, column or join.
 
@@ -865,7 +870,7 @@ def _mapping(book, sections, a, b, fk, rk, axes=()):
                 spans.add((section.start, section.end))
             continue
         if not y and tables == {b} and (set(x) == targets or not rk and len(x) == len(fk)):
-            labels = [label.strip() for label in re.split(r"、|及|和|\band\b", right)]
+            labels = ordered_labels(right)
             if len(labels) == len(set(labels)) == len(x) and all(labels):
                 labeled.append((dict(zip(labels, x)), section))
                 spans.add((section.start, section.end))

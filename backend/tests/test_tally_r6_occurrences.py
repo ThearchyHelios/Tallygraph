@@ -22,3 +22,24 @@ def test_filter_operand_is_not_independent_sum_evidence(day, key, metric):
     kw = dict(day=day, keys=(key,), total=metric, axes=(), where=dict(field=metric, op="ge", values=[30]))
     assert review(*study(f"第一项合计{metric}>=30的记录。", **kw))
     assert not review(*study(f"第一项{metric}>=30合计{metric}。", **kw))
+
+
+@pytest.mark.parametrize("day,key,first,second,one,two", [
+    ("班日", "车次", "车组", "站区", "丙", "丁"),
+    ("演出日", "票号", "场号", "座区", "区域甲", "类别乙"),
+])
+@pytest.mark.parametrize("connector", ["和", "、"])
+def test_a_shared_role_over_an_ordered_list_preserves_each_label(day, key, first, second, one, two, connector):
+    # Both columns have the same physical type. Keep the binding to the
+    # displayed dimension, even if all rows give the same totals.
+    source = f"{first}{connector}{second}分别为分类 {one} {connector} {two}。"
+    def check(labels, text=source):
+        book, answer = study(text, day=day, keys=(key,), axes=(first, second))
+        answer["proposal"]["axes"] = dict(zip((first, second), labels))
+        return review(book, answer)
+
+    assert not check((one, two))
+    assert check((two, one))
+    assert check((one,))
+    assert check((one, two), source.replace(two, one))
+    assert check((one, two), source.replace("分别为", "分别不是"))
