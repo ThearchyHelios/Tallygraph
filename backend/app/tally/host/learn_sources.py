@@ -189,6 +189,12 @@ class _Statement:
     kind: str
     currency: str
     basis: tuple[tuple[int, int], ...]
+    opposition: tuple[tuple[int, int], ...] = ()
+    conflicts: tuple[tuple[int, int], ...] = ()
+
+    def retired_by(self, *spans):
+        return replace(self, kind="history", currency="retired", basis=self.basis + spans,
+                       opposition=self.opposition + spans)
 
 
 def _retirement(raw):
@@ -204,20 +210,22 @@ def _check_subject(text):
                          or _SET.search(text) or _PRESENCE.search(text) or _CONTAINS.search(text))
 
 
-def _retire(book, sequence, start, end):
+def _antecedents(book, index):
     """Trace only coordinated dependents of the immediately preceding subject."""
     from .learn_logic_text import OP, continuation
 
     def predicate(clause):
         return any(OP.match(clause, name.end()) for name in book.names.finditer(clause))
 
-    text = book.text
-    if not sequence or not re.fullmatch(r"[，,。；;\s]+", text[sequence[-1].end:start]):
+    text, sequence = book.text, book._statements
+    if not index or not re.fullmatch(r"[，,。；;\s]+", text[sequence[index-1].end:sequence[index].start]):
         return
-    i = len(sequence) - 1
+    i = index - 1
     while True:
         old = sequence[i]
-        sequence[i] = replace(old, kind="history", currency="retired", basis=old.basis + ((start, end),))
+        if old.kind not in ("rule", "domain"):
+            break
+        yield i
         if not i:
             break
         parent = sequence[i-1]
@@ -233,7 +241,6 @@ def _retire(book, sequence, start, end):
                       or _JOIN.match(current) and predicate(before) and predicate(current))):
             break
         i -= 1
-    return sequence[i].start
 
 
 def _statement(text, start, end, prior, qualifier):
@@ -291,7 +298,7 @@ class Sources:
         # Punctuation is a candidate boundary, not an obligation. Do not split
         # decimal constants, identifiers or quoted codes on ASCII dots.
         boundary = r".{1,539}?(?:[。；;！？?\n]+|!(?!=|\s*[(（])|\.(?=\s)|$)|.{1,540}"
-        heading = None
+        heading, notices = None, []
         for hit in re.finditer(boundary, prose(self.text), re.S):
             raw = self.text[hit.start():hit.end()]
             body = raw.strip()
@@ -308,9 +315,7 @@ class Sources:
                 item = _statement(self.text, lo, hi, prior, tail)
                 if not question and _retirement(self.text[lo:hi]):
                     item = replace(item, kind="history", currency="retired")
-                    first = _retire(self, group or self._statements, lo, hi)
-                    if not group and first is not None and first == self.parts[-1].start:
-                        self.parts[-1] = replace(self.parts[-1], background=True)
+                    notices.append(len(self._statements) + len(group))
                 prior = self._purpose(item, prior) if item.kind == "rule" and not question else item
                 group.append(prior)
             self._statements.extend(group)
@@ -318,17 +323,20 @@ class Sources:
                        and (heading.start, heading.end) in group[0].basis else "")
             background = bool(group) and all(s.kind not in ("rule", "unresolved") for s in group)
             part = self._part(start, start + len(body), background, context)
-            # Keep pure observations without a rule subject available to
-            # factual checks (e.g. the length of an observed window). Such
-            # observations still have no normative authority, even in full.
-            if (not (part.fields or part.roles or part.limit) and not body.endswith(("：", ":"))
-                    and group and all(s.kind == "observation" for s in group)):
-                part = replace(part, background=False)
             self.parts.append(part)
             # Bind an explicit non-rule heading only to the next statement.
             # A note in running text cannot weaken the following paragraph.
             heading = prior if body.endswith(("：", ":")) and not part.fields and background else None
         self._ends = [s.end for s in self._statements]
+        # Resolve against a complete snapshot. No earlier citation, heading or
+        # clause boundary is changed while another declaration is being read.
+        resolved = self._statements.copy()
+        for index in notices:
+            notice = self._statements[index]
+            for target in _antecedents(self, index):
+                resolved[target] = resolved[target].retired_by((notice.start, notice.end))
+        self._statements = resolved
+        self.parts = [self._project(part, list(self._overlapping(part.start, part.end))) for part in self.parts]
         self.rank = BM25([part.body for part in self.parts])
         self.catalog = [[key, col, kind] for key, t in self.tables.items() for col, kind in t["columns"].items()]
 
@@ -415,27 +423,45 @@ class Sources:
                 break
             yield item
 
-    def authority(self, start, end):
+    def disposition(self, start, end):
         """Return traceable authority for an absolute half-open original span.
 
         Keep the requested location and the governing text distinct. A short
         quote cannot strip off its context. A mixed quote cannot confer a
         blanket permission on any of its children.
         """
-        valid = 0 <= start < end <= len(self.text)
+        valid = type(start) is int and type(end) is int and 0 <= start < end <= len(self.text)
         rows = list(self._overlapping(start, end)) if valid else []
         kinds, times = {s.kind for s in rows}, {s.currency for s in rows}
         kind = next(iter(kinds)) if len(kinds) == 1 else "unknown"
-        basis = dict.fromkeys(span for s in rows for span in s.basis)
+        def pointers(spans):
+            return [ref(self.text, *span) for span in dict.fromkeys(spans)]
+
         return dict(kind=kind, active=kind == "rule", purpose=kind, ref=ref(self.text, start, end) if valid else None,
                     currency=next(iter(times)) if len(times) == 1 else "unspecified",
                     scope=roles(prose(self.text[rows[0].start:rows[-1].end])) if rows else [],
-                    basis=[ref(self.text, *span) for span in basis])
+                    basis=pointers(span for s in rows for span in s.basis),
+                    opposition=pointers(span for s in rows for span in s.opposition),
+                    conflicts=pointers(span for s in rows for span in s.conflicts))
+
+    def authority(self, start, end):
+        """The original seven-field projection of the same resolved statements."""
+        status = self.disposition(start, end)
+        del status["opposition"], status["conflicts"]
+        return status
+
+    @staticmethod
+    def _project(part, rows):
+        # A pure observed window remains available as a fact, never a rule.
+        factual = (not (part.fields or part.roles or part.limit) and not part.body.endswith(("：", ":"))
+                   and all(s.kind == "observation" for s in rows))
+        background = bool(rows) and not factual and all(s.kind not in ("rule", "unresolved") for s in rows)
+        return replace(part, background=background)
 
     def statements(self, part):
         """Apply the same span tests to a source declaration as to a condition."""
         for item in self._overlapping(part.start, part.end):
-            yield self._part(item.start, item.end, item.kind not in ("rule", "unresolved"))
+            yield self._project(self._part(item.start, item.end, False), [item])
 
     def restore_line_breaks(self, quote):
         """Reinsert a missing line ending, never a word, separator or assertion.
