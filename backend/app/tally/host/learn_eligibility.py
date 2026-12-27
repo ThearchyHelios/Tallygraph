@@ -9,7 +9,7 @@ from app.cluster.mutex import lock
 from app.db.models_tally import TallyLearningAction
 
 from ..contracts import digest
-from .learn_knowledge import live
+from .learn_knowledge import decision_gaps, live
 from .learn_protocol import applicable
 
 
@@ -33,7 +33,7 @@ def settled(state):
     return bool(proposal and applicable(state) and not (
         state.get("question") or proposal.get("question") or proposal.get("unresolved")
         or ledger.get("gaps") or ledger.get("pending_membership") or any(live(item) for item in ledger.get("issues", ()))
-        or progress.get("conflicts") or progress.get("open")
+        or progress.get("conflicts") or progress.get("open") or decision_gaps(state)
     ))
 
 

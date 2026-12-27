@@ -46,16 +46,30 @@ class Grounding(Contract):
     claims: list[Claim] = Field(min_length=1, max_length=96)
 
 
-def validate(book, answer, raw):
-    prop = answer['proposal']
+def prepare(book, prop, raw, *, needs=None, usable=None, exclusions=(), relation=None):
     try:
         claims = Grounding.model_validate(raw).model_dump(exclude_none=True)["claims"]
     except ValidationError as exc:
         # Do not echo rejected data into a subsequent model request.
         at = ".".join(map(str, exc.errors(include_input=False)[0]["loc"]))
         raise agent.Repair(f"grounding 的 {at} 结构错误，请核对版本、类型、原列、原值和连续原文。") from None
-    bound = learn_grounding.bind(book, prop, claims)
-    duties = learn_obligations.verify(book, prop, bound)
+    from .learn_review import anchors
+    bound = learn_grounding.locate(book, claims)
+    occurrences = tuple(anchors(book) if needs is None else needs)
+    duties = learn_obligations.verify(book, prop, bound, needs=occurrences, usable=usable,
+                                      exclusions=exclusions, relation=relation)
+    return bound, duties, occurrences
+
+
+def validate(book, answer, raw):
+    return finish(book, answer, prepare(book, answer["proposal"], raw))
+
+
+def finish(book, answer, prepared):
+    """Only literals may be normalized by evidence between source and rule checks."""
+    prop = answer["proposal"]
+    located, duties, occurrences = prepared
+    bound = learn_grounding.check(book, prop, located, occurrences)
     learn_grounding.align(book, answer, bound)
     return dict(version=1, rule=digest(prop), material=digest(book.text), claims=bound, duties=duties)
 

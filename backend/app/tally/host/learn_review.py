@@ -1233,6 +1233,11 @@ class Review:
             self.needs.append(target)
         self.mapped[target] = self.book.reference(source)
 
+    @property
+    def operative(self):
+        """Occurrence set for this attempt, after decisions, exclusions and corrections."""
+        return tuple(need for need in self.needs if need not in self.exempt)
+
     def discover(self, aside):
         # "Background" is a limited use of evidence, not deletion. Strong
         # current declarations cannot be waived by supplying a plausible reason.

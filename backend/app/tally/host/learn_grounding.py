@@ -178,7 +178,17 @@ def _projection(book, prop, rule, claim, needs):
         raise agent.Repair(f"{slot} 的引文未证实该输入的聚合或分组列。")
 
 
+def locate(book, claims):
+    """Seal all positions before interpreting any of the proposed roles."""
+    return [{**{key: value for key, value in claim.items() if key != "quote"},
+             "ref": _locate(book.text, claim)} for claim in claims]
+
+
 def bind(book: Sources, prop: dict, claims: list[dict]) -> list[dict]:
+    return check(book, prop, locate(book, claims), anchors(book))
+
+
+def check(book, prop, located, occurrences):
     """Return sealed, quote-free claims without changing the proposal or notes."""
     rules = prop["variants"]
 
@@ -186,14 +196,12 @@ def bind(book: Sources, prop: dict, claims: list[dict]) -> list[dict]:
     def routes(variant, role, logic):
         return _routes(book, prop, logic, dict(terms(rules[variant-1]))[role])
 
-    needs = [n for n in anchors(book) if n.kind in ("test", "input", "axis")]
+    needs = [n for n in occurrences if n.kind in ("test", "input", "axis")]
     missing = {(i, role, row, index) for i, rule in enumerate(rules, 1)
                for role, groups in terms(rule) for row, group in enumerate(groups, 1)
                for index in range(len(group))}
     bound = []
-    for proposal in claims:
-        claim = dict(proposal, ref=_locate(book.text, proposal))
-        del claim["quote"]
+    for claim in located:
         bound.append(claim)
         variants = _variants(claim, len(rules))
         kind = claim["kind"]

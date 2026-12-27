@@ -794,7 +794,7 @@ class Session:
     def binding(self, prop):
         return learn_evidence.source_binding(
             self.book, prop, self.usable,
-            needs=(n for n in self.review.needs if n not in self.review.exempt),
+            needs=self.review.operative,
             exclusions=self.memory.ledger["excluded"])
 
     def documented_pair(self, prop):
@@ -806,7 +806,7 @@ class Session:
         """
         mapped = learn_evidence.documented_control(
             self.book, prop, self.usable,
-            needs=(n for n in self.review.needs if n not in self.review.exempt))
+            needs=self.review.operative)
         if mapped:
             return mapped
         fact = prop["fact"]
@@ -919,6 +919,11 @@ class Session:
             if self.review.gaps:
                 step["gaps"] = digest(self.review.gaps)
 
+    def grounding_error(self, exc):
+        self.steps[-1]["rejected"] = "grounding"
+        return self.repair(("grounding", str(exc)), str(exc),
+                           Stop("semantic", str(exc), "按原件核对引文及对应的执行条件。"))
+
     async def consider(self, obj):
         if (self.memory.last and self.memory.new and self.memory.new["state"] == "requested"
                 and not self.stage and (set(obj) == {"question"} or len(self.memory.last["variants"]) > 1)):
@@ -941,6 +946,19 @@ class Session:
             if revoked:
                 learn_path.findings(self.work, self.turn.revision, "relation", "revoked",
                                     refs=[entry["ref"] for entry in revoked])
+        prepared = None
+        if prop and self.requires_grounding:
+            # Prove cited positions and the current relation on one index
+            # before scoped reads. Check any observed literal substitutions below.
+            relation = {}
+            try:
+                prepared = learn_protocol.prepare(
+                    self.book, prop, obj.get("grounding"), needs=self.review.operative,
+                    usable=self.usable, exclusions=self.memory.ledger["excluded"], relation=relation)
+            except agent.Repair as exc:
+                return self.grounding_error(exc)
+            self.relation = relation or None
+        elif prop and prop.get("roster"):
             gap, relation = self.binding(prop)
             if gap:
                 for i, loc in enumerate(answer["locations"]):
@@ -990,13 +1008,11 @@ class Session:
         if stop:
             return stop
         binding = None
-        if self.requires_grounding:
+        if prepared is not None:
             try:
-                binding = learn_protocol.validate(self.book, answer, obj.get("grounding"))
+                binding = learn_protocol.finish(self.book, answer, prepared)
             except agent.Repair as exc:
-                self.steps[-1]["rejected"] = "grounding"
-                return self.repair(("grounding", str(exc)), str(exc),
-                                   Stop("semantic", str(exc), "按原件核对引文及对应的执行条件。"))
+                return self.grounding_error(exc)
         gaps = self.review.check(answer, basis)
         if self.repairing:
             protected = self.memory.protect(prop, repair_paths=self.repair_paths(self.repairing[1]))
