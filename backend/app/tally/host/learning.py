@@ -203,6 +203,8 @@ def view(row):
     result.setdefault("resources", {"history": "unknown"})
     if result.get("progress"):
         progress = dict(result["progress"], can_submit=learn_eligibility.current(row))
+        if learning_turn.prior_method(result):
+            progress["trial_readonly"] = True
         if getattr(row, "in_flight", False):
             progress.update(status="error", reason="另有操作进行中或结果未明。",
                             resume="核对操作记录，待操作结束或明确恢复后继续。")

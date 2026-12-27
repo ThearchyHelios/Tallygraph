@@ -109,7 +109,8 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
       <Comparison feedback={f} />
       <Raw title="核对试算方法、来源和回执" data={item.trial} />
     </>}
-    {item.proposal.roster ? <details className="tg-details" open={!f}>
+    {item.progress?.trial_readonly ? <p className="tg-warn">原学习版本仅可复看。补充依据并重新学习后可核对新修订。</p> :
+      item.proposal.roster ? <details className="tg-details" open={!f}>
       <summary>手动核对指定期间</summary>
       <div className="tg-stack">
         <p>留空时取实收和应报记录的完整日期范围。跨度超过 3660 天时须指定期间。核对会更新本任务的试算记录，保留待决项。</p>
@@ -123,7 +124,7 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
           同批数据试算全部解释</button></div>
       </div>
     </details> : <p className="tg-warn">须先取得独立应报清单，才能核对覆盖范围。</p>}
-    {f && !blocked && !uncertain && (!canSubmit ? <p className="tg-warn">仍有待处理的问题。请按上方进度继续学习，手动试算不会解除限制。</p> :
+    {f && !item.progress?.trial_readonly && !blocked && !uncertain && (!canSubmit ? <p className="tg-warn">仍有待处理的问题。请按上方进度继续学习，手动试算不会解除限制。</p> :
       !fixed ? <p className="tg-warn">送审前请使用可固定版本的只读来源。</p> :
       f.results.length === 1 && !f.results[0].issue && f.results[0].value != null && f.results[0].proof?.complete === true &&
         <Decision item={item} run={run} review={review} />)}

@@ -101,3 +101,24 @@ def test_original_comparison_never_uses_a_newer_or_ambiguous_trial():
     assert not learning._original_comparison(dict(ledger, events=[original, original]), offer)
     original["value"]["different"] = 0
     assert not learning._original_comparison(ledger, offer)
+
+
+async def test_prior_method_only_replays_its_trial_and_cannot_charge_a_fresh_one(example, monkeypatch):
+    from app.tally.host import learning_turn
+
+    p, study, transport, _, _ = await example([("AA", "J"), ("BB", "K")])
+    uid = study["id"]
+    initial = trials.Trial(revision=study["revision"], request_id=new_id())
+    async with SessionLocal() as session:
+        current = await trials.trial(session, p, uid, initial)
+    monkeypatch.setattr(learning_turn, "implementation", lambda: "later")
+    async with SessionLocal() as session:
+        old = await trials.trial(session, p, uid, initial)
+        assert old["progress"]["trial_readonly"] and not old["progress"]["can_submit"]
+        assert old["resources"] == current["resources"] and old["trial"] == current["trial"]
+        with pytest.raises(Refusal) as denied:
+            await trials.trial(session, p, uid, trials.Trial(revision=old["revision"], request_id=new_id()))
+        assert denied.value.code == "prior_method" and denied.value.status == 409
+    async with SessionLocal() as session:
+        assert learning.view(await learning.study(session, p, uid)) == old
+        assert len(transport.requests) == 1

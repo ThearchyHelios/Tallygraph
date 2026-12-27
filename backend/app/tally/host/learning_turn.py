@@ -44,6 +44,15 @@ def implementation():
     return digest({k: sha256(p.read_bytes()).hexdigest() for k, p in modules.items()})
 
 
+def prior_method(state):
+    """A trial can replay a receipt but cannot upgrade a saved model transcript.
+
+    A release opened for a fresh observation has no learning turn yet.
+    """
+    resources = state.get("resources") or {}
+    return bool(resources.get("action") or resources.get("method")) and resources.get("method") != implementation()
+
+
 def _limit(name, default):
     try:
         value = int(os.environ.get(f"AGENTLAB_TALLY_LEARNING_{name}", default))
@@ -268,6 +277,10 @@ class Turn:
             require(earlier.status == "saved", "already_dispatched", "操作已登记，请查询操作记录，勿重复派发。",
                     status=409, action=earlier.id, state=earlier.status)
             return await replay(s, self.p, earlier)
+
+        if self.kind == "trial":
+            require(not prior_method(self.state), "prior_method",
+                    "原学习版本仅可复看，请在新修订中重新核对后试算。", status=409)
 
         if self.fresh:
             # Two clients can independently create request IDs for the same first submission.
