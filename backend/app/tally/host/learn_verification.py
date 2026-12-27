@@ -8,7 +8,7 @@ from __future__ import annotations
 from ..contracts import Refusal, digest, exact
 from ..tse import calendar, qualified
 from ..tsm import predicates
-from .learn_evidence import BOTH, named, source_roles
+from .learn_evidence import BOTH, _MAP, axis_links, named, source_roles
 from .learn_sources import Sources, prose
 
 
@@ -25,6 +25,9 @@ def _common_axes(book, prop, sides):
     if not resolved:
         facts, controls, role_refs, _ = source_roles(book, lambda section: True)
         resolved = facts == {sides["base"]} and controls == {sides["expected"]}
+    links = axis_links(book, prop)
+    mapped = {(section.start, section.end, field): target for field, target, section in links or ()}
+    aliases = {field: target for field, target, _ in links or ()}
     for part in book.parts:
         if not axes.intersection(part.fields):
             continue
@@ -46,12 +49,27 @@ def _common_axes(book, prop, sides):
             # The axis is already typed by the proposal. A positively scoped
             # joint occurrence creates a duty to compare, never an inference
             # that the two columns agree. Do not parse the role a second time.
-            if owners not in (None, both) or not fields:
-                continue
             for field in sorted(fields):
-                yield dict(kind="same" if owners else "unresolved", field=field,
-                           sides=list(sides) if owners else [], ref=book.reference(section),
+                target = mapped.get((section.start, section.end, field))
+                if not target and owners == both and field not in book.tables[sides["expected"]]["columns"]:
+                    target = aliases.get(field)
+                if target and target != field:
+                    yield dict(kind="same", field=field, peer=target, sides=list(sides),
+                               ref=book.reference(section), subject=premise, roles=role_refs)
+                    continue
+                if links is None and _MAP.search(text) and not explicit - both:
+                    yield dict(kind="unresolved", field=field, sides=[], ref=book.reference(section),
+                               subject=premise, roles=role_refs)
+                    continue
+                if not target and owners not in (None, both):
+                    continue
+                yield dict(kind="same" if owners or target else "unresolved", field=field,
+                           sides=list(sides) if owners or target else [], ref=book.reference(section),
                            subject=premise, roles=role_refs)
+
+
+def _column(rule, side):
+    return rule.get("peer", rule["field"]) if side == "expected" else rule["field"]
 
 
 def obligations(state):
@@ -78,7 +96,7 @@ def obligations(state):
             selected = []
         checks.append(dict(constraint, sides=selected))
     for rule in checks:
-        if not rule["sides"] or any(rule["field"] not in book.tables[sides[k]]["columns"] for k in rule["sides"]):
+        if not rule["sides"] or any(_column(rule, k) not in book.tables[sides[k]]["columns"] for k in rule["sides"]):
             rule.update(kind="unresolved", sides=[])
     return checks
 
@@ -86,7 +104,7 @@ def obligations(state):
 def extend(links, checks):
     """Only authorized catalog columns for the previously selected relations."""
     for side, link in links.items():
-        extra = {c["field"] for c in checks if side in c["sides"]}
+        extra = {_column(c, side) for c in checks if side in c["sides"]}
         missing = extra - set(link.fields.values()) - {link.date_column, *link.key}
         if missing:
             fields = sorted(set(link.fields.values()) | missing)
@@ -139,16 +157,18 @@ def verify(state, checks, definition, raw, period, result, witness):
     refs, errors, checked = [], [], []
     for rule in checks:
         refs.append(rule["ref"])
-        column = rule["field"]
         values, types = [], []
         try:
             for side in rule["sides"]:
+                column = _column(rule, side)
                 relation = pg.fact if side == "base" else pg.roster
                 physical = state["tables"][relation.table]["columns"][column]
                 domain = (pg.domains if side == "base" else pg.control).get(column)
                 if not domain:
                     domain = predicates.domain(physical)
                 types.append(domain)
+                if any(column not in indices[side][k]["row"] for k in keys):
+                    raise Refusal("missing", "试算缺少所声明的归属或核查列。")
                 values.append([domain.key(indices[side][k]["row"][column]) for k in keys])
             error = _validate(rule, values, types)
         except Refusal as exc:

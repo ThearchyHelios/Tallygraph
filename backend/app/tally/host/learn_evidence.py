@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
+from dataclasses import replace
 
 from ..contracts import digest
 from ..tsm.knowledge import Proposal
@@ -612,7 +613,7 @@ def documented_control(book, prop, usable, *, needs=()):
             or book.tables[a]["source_id"] == book.tables[b]["source_id"]):
         return
     fk = [fact["day"], *fact["keys"]]
-    mapping = _mapping(book, list(_current(book, usable)), a, b, fk, None)
+    mapping = _mapping(book, list(_current(book, usable)), a, b, fk, None, prop.get("axes", ()))
     if not mapping:
         return
     pairs, _ = mapping
@@ -760,7 +761,7 @@ def _labeled_columns(book, sections, a, b):
     return labels[a], labels[b]
 
 
-def _mapping(book, sections, a, b, fk, rk):
+def _mapping(book, sections, a, b, fk, rk, axes=()):
     """Join explicit column pairs or two declarations of the same semantic labels.
 
     One-to-one labels are directional. Equal counts, a sentence mentioning
@@ -771,6 +772,9 @@ def _mapping(book, sections, a, b, fk, rk):
     links, labeled, definitions, spans = [], [], [], set()
     expected = set(zip(fk, rk)) if rk else set()
     targets = set(rk) if rk else set(book.tables[b]["columns"])
+    grouping = set(axes) - set(fk)
+    projected = set(fk) | grouping
+    denied = set()
     for part, section in sections:
         text = prose(section.body)
         tables = named(text, book.tables) or named(prose(part.body), book.tables)
@@ -792,6 +796,8 @@ def _mapping(book, sections, a, b, fk, rk):
             if (any((p in x and q in y) or (q in x and p in y) for p, q in expected)
                     or not y and BOTH.search(left) and set(x).intersection(fk, targets)):
                 return None
+            denied.update((p, q) for p in x for q in y)
+            denied.update((q, p) for p in x for q in y)
             continue
         if (not y and not right.strip() and set(x) == set(fk) == targets
                 and BOTH.search(left)
@@ -808,7 +814,11 @@ def _mapping(book, sections, a, b, fk, rk):
                 labeled.append((dict(zip(labels, x)), section))
                 spans.add((section.start, section.end))
             continue
-        if not y or not (set(x) | set(y)) & (set(fk) | targets):
+        if not y and grouping.intersection(x) and named(right, book.tables) == {b}:
+            # A named counterpart with no visible operand cannot be
+            # replaced by a matching spelling elsewhere in the catalog.
+            return None
+        if not y or not (set(x) | set(y)) & (projected | targets):
             continue
         # Require the correspondence operator to belong to the fields.
         # An intervening assertion (or a negation) is not a positive link.
@@ -822,7 +832,7 @@ def _mapping(book, sections, a, b, fk, rk):
         if (first == second and len(first) == 1) or len(first) > 1 or len(second) > 1:
             return None
         if first == {b} or second == {a} or (
-                not (first or second) and not set(x) <= set(fk) and set(y) <= set(fk)):
+                not (first or second) and not set(x) <= projected and set(y) <= projected):
             x, y = y, x
         links.extend((col, other, section) for col, other in zip(x, y))
         spans.add((section.start, section.end))
@@ -845,14 +855,60 @@ def _mapping(book, sections, a, b, fk, rk):
         for section in left[label][x] + right[label][y]:
             links.append((x, y, section))
     events = _pair_events(book, a, b)
-    if any(pair in expected and not item["active"] for pair, item in events.items()):
+    if any((pair in expected or pair[0] in grouping) and not item["active"] for pair, item in events.items()):
         return None
     links = [(x, y, part) for x, y, part in links if (x, y) not in events
              or events[x, y]["active"] and part.start >= events[x, y]["ref"][0]]
     supplied = {(x, y) for x, y, _ in links}
-    if rk and (supplied - expected or any(x != y and (x, y) not in supplied for x, y in expected)):
+    assignments = {(x, y) for x, y in supplied if x in grouping}
+    # A mixed vector is a single directed assertion. Resolve every operand
+    # before projecting its identity and assignment checks separately.
+    if (assignments & denied or len({x for x, _ in assignments}) != len(assignments)
+            or len({y for _, y in assignments}) != len(assignments)
+            or any(y not in book.tables[b]["columns"] or rk and y in targets for _, y in assignments)):
+        return None
+    if rk and (supplied - expected - assignments or any(x != y and (x, y) not in supplied for x, y in expected)):
         return None
     return links, spans
+
+
+def axis_links(book, prop):
+    """Recompute the verified alignment on replay using the same original operands."""
+    from .learn_knowledge import NONBINDING
+
+    fact, control = prop["fact"], prop["roster"]
+    if not all(link.get("day") and link.get("keys") for link in (fact, control)):
+        return []
+    sections = list(_current(book, lambda p: not NONBINDING.search(prose(p.body))))
+    mapping = _mapping(book, sections, fact["table"], control["table"],
+                       [fact["day"], *fact["keys"]], [control["day"], *control["keys"]], prop["axes"])
+    if mapping is None:
+        return None
+    return [(x, y, section) for x, y, section in mapping[0] if x in prop["axes"]]
+
+
+def _grain_role(book, need):
+    """Distinguish separately labelled operands of a single enumeration."""
+    from .learn_authority_coverage import _LIST
+
+    if need.kind != "key":
+        return need.kind
+    text = prose(need.text(book))
+    if not {"axes", "time"}.intersection(roles(book.names.sub(" ", text))):
+        return need.kind
+    parts = _LIST.split(text)
+    # Unlabelled continuations remain keys. Never demote a key because the
+    # proposal also uses it as a grouping field.
+    if not any("identity" in roles(book.names.sub(" ", part)) and book.fields(part) for part in parts):
+        return need.kind
+    occurrences = [s for s in parts if need.value in book.fields(s)]
+    if len(occurrences) == 1 and book.fields(occurrences[0]) == (need.value,):
+        local = set(roles(book.names.sub(" ", occurrences[0]))) & {"identity", "time", "axes"}
+        if local == {"axes"}:
+            return "axis"
+        if local == {"time"}:
+            return "day"
+    return need.kind
 
 
 def _direction(book, sections, declarations, a, b, cols, fk, rk, cross_source):
@@ -936,7 +992,7 @@ def _binding(book, proposal, usable, needs, exclusions, audit):
     if not direction:
         return "原件与目录未能唯一支持当前事实和独立清单的方向。请核对来源角色、独立性与字段对应。", {}
     references, pending = direction
-    mapping = _mapping(book, sections, a, b, fk, rk)
+    mapping = _mapping(book, sections, a, b, fk, rk, proposal.get("axes", ()))
     if not mapping:
         return "当前键序、日期或角色配对缺少独立对应依据，须核对异名列间的关系。", {}
     pairs, mapping_spans = mapping
@@ -955,6 +1011,13 @@ def _binding(book, proposal, usable, needs, exclusions, audit):
         owner = _owner(book, n.start, n.end)
         if (source and not source & {a, b}) or (owner and owner not in sides):
             continue
+        role = _grain_role(book, n)
+        if role == "axis":
+            if n.value not in proposal.get("axes", {}):
+                return "原件中的独立分组列未在候选中保留。", {}
+            continue
+        if role != n.kind:
+            n = replace(n, kind=role)
         if not owner and (not source and n.slot != "roster" or source == {a, b}):
             common.add(n.value)
         side = owner or (b if source == {b} or (not source and n.slot == "roster") else a)
@@ -971,7 +1034,7 @@ def _binding(book, proposal, usable, needs, exclusions, audit):
             where = n.cite(book)
             if where not in references:
                 references.append(where)
-    mapped = {x for x, _, _ in pairs}
+    mapped = {x for x, _, _ in pairs if x in fk}
     supported = {n.value for n in sides[a]} | mapped
     if supplement:
         supported.update(book.fields(book.read(supplement["option"])))
@@ -980,11 +1043,15 @@ def _binding(book, proposal, usable, needs, exclusions, audit):
     if not pending and not set(fk) <= supported and references:
         pending = "需定位业务日期和各身份字段的原件依据，物理列相同不能独立证明键义。"
     if audit is not None:
+        for x, y, section in pairs:
+            if x in proposal.get("axes", {}) and x not in fk:
+                audit.append(dict(kind="requirement", slot="axes." + x, table=a, field=x, peer=y,
+                                  check="same", ref=book.reference(section)))
         for index, (name, link) in enumerate(((a, fact), (b, control))):
             operands = {(n.value, n.start, n.end): n.cite(book) for n in sides[name]}
             for pair in pairs:
                 field, section = pair[index], pair[2]
-                if field in section.fields:
+                if pair[0] in fk and field in section.fields:
                     operands[field, section.start, section.end] = book.reference(section)
             for (field, _, _), pointer in operands.items():
                 audit.append(dict(kind="identity", slot="time" if field == link["day"] else "identity",
