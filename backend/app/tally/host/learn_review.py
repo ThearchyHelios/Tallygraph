@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from ..contracts import Refusal, digest
 from ..tsm import predicates
 from ..tsm.predicates import INVERSE
+from . import agent
 from .learn_logic import equivalent as equivalent, relation, unsupported
 from .learn_logic_text import ADMIT, OP, Formula, assemble, before_connector, continuation, operand, quantified
 from .learn_sources import (
@@ -1216,13 +1217,29 @@ class Review:
         return any(n.choice and re.search(r"未定|尚未|未决|待确认|待裁决|尚无定论|未明确|待定|undecided",
                                          n.text(self.book), re.I) for n in current)
 
+    def _quote_at(self, i, quote, position):
+        if (not isinstance(position, (list, tuple)) or len(position) != 2
+                or any(type(x) is not int for x in position)
+                or not 0 <= position[0] < position[1] <= len(self.book.text)):
+            raise agent.Repair(f"候选 {i+1} 的原文区间无效。")
+        lo, hi = position
+        loc = ref(self.book.text, lo, hi)
+        actual = self.book.text[lo:hi]
+        if actual != quote:
+            # The legacy validator can supply a whitespace-normalized first
+            # match. It never certified another occurrence of that spelling.
+            if " ".join(actual.split()) != " ".join(quote.split()) or self.book.cite(quote)[:2] != [lo, hi]:
+                self.gap(i, "goal", "原文位置已失效", loc)
+        return loc
+
     def check(self, answer, basis):
-        prop, locations = answer["proposal"], answer["locations"]
+        prop, locations = answer["proposal"], answer.get("locations")
+        if locations is not None and len(locations) != len(prop["variants"]):
+            raise agent.Repair("候选与原文区间未逐一对应。")
         seen = []
         for i, rule in enumerate(prop["variants"]):
-            loc = self.book.cite(rule["quote"])
-            if loc[:2] != list(locations[i]):
-                self.gap(i, "goal", "原文位置已失效", loc)
+            loc = (self.book.cite(rule["quote"]) if locations is None
+                   else self._quote_at(i, rule["quote"], locations[i]))
             impact = facets(prop, rule)
             # Name, meaning and quote cannot create distinct alternatives.
             if any(_same_calculation(rule, earlier, self.book, prop) for earlier in seen):

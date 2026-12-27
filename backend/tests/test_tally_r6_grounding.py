@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.tally.host import agent, learn_evidence
-from app.tally.host.learn_grounding import bind
+from app.tally.host.learn_grounding import align, bind
 from app.tally.host.learn_knowledge import Knowledge
 from app.tally.host.learn_review import Review, anchors
 from app.tally.host.learn_sources import Sources, ref
@@ -363,3 +363,136 @@ def test_a_source_index_window_must_not_silently_end_a_value():
     assert review_gaps(book, prop)
     with pytest.raises(agent.Repair):
         bind(book, prop, [condition(truncated, prefix)])
+
+
+def _review_at(book, answer):
+    turn = SimpleNamespace(uid="synthetic", actor="synthetic", revision=1, incoming=None)
+    memory = Knowledge(dict(object="synthetic", tables=book.tables), turn, book)
+    result = Review(book, memory)
+    result.discover([])
+    result.check(answer, {})
+    return result
+
+
+def _proposed(text, columns, *variants):
+    from app.tally.host.learn_knowledge import proposal_input
+
+    book, prop = study(text, columns, *variants)
+    return book, validate_proposal(proposal_input(prop), book.tables, text)
+
+
+@pytest.mark.parametrize("field,kind,test,operand", [
+    ("介质", "TEXT", atom("介质", "纸+6"), "介质=纸+6"),
+    ("水压", "INT", atom("水压", 18, "ge"), "水压>=18"),
+])
+def test_review_keeps_the_supplied_whole_quote_occurrence(field, kind, test, operand):
+    quote = f"第一项{operand}。"
+    text = f"📄旧版{quote}现行{quote}"
+    book, answer = _proposed(text, {field: kind}, variant(quote, test))
+    assert _review_at(book, answer).gaps
+    start = text.rindex(quote)
+    answer["locations"] = [[start, start + len(quote)]]
+    checked = _review_at(book, answer)
+    assert not checked.gaps
+    assert checked.claims[0]["quote"] == ref(text, *answer["locations"][0])
+
+
+@pytest.mark.parametrize("history_first", [False, True])
+@pytest.mark.parametrize("broader", [False, True])
+def test_align_uses_bound_context_or_operand_and_changes_only_locations(history_first, broader):
+    quote = "第一项介质=纸+6。"
+    current, previous = "现行" + quote, "旧版" + quote
+    text = "🗂" + (previous + current if history_first else current + previous)
+    test = atom("介质", "纸+6")
+    book, answer = _proposed(text, {"介质": "TEXT"}, variant(quote, test))
+    start = text.index(current) + 2
+    claim = condition(test, current) if broader else condition(test, "介质=纸+6", start=text.index("介质", start))
+    bound = bind(book, answer["proposal"], [claim])
+    original, saved = deepcopy(answer), deepcopy(bound)
+    align(book, answer, bound)
+    assert answer == dict(original, locations=[[start, start + len(quote)]])
+    assert bound == saved
+    checked = _review_at(book, answer)
+    assert not checked.gaps
+    assert checked.claims[0]["quote"] == ref(text, start, start + len(quote))
+
+
+def test_align_keeps_variant_specific_occurrences_and_is_atomic_on_ambiguity():
+    quote = "第一项水压>=18还是水压>18？"
+    text = quote + "📝" + quote
+    tests = [atom("水压", 18, op) for op in ("ge", "gt")]
+    book, answer = _proposed(text, {"水压": "INT"}, *(variant(quote, t) for t in tests))
+    positions = [text.rindex(quote), 0]
+    claims = [condition(t, quote, variant=i, start=positions[i-1]) for i, t in enumerate(tests, 1)]
+    before = deepcopy(answer)
+    extra = dict(claims[1], start=positions[0])
+    with pytest.raises(agent.Repair):
+        align(book, answer, bind(book, answer["proposal"], [*claims, extra]))
+    assert answer == before
+    align(book, answer, bind(book, answer["proposal"], claims))
+    assert answer["locations"] == [[start, start+len(quote)] for start in positions]
+
+
+def test_shared_claim_aligns_all_variants_in_a_mixed_measure_and_open_question():
+    quote = "第一项计数，第一项水压>=18还是水压>18？"
+    text = quote + quote
+    tests = [atom("水压", 18, op) for op in ("ge", "gt")]
+    book, answer = _proposed(text, {"水压": "INT"}, *(variant(quote, t) for t in tests))
+    claims = [dict(slot="left", kind="measure", quote="第一项计数", start=len(quote))]
+    claims.extend(condition(t, quote, variant=i, start=len(quote)) for i, t in enumerate(tests, 1))
+    align(book, answer, bind(book, answer["proposal"], claims))
+    assert answer["locations"] == [[len(quote), len(text)]] * 2
+
+
+@pytest.mark.parametrize("force", ["旧版", "假设", "样本", "样本待确认"])
+def test_align_does_not_borrow_force_from_another_measure(force):
+    quote = "第一项计数。"
+    text = force + quote + "现行" + quote
+    for proposed in (force + quote, text):
+        book, answer = _proposed(text, {}, variant(proposed))
+        claim = dict(kind="measure", slot="left", quote=quote, start=text.rindex(quote))
+        with pytest.raises(agent.Repair):
+            align(book, answer, bind(book, answer["proposal"], [claim]))
+    book, answer = _proposed(text, {}, variant(quote))
+    inactive = dict(kind="requirement", slot="goal", quote=quote, start=text.index(quote))
+    with pytest.raises(agent.Repair):
+        align(book, answer, bind(book, answer["proposal"], [inactive]))
+
+
+def test_align_rejects_unrelated_partial_or_damaged_hints_for_repetitions():
+    quote = "第一项介质"
+    text = "第一项介质=Q3。第一项介质=Q3。"
+    test = atom("介质", "Q3")
+    book, answer = _proposed(text, {"介质": "TEXT"}, variant(quote, test))
+    bound = bind(book, answer["proposal"], [condition(test, "介质=Q3", start=text.rindex("介质"))])
+    for hints in ([], bound, [dict(bound[0], ref=[0, len(quote), "expired"])]):
+        with pytest.raises(agent.Repair):
+            align(book, answer, hints)
+
+
+def test_shared_measure_is_the_only_hint_for_two_variants():
+    quote = "第一项计数。"
+    question = "第一项水压>=18还是水压>18？"
+    text = quote + question + quote
+    tests = [atom("水压", 18, op) for op in ("ge", "gt")]
+    book, answer = _proposed(text, {"水压": "INT"}, *(variant(quote, t) for t in tests))
+    claims = [condition(t, question, variant=i) for i, t in enumerate(tests, 1)]
+    shared = dict(kind="measure", slot="left", quote=quote, start=text.rindex(quote))
+    with pytest.raises(agent.Repair, match="候选 2"):
+        align(book, answer, bind(book, answer["proposal"], [*claims, dict(shared, variant=1)]))
+    align(book, answer, bind(book, answer["proposal"], [*claims, shared]))
+    assert answer["locations"] == [[text.rindex(quote), len(text)]] * 2
+
+
+def test_review_preserves_only_the_legacy_whitespace_location():
+    text = "第一项  计数。第一项\t计数。"
+    book, answer = _proposed(text, {}, variant("第一项 计数。"))
+    assert not _review_at(book, answer).gaps
+    assert not _review_at(book, {"proposal": answer["proposal"]}).gaps
+    with pytest.raises(agent.Repair):
+        align(book, answer, [])
+    for wrong in ([text.rindex("第一项"), len(text)], [0, 3]):
+        assert _review_at(book, dict(answer, locations=[wrong])).gaps
+    for invalid in ([-1, 3], [0, len(text)+1], [False, 7], [4, 4]):
+        with pytest.raises(agent.Repair):
+            _review_at(book, dict(answer, locations=[invalid]))

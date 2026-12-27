@@ -38,12 +38,7 @@ def _variants(claim, count):
     return (variant,)
 
 
-def _candidate_source(book, need):
-    # A verbatim quote may span a measure, a question and other clauses.
-    # Re-enter the source index at this operand, preserving its own context.
-    if need.background:
-        return False
-    status = book.authority(*(need.span or (need.start, need.end)))
+def _eligible(book, status):
     if status["active"]:
         return True
     # A question can evidence options, including the original of a later
@@ -51,6 +46,12 @@ def _candidate_source(book, need):
     # An observation framed as a question remains an observation.
     return status["kind"] == "unresolved" and not any(
         re.search(OBSERVED, prose(book.read(pointer)), re.I) for pointer in status["basis"])
+
+
+def _candidate_source(book, need):
+    # A verbatim quote may span a measure, a question and other clauses.
+    # Re-enter the source index at this operand, preserving its own context.
+    return not need.background and _eligible(book, book.authority(*(need.span or (need.start, need.end))))
 
 
 def _supported(book, matches):
@@ -212,3 +213,48 @@ def bind(book: Sources, prop: dict, claims: list[dict]) -> list[dict]:
         field = dict(terms(rules[i-1]))[role][row-1][index]["field"]
         raise agent.Repair(f"候选 {i} 的 {role}.{field} 第 {row} 分支缺少完整的条件引用。")
     return bound
+
+
+def _quote_location(book, quote, hints, variant):
+    """Locate the entire variant quote, never just its supporting operand."""
+    start = book.text.find(quote)
+    if not quote or start < 0:
+        raise agent.Repair(f"候选 {variant} 须逐字引用连续原文，保留原有空白。")
+    repeated = book.text.find(quote, start + 1) >= 0
+    selected = None
+    while start >= 0:
+        end = start + len(quote)
+        # A precise operand may be inside the quote, or its citation may
+        # include more context. A partial overlap proves neither location.
+        if not repeated or any(start <= a < b <= end or a <= start < end <= b for a, b in hints):
+            status = book.authority(start, end)
+            valid = _eligible(book, status)
+            if status["kind"] == "unknown":
+                # A measure and an open question can share one sentence.
+                # Neither can confer rule authority on an inactive neighbor.
+                valid = bool(status["basis"]) and all(
+                    _eligible(book, book.authority(*p[:2])) for p in status["basis"])
+            if valid:
+                if selected is not None:
+                    raise agent.Repair(f"候选 {variant} 有多处合格引文，请用原文上下文或主张 start 消歧。")
+                selected = [start, end]
+        start = book.text.find(quote, start + 1)
+    if selected is None:
+        if repeated:
+            raise agent.Repair(f"候选 {variant} 引文重复，未找到合格的对应位置，请核对主张 start 和上下文。")
+        raise agent.Repair(f"候选 {variant} 未定位合格的原文区间，请核对引文自身效力和主张位置。")
+    return selected
+
+
+def align(book: Sources, answer: dict, bound: list[dict]) -> None:
+    """Resolve all candidate positions atomically after bind, before Review."""
+    rules = answer["proposal"]["variants"]
+    hints = [[] for _ in rules]
+    for claim in bound:
+        pointer = claim["ref"]
+        if not book.read(pointer) or claim.get("start", pointer[0]) != pointer[0]:
+            raise agent.Repair("主张引文与原件区间已不一致，请重新核对。")
+        for i in _variants(claim, len(rules)):
+            hints[i-1].append(pointer[:2])
+    answer["locations"] = [_quote_location(book, rule["quote"], hints[i], i+1)
+                           for i, rule in enumerate(rules)]
