@@ -103,3 +103,55 @@ def test_replacement_retires_only_the_affected_source_and_preserves_its_counterp
     assert not gap and relation["pair"]["roster"]["table"] == "W3"
     assert not any("R8" in Sources(state).read(p) for p in relation["references"])
     assert proof.source_roles(Sources(state), lambda part: True)[:2] == ({"P4"}, {"W3"})
+
+
+def counted(domain, description):
+    # Identical projections eliminate any measurement/column shortcut.
+    state = study(domain)
+    state["tables"]["P4"]["columns"] = dict(state["tables"]["R8"]["columns"])
+    state["tables"]["R8"].update(source_id="external", snapshot_id="separate")
+    state["proposal"]["variants"][0].update(left=dict(op="count", where=[], field=None),
+                                            meaning="逐日计数", quote="逐日计数")
+    key, = state["proposal"]["fact"]["keys"]
+    subject = "仪器逐批采集" if domain == "lab" else "各站早班装车"
+    state["materials"] = (description.format(subject=subject) + "。R8 是独立应报清单。"
+                          f"业务日 stamp。唯一键 {key}。逐日计数。")
+    return state
+
+
+@pytest.mark.parametrize("domain", ["lab", "freight"])
+@pytest.mark.parametrize("description", [
+    "P4 是{subject}的明细", "P4 提供{subject}实报记录", "receipts 为{subject}明细表",
+    "P4 是{subject}的实际明细来源", "P4：{subject}明细", "{subject}实收明细取自 P4",
+])
+def test_a_qualified_role_belongs_to_the_named_relation_not_to_the_shape(domain, description):
+    state = counted(domain, description)
+    gap, relation = binding(state)
+    assert not gap and not relation["pending"]
+    book = Sources(state)
+    assert proof.source_roles(book, lambda p: True)[:2] == ({"P4"}, {"R8"})
+    assert state["materials"].split("。")[0] in [book.read(p) for p in relation["references"]]
+    prop = state["proposal"]
+    prop["fact"], prop["roster"] = prop["roster"], prop["fact"]
+    assert binding(state)[0]
+
+
+@pytest.mark.parametrize("domain", ["lab", "freight"])
+@pytest.mark.parametrize("description", [
+    "P40 是{subject}的明细", "P4 保存关于{subject}明细的标签", "P4 用于核对{subject}明细",
+    "P4 并非{subject}明细", "有人建议 P4 作为{subject}明细", "P4 可能是{subject}明细",
+    "P4 是{subject}明细的副本", "P4 记录的字段名为“{subject}明细”",
+    "P4 是{subject}明细的说明表", "P4 是与{subject}明细相同的表",
+    "P4 是{subject}明细。W3 是{subject}明细",
+])
+def test_modifiers_cannot_launder_a_reference_or_an_ambiguous_assignment(domain, description):
+    gap, relation = binding(counted(domain, description))
+    assert gap and not relation
+
+
+@pytest.mark.parametrize("domain", ["lab", "freight"])
+def test_a_descriptive_fact_still_requires_independence(domain):
+    state = counted(domain, "P4 是{subject}的明细表")
+    assert not binding(state)[0]
+    state["materials"] = state["materials"].replace("独立应报", "应报")
+    assert binding(state)[0]

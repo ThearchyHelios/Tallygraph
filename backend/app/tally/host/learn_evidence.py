@@ -42,6 +42,12 @@ _LINK = re.compile(r"^\s*(?:表格?|文件|数据集)?\s*(?:另|也)?(?:为|是|
                    r"\b(?:an?|the|current)\b)\s*)*", re.I)
 _END = re.compile(r"(?:选用|使用|采用|取自|见|记在|记录在|来自|存放(?:在|于)|对应|依据|以|为|是|由|"
                   r"\b(?:in|from|is|use)\b|[：:=])?\s*(?:表|文件)?\s*$", re.I)
+_ASSIGN = re.compile(r"^\s*(?:表格?|文件|数据集)?\s*(?:另|也)?(?:为|是|系|作为|用作|记录|提供|记载|"
+                     r"存放|保存|承载|存储|[：:=]|\b(?:is|as|contains|records|provides)\b)\s*", re.I)
+_SUBJECT = re.compile(r"(?:\s|表格?|文件|数据集|当前|现行|本次|本批|当期|正式|业务)*")
+_FACT_HEAD = re.compile(r"[\w ()（）-]*?(?:" + _FACT_ROLE.pattern +
+                        r")(?:数据|记录|来源|文件|明细|表|集|源)*", re.I)
+_INDIRECT = re.compile(r"建议|可能|假如|如果|考虑|拟议|关于|用于|提及|对照|核对|比较|替代|参考|说明|标签|字段|不|非")
 
 
 def _current(book, usable):
@@ -64,6 +70,18 @@ def _designation(text, tag, meta):
     subject = _END.sub("", left).strip()
     if _DERIVATION.search(text):
         return "derived"
+    # A qualifier can occur inside a nominal designation. Match the entire
+    # directed relation, including its head. A column about the artifact or
+    # an operation on another artifact does not confer the artifact's role.
+    if _SUBJECT.fullmatch(_CORRECTION.sub("", left.strip())) and (link := _ASSIGN.match(right)):
+        phrase = right[link.end():].strip()
+    elif not right.strip() and _END.search(left)[0].strip():
+        phrase = subject
+    else:
+        phrase = ""
+    if (phrase and _FACT_HEAD.fullmatch(phrase) and not _REGISTER.search(phrase)
+            and not _INDIRECT.search(phrase) and not _CONTROL_ROLE.search(phrase)):
+        return "fact"
     for phrase in (noun, subject):
         role = _LINK.sub("", phrase)
         if _CONTROL_ROLE.match(role) and _REGISTER.search(role):
@@ -151,7 +169,7 @@ _OBJECT = re.compile(
     r"该|此|那份|本次|当前|的|是|为|系|来自|作为|用作|作|充当|提供|用于|作出|"
     r"独立性?|应报|应有|登记|清单|名册|实报|事实|实收|实际|明细|记录|表|数据|来源|源|"
     r"依据|说明|声明|结论|判断|认定|说法|假设|确认|保证|承诺|证明|资格|身份|角色|有效性|信息|意见|决定|"
-    r"断言|表述|描述|申明|主张|前提|认定|了|\s)")
+    r"断言|表述|描述|申明|主张|前提|了|\s)")
 _REINSTATE = re.compile(r"^(?:经(?:过)?(?:核实|复核|核对|查证)(?:后)?|现(?:已)?|正式|再次|重新|"
                         r"恢复|确认|核实|查明|证明|[：:\s])+")
 
