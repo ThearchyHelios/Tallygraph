@@ -125,9 +125,8 @@ def _assertions(book, sections):
             owners = {k for k, t in book.tables.items() if part.fields[0] in t["columns"]}
             if len(owners) == 1 and (not names or names == owners):
                 measurements.append((next(iter(owners)), part))
-        if len(names) > 1 and _DERIVATION.search(text):
-            for name in names:
-                yield name, "derived", book.reference(part)
+        # Multi-relation provenance is resolved once, in _source_events.
+        # Its origin must not be labelled a derivative of its own copy.
         if len(names) != 1:
             continue
         name, = names
@@ -189,17 +188,61 @@ def _object_role(text):
         return "roster" if control else "fact"
 
 
+def _dependent(book, names, piece):
+    """Locate the dependent, not every operand of a derivation predicate."""
+    from .active_learning import _CONTINGENT, _NEGATED_ACTION
+    from .learn_authority_coverage import _LIST
+    from .learn_knowledge import NONBINDING
+    from .learn_review import _ATTRIBUTION
+
+    text = prose(piece.payload)
+    predicate = _DERIVATION.search(text)
+    if (len(names) != 2 or not predicate or piece.act not in ("statement", "choose", "change")
+            or _DISCLAIMER.search(text) or _INDIRECT.search(text) or _CONTINGENT.search(text)
+            or _ATTRIBUTION.match(text) or NONBINDING.search(text)
+            or _NEGATED_ACTION.search(text[:predicate.start()]) or book.fields(text)):
+        return
+    operands = []
+    for name in names:
+        meta = book.tables[name]
+        places = [(text.index(label), len(label)) for label in (name, meta.get("table"), meta.get("name"))
+                  if label and mentions(text, label)]
+        if not places:
+            return
+        operands.append((*min(places), name))
+    (i, width, first), (j, _, second) = sorted(operands)
+    if i + width >= j or _LIST.search(text[i+width:j]):
+        return
+    prefix = _REINSTATE.sub("", text[:i].strip())
+    if not (_SUBJECT.fullmatch(prefix) or _object_role(prefix)):
+        return
+    # In an inverted copular assertion the predicate is the subject complement
+    # and the named dependent follows it. Otherwise it is the head relation.
+    if predicate.end() <= j and _ASSIGN.fullmatch(text[predicate.end():j]):
+        return second
+    if predicate.start() >= i + width:
+        return first
+
+
 def _source_events(book):
     """Project current, scoped objections and their explicit positive replacements."""
     from .learn_decision import parse
 
     withdrawn, restored = {}, {}
-    if not re.search(r"撤|回收|收回|取消|作废|失效|废止|有误|[不非]", book.text):
+    if not (_DERIVATION.search(book.text) or re.search(r"撤|回收|收回|取消|作废|失效|废止|有误|[不非]", book.text)):
         return withdrawn, restored
     declared = {"fact": set(), "roster": set()}
+
+    def revoke(table, role, pointer):
+        reason = ("应报清单的独立性或来源依据已撤回。" if role == "roster"
+                  else "事实来源的原件声明已撤回。")
+        withdrawn[table, role] = dict(table=table, role=role, reason=reason, ref=pointer)
+        restored.pop((table, role), None)
+
     for sentence in book.parts:
         if sentence.body.endswith(("?", "？")):
             continue
+        focus = None
         for part in book.statements(sentence):
             raw = _CORRECTION.sub("", part.body.strip())
             if not raw:
@@ -213,10 +256,19 @@ def _source_events(book):
             text = (QUOTED.sub(lambda m: m[0][1:-1], piece.payload) if direct else prose(raw))
             names = named(text, book.tables)
             if len(names) > 1:
+                # A following unqualified objection belongs to this subject
+                # within this sentence. Never transfer it to a different
+                # register simply because that was the only named one earlier.
+                focus = set()
+                if scope["active"] and (child := _dependent(book, names, piece)):
+                    focus.add(child)
+                    role = "fact" if child in declared["fact"] else "roster"
+                    revoke(child, role, book.reference(part))
                 continue
             name = next(iter(names), None)
             obj = text
             if name:
+                focus = {name}
                 meta = book.tables[name]
                 for alias in (name, meta.get("table"), meta.get("name")):
                     if alias and mentions(obj, alias):
@@ -232,14 +284,11 @@ def _source_events(book):
             if objection:
                 # A role-only reference needs a uniquely designated earlier
                 # subject. Never resolve one by physical elimination.
-                targets = {name} if name else declared[objection]
+                targets = focus if focus is not None else declared[objection]
                 if len(targets) == 1:
                     table, = targets
-                    key = table, objection
-                    reason = ("应报清单的独立性或来源依据已撤回。" if objection == "roster"
-                              else "事实来源的原件声明已撤回。")
-                    withdrawn[key] = dict(table=table, role=objection, reason=reason, ref=book.reference(part))
-                    restored.pop(key, None)
+                    if name or (table, objection) not in withdrawn:
+                        revoke(table, objection, book.reference(part))
                 continue
             if not name or not scope["active"] or _DISCLAIMER.search(text):
                 continue
