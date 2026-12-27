@@ -76,14 +76,17 @@ def test_local_authority_and_direction():
         verify(parcels("V 是 U 的副本。"))
 
 
-def trial(state, members, day="2026-04-06"):
-    period = Period(start=day, end="2026-04-07")
+def trial(state, members, *, following=None):
+    dated = [("2026-04-06", row) for row in members]
+    if following is not None:
+        dated.extend(("2026-04-07", row) for row in following)
+    period = Period(start="2026-04-06", end="2026-04-07" if following is None else "2026-04-08")
     definition = compile_rule(SimpleNamespace(id="study", revision=1, state=state), 0, "local")
     raw = {}
     for side, key in (("base", "fact"), ("expected", "roster")):
         spec = state["proposal"][key]
         raw[side] = [dict(query_id=side, index=i, row={spec["day"]: day,
-                       **dict(zip(spec["keys"], row, strict=True))}) for i, row in enumerate(members)]
+                       **dict(zip(spec["keys"], row, strict=True))}) for i, (day, row) in enumerate(dated)]
     result, witness = trials._result(definition, raw, period)
     assert result["proof"]["complete"] is True
     return learn_evidence.check_coverage(learn_evidence.coverage_basis(state), period.wire(), result, witness)
@@ -147,3 +150,68 @@ def test_unanswered_question_cannot_prove_independence():
     state["materials"] = state["materials"].replace("V 是事前应报清单。", "V 是事前应报清单？")
     with pytest.raises(agent.Repair):
         verify(state, claim(state, "V 是事前应报清单", "source", "roster"))
+
+
+def test_count_list_and_scope_are_all_binding():
+    state = parcels("每日应报2个，分别为 K13、K14。")
+    verify(state)
+    assert trial(state, [("K13",), ("K14",)])[0]["proof"]["external"]["complete"]
+    wrong = trial(state, [("K13",), ("K15",)])[0]
+    assert wrong["issue"]["proof"]["external"]["errors"][0]["reason"] == "missing"
+    with pytest.raises(agent.Repair):
+        verify(parcels("每日应报3个成员：K13、K14。"))
+
+
+def test_list_must_not_end_at_a_clause_boundary():
+    state = parcels("每日应报成员为 K13，K14。")
+    assert trial(state, [("K13",), ("K14",)])[0]["proof"]["external"]["complete"]
+    assert trial(state, [("K13",)])[1] is None
+
+
+def test_notices_are_bound_to_their_own_days_and_actions():
+    state = parcels("应报清单已签发：2026-04-06 新增 K13，2026-04-07 新增 K14。")
+    items = verify(state)
+    assert [i["check"] for i in items if "check" in i] == ["contains", "contains"]
+    assert trial(state, [("K13",)], following=[("K14",)])[0]["proof"]["external"]["complete"]
+    assert trial(state, [("K14",)], following=[("K13",)])[1] is None
+    assert trial(state, [("K13",)])[1] is None
+
+
+def test_old_and_current_change_in_one_sentence():
+    state = parcels("旧版应报清单已签发：2026-04-06 新增 K14，现行应报清单已签发：2026-04-06 撤下 K14。")
+    assert [item["kind"] for item in learn_evidence.coverage_basis(state)] == ["excludes"]
+    assert trial(state, [("K14",)])[1] is None
+    assert trial(state, [("K13",)])[0]["proof"]["external"]["complete"]
+
+
+def test_unrelated_obligations_and_withdrawn_duties_do_not_leak():
+    state = parcels("W 每日应报3个。每日应报成员为 K15。该条已撤回。现行每日应报成员为 K13。")
+    state["tables"]["W"] = dict(source_id="one", snapshot_id="fixed", table="other", columns={"aux": "TEXT"})
+    checks = learn_evidence.coverage_basis(state)
+    assert len(checks) == 1 and checks[0]["members"] == [["K13"]]
+    verify(state)
+    assert trial(state, [("K13",)])[0]["proof"]["external"]["complete"]
+
+
+def test_ordered_tuple_and_opaque_values():
+    state = survey("每日应报成员为 (“Q,7”, “R和4”)。")
+    assert trial(state, [("Q,7", "R和4")])[0]["proof"]["external"]["complete"]
+    assert trial(state, [("R和4", "Q,7")])[1] is None
+
+
+def test_signed_notice_date_and_quoted_member_are_different_operands():
+    state = parcels("清单已签发：新增 2026-04-06 “2025-03-26”。")
+    assert trial(state, [("2025-03-26",)])[0]["proof"]["external"]["complete"]
+    assert trial(state, [("2026-04-06",)])[1] is None
+    current = parcels("清单已签发：撤销 2026-04-06 K13。")
+    assert trial(current, [("K13",)])[1] is None
+    assert trial(current, [("K14",)])[0]["proof"]["external"]["complete"]
+
+
+def test_coverage_evidence_cannot_transfer_across_versions():
+    state = parcels("每日应报成员为 K13。")
+    result, witness = trial(state, [("K13",)])
+    state["tables"]["V"]["snapshot_id"] = "new"
+    period = result["proof"]["external"]["period"]
+    failed, _ = learn_evidence.check_coverage(learn_evidence.coverage_basis(state), period, result, witness)
+    assert failed["issue"]["proof"]["external"]["errors"] == [{"reason": "witness"}]

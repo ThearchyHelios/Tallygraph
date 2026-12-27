@@ -11,10 +11,11 @@ from datetime import timedelta
 from unicodedata import numeric
 
 from ..contracts import Period, Refusal, digest
-from .learn_sources import QUOTED, Sources, prose
+from .learn_sources import QUOTED, Sources, prose, ref
 
 
 _ROSTER = re.compile(r"应报|应到|应交|应有|必报|\bexpected\b", re.I)
+_LISTING = re.compile(r"清单|名册|" + _ROSTER.pattern, re.I)
 _DAILY = re.compile(r"逐日|每天|每日|各日|每个?(?:业务|自然)日|\b(?:daily|each day)\b", re.I)
 _DATE = re.compile(r"(?<!\d)\d{4}-\d\d-\d\d(?!\d)")
 _AMOUNT = re.compile(r"(?:总计|合计|共|数量(?:为)?|数为|为)?\s*([0-9]+|[一二两三四五六七八九十])\s*"
@@ -28,21 +29,33 @@ _TOKEN = re.compile(rf"{QUOTED.pattern}|[\w]+(?:[-./][\w]+)*")
 _LIST = re.compile(r"、|，|,|以及|与|及|和|\band\b", re.I)
 
 
+def _split(text):
+    start = 0
+    for sep in _LIST.finditer(prose(text)):
+        yield text[start:sep.start()]
+        start = sep.end()
+    yield text[start:]
+
+
 def _members(text, width):
     """Read a complete list of ordered keys. No projection onto one convenient component."""
     # Parentheses delimit tuples. Outside tuples the list delimiter
     # separates members and spaces separate components.
-    tokens = re.findall(r"[(（]([^()（）]+)[)）]", text)
+    tokens = list(re.finditer(r"[(（]([^()（）]+)[)）]", prose(text)))
     if tokens:
-        if _LIST.sub("", re.sub(r"[(（][^()（）]+[)）]", "", text)).strip():
+        chunks, start = [], 0
+        for token in tokens:
+            if _LIST.sub("", text[start:token.start()]).strip():
+                return
+            components = list(_split(text[slice(*token.span(1))]))
+            if not all(component.strip() for component in components):
+                return
+            chunks.append(" ".join(components))
+            start = token.end()
+        if text[start:].strip():
             return
-        chunks = [_LIST.sub(" ", item.strip()) for item in tokens]
     else:
-        start, chunks = 0, []
-        for sep in _LIST.finditer(prose(text)):
-            chunks.append(text[start:sep.start()])
-            start = sep.end()
-        chunks.append(text[start:])
+        chunks = _split(text)
     rows = []
     for item in chunks:
         pieces = list(_TOKEN.finditer(item))
@@ -58,13 +71,15 @@ def _members(text, width):
 def _payload(text, width, book):
     subject = _SUBJECT.match(text)
     rest = text[subject.end():] if subject else text
+    quantity = None
     if count := _AMOUNT.match(rest):
         number = count[1]
-        value = int(number) if number.isdecimal() else int(numeric(number.replace("两", "二")))
+        quantity = int(number) if number.isdecimal() else int(numeric(number.replace("两", "二")))
         rest = rest[count.end():].strip()
-        if not re.search(r"[：:=、]|(?:为|包含|包括)", rest):
-            return dict(kind="count", count=value)
-        rest = re.sub(r"^[^\s：:=、]{0,12}?(?=[：:=]|(?:为|包含|包括))", "", rest)
+        assignment = _ASSIGN.search(prose(rest))
+        if not assignment:
+            return dict(kind="count", count=quantity)
+        rest = rest[assignment.start():]
     operator = _ASSIGN.match(rest)
     if not operator and not (re.match(r"[\x22“‘「'(（A-Za-z0-9]", rest) and _LIST.search(rest)):
         return
@@ -80,7 +95,12 @@ def _payload(text, width, book):
     if not rows:
         return dict(kind="unresolved")
     kind = "contains" if operator and operator["subset"] else "exact"
-    return dict(kind=kind, members=rows)
+    test = dict(kind=kind, members=rows)
+    if quantity is not None:
+        if quantity < len(rows) or kind == "exact" and quantity != len(rows):
+            return dict(kind="unresolved")
+        test["count"] = quantity
+    return test
 
 
 def _size(book):
@@ -99,42 +119,80 @@ def _size(book):
     return sizes[0] if len(sizes) == 1 else None
 
 
-def _changes(book, part, width, header):
-    # Use the same signed-amendment parser as the interactive check. A
-    # proposal that simply omitted its pending question still owes the check.
-    from .active_learning import _DAY_INDEX, _MOVES, stated_change
+def _continuation(sections, index, width):
+    """An unquoted comma may join members or start another assertion."""
+    from .active_learning import _MOVES
+    from .learn_evidence import _IDENTIFIER
 
-    text = part.body.rstrip("。；;.\n")
-    moves = list(_MOVES.finditer(prose(text)))
-    if not moves or not stated_change((header.body if header else "") + text):
+    end = sections[index].end
+    for following in sections[index + 1:]:
+        text = following.body.strip()
+        if not (_IDENTIFIER.match(text) or QUOTED.match(text) or text.startswith(("(", "（"))):
+            break
+        if following.fields or _MOVES.search(prose(text)) or not _members(text, width):
+            break
+        end = following.end
+    return end
+
+
+def _changes(book, sections, width, header):
+    """Interpret actions inside one continuous, current scope only."""
+    from .active_learning import (
+        _CONTINGENT, _DAY_INDEX, _MOVES, _NEGATED_ACTION, _SIGNATURE, stated_change,
+    )
+
+    start, end = sections[0].start, sections[-1].end
+    text = prose(book.text[start:end])
+    if not _MOVES.search(text):
+        return
+    notice = (prose(book.read(header)) if header else "") + text
+    signed = stated_change(notice)
+    if not signed and (_CONTINGENT.search(notice) or any(
+            _NEGATED_ACTION.search(notice[:m.start()]) for m in _SIGNATURE.finditer(notice))):
         return
     days = set(_DATE.findall(text))
     relative = list(_DAY_INDEX.finditer(text))
-    for i, move in enumerate(moves):
-        end = moves[i+1].start() if i+1 < len(moves) else len(text)
-        target = text[move.end():end].split("，")[0].strip()
-        local = _DATE.findall(target)
-        day = local[0] if len(local) == 1 else next(iter(days)) if len(days) == 1 else None
-        target = _DAY_INDEX.sub("", _DATE.sub("", target))
-        target = re.sub(r"^\s*(?:同日|当日)?\s*(?:[\u4e00-\u9fff]*记录)?\s*", "", target)
-        target = re.sub(r"(?:并且|并|且|和|及)?(?:已|实际|确定)?\s*$", "", target)
-        rows = _members(target, width)
-        item = dict(ref=book.reference(part), kind="contains" if move["add"] else "excludes",
-                    members=rows, days=[day] if day else [])
-        if header:
-            item["header"] = book.reference(header)
-        if len(relative) == 1 and not days:
-            item["ordinal"] = relative[0][0]
-        if not rows or not (day or item.get("ordinal")):
-            item["kind"] = "unresolved"
-        yield item
+    for pos, section in enumerate(sections):
+        visible = prose(section.body)
+        moves = list(_MOVES.finditer(visible))
+        if not moves:
+            continue
+        dates = set(_DATE.findall(visible))
+        local = dates or days
+        day = next(iter(local)) if len(local) == 1 else None
+        ordinals = list(_DAY_INDEX.finditer(visible)) or relative
+        until = _continuation(sections, pos, width)
+        body = book.text[section.start:until]
+        for i, move in enumerate(moves):
+            if _NEGATED_ACTION.search(visible[:move.start()]):
+                continue
+            stop = moves[i+1].start() if i+1 < len(moves) else len(body)
+            target = body[move.end():stop].strip()
+            # Mask only dates and ordinals outside quoted code values.
+            for pattern in (_DATE, _DAY_INDEX):
+                for match in pattern.finditer(prose(target)):
+                    target = target[:match.start()] + " " * len(match[0]) + target[match.end():]
+            target = re.sub(r"^\s*(?:同日|当日)?\s*(?:[\u4e00-\u9fff]*记录)?\s*", "", target)
+            target = re.sub(r"(?:并且|并|且|和|及)?(?:已|实际|确定)?\s*$", "", target)
+            rows = _members(target, width)
+            if not signed and not (days or relative):
+                continue
+            item = dict(ref=ref(book.text, section.start, until), kind="contains" if move["add"] else "excludes",
+                        members=rows, days=[day] if day else [])
+            if header or len(sections) > 1:
+                item["header"] = ref(book.text, header[0] if header else start, end)
+            if len(ordinals) == 1 and not local:
+                item["ordinal"] = ordinals[0][0]
+            if not signed or not rows or not (day or item.get("ordinal")):
+                item["kind"] = "unresolved"
+            yield item
 
 
 def coverage_basis(state):
     """Return only external premises, for the same trial and its cache key."""
     prop = state.get("proposal") or {}
     text = state.get("materials", "")
-    if not prop.get("roster") or not (_ROSTER.search(text) or "清单" in text):
+    if not prop.get("roster") or not _LISTING.search(text):
         return []
     book = Sources(state)
     obligations = requirements(book, prop)
@@ -153,43 +211,87 @@ def coverage_basis(state):
     return obligations
 
 
+def _current_sections(book, part, selected):
+    """Split on a change of authority or a different named subject."""
+    from .active_learning import _MOVES, stated_change
+    from .learn_evidence import named
+    from .learn_knowledge import NONBINDING
+    from .learn_review import _ATTRIBUTION, _OPINION
+
+    current = []
+    for section in book.statements(part):
+        text = prose(section.body).strip()
+        heading = _LISTING.search(text)
+        owners = named(text[:heading.start()], book.tables) if heading else set()
+        if (not book.authority(section.start, section.end)["active"]
+                or NONBINDING.search(text) and not (_MOVES.search(text) and stated_change(text))
+                or _ATTRIBUTION.match(text) or _OPINION.search(text)
+                or owners and not selected.intersection(owners)
+                or book.text[section.end:section.end+1] in ("?", "？")):
+            if current:
+                yield current
+            current = []
+        else:
+            current.append(section)
+    if current:
+        yield current
+
+
+def _lists(book, prop, sections, width):
+    from .active_learning import _MOVES
+
+    for i, section in enumerate(sections):
+        visible = prose(section.body)
+        anchor = _ROSTER.search(visible)
+        if not anchor or _MOVES.search(visible):
+            continue
+        payload = section.body[anchor.end():].strip()
+        # One row per named key declares the grain, not the daily
+        # cardinality of all members. TSE enforces that uniqueness.
+        head = section.body[:anchor.start()]
+        if (set(prop["fact"]["keys"]) & set(book.fields(head)) and re.search(r"每|各|逐", head)
+                and re.fullmatch(r"[一1]\s*(?:条|行|份)(?:记录|明细)?", payload)):
+            continue
+        tail = i
+        if (i+1 < len(sections) and _AMOUNT.search(payload)
+                and _ASSIGN.match(sections[i+1].body.strip())):
+            tail += 1
+        end = _continuation(sections, tail, width)
+        payload = book.text[section.start+anchor.end():end].strip()
+        test = _payload(payload, width, book)
+        if not test:
+            continue
+        days = _DATE.findall(visible)
+        daily = bool(_DAILY.search(visible))
+        if (len(days) == 2 and daily and days[0] <= days[1] and re.search(
+                rf"{_DATE.pattern}\s*(?:至|到|~|—|through)\s*{_DATE.pattern}", visible, re.I)):
+            test["range"] = True
+        elif len(days) > 1:
+            test = dict(kind="unresolved")
+        yield dict(ref=ref(book.text, section.start, end), days=days, daily=daily, **test)
+
+
 def requirements(book, prop):
     """Read the same independent premises during proposal review and trial."""
+    from .active_learning import _SIGNATURE
+
     width = len(prop["fact"]["keys"])
+    selected = {prop[side]["table"] for side in ("fact", "roster")}
     obligations = []
     prior = None
     for part in book.parts:
-        body = part.body.rstrip("。；;.\n")
-        visible = prose(body)
-        if not part.background and not part.choice:
-            header = prior if prior and not prior.background and re.search(r"清单|名册|应报", prior.body) else None
-            if header or re.search(r"清单|名册|应报", visible):
-                obligations.extend(_changes(book, part, width, header))
-        prior = part
-        for section in book.statements(part):
-            if not book.authority(section.start, section.end)["active"]:
-                continue
-            anchor = _ROSTER.search(prose(section.body))
-            if not anchor:
-                continue
-            payload = section.body[anchor.end():].strip()
-            # One row per named key declares the grain, not the daily
-            # cardinality of all members. TSE enforces that uniqueness.
-            head = section.body[:anchor.start()]
-            if (set(prop["fact"]["keys"]) & set(book.fields(head)) and re.search(r"每|各|逐", head)
-                    and re.fullmatch(r"[一1]\s*(?:条|行|份)(?:记录|明细)?", payload)):
-                continue
-            test = _payload(payload, width, book)
-            if not test:
-                continue
-            days = _DATE.findall(section.body)
-            daily = bool(_DAILY.search(section.body))
-            if (len(days) == 2 and daily and days[0] <= days[1] and re.search(
-                    rf"{_DATE.pattern}\s*(?:至|到|~|—|through)\s*{_DATE.pattern}", section.body, re.I)):
-                test["range"] = True
-            elif len(days) > 1:
-                test = dict(kind="unresolved")
-            obligations.append(dict(ref=book.reference(section), days=days, daily=daily, **test))
+        header, prior = prior, None
+        for sections in _current_sections(book, part, selected):
+            start, end = sections[0].start, sections[-1].end
+            text = prose(book.text[start:end])
+            own = _LISTING.search(text)
+            if start != part.start or own and _SIGNATURE.search(text):
+                header = None
+            if header or own:
+                obligations.extend(_changes(book, sections, width, header))
+            obligations.extend(_lists(book, prop, sections, width))
+            if own and not book.text[end:part.end].strip("。；;.\n "):
+                prior = ref(book.text, start, end)
     return obligations
 
 
@@ -222,7 +324,7 @@ def _difference(item, groups, days):
     expected = {tuple(row) for row in item.get("members", ())}
     for day in targets or days:
         found = groups[day]
-        if kind == "count" and len(found) != item["count"]:
+        if "count" in item and len(found) != item["count"]:
             return "count"
         if kind in ("contains", "exact") and not expected <= found:
             return "missing"
