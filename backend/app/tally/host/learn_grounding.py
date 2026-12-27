@@ -185,7 +185,7 @@ def locate(book, claims):
 
 
 def bind(book: Sources, prop: dict, claims: list[dict]) -> list[dict]:
-    return check(book, prop, locate(book, claims), anchors(book))
+    return check(book, prop, locate(book, claims), tuple(anchors(book)))
 
 
 def check(book, prop, located, occurrences, review=None):
