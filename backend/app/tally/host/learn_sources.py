@@ -336,6 +336,10 @@ class Sources:
             for target in _antecedents(self, index):
                 resolved[target] = resolved[target].retired_by((notice.start, notice.end))
         self._statements = resolved
+        if self.columns and len(resolved) > 1:
+            from .learn_effectivity import resolve
+
+            self._statements = resolve(self)
         self.parts = [self._project(part, list(self._overlapping(part.start, part.end))) for part in self.parts]
         self.rank = BM25([part.body for part in self.parts])
         self.catalog = [[key, col, kind] for key, t in self.tables.items() for col, kind in t["columns"].items()]
@@ -437,7 +441,8 @@ class Sources:
         def pointers(spans):
             return [ref(self.text, *span) for span in dict.fromkeys(spans)]
 
-        return dict(kind=kind, active=kind == "rule", purpose=kind, ref=ref(self.text, start, end) if valid else None,
+        return dict(kind=kind, active=kind == "rule",
+                    purpose=kind, ref=ref(self.text, start, end) if valid else None,
                     currency=next(iter(times)) if len(times) == 1 else "unspecified",
                     scope=roles(prose(self.text[rows[0].start:rows[-1].end])) if rows else [],
                     basis=pointers(span for s in rows for span in s.basis),

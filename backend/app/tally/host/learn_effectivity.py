@@ -1,0 +1,142 @@
+"""Join original, independently located predicates to changes of that predicate.
+
+This projection owns no persistent state. Interview answers, edits inside a
+compound expression and relation proofs remain with their respective ledgers.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from copy import copy
+from dataclasses import replace
+
+from .learn_claim_guard import family
+from .learn_decision import affirmative, parse
+from .learn_evidence import _CORRECTION, _REINSTATE, named
+from .learn_review import INPUTS, anchors, conflict_pairs
+from .learn_sources import prose, root
+
+
+def _subject(book, need, raw):
+    """A name shared by physical relations cannot identify a change target."""
+    owners = {k for k, t in book.tables.items() if need.field in t["columns"]}
+    names = named(prose(raw), book.tables)
+    if names:
+        owners &= names
+    if len(owners) == 1:
+        return next(iter(owners)), need.slot, need.period
+
+
+def _action(book, row, need):
+    """Use the existing complete speech frame and original operand offsets."""
+    original = book.text[row.start:row.end]
+    raw = _CORRECTION.sub("", original.strip())
+    pieces = parse(raw)
+    if len(pieces) != 1:
+        return
+    piece, = pieces
+    act = piece.act
+    if act in ("withdraw", "reject"):
+        body = piece.payload
+    elif act == "statement" and (frame := _REINSTATE.match(raw)):
+        body = raw[frame.end():].strip()
+        act = "restore"
+    else:
+        body = raw
+    if not body or piece.side and piece.side != root(need.slot):
+        return
+    # A negative speech act has a positive proposition as its object. Verify
+    # that entire object, including any qualifiers outside the located atom.
+    start = row.start + original.rindex(body)
+    lo, hi = need.span
+    if not start <= lo < hi <= start + len(body):
+        return
+    local = replace(need, span=(lo-start, hi-start))
+    if affirmative(replace(piece, act="statement", body=body), [local]):
+        return act
+
+
+def _declarations(book, rows):
+    """Inventory first. Do not use a proposal, physical data or a winning edit."""
+    # The review extractor can memoize source roles. Keep this pre-resolution
+    # scan private so final consumers never inherit provisional role evidence.
+    indexed = defaultdict(list)
+    for n in anchors(copy(book), links=()):
+        if n.kind in ("test", "input", "structure", "connective"):
+            indexed[n.start, n.end].append(n)
+    for i, row in enumerate(rows):
+        if row.kind != "rule" or book.text[row.end:row.end+1] in ("?", "？"):
+            continue
+        terms = indexed.get((row.start, row.end), ())
+        if len(terms) != 1:
+            continue
+        n, = terms
+        if (n.kind != "test" or not n.span or not n.logic or n.choice or n.background
+                or n.disjunct or root(n.slot) not in INPUTS):
+            continue
+        raw = book.text[row.start:row.end]
+        key = _subject(book, n, raw)
+        if key and (act := _action(book, row, n)):
+            yield key, i, act, n
+
+
+def resolve(book):
+    rows = book._statements.copy()
+    groups = defaultdict(dict)
+    for key, index, act, need in _declarations(book, rows):
+        groups[key][index] = act, need
+    boundary = book.text.find("\n业务方补充或纠正（最新）：")
+
+    def spans(indices):
+        return tuple((rows[i].start, rows[i].end) for i in sorted(indices))
+
+    def dispute(indices, *, ambiguous=False):
+        for i in indices:
+            other = spans(indices - {i})
+            rows[i] = replace(rows[i], kind="unresolved" if ambiguous else rows[i].kind,
+                              conflicts=rows[i].conflicts + other,
+                              opposition=rows[i].opposition + other)
+
+    for group in groups.values():
+        # An appended answer may withdraw a vote between two original
+        # assertions. It cannot erase the dispute itself. Knowledge owns
+        # the scoped receipt for that choice, including withdrawal/replay.
+        if boundary >= 0:
+            original = {i: pair for i, pair in group.items() if rows[i].start < boundary}
+            if next(conflict_pairs(n for act, n in original.values() if act == "statement"), None):
+                group = original
+        # Role, column, table and applicability match. Preserve independent
+        # endpoints of a range and distinct claims at the same position.
+        changes, claims, negatives, renewed = (defaultdict(set) for _ in range(4))
+        for i, (act, need) in group.items():
+            atom = need.op, need.value, frozenset(need.alternatives)
+            if act in ("withdraw", "reject"):
+                negatives[atom].add(i)
+                rows[i] = replace(rows[i], kind="history", currency="retired")
+            elif act == "change":
+                changes[family(need.op)].add(i)
+            elif act == "restore":
+                renewed[atom].add(i)
+            else:
+                claims[atom].add(i)
+
+        for atom, notices in negatives.items():
+            targets = claims.pop(atom, set())
+            for i in targets:
+                rows[i] = rows[i].retired_by(*spans(notices))
+            for i in renewed.get(atom, ()):
+                rows[i] = replace(rows[i], opposition=spans(notices))
+
+        for axis, edits in changes.items():
+            targets = [atom for atom in claims if family(atom[0]) == axis]
+            if len(targets) > 1 or len(edits) > 1:
+                dispute(edits.union(*(claims[k] for k in targets)), ambiguous=True)
+            elif targets:
+                for i in claims[targets[0]]:
+                    rows[i] = rows[i].retired_by(*spans(edits))
+
+        # Both current declarations are citable for a comparison. Review
+        # requires settlement of the conflict before choosing either one.
+        live = {n.start: i for i, (_, n) in group.items() if rows[i].kind == "rule" and not rows[i].conflicts}
+        for left, right in conflict_pairs(group[i][1] for i in live.values()):
+            dispute({live[left.start], live[right.start]})
+    return rows
