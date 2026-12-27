@@ -532,6 +532,8 @@ def source_confirmation(book, proposal, ref):
 
 def _declarations(book, sections, events):
     withdrawn, restored = events
+    if restored:
+        sections = tuple(sections)
     for name, role, pointer in _assertions(book, sections):
         side = "roster" if role in ("register", "roster", "schedule", "independence", "obligation") else "fact"
         # A new affirmative premise restores only its own authority. The
@@ -540,7 +542,8 @@ def _declarations(book, sections, events):
         if (name, side) not in withdrawn and (not renewed or pointer[0] > renewed[0]):
             yield name, role, pointer
     for (name, role), pointer in restored.items():
-        yield name, role, pointer
+        if any(part.start <= pointer[0] and part.end >= pointer[1] for _, part in sections):
+            yield name, role, pointer
 
 
 def _roles(declarations):
@@ -1051,6 +1054,37 @@ class _Endpoints:
                 self.sides[name].append(n)
 
 
+def _projection(proposal, fk):
+    cols = set(fk) | set(proposal.get("axes", {}))
+    for variant in Proposal.model_validate(proposal).variants:
+        cols |= variant.columns()
+    return cols
+
+
+def independence(book, prop, usable):
+    """Replay just the source-direction evidence, without anchors or a stored relation."""
+    if not prop or not prop.get("fact") or not prop.get("roster"):
+        return []
+    fact, control = prop["fact"], prop["roster"]
+    a, b = fact.get("table"), control.get("table")
+    if (a not in book.tables or b not in book.tables
+            or relation_key(book.tables[a]) == relation_key(book.tables[b])):
+        return []
+    events = _source_events(book)
+    if _objections(prop, events[0]):
+        return []
+    sections = list(_current(book, usable))
+    declarations = list(_declarations(book, sections, events))
+    try:
+        fk, rk = [fact["day"], *fact["keys"]], [control["day"], *control["keys"]]
+        cols = _projection(prop, fk)
+    except (KeyError, TypeError, ValueError):
+        return []
+    cross = book.tables[a].get("source_id") != book.tables[b].get("source_id")
+    direction = _direction(book, sections, declarations, a, b, cols, fk, rk, cross)
+    return direction[2] if direction else []
+
+
 def source_binding(book, proposal, usable, *, needs=(), exclusions=()):
     """Check source purposes, ordered roles and the full required projection."""
     if not proposal.get("roster"):
@@ -1070,9 +1104,7 @@ def _relation(book, proposal, usable, located, exclusions):
         return "事实与清单未能定位为两个不同的获准来源。", {}
     if len(fk) != len(rk) or len(set(fk)) != len(fk) or len(set(rk)) != len(rk):
         return "双方日期与身份位置未一一对应。", {}
-    cols = set(fk) | set(proposal.get("axes", {}))
-    for variant in Proposal.model_validate(proposal).variants:
-        cols |= variant.columns()
+    cols = _projection(proposal, fk)
     if not (cols <= catalog[a]["columns"].keys() and set(rk) <= catalog[b]["columns"].keys()):
         return "试算投影超出当前指定来源的可见列。", {}
     cross = catalog[a].get("source_id") != catalog[b].get("source_id")

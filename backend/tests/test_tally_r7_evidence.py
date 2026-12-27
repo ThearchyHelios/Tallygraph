@@ -221,3 +221,22 @@ def test_an_independent_origin_can_support_a_separately_named_register():
     assert pointer in proof["independence"]
     with pytest.raises(agent.Repair):
         duties.verify(book, prop, [dict(linked, ref=book.cite("核对"))])
+
+
+def test_independence_is_recomputable_without_occurrences_or_an_old_relation(monkeypatch):
+    from app.tally.host import learn_review
+
+    book, prop = study(nursery=True)
+    expected = binding(book, prop)[1]["independence"]
+    assert expected
+    monkeypatch.setattr(learn_review, "anchors", lambda *args, **kwargs: pytest.fail("unexpected reparse"))
+    assert evidence.independence(book, prop, lambda s: True) == expected
+    assert evidence.independence(book, prop, lambda s: "N5" not in s.body) == []
+    assert evidence.independence(book, dict(prop, roster=None), lambda s: True) == []
+    for change in ("N5 是 M3 的副本。", "撤回 N5 的独立性声明。", "M3 是 N5 的副本。"):
+        changed, _ = study(nursery=True, extra=change)
+        assert evidence.independence(changed, prop, lambda s: True) == []
+    restored, _ = study(nursery=True, extra="N5 不是独立应报清单。重新确认 N5 是独立应报清单。")
+    [new] = evidence.independence(restored, prop, lambda s: True)
+    assert restored.read(new) == "重新确认 N5 是独立应报清单"
+    assert not evidence.independence(restored, prop, lambda s: "重新确认" not in s.body)
