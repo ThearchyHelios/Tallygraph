@@ -139,11 +139,16 @@ def speech(piece):
         if not match[0].startswith(("第一项", "第二项")):
             side = match.lastgroup
             text = text[match.end():].lstrip(" ：:")
-            if verb := _CHOOSE.match(text):
-                act = "change" if verb[0].startswith("改") else "choose" if act == "statement" else act
-                text = text[verb.end():].lstrip(" 是为：:")
-            elif act == "statement" and (verb := _RETRACT.match(text)):
-                act, text = "withdraw", text[verb.end():].strip()
+            # An action inside the object of a rejection, retraction or
+            # explanation is not a second independent instruction.
+            if act in ("statement", "choose", "change"):
+                if verb := _REJECT.match(text):
+                    act, text = "reject", text[verb.end():]
+                elif verb := _CHOOSE.match(text):
+                    act = "change" if verb[0].startswith("改") else "choose" if act == "statement" else act
+                    text = text[verb.end():].lstrip(" 是为：:")
+                elif act == "statement" and (verb := _RETRACT.match(text)):
+                    act, text = "withdraw", text[verb.end():].strip()
     return Speech(piece.start(), piece.end(), raw, act, text.strip(), side)
 
 

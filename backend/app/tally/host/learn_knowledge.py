@@ -575,7 +575,10 @@ class Knowledge:
                 and event["value"]["actor"] == self.turn.actor
                 and event["revision"] >= item.get("reopened", 0)):
             asked = event["value"]
-            if item.get("parent"):
+            original = asked["subject"].get("assertions", ())
+            selected = item["subject"].get("assertions", ())
+            if item.get("parent") or (not asked["options"] and len(original) > 1
+                                      and len(selected) == 1 and selected[0] in original):
                 # This is a projection of an actual compound interview. Never
                 # invent a second charge or lend the parent's option order.
                 return dict(asked, paths=item["paths"] or [item["slot"]], refs=item["refs"],
@@ -618,7 +621,14 @@ class Knowledge:
                 old = self.locate(loc)
                 if (old and old.kind == claim.kind == "test" and old.field == claim.field
                         and slot_match(claim.slot, old.slot) and family(old.op) == family(claim.op)):
-                    return same_predicate(claim, old) == row.get("polar", True)
+                    if same_predicate(claim, old):
+                        return row.get("polar", True)
+                    # Declining a condition does not endorse a different one.
+                    # Two exclusions of disjoint values can both be current.
+                    if (not row.get("polar", True) or old.op in ("ne", "not_in") and claim.op in ("ne", "not_in")
+                            and {old.value, *old.alternatives}.isdisjoint({claim.value, *claim.alternatives})):
+                        continue
+                    return False
 
     def confirm_vote(self, row, prior):
         self.new.update(state="confirmation", applies=list(prior["applies"]), confirms=prior["revision"],
@@ -879,9 +889,16 @@ class Knowledge:
                 proof.update(current=False, until=self.rev)
         if state == "withdrawn" and item.get("polar") and not self.display(item):
             item["withdrawn_support"] = item["support"][0]
+            # A separately cited companion in an earlier, accepted compound
+            # reply may store the interview only on the answer part.
+            if answer.get("assertion") and not item.get("interview"):
+                event = next((e for e in self.ledger["events"] if e["id"] == answer["interview"]
+                              and e["kind"] == "asked" and not e["value"]["options"]), None)
+                if event:
+                    item.update(parent=event["value"]["issue_id"], interview=event["id"])
         asked = self.interview(item)
-        reuse = (state == "withdrawn" and asked and asked["options"] and not item.get("conflicts")
-                 and self.display(item))
+        reuse = (state == "withdrawn" and asked and not item.get("conflicts")
+                 and (asked["options"] and self.display(item) or item.get("withdrawn_support")))
         for key in ("selected", "answer", "decision_end", "support", "polar", "contrast", "options", "order", "concern"):
             item.pop(key, None)
         if reuse:
@@ -930,6 +947,32 @@ class Knowledge:
         if len(targets) == 1:
             return targets[0]
 
+    def withdraw_parts(self, pieces, record, explicit):
+        """Bind all separate retractions before changing any answer or exclusion."""
+        if len(pieces) < 2 or not all(p.act == "withdraw" for p in pieces):
+            return False
+        targets, parts = [], []
+        start = record["ref"][0]
+        for piece in pieces:
+            target = self.withdrawal_target(piece, record, explicit, withdrawn_predicate(piece, self.book))
+            if not target or target in targets:
+                return False
+            targets.append(target)
+            prior = self.current_vote(target)
+            part = dict(record, issue_id=target["id"], state="withdrawal", applies=list(prior["applies"]),
+                        withdraws=prior["revision"], interview=prior["interview"],
+                        basis=ref(self.book.text, start+piece.start, start+piece.end))
+            if "display" in prior:
+                part["display"] = prior["display"]
+            if "choice_id" in prior:
+                part["withdrawn_choice_id"] = prior["choice_id"]
+            parts.append(part)
+        for target in targets:
+            self.revoke(target, "已撤回本项决定，请按原问题明确新条件。", "withdrawn")
+        record.update(state="withdrawal", parts=parts, issue_id="",
+                      applies=sorted({p for part in parts for p in part["applies"]}))
+        return True
+
     def unrelated_attribute(self, piece, record):
         """An unused source attribute cannot retract the role of that source."""
         from .learn_evidence import named, source_revocations
@@ -975,7 +1018,9 @@ class Knowledge:
                 continue
             options, paths = display["variants"], asked["paths"]
             acts = components(positioned(pieces, options, paths, self.book))
-            act = next((p for p in acts if p.act not in ("context", "position")), None)
+            # A separate objection can constrain an explicit change. choose()
+            # will check every objection and qualifier against the same offer.
+            act = next((p for p in acts if p.act not in ("context", "position", "reject")), None)
             if not act or act.act != "change":
                 continue
             selector = ordinal(act.payload, len(options))
@@ -1084,7 +1129,7 @@ class Knowledge:
         if not asked or asked["options"] or item.get("conflicts"):
             return False
         assertions = [n for n in question_terms(asked["question"], self.book) if n.kind == "test"]
-        if item.get("parent"):
+        if item.get("parent") or item.get("withdrawn_support"):
             assertions = [n for n in assertions if signature(n) in item["subject"]["assertions"]]
         if not assertions or len(assertions) < 2 and len(pieces) < 2:
             return False
@@ -1190,6 +1235,8 @@ class Knowledge:
             part = dict(record, state="decision", applies=[n.slot], assertion=key, issue_id=row["id"],
                         basis=ref(self.book.text, start+piece.start, start+piece.end),
                         interview=row.get("interview", item["interview"]))
+            if not row.get("interview"):
+                row.update(parent=asked["issue_id"], interview=part["interview"])
             row.update(state="decided", decision_end=end, answer=self.rev,
                        reason="本任务业务决定，仍需正式审核")
             self.authorize_filter(row, part, support, True)
@@ -1248,6 +1295,8 @@ class Knowledge:
             first = pieces[0]
             claim = withdrawn_predicate(first, self.book)
             if first.act == "withdraw" and not re.search(r"[?？]", text):
+                if self.withdraw_parts(pieces, record, explicit):
+                    return
                 if not explicit and len(pieces) == 1 and not claim and self.unrelated_attribute(first, record):
                     record.update(state="partial", no_change=True, act="reference")
                     return
@@ -1256,7 +1305,7 @@ class Knowledge:
                     record["state"] = "unbound"
                     return
                 prior = self.current_vote(item)
-                record.update(state="partial", issue_id=item["id"], interview=item["interview"])
+                record.update(state="partial", issue_id=item["id"], interview=prior["interview"])
                 # A predicate mentioned as the old half of an edit can also
                 # be a source assertion. Check both halves before replacing
                 # it. A direct retraction of the vote stands on its own.
@@ -1390,6 +1439,9 @@ class Knowledge:
         required = polarity(text)
         index = None
         if required is not None:
+            if item.get("withdrawn_support"):
+                item["reason"] = "该项原确认已撤回，请明确需重新采用的条件及作用位置。"
+                return
             support = self.polar_support(item, required)
             if not support or len(paths) != 1:
                 return
