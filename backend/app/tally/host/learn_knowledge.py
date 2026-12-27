@@ -113,7 +113,7 @@ def offered_choices(state, issue_id, *, include_execution=False):
     if (len(order) != question["options"] or description_conflicts(prop, state["tables"], focus=question["paths"])
             or question["order"] and question["order"] != order):
         return
-    offer = {"revision": asked["revision"], "question": question["question"], "variants": prop["variants"]}
+    offer = {"revision": asked["revision"], "question": question["question"], "variants": deepcopy(prop["variants"])}
     if include_execution:
         offer["execution"] = executable_choices(prop)
     return offer
@@ -228,8 +228,31 @@ def _locate(occurrences, book, support):
         return group[index]
 
 
-def _matches_decision(row, proposal, plans, book, locate):
-    if not all(satisfies(row, plan, rule) for plan, rule in zip(plans, proposal["variants"])):
+def _selected_rule(row, vote, display):
+    """Recover exactly the addressed projection of the sealed alternatives."""
+    if not vote or not display or vote.get("interview") != row.get("interview"):
+        return
+    indices = [vote["choice"]] if "choice" in vote else vote.get("matching_options", [])
+    plans = effects(display)
+    if not indices or not all(0 <= i < len(plans) for i in indices):
+        return
+    index = indices[0]
+    if "choice" in vote and vote.get("choice_id") != digest(plans[index]):
+        return
+    paths = vote["applies"]
+    if (not paths or any(row["selected"] != {p: plans[i].get(p) for p in paths} for i in indices)
+            or row.get("contrast") != contrast(display, paths, index)):
+        return
+    return display["variants"][index]
+
+
+def _matches_decision(row, proposal, plans, book, locate, vote, display):
+    original = None
+    if "selected" in row:
+        original = _selected_rule(row, vote, display)
+        if original is None:
+            return False
+    if not all(satisfies(row, plan, rule, original) for plan, rule in zip(plans, proposal["variants"])):
         return False
     if "polar" in row:
         need = locate(row["support"][0]) if row.get("support") else None
@@ -263,10 +286,15 @@ def decision_gaps(state) -> list[dict]:
     occurrences = _occurrences(anchors(book)) if any("polar" in r for r in rows) else {}
     focus = {path for r in rows for path in r["paths"] or [r["slot"]]}
     differences = list(description_differences(prop, book.tables, focus=focus))
+
+    def locate(support):
+        return _locate(occurrences, book, support)
+
     gaps = []
     for row in rows:
         answer = answers.get((row["id"], row.get("answer")))
         interview = events.get(answer.get("interview")) if answer else None
+        display = events.get(answer.get("display")) if answer else None
         paths = answer["applies"] if answer else row["paths"]
         gap = dict(slot=paths[0] if len(paths) == 1 else row["slot"], issue_id=row["id"])
         if answer:
@@ -274,7 +302,7 @@ def decision_gaps(state) -> list[dict]:
         if (not interview or interview["kind"] != "asked" or interview["value"]["actor"] != answer["actor"]
                 or not book.read(answer["ref"]) or not book.read(gap["ref"])):
             gap["reason"] = "当前决定无法对应原访谈、答复人或原话，请恢复该版记录后重核。"
-        elif not _matches_decision(row, prop, plans, book, lambda s: _locate(occurrences, book, s)):
+        elif not _matches_decision(row, prop, plans, book, locate, answer, display and display["value"]):
             gap["reason"] = "执行条件与当前决定不一致，请恢复所选条件或基于原访谈明确修订。"
         elif any(slot_match(slot, p) for _, slot in differences for p in paths):
             gap["reason"] = "候选说明与该项决定的执行条件不一致，请按实际执行内容更正说明。"
@@ -1583,18 +1611,18 @@ class Knowledge:
             asked = self.interview(row)
             if asked and asked["order"] and asked["order"] == order:
                 focus.update(asked["paths"])
-            elif len(order) == 1 and (vote := self.current_vote(row)) and vote.get("choice_id") == order[0]:
+            elif len(order) == 1 and (vote := self.current_vote(row)):
                 focus.update(vote["applies"])
         errors = description_conflicts(proposal, self.book.tables, focus=focus)
         restore = {}
         changes = []
         for row in self.issues:
+            display = self.display(row)
             if row["state"] == "decided":
-                if not _matches_decision(row, proposal, plans, self.book, self.locate):
+                if not _matches_decision(row, proposal, plans, self.book, self.locate, self.answer_for(row), display):
                     errors.append(row["slot"])
             # Selecting from the originally shown alternatives remains possible
             # after an intermediate draft containing only one of them.
-            display = self.display(row)
             if display and (live(row) or row.get("answer") == self.rev):
                 paths = row["paths"]
                 for path, change in contrast(display, paths, 0).items():

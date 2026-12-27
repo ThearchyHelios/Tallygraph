@@ -395,7 +395,9 @@ def _description_error(text, prop, index, paths, tables, focus):
 
 def description_differences(prop, tables, *, focus):
     """Keep the option and execution position available to downstream checks."""
-    paths = differing(effects(prop))
+    # After selection the contrast is no longer present in a singleton
+    # draft. Resolve an omitted role from the original interview then.
+    paths = differing(effects(prop)) or sorted(focus)
     descriptions = [(i, v["meaning"]) for i, v in enumerate(prop["variants"])]
     for piece in parse(prop.get("question", "")):
         number = _OPTION.match(piece.body)

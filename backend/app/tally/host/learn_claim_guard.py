@@ -33,12 +33,36 @@ def contrast(proposal, paths, index):
     return out
 
 
-def satisfies(row, plan, rule):
+def _same_application(original, rule, path, required):
+    """Compare each voted occurrence in its original branches.
+
+    In a mandatory conjunction an independent bound can change. In a
+    conditional branch retain its association with every unchanged guard.
+    Empty projections matter: they can bypass a once-mandatory predicate.
+    """
+    def branches(variant):
+        expr = dict(terms(variant))[root(path)]
+        return [frozenset(map(atom_key, branch)) for branch in expr or [[]]]
+
+    before, after = branches(original), branches(rule)
+    common = frozenset.union(*before) & frozenset.union(*after)
+    for key in required:
+        if all(key in branch for branch in before):
+            if not all(key in branch for branch in after):
+                return False
+        elif ({branch & common if key in branch else None for branch in before}
+              != {branch & common if key in branch else None for branch in after}):
+            return False
+    return True
+
+
+def satisfies(row, plan, rule, original=None):
     for path, expected in row.get("selected", {}).items():
-        if plan.get(path) == expected:
-            continue
         change = row.get("contrast", {}).get(path)
-        if not change or set(atoms(rule, path)).intersection(change["atoms"]) != set(change["required"]):
+        if plan.get(path) != expected and (
+                not change or set(atoms(rule, path)).intersection(change["atoms"]) != set(change["required"])):
+            return False
+        if original and change and not _same_application(original, rule, path, change["required"]):
             return False
     return True
 
