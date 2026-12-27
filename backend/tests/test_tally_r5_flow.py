@@ -38,11 +38,13 @@ async def example(request, tmp_path, monkeypatch, scratch_source, wire):
         consent = agent.Consent(provider=provider.id, destination=agent.destination(provider), approved=True)
 
         async def make(pairs, *, notice="", mapping=False, values=True, wrong=False, extra=None, control=True,
-                       assignment=None):
+                       assignment=None, spare=False):
             db_file = tmp_path / (new_id() + ".sqlite")
             with closing(sqlite3.connect(db_file)) as db, db:
                 db.execute(f"CREATE TABLE details (stamp TEXT, serial TEXT, {x} TEXT, {y} TEXT)")
                 db.execute(f"CREATE TABLE schedule (stamp TEXT, serial TEXT{f', {y} TEXT' if assignment else ''})")
+                if spare:
+                    db.execute(f"CREATE TABLE extras (stamp TEXT, serial TEXT, {x} TEXT, {y} TEXT)")
                 rows = [(DAY, f"K{i}", a, b) for i, (a, b) in enumerate(pairs)]
                 db.executemany("INSERT INTO details VALUES (?,?,?,?)", rows)
                 if assignment:
@@ -58,6 +60,8 @@ async def example(request, tmp_path, monkeypatch, scratch_source, wire):
             session.add(snap)
             await session.commit()
             sources = [learning.Source(source_id=sid, table=t) for t in ("details", "schedule")]
+            if spare:
+                sources.append(learning.Source(source_id=sid, table="extras"))
             quote = f"第一输入按记录计数，第一输入只计 {x}=AA。"
             selector = f"{x} 与 {y} 中，实际同时包含 AA 和 BB 的那一列表示对应列。" if mapping else ""
             text = (f"计算{title}记录数。T1 为实际记录，T2 是独立应报清单。"
@@ -452,3 +456,28 @@ async def test_only_affected_dependencies_expire_on_a_multi_source_event(example
                 await trials.trial(session, person, first["id"],
                                    trials.Trial(revision=second["revision"], period=PERIOD))
             assert e.value.code in {"source_revoked", "no_proposal"}
+
+
+@pytest.mark.parametrize("relation", ["explicit", "other", "pair", "separate", "verified"])
+async def test_widening_catalog_does_not_release_proven_participant_pair(example, request, relation):
+    """Catalog may contain an unrelated third dataset of exactly the same shape."""
+    _, _, axis = request.node.callspec.params["example"]
+    subject = {"explicit": "T1 和 T2", "other": "T1", "separate": "T1"}.get(relation, "两表")
+    notice = f"{subject}按 {axis} 分组。"
+    if relation != "other":
+        notice = "两表依据业务日 stamp 及标识 serial 对应，" + notice
+    matched = relation == "verified"
+    person, state, _, _, _ = await example([("AA", "a"), ("CC", "b")], notice=notice,
+                                            assignment=["a", "b"] if matched else ["b", "a"], spare=True)
+    assert state.get("trial"), state["progress"]["reason"]
+    result, = state["trial"]["feedback"]["results"]
+    ok = matched or relation in {"other", "separate"}
+    if matched:
+        assert result["proof"]["checks"]["complete"]
+    elif not ok:
+        assert result["issue"]["proof"]["checks"]["errors"][0]["reason"] == "assignment"
+    else:
+        assert "checks" not in result["proof"]
+    await reload_and_check(person, state, ok)
+    if ok:
+        await submit_and_reopen(person, state)

@@ -8,10 +8,9 @@ from __future__ import annotations
 from ..contracts import Refusal, digest, exact
 from ..tse import calendar, qualified
 from ..tsm import predicates
-from .learn_evidence import BOTH, named
+from .learn_evidence import BOTH, named, source_roles
 from .learn_review import _AXIS
 from .learn_sources import Sources, prose
-
 
 
 def _common_axes(book, prop, sides):
@@ -20,6 +19,13 @@ def _common_axes(book, prop, sides):
     if not axes:
         return
     both = set(sides.values())
+    # A catalog is a permission boundary. Its cardinality cannot change a
+    # relation already identified by two independently located assertions.
+    role_refs = []
+    resolved = set(book.tables) == both
+    if not resolved:
+        facts, controls, role_refs, _ = source_roles(book, lambda section: True)
+        resolved = facts == {sides["base"]} and controls == {sides["expected"]}
     for part in book.parts:
         if not axes.intersection(part.fields):
             continue
@@ -35,14 +41,15 @@ def _common_axes(book, prop, sides):
             explicit = named(text, book.tables)
             pair = BOTH.search(text)
             if explicit or pair:
-                owners = explicit or (both if set(book.tables) == both else set())
+                owners = explicit or (both if resolved else None)
                 premise = book.reference(section)
             fields = axes.intersection(section.fields)
-            if owners != both or not fields or not _AXIS.search(text):
+            if owners not in (None, both) or not fields or not _AXIS.search(text):
                 continue
             for field in sorted(fields):
-                yield dict(kind="same", field=field, sides=list(sides),
-                           ref=book.reference(section), subject=premise)
+                yield dict(kind="same" if owners else "unresolved", field=field,
+                           sides=list(sides) if owners else [], ref=book.reference(section),
+                           subject=premise, roles=role_refs)
 
 
 def obligations(state):
