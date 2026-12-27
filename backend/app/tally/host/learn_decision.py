@@ -10,8 +10,10 @@ import re
 from dataclasses import dataclass, replace
 
 from ..contracts import digest
-from .learn_claim_guard import exact_atom
-from .learn_review import COUNT, INPUTS, SUM, UNIT, anchors, differing, effects, slot_match, terms
+from .learn_claim_guard import contrast, exact_atom, family
+from .learn_review import (
+    COUNT, INPUTS, OP, SUM, UNIT, anchors, atom_key, candidates, differing, effects, report_matches, slot_match, terms,
+)
 from .learn_sources import ROLES, Sources, clauses, encode, prose, root
 
 
@@ -140,6 +142,8 @@ def speech(piece):
             if verb := _CHOOSE.match(text):
                 act = "change" if verb[0].startswith("改") else "choose" if act == "statement" else act
                 text = text[verb.end():].lstrip(" 是为：:")
+            elif act == "statement" and (verb := _RETRACT.match(text)):
+                act, text = "withdraw", text[verb.end():].strip()
     return Speech(piece.start(), piece.end(), raw, act, text.strip(), side)
 
 
@@ -275,6 +279,10 @@ def withdrawal(piece):
                 or _OWNER.fullmatch(piece.payload))
 
 
+def mentions_withdrawal(text):
+    return bool(_RETRACT.search(prose(text)))
+
+
 def withdrawal_owner(piece):
     if _PREVIOUS.fullmatch(piece.payload):
         return ""
@@ -291,6 +299,59 @@ def boundary(piece):
         return verb != "排除" and not verb.startswith("不")
 
 
+def _endpoint_family(text):
+    if re.search(r"下[界限]|起点", text):
+        return "lower"
+    if re.search(r"上[界限]", text):
+        return "upper"
+
+
+def _description_error(text, prop, index, paths, tables):
+    """Check assertions in the label. A bare title is never evidence for a rule."""
+    rule = prop["variants"][index]
+    source = Sources({"materials": text, "tables": tables})
+    fields = {p.partition(".")[2] for p in paths if "." in p and not p.endswith(".$logic")}
+    # An operator without a field can describe a unique displayed contrast.
+    if len(fields) == 1 and not source.fields(text) and OP.match(text):
+        source = Sources({"materials": next(iter(fields)) + " " + text, "tables": tables})
+    for need in anchors(source):
+        if need.background or need.kind not in ("test", "connective", "input", "ratio", "unit", "structure"):
+            continue
+        if root(need.slot) == "condition":
+            # A fixed condition in another role cannot rescue a false explanation.
+            targets = {root(p) for p in paths if slot_match(need.slot, p)}
+            if len(targets) == 1:
+                need = replace(need, slot=next(iter(targets)) + need.slot[len("condition"):])
+        if not report_matches(need, prop, rule, source):
+            return need.slot
+    for piece in parse(text):
+        include = boundary(piece)
+        if include is None:
+            continue
+        axis = _endpoint_family(piece.payload)
+        delta = contrast(prop, paths, index)
+        flags = {t["op"] in ("ge", "le") for path, t in candidates(rule)
+                 if (not piece.side or root(path) == piece.side)
+                 and (not delta or atom_key(t) in delta.get(path, {}).get("required", ()))
+                 and family(t["op"]) in ((axis,) if axis else ("lower", "upper"))}
+        if flags != {include}:
+            return piece.side or "condition"
+
+
+def description_conflicts(prop, tables):
+    """Never let a label or a numbered explanation reverse a displayed calculation."""
+    paths = differing(effects(prop))
+    descriptions = [(i, v["meaning"]) for i, v in enumerate(prop["variants"])]
+    for piece in parse(prop.get("question", "")):
+        number = _OPTION.match(piece.body)
+        if number and piece.body[number.end():].lstrip().startswith(("：", ":", "（", "(")):
+            index = ordinal(number[0], len(prop["variants"]))
+            if index is not None:
+                descriptions.append((index, piece.body[number.end():].strip(" ：:（()）")))
+    return [f"候选 {i+1} 说明与执行不一致（{slot}）" for i, text in descriptions
+            if (slot := _description_error(text, prop, i, paths, tables))]
+
+
 def boundary_indices(piece, options, paths, recorded, required):
     """Compare exact pre-interview endpoints, independently of model labels."""
     by_end = {}
@@ -298,10 +359,8 @@ def boundary_indices(piece, options, paths, recorded, required):
         if (need.kind != "test" or need.op not in ("ge", "le", "gt", "lt") or not need.field
                 or not any(slot_match(need.slot, p) for p in paths)):
             continue
-        family = "lower" if need.op in ("ge", "gt") else "upper"
-        if re.search(r"下[界限]|起点", piece.payload) and family != "lower":
-            continue
-        if re.search(r"上[界限]", piece.payload) and family != "upper":
+        axis = family(need.op)
+        if _endpoint_family(piece.payload) not in (None, axis):
             continue
         for path in paths:
             if not slot_match(need.slot, path):
@@ -309,7 +368,7 @@ def boundary_indices(piece, options, paths, recorded, required):
             for i, rule in enumerate(options):
                 expr = dict(terms(rule)).get(root(path))
                 if expr and all(any(exact_atom(test, need) for test in branch) for branch in expr):
-                    key = path, family, need.value
+                    key = path, axis, need.value
                     by_end.setdefault(key, {}).setdefault(need.op in ("ge", "le"), set()).add(i)
     contrasts = [pair for pair in by_end.values() if len(pair) == 2 and not pair[True] & pair[False]]
     if len(contrasts) == 1:

@@ -14,14 +14,14 @@ from .learn_claims import (
     publish, question_terms, replay, same_subject, signature, statements,
 )
 from .learn_decision import (
-    affirmative, boundary, components, executable_choices, ordinal, parse, position, positioned, references, selector_spans,
-    withdrawal, withdrawal_owner,
+    affirmative, boundary, components, description_conflicts, executable_choices, mentions_withdrawal, ordinal,
+    parse, position, positioned, references, selector_spans, withdrawal, withdrawal_owner,
 )
 from .learn_review import (
     INPUTS, MEASURE, SLOTS, UNCERTAIN, anchors, atom_key, candidates, covers, differing, effects, facets, guess,
     matches, report_matches, slot_match, terms,
 )
-from .learn_sources import HISTORICAL, LIMIT, MISSING, ROLES, Sources, ref, roles, root
+from .learn_sources import HISTORICAL, HYPOTHETICAL, LIMIT, MISSING, OBSERVED, ROLES, Sources, prose, ref, roles, root
 
 IMPACT = {
     "identity": "改变同一业务日内哪些记录代表同一对象。", "time": "改变记录所属业务日和可比期间。",
@@ -40,10 +40,13 @@ NARROW = r"仅本次查询|仅作试算|临时|仅限本期|单次查询|仅供|
 # A fragment cannot confer present authority when the complete utterance
 # explicitly denies its validity or defers the decision.
 VOID = r"作废|撤销|撤回|废止|否决|失实|不实|无效|伪造|失效|取消原决定|\b(?:withdrawn|revoked|void|retracted)\b"
-NONBINDING = re.compile(
-    rf"{HISTORICAL}|{VOID}|提案|草拟|假设|虚构|传言|转述|传闻|并未决定|未作决定|尚未决定|"
+REFERENCE = rf"{HISTORICAL}|{HYPOTHETICAL}|提案|草拟|假设|虚构|传言|转述|传闻"
+ASIDE = re.compile(
+    rf"{REFERENCE}|并未决定|未作决定|尚未决定|"
     r"(?:再|另|以后|稍后|之后|待|暂缓|尚未|还没|不作)(?:行|作出|做出|作|做|定)?(?:决定|裁定|裁决|定夺|确认|表决)"
     r"|(?:仅|只)(?:用作|作|为|供)(?:讨论|演示|测试|假设|说明|参考)", re.I)
+NONBINDING = re.compile(rf"{ASIDE.pattern}|{VOID}", re.I)
+DENIED = rf"(?:不|未|没有|并未|无需)(?:得|可|能|予|会|被|曾|再)?(?:{VOID})"
 
 
 def prior_program(state):
@@ -104,7 +107,7 @@ def offered_choices(state, issue_id):
             return
     execution = executable_choices(display["value"])
     question = asked["value"]
-    if (len(execution) != question["options"]
+    if (len(execution) != question["options"] or description_conflicts(display["value"], state["tables"])
             or question["order"] and question["order"] != [choice["id"] for choice in execution]):
         return
     return {"revision": asked["revision"], "question": asked["value"]["question"],
@@ -330,6 +333,7 @@ class Knowledge:
                 if (relation.get("pair") == identity(self.last) and not relation.get("pending")
                         and source_confirmation(book, self.last, self.new["ref"])):
                     self.new.update(state="confirmation", no_change=True, relation=digest(relation))
+            self.answer_effect(turn.incoming)
             if self.new["kind"] in ("correction", "decision") and self.new["state"] in (
                     "partial", "limited", "out_of_scope", "unbound") and not self.pending() and not self.new.get("no_change"):
                 slot = guess(turn.incoming["response"], self.book)
@@ -481,6 +485,70 @@ class Knowledge:
         return next((a for a in self.answer_parts() if a["revision"] == row.get("answer")
                      and a["issue_id"] == row["id"]), None)
 
+    def current_vote(self, row):
+        """An unresolved challenge suspends use without erasing the original act."""
+        if not row or row["state"] not in ("decided", "partial") or not row.get("answer"):
+            return
+        prior = self.answer_for(row)
+        if prior and prior["state"] == "decision" and prior["actor"] == self.turn.actor:
+            return prior
+
+    def answer_effect(self, incoming):
+        """Record what changed in this revision, never infer consent from silence."""
+        record = self.new
+        if "withdraws" in record and record["state"] != "decision":
+            # The second act may be unresolved. It cannot revive an earlier
+            # vote explicitly withdrawn in the first part of the same reply.
+            record["state"] = "withdrawal"
+        if record["state"] in ("decision", "withdrawal", "correction"):
+            record["change"] = "changed"
+            return
+        if record["state"] == "confirmation" or record.get("no_change"):
+            record.update(change="unchanged", no_change=True)
+            return
+        record["change"] = "unknown"
+        if record["state"] not in ("partial", "unbound", "lead", "fact", "out_of_scope"):
+            return
+        text = incoming["response"]
+        explicit = incoming.get("issue_id")
+        parts = parse(text)
+        # Only an existing speech act or a contradictory assertion can
+        # challenge a vote. A mention, report or deferred question cannot.
+        if (not parts or re.search(r"[?？]", prose(text)) or ASIDE.search(prose(text))
+                or re.search(rf"{OBSERVED}|{DENIED}", prose(text), re.I)):
+            return
+        challenge = mentions_withdrawal(text) or any(p.act == "change" for p in parts)
+        selector = any(p.act in ("choose", "reject") for p in parts)
+        claims = [n for n in statements(text, self.book) if not n.choice and not n.period]
+        sides = {p.side for p in parts if p.side}
+        affected = []
+        for row in self.issues:
+            prior = self.current_vote(row)
+            if not prior or explicit and explicit != row["id"]:
+                continue
+            paths = prior["applies"]
+            display = self.display(row)
+            if (sides and not sides.intersection(map(root, paths))
+                    or not covers_paths(paths, record["scope"], text, self.book, display)):
+                continue
+            if display and "choice" in prior:
+                rule = display["variants"][prior["choice"]]
+                conflict = any(any(slot_match(n.slot, path) for path in paths)
+                               and not report_matches(n, display, rule, self.book) for n in claims)
+            else:
+                conflict = any(n.kind == "test" and (old := self.locate(loc)) and old.kind == "test"
+                               and old.field == n.field and family(old.op) == family(n.op)
+                               and slot_match(n.slot, old.slot) and same_predicate(n, old) != row.get("polar", True)
+                               for n in claims for loc in row.get("support", ()))
+            if not (challenge or conflict or selector and record["issue_id"] == row["id"]):
+                continue
+            row.update(state="partial", concern=self.rev,
+                       reason="补述可能改变原决定，尚未定位。请针对原问题确认、改选或明确撤销。")
+            affected.append(row["id"])
+        if affected:
+            record.update(state="partial", affected=affected)
+            self.actions.append("已暂停受影响的决定，原答复仍保留。请指明要更正的原问题及决定。")
+
     @staticmethod
     def refresh_answer(answer):
         """The envelope is a view of the live parts of this single response."""
@@ -507,6 +575,7 @@ class Knowledge:
                 continue
             plans = effects(prop)
             if (len(plans) != asked["options"] or not distinguishable(plans, asked["paths"])
+                    or description_conflicts(prop, self.book.tables)
                     or asked["order"] and asked["order"] != [digest(v) for v in plans]
                     or not asked["order"] and prop.get("question") != asked["question"]):
                 continue
@@ -656,9 +725,18 @@ class Knowledge:
                 proof.update(current=False, until=self.rev)
         if state == "withdrawn" and item.get("polar") and not self.display(item):
             item["withdrawn_support"] = item["support"][0]
-        for key in ("selected", "answer", "decision_end", "support", "polar", "contrast", "options", "order"):
+        asked = self.interview(item)
+        reuse = (state == "withdrawn" and asked and linked_display(item, asked)
+                 and (not asked["options"] or self.display(item)))
+        for key in ("selected", "answer", "decision_end", "support", "polar", "contrast", "options", "order", "concern"):
             item.pop(key, None)
-        item.update(state="open", question="", reopened=self.rev, reason=reason)
+        if reuse:
+            # Keep the same question and order available for a fresh vote.
+            # The old decision and its exclusions have already lost effect.
+            item.update(state="partial", question=asked["question"], order=asked["order"],
+                        options=asked["options"], reason=reason)
+        else:
+            item.update(state="open", question="", reopened=self.rev, reason=reason)
         return answer
 
     def withdrawal_target(self, piece, record, explicit, claim=None):
@@ -669,10 +747,8 @@ class Knowledge:
             return None
         targets = []
         for item in self.issues:
-            if item["state"] != "decided" or explicit and item["id"] != explicit:
-                continue
-            answer = self.answer_for(item)
-            if not answer or answer["state"] != "decision" or answer["actor"] != self.turn.actor:
+            answer = self.current_vote(item)
+            if not answer or explicit and item["id"] != explicit:
                 continue
             if not any(e["kind"] == "asked" and e["id"] == answer.get("interview") and e["source"] == self.source
                        for e in self.ledger.get("events", ())):
@@ -705,7 +781,7 @@ class Knowledge:
             record["kind"] == "decision" or not statements(text, self.book))
         targets = []
         for row in self.issues:
-            if row["state"] != "decided" or explicit and row["id"] != explicit:
+            if not self.current_vote(row) or explicit and row["id"] != explicit:
                 continue
             asked, prior = self.interview(row), self.answer_for(row)
             if (not asked or not asked["options"] or not prior or prior["state"] != "decision"
@@ -961,7 +1037,7 @@ class Knowledge:
             record["state"] = "out_of_scope"
             return
         pieces = parse(text)
-        if (kind == "decision" and item and live(item) and item["kind"] == "decision"
+        if (kind == "decision" and item and live(item) and not self.current_vote(item) and item["kind"] == "decision"
                 and not re.search(rf"{NARROW}|[?？]", scope) and not re.search(r"[?？]", text)
                 and not requests_evidence(text) and scoped(item["slot"], scope, text, self.book)
                 and any(e["id"] == item.get("interview") and e["source"] == self.source
@@ -974,6 +1050,9 @@ class Knowledge:
             if item and live(item):
                 item.update(state="limited", reason="答复有额外适用范围，不能扩为长期定义")
             return
+        if mentions_withdrawal(text) and re.search(rf"{REFERENCE}|{DENIED}", prose(text), re.I):
+            record.update(state="partial", no_change=True, act="reference")
+            return
         if kind in ("fact", "correction", "decision") and self.withdraw_document(text, record, item if explicit else None):
             return
         replacing = False
@@ -985,30 +1064,35 @@ class Knowledge:
                 if not item:
                     record["state"] = "unbound"
                     return
-                if len(pieces) == 1:
-                    prior = self.revoke(item, "已撤回前次决定，需重新核对候选。", "withdrawn")
-                    record.update(state="withdrawal", issue_id=item["id"], applies=list(prior["applies"]),
-                                  withdraws=prior["revision"], interview=item["interview"])
+                prior = self.revoke(item, "已撤回前次决定，需重新核对候选。", "withdrawn")
+                record.update(state="withdrawal", issue_id=item["id"], applies=list(prior["applies"]),
+                              withdraws=prior["revision"], interview=item["interview"])
+                if "display" in prior:
+                    record["display"] = prior["display"]
+                if "choice_id" in prior:
+                    record["withdrawn_choice_id"] = prior["choice_id"]
+                if len(pieces) == 1 or pieces[1].act not in ("change", "choose"):
                     return
                 pieces = pieces[1:]
                 text = text[pieces[0].start:]
-                replacing = pieces[0].act in ("change", "choose")
-                if not replacing:
-                    record.update(state="partial", no_change=True)
-                    return
+                kind = "decision"
                 record["basis"] = ref(self.book.text, pointer[1]-len(text), pointer[1])
             else:
                 replacing, target = self.reselection(text, pieces, record, explicit)
                 if replacing:
                     item = target
-            if not replacing and re.search(r"撤回|撤销|取消原决定|作废|收回", text):
-                record.update(state="partial", no_change=True, act="reference")
-                return
+            if not replacing and item and item.get("concern") and self.current_vote(item):
+                replacing = True
         if not replacing and (kind == "correction" or self.base and not item and kind == "unspecified"):
             self.correct(text, record, explicit)
             return
         asked = self.interview(item)
         display = self.display(item) if asked and asked["options"] and linked_display(item, asked) else None
+        if display and description_conflicts(display, self.book.tables):
+            record["state"] = "unbound"
+            if live(item):
+                item.update(state="open", reopened=self.rev, reason="原展示说明与实际计算冲突，须更正候选。")
+            return
         if display and (kind == "decision" or replacing):
             # A generic question slot is intentionally compatible with many
             # input positions. The immutable offer says which were asked.
@@ -1020,8 +1104,11 @@ class Knowledge:
             return
         if asked:
             record["interview"] = item["interview"]
+            if display:
+                record["display"] = next(e["id"] for e in self.ledger["events"]
+                                         if e["kind"] == "options" and e["dependencies"] == [item["interview"]])
         if replacing:
-            if not item or item["state"] != "decided" or not display:
+            if not self.current_vote(item) or not display:
                 record["state"] = "unbound"
                 return
             record["issue_id"] = item["id"]
@@ -1148,7 +1235,10 @@ class Knowledge:
             if index is None or not original:
                 return
             if original.get("choice") == index:
-                record.update(state="confirmation", applies=paths)
+                record.update(state="confirmation", applies=paths, confirms=original["revision"],
+                              choice_id=digest(effects(display)[index]))
+                item.pop("concern", None)
+                item.update(state="decided", reason="已确认原业务决定，仍需正式审核")
                 return
             # The replacement is established against the same immutable offer
             # before withdrawing any authority. No new interview is charged.
@@ -1170,6 +1260,8 @@ class Knowledge:
                         record["positions"] = [ref(self.book.text, offset+a, offset+b) for a, b in addresses]
             plans = effects(display)
             plan = plans[index]
+            if "choice" in record:
+                record["choice_id"] = digest(plan)
             # With three options a third field change can hide the fact that
             # the other two differ only in how the same atoms are connected.
             for other in plans:
@@ -1321,7 +1413,7 @@ class Knowledge:
     def protect(self, proposal, repair_paths=()):
         """Preserve the chosen alternatives, unaffected siblings and branch context."""
         plans = effects(proposal)
-        errors = []
+        errors = description_conflicts(proposal, self.book.tables)
         restore = {}
         changes = []
         for row in self.issues:
@@ -1385,7 +1477,7 @@ class Knowledge:
     def withdraw_document(self, text, record, item):
         """Suspend only a referenced report, not an unrelated approval or decision."""
         if not re.search(VOID, text, re.I) or re.search(
-                rf"{NARROW}|是否|[?？]|(?:不|未|没有|并未|无需)(?:得|可|能|予|会|被|曾|再)?(?:{VOID})",
+                rf"{NARROW}|是否|[?？]|{DENIED}",
                 record["scope"] + " " + text, re.I):
             return False
         linked = [row for row in self.issues if row.get("document") and row["state"] == "evidenced"

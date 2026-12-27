@@ -314,7 +314,8 @@ def publish(ledger, before):
                 row.setdefault("id", digest([row["revision"], index, row["effect"], row["ref"]]))
             uid = row["revision"] if key == "answers" else row["id"]
             if before[key].get(uid) != row:
-                links = [row[k] for k in ("interview", "issue_id", "answer") if row.get(k)]
+                links = [row[k] for k in ("interview", "display", "issue_id", "answer", "withdraws", "replaces",
+                                          "confirms", "concern") if row.get(k)]
                 for part in row.get("parts", ()):
                     for link in (part["interview"], part["issue_id"]):
                         if link not in links:

@@ -1,6 +1,8 @@
 """S15. Only synthetic, local study state and normalized proposals."""
+from copy import deepcopy
 from types import SimpleNamespace
 
+import pytest
 
 from app.tally.contracts import digest
 from app.tally.host.learn_decision import executable_choices
@@ -94,3 +96,158 @@ def test_same_atoms_different_logic_and_no_op_text_edits():
     second["left"]["where"] = [[b, a]]
     choices = executable_choices(prop)
     assert choices[0]["paths"] == [] and choices[0]["id"] == choices[1]["id"]
+
+
+def reply(state, response, kind="decision", **extra):
+    work = deepcopy(state)
+    work["materials"] += "\n" + response
+    rev = work["knowledge"]["revision"] + 1
+    return turn(work, rev, response=response, answer_kind=kind, **extra), work
+
+
+def commit_vote(state, response="选择第一项", expected=0, **extra):
+    memory, work = reply(state, response, **extra)
+    assert memory.new["state"] == "decision" and memory.new["choice"] == expected
+    assert not memory.pending()
+    prop = deepcopy(memory.display(memory.issues[0]))
+    prop.update(variants=[prop["variants"][expected]], question="")
+    assert memory.protect(prop) == []
+    work.update(proposal=prop, question="", progress={"issue_id": ""})
+    return save(memory, work)
+
+
+@pytest.mark.parametrize("field,threshold,name", [("温度", 6, "冷藏箱件数"), ("借期", 34, "超期图书件数")])
+def test_false_explanation_cannot_create_authority_even_with_direct_ordinal(field, threshold, name):
+    prop = offer(field, threshold, name=name)
+    prop["variants"][0]["meaning"] = f"{field} > {threshold}"
+    state = asked(prop)
+    memory, _ = reply(state, "采用第一项")
+    assert memory.new["state"] != "decision"
+    assert memory.protect(prop)
+    assert offered_choices(state, state["progress"]["issue_id"]) is None
+
+
+@pytest.mark.parametrize("meaning", ["第一输入温度 > 6", "6 < 温度", "不含等号", "分母温度 >= 6", "温度 >= 60", "温度求和"])
+def test_label_is_compared_to_the_rule_and_its_own_input(meaning):
+    prop = offer()
+    state = asked(prop)
+    prop["variants"][0]["meaning"] = meaning
+    assert turn(state, 2).protect(prop)
+
+
+@pytest.mark.parametrize("response,chosen", [
+    ("我决定采用第一项，具体为温度大于等于6。", 0), ("不选第一项，采用第二项。", 1),
+    ("6 < 温度", 1), ("温度至少6", 0), ("温度 > 6", 1)])
+def test_grounded_replies_and_reverse_comparison(response, chosen):
+    state = commit_vote(asked(offer()), response, chosen)
+    answer = state["knowledge"]["answers"][-1]
+    assert answer["state"] == "decision"
+
+
+def test_unlocated_retraction_pauses_new_use_and_resolves_against_the_same_display():
+    state = commit_vote(asked(offer()))
+    memory, work = reply(state, "撤销", kind="correction")
+    assert memory.pending() and memory.answers[0]["state"] == "decision"
+    assert memory.new["change"] == "unknown"
+    save(memory, work)
+    uid = state["knowledge"]["issues"][0]["id"]
+    assert offered_choices(work, uid)["revision"] == 1
+    confirmed, work = reply(work, "我确认第一项", issue_id=uid)
+    assert confirmed.new["change"] == "unchanged" and not confirmed.pending()
+    assert confirmed.answers[0]["state"] == "decision"
+    assert len(confirmed.issues[0]["asked"]) == 1
+
+
+def test_formal_retraction_invalidates_only_dependent_authority_and_allows_recovery():
+    state = commit_vote(asked(offer()))
+    memory, work = reply(state, "撤销之前的决定", kind="correction")
+    assert memory.new["state"] == "withdrawal" and memory.new["change"] == "changed"
+    assert memory.answers[0]["state"] == "withdrawn"
+    assert memory.pending() and not any(x["current"] for x in memory.ledger["excluded"])
+    uid = memory.issues[0]["id"]
+    save(memory, work)
+    restored = commit_vote(work, "我选第二项", 1, issue_id=uid)
+    ledger = restored["knowledge"]
+    assert len(ledger["issues"][0]["asked"]) == 1
+    assert [a["state"] for a in ledger["answers"]] == ["withdrawn", "withdrawal", "decision"]
+    assert len([e for e in ledger["events"] if e["kind"] == "asked"]) == 1
+
+
+@pytest.mark.parametrize("response", ["我没有撤销之前的决定", "转述：撤回之前的决定", "旧版说明提及撤销之前的决定"])
+def test_reference_is_not_a_live_retraction(response):
+    state = commit_vote(asked(offer()))
+    memory, _ = reply(state, response, kind="correction")
+    assert memory.new["change"] == "unchanged" and not memory.pending()
+    assert memory.answers[0]["state"] == "decision"
+
+
+@pytest.mark.parametrize("kind,response", [
+    ("unspecified", "撤回之前的决定"), ("fact", "第一输入温度 > 6"),
+    ("correction", "我要撤回之前的决定"), ("decision", "改选第二项（温度>=6）")])
+def test_unconfirmed_challenge_neither_retires_nor_reuses_a_vote(kind, response):
+    state = commit_vote(asked(offer()))
+    memory, _ = reply(state, response, kind)
+    assert memory.new["change"] == "unknown" and not memory.new.get("no_change")
+    assert memory.pending() == [memory.issues[0]] and memory.issues[0]["concern"] == 3
+    assert memory.answers[0]["state"] == "decision"
+
+
+@pytest.mark.parametrize("suffix", ["暂缓决定", "改选第二项（温度>=6）"])
+def test_complete_retraction_is_not_undone_by_an_unresolved_replacement(suffix):
+    state = commit_vote(asked(offer()))
+    memory, _ = reply(state, "撤回之前的决定，" + suffix, kind="correction")
+    assert memory.new["state"] == "withdrawal" and memory.new["change"] == "changed"
+    assert memory.answers[0]["state"] == "withdrawn" and memory.pending()
+    assert not any(p["current"] for p in memory.ledger["excluded"])
+
+
+@pytest.mark.parametrize("response", ["改选第二项", "撤销之前的决定，改选第二项"])
+def test_reselection_uses_the_display_and_checks_the_replacement_after_a_single_draft(response):
+    state = commit_vote(asked(offer()))
+    next_state = commit_vote(state, response, 1, kind="correction")
+    current = next_state["knowledge"]
+    a, b = current["answers"]
+    assert a["state"] in ("superseded", "withdrawn") and a["until"] == 3
+    assert a["choice_id"] != b["choice_id"] and a["display"] == b["display"]
+    assert a["interview"] == b["interview"] and b["change"] == "changed"
+    assert turn(next_state, 4).protect(state["proposal"])
+    assert [x["current"] for x in current["excluded"]] == [False, True]
+
+
+def test_deferral_and_qualification_must_preserve_the_authorized_original_order():
+    state = asked(offer())
+    for response in ("暂缓决定", "选择第一项，即温度 > 6", "不选第二项", "转述：选择第二项"):
+        memory, state = reply(state, response)
+        assert memory.new["change"] == "unknown" and memory.pending()
+        assert "choice_id" not in memory.new
+        save(memory, state)
+    committed = commit_vote(state, "选择第一项，即温度 >= 6")
+    assert len(committed["knowledge"]["issues"][0]["asked"]) == 1
+
+
+def paired_interview():
+    text = "分子温度 >= 6 待确认。分母重量 > 3 待确认。"
+    question = "是否采用分子温度 >= 6，分母重量 > 3？"
+    state = dict(materials=text, object="local-ratio", tables={"T1": {"columns": {"温度": "INT", "重量": "INT"}}})
+    memory = turn(state, 1)
+    refs = [memory.book.reference(p) for p in memory.book.parts]
+    item = memory.issue("goal", "decision", question, refs=refs, paths=["left.温度", "right.重量"])
+    memory.asked(item, question)
+    state.update(question=question, progress={"issue_id": item["id"]})
+    return save(memory, state)
+
+
+def test_only_one_component_of_a_joint_reply_is_retired():
+    memory, state = reply(paired_interview(), "分子温度 >= 6，分母重量 > 3")
+    assert memory.new["state"] == "decision" and len(memory.new["parts"]) == 2
+    save(memory, state)
+    left, right = [row["id"] for row in memory.issues]
+    memory, work = reply(state, "撤销之前的决定", kind="correction", issue_id=left, scope="left")
+    assert memory.new["state"] == "withdrawal" and memory.new["withdraws"] == 2
+    assert memory.answers[0]["applies"] == ["right.重量"]
+    assert memory.answers[0]["state"] == "decision"
+    assert memory.pending() == [memory.issues[0]] and memory.issues[1]["id"] == right
+    save(memory, work)
+    restored = turn(work, 4)
+    assert restored.answer_for(restored.issues[1])["state"] == "decision"
+    assert len([e for e in restored.ledger["events"] if e["kind"] == "asked"]) == 1
