@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { actionKey, periodText, send, type Data } from './api'
+import { actionKey, submitDraft, periodText, send, type Data } from './api'
 import { Field, Raw, Table } from './common'
 
 export function Types({ domains }: { domains?: Data }) {
@@ -175,7 +175,7 @@ function Decision({ item, run, review }: Pick<Props, 'item' | 'run' | 'review'>)
       <div><button className="btn btn-primary" disabled={pending || !basis.trim() || !independent}
         onClick={() => run(async () => {
           if (!impact) preview({ ...await send<Data>(path + '/impact', decision), requestId: actionKey() })
-          else review((await send<Data>(path + '/draft', { ...decision, request_id: impact.requestId })).id)
+          else review((await submitDraft(path + '/draft', decision, impact.requestId)).id)
         })}>{impact ? '送交业务与绑定审核' : '预览影响'}</button></div>
     </>}
   </section>

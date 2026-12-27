@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 from pydantic import Field
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +31,18 @@ from app.tally.tsm.importer import native
 router = APIRouter(prefix="/api/tally", tags=["TallyGraph 1.0"])
 Session = Annotated[AsyncSession, Depends(get_session)]
 Actor = Annotated[Principal, Depends(current_principal)]
+
+
+OperationKey = Annotated[Member | None, Header(alias="Idempotency-Key")]
+
+
+def with_key(body, key):
+    """Both transports name the same user action. Never silently prefer a competing key."""
+    if key is None:
+        return body
+    require(key.strip() == key and (body.request_id is None or key == body.request_id),
+            "request_conflict", "送审操作标识不一致。", status=409)
+    return body.model_copy(update={"request_id": key})
 
 
 class Submit(Contract):
@@ -157,7 +169,8 @@ async def draft_view(s: AsyncSession, draft: TallyDraft, *, full: bool = True) -
 
 
 @router.post("/drafts")
-async def draft(body: Submit, s: Session, p: Actor) -> Json:
+async def draft(body: Submit, s: Session, p: Actor, key: OperationKey = None) -> Json:
+    body = with_key(body, key)
     operation = governance.submission(p, "definition", body)
     row = await governance.submit(s, body.definition, p, expected=body.previous, operation=operation)
     return await draft_view(s, row)
@@ -468,7 +481,8 @@ async def learned_impact(uid: str, body: trials.Decision, s: Session, p: Actor) 
 
 
 @router.post("/learning/{uid}/draft")
-async def learned_draft(uid: str, body: trials.Decision, s: Session, p: Actor) -> Json:
+async def learned_draft(uid: str, body: trials.Decision, s: Session, p: Actor, key: OperationKey = None) -> Json:
+    body = with_key(body, key)
     return await draft_view(s, await trials.decide(s, p, uid, body))
 
 

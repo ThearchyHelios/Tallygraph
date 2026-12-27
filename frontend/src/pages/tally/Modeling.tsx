@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { CheckCircle2, Code2, FilePlus2, Play, SquarePen } from 'lucide-react'
-import { actionKey, operations, read, send, short, stamp, useJob, useRemote, uses, type Catalog, type Data, type Release } from './api'
+import { actionKey, submitDraft, operations, read, send, short, stamp, useJob, useRemote, uses, type Catalog, type Data, type Release } from './api'
 import { ErrorLine, Field, Raw } from './common'
 import { Learn, Compiled } from './Learn'
 import { FromAsset, TableBuilder, type Sources } from './Sources'
@@ -122,7 +122,7 @@ export function Modeling({ catalog, refresh, reload }: { catalog: Catalog; refre
     const definition = JSON.parse(text)
     if (!impact) setImpact({ ...await send<Data>('/impact', definition), requestId: actionKey() })
     else {
-      const row = await send<Data>('/drafts', { definition, previous: impact.previous, request_id: impact.requestId })
+      const row = await submitDraft('/drafts', { definition, previous: impact.previous }, impact.requestId)
       setImpact(undefined); setDraft(row.id); setTab('review'); reload()
     }
   })

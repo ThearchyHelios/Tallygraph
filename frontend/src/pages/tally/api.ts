@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { get, post } from '../../api/http'
+import { get, post, request } from '../../api/http'
 import { errorMessage } from '../../lib/errors'
 
 export const read = <T>(path: string, signal?: AbortSignal) => get<T>('/tally' + path, { signal })
 export const send = <T>(path: string, body: unknown = {}) => post<T>('/tally' + path, body)
+export const submitDraft = (path: string, body: unknown, key: string) =>
+  request<Data>('/tally' + path, { method: 'POST', body: JSON.stringify(body), headers: { 'Idempotency-Key': key } })
 export const actionKey = () => crypto.randomUUID()
 export type Data = Record<string, any>
 export type Period = { start: string; end: string }
