@@ -11,7 +11,7 @@ from datetime import timedelta
 from unicodedata import numeric
 
 from ..contracts import Period, Refusal, digest
-from .learn_sources import QUOTED, Sources, prose, ref
+from .learn_sources import QUOTED, Sources, clauses, prose, ref
 
 
 _ROSTER = re.compile(r"应报|应到|应交|应有|必报|\bexpected\b", re.I)
@@ -56,14 +56,15 @@ def _members(text, width):
             return
     else:
         chunks = _split(text)
-    rows = []
+    rows, seen = [], set()
     for item in chunks:
         pieces = list(_TOKEN.finditer(item))
         if len(pieces) != width or _TOKEN.sub("", item).strip():
             return
         row = [m[0][1:-1] if QUOTED.fullmatch(m[0]) else m[0] for m in pieces]
-        if not all(row) or row in rows:
+        if not all(row) or tuple(row) in seen:
             return
+        seen.add(tuple(row))
         rows.append(row)
     return rows
 
@@ -76,12 +77,14 @@ def _payload(text, width, book):
         number = count[1]
         quantity = int(number) if number.isdecimal() else int(numeric(number.replace("两", "二")))
         rest = rest[count.end():].strip()
-        assignment = _ASSIGN.search(prose(rest))
-        if not assignment:
+        if unit := _SUBJECT.match(rest):
+            rest = rest[unit.end():].strip()
+        if not rest:
             return dict(kind="count", count=quantity)
-        rest = rest[assignment.start():]
+        if separator := _LIST.match(rest):
+            rest = rest[separator.end():].strip()
     operator = _ASSIGN.match(rest)
-    if not operator and not (re.match(r"[\x22“‘「'(（A-Za-z0-9]", rest) and _LIST.search(rest)):
+    if not operator and quantity is None and not (re.match(r"[\x22“‘「'(（A-Za-z0-9]", rest) and _LIST.search(rest)):
         return
     values = rest[operator.end():] if operator else rest
     values = values.lstrip(" ：:=")
@@ -119,8 +122,8 @@ def _size(book):
     return sizes[0] if len(sizes) == 1 else None
 
 
-def _continuation(sections, index, width):
-    """An unquoted comma may join members or start another assertion."""
+def _continuation(sections, index):
+    """Locate the full payload before parsing any of its members."""
     from .active_learning import _MOVES
     from .learn_evidence import _IDENTIFIER
 
@@ -129,7 +132,7 @@ def _continuation(sections, index, width):
         text = following.body.strip()
         if not (_IDENTIFIER.match(text) or QUOTED.match(text) or text.startswith(("(", "（"))):
             break
-        if following.fields or _MOVES.search(prose(text)) or not _members(text, width):
+        if following.fields or following.roles or _MOVES.search(prose(text)):
             break
         end = following.end
     return end
@@ -161,7 +164,7 @@ def _changes(book, sections, width, header):
         local = dates or days
         day = next(iter(local)) if len(local) == 1 else None
         ordinals = list(_DAY_INDEX.finditer(visible)) or relative
-        until = _continuation(sections, pos, width)
+        until = _continuation(sections, pos)
         body = book.text[section.start:until]
         for i, move in enumerate(moves):
             if _NEGATED_ACTION.search(visible[:move.start()]):
@@ -211,7 +214,33 @@ def coverage_basis(state):
     return obligations
 
 
-def _current_sections(book, part, selected):
+def _passages(book):
+    """A retrieval cut inside a token, tuple or list cannot terminate a requirement.
+
+    Reassemble only uninterrupted passages on the original character axis.
+    Clause segmentation is the source reader's own; each range must still
+    pass the original authority check in _current_sections.
+    """
+    start = None
+    for index, part in enumerate(book.parts):
+        start = part.start if start is None else start
+        if index + 1 < len(book.parts):
+            gap = book.text[part.end:book.parts[index+1].start]
+            last = part.body[-1]
+            if (not gap.strip(" \t") and last.strip("。；;.\n ")
+                    and (any(book._overlapping(part.end-1, part.end)) or _LIST.fullmatch(last))):
+                continue
+        if start == part.start:
+            yield part, book.statements(part)
+        else:
+            passage = book._part(start, part.end, False)
+            pieces = [book._part(start + m.start(), start + m.end(), False)
+                      for m in clauses(passage.body) if m[0].strip()]
+            yield passage, pieces
+        start = None
+
+
+def _current_sections(book, statements, selected):
     """Split on a change of authority or a different named subject."""
     from .active_learning import _MOVES, stated_change
     from .learn_evidence import named
@@ -219,9 +248,9 @@ def _current_sections(book, part, selected):
     from .learn_review import _ATTRIBUTION, _OPINION
 
     current = []
-    for section in book.statements(part):
+    for section in statements:
         text = prose(section.body).strip()
-        heading = _LISTING.search(text)
+        heading = _LISTING.search(text) or _MOVES.search(text)
         owners = named(text[:heading.start()], book.tables) if heading else set()
         if (not book.authority(section.start, section.end)["active"]
                 or NONBINDING.search(text) and not (_MOVES.search(text) and stated_change(text))
@@ -256,7 +285,7 @@ def _lists(book, prop, sections, width):
         if (i+1 < len(sections) and _AMOUNT.search(payload)
                 and _ASSIGN.match(sections[i+1].body.strip())):
             tail += 1
-        end = _continuation(sections, tail, width)
+        end = _continuation(sections, tail)
         payload = book.text[section.start+anchor.end():end].strip()
         test = _payload(payload, width, book)
         if not test:
@@ -279,9 +308,9 @@ def requirements(book, prop):
     selected = {prop[side]["table"] for side in ("fact", "roster")}
     obligations = []
     prior = None
-    for part in book.parts:
+    for part, statements in _passages(book):
         header, prior = prior, None
-        for sections in _current_sections(book, part, selected):
+        for sections in _current_sections(book, statements, selected):
             start, end = sections[0].start, sections[-1].end
             text = prose(book.text[start:end])
             own = _LISTING.search(text)
@@ -292,6 +321,8 @@ def requirements(book, prop):
             obligations.extend(_lists(book, prop, sections, width))
             if own and not book.text[end:part.end].strip("。；;.\n "):
                 prior = ref(book.text, start, end)
+    for item in obligations:
+        item["width"] = width
     return obligations
 
 
@@ -334,6 +365,17 @@ def _difference(item, groups, days):
             return "extra"
 
 
+def _witness_matches(proof, witness, width):
+    """Bind the complete pre-filter identity and membership receipts from TSE."""
+    return (proof.get("complete") is True and isinstance(witness, dict) and bool(witness)
+            and all(type(proof.get(k)) is int and proof[k] == len(witness) for k in ("expected", "observed"))
+            and not any(proof.get("differences", {}).values())
+            and all(isinstance(k, tuple) and len(k) == width + 1
+                    and all(isinstance(v, str) and v.strip() for v in k) for k in witness)
+            and proof.get("keys") == digest(sorted(witness))
+            and proof.get("membership") == digest(sorted(witness.items())))
+
+
 def check_coverage(basis, period, result, witness):
     """Extend a successful pre-filter proof. Preserve an earlier failure verbatim."""
     if not basis or "issue" in result:
@@ -342,13 +384,14 @@ def check_coverage(basis, period, result, witness):
     window = Period.model_validate(period)
     days = [(window.start + timedelta(days=i)).isoformat() for i in range(window.days)]
     groups = defaultdict(set)
-    for key in witness or ():
-        groups[key[0]].add(tuple(key[1:]))
+    verified = _witness_matches(proof, witness, basis[0].get("width", 0))
+    if verified:
+        for key in witness:
+            groups[key[0]].add(key[1:])
     evidence = dict(basis=digest(basis), period=period, refs=[item["ref"] for item in basis])
-    verified = (proof.get("complete") is True and witness and proof.get("keys") == digest(sorted(witness))
-                and set(groups) == set(days) and len(witness) == proof.get("expected") == proof.get("observed"))
     errors = []
-    if not verified or ("external" in proof and proof["external"] != dict(evidence, complete=True)):
+    if (not verified or set(groups) != set(days)
+            or "external" in proof and proof["external"] != dict(evidence, complete=True)):
         errors.append(dict(reason="witness"))
     else:
         for item in basis:
