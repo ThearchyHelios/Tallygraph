@@ -802,6 +802,11 @@ class Session:
         single source or infer roles by elimination. A proposal still has to
         pass source_binding and the trial over BOTH immutable source versions.
         """
+        mapped = learn_evidence.documented_control(
+            self.book, prop, self.usable,
+            needs=(n for n in self.review.needs if n not in self.review.exempt))
+        if mapped:
+            return mapped
         fact = prop["fact"]
         actual, controls, _, cited = learn_evidence.source_roles(self.book, self.usable)
         if actual != {fact["table"]} or len(controls) != 1:
