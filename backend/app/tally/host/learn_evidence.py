@@ -188,8 +188,19 @@ def _object_role(text):
         return "roster" if control else "fact"
 
 
-def _dependent(book, names, piece):
-    """Locate the dependent, not every operand of a derivation predicate."""
+def _operands(book, names, text):
+    operands = []
+    for name in names:
+        meta = book.tables[name]
+        places = [(text.index(label), len(label)) for label in (name, meta.get("table"), meta.get("name"))
+                  if label and mentions(text, label)]
+        if places:
+            operands.append((*min(places), name))
+    return sorted(operands)
+
+
+def _dependency(book, names, piece):
+    """Return the dependent and the polarity of the provenance assertion."""
     from .active_learning import _CONTINGENT, _NEGATED_ACTION
     from .learn_authority_coverage import _LIST
     from .learn_knowledge import NONBINDING
@@ -198,30 +209,38 @@ def _dependent(book, names, piece):
     text = prose(piece.payload)
     predicate = _DERIVATION.search(text)
     if (len(names) != 2 or not predicate or piece.act not in ("statement", "choose", "change")
-            or _DISCLAIMER.search(text) or _INDIRECT.search(text) or _CONTINGENT.search(text)
-            or _ATTRIBUTION.match(text) or NONBINDING.search(text)
-            or _NEGATED_ACTION.search(text[:predicate.start()]) or book.fields(text)):
+            or _CONTINGENT.search(text) or _ATTRIBUTION.match(text) or NONBINDING.search(text)
+            or book.fields(text)):
         return
-    operands = []
-    for name in names:
-        meta = book.tables[name]
-        places = [(text.index(label), len(label)) for label in (name, meta.get("table"), meta.get("name"))
-                  if label and mentions(text, label)]
-        if not places:
-            return
-        operands.append((*min(places), name))
-    (i, width, first), (j, _, second) = sorted(operands)
+    operands = _operands(book, names, text)
+    if len(operands) != 2:
+        return
+    (i, width, first), (j, size, second) = operands
     if i + width >= j or _LIST.search(text[i+width:j]):
         return
     prefix = _REINSTATE.sub("", text[:i].strip())
     if not (_SUBJECT.fullmatch(prefix) or _object_role(prefix)):
         return
+    # A denial must account for the full clause. The action guard is
+    # intentionally broader for rejecting an assertion than for proving one.
+    polarity = text[i+width:min(j, predicate.start())].strip()
+    if _NEGATED_ACTION.fullmatch(polarity) or _DENY_ROLE.fullmatch(polarity):
+        if predicate.end() <= j:
+            residue = text[predicate.end():j].strip() or text[j+size:].strip()
+        else:
+            article = text[j+size:predicate.start()].strip()
+            residue = text[predicate.end():].strip() or (article and not _OBJECT.fullmatch(article))
+        if not residue:
+            return first, False
+        return
+    if _DISCLAIMER.search(text) or _INDIRECT.search(text) or _NEGATED_ACTION.search(text[:predicate.start()]):
+        return
     # In an inverted copular assertion the predicate is the subject complement
     # and the named dependent follows it. Otherwise it is the head relation.
     if predicate.end() <= j and _ASSIGN.fullmatch(text[predicate.end():j]):
-        return second
+        return second, True
     if predicate.start() >= i + width:
-        return first
+        return first, True
 
 
 def _source_events(book):
@@ -260,10 +279,12 @@ def _source_events(book):
                 # within this sentence. Never transfer it to a different
                 # register simply because that was the only named one earlier.
                 focus = set()
-                if scope["active"] and (child := _dependent(book, names, piece)):
+                if scope["active"] and (edge := _dependency(book, names, piece)):
+                    child, asserted = edge
                     focus.add(child)
-                    role = "fact" if child in declared["fact"] else "roster"
-                    revoke(child, role, book.reference(part))
+                    if asserted:
+                        role = "fact" if child in declared["fact"] else "roster"
+                        revoke(child, role, book.reference(part))
                 continue
             name = next(iter(names), None)
             obj = text
@@ -321,6 +342,80 @@ def source_revocations(state):
         return []
     from .learn_sources import Sources
     return _objections(state["proposal"], _source_events(Sources(state))[0])
+
+
+def _affirmed_role(book, names, text):
+    """A positive, fully consumed role predicate on a single catalog subject."""
+    from .active_learning import _NEGATED_ACTION
+    from .learn_decision import _GOVERNOR
+
+    operands = _operands(book, names, text)
+    if len(operands) != 1 or _INDIRECT.search(text) or _DISCLAIMER.search(text):
+        return
+    (start, width, table), = operands
+    if not _SUBJECT.fullmatch(text[:start]):
+        return
+    predicate = text[start+width:].strip()
+    link = _ASSIGN.match(predicate)
+    if not link:
+        # A monosyllabic modifier can qualify the copula. It must not
+        # introduce a second predicate, negation or governing action.
+        modifier, predicate = predicate[:1], predicate[1:]
+        if (not re.fullmatch(r"[\u4e00-\u9fff]", modifier) or _NEGATED_ACTION.fullmatch(modifier)
+                or _GOVERNOR.fullmatch(modifier)):
+            return
+        link = _ASSIGN.match(predicate)
+    if not link:
+        return
+    noun = predicate[link.end():].strip()
+    role = _object_role(noun)
+    if role == "roster" and _INDEPENDENT.search(noun) and _REGISTER.search(noun):
+        return table, role
+    if role == "fact" and _FACT_ROLE.match(noun):
+        return table, role
+
+
+def source_confirmation(book, proposal, ref):
+    """A whole latest reply may confirm an existing pair, never create or replace it."""
+    from .active_learning import _CONTINGENT
+    from .learn_decision import _CHOOSE, parse
+    from .learn_knowledge import NONBINDING, UNDECIDED
+    from .learn_sources import Sources
+
+    if not proposal or not proposal.get("fact") or not proposal.get("roster"):
+        return False
+    if not isinstance(ref, (list, tuple)) or len(ref) != 3 or ref[1] != len(book.text):
+        return False
+    body = book.read(ref)
+    prefix, _, heading = book.text[:ref[0]].rpartition("\n")
+    if (not body or not _CORRECTION.fullmatch(heading) or QUOTED.search(body) or _CONTINGENT.search(body)
+            or NONBINDING.search(body) or re.search(UNDECIDED, body, re.I) or book.fields(body)):
+        return False
+    fact, roster = (proposal[key].get("table") for key in ("fact", "roster"))
+    if fact == roster or not {fact, roster} <= book.tables.keys():
+        return False
+    denied = confirmed = False
+    for piece in parse(body):
+        if not book.authority(ref[0]+piece.start, ref[0]+piece.end)["active"]:
+            return False
+        if piece.act == "context" and _REINSTATE.fullmatch(piece.body):
+            continue
+        if (piece.side or piece.act not in ("statement", "choose") or _CHOOSE.search(piece.payload)
+                or piece.act == "choose" and not _REINSTATE.fullmatch(
+                    piece.body[:len(piece.body)-len(piece.payload)])):
+            return False
+        names = named(piece.payload, book.tables)
+        if names == {fact, roster} and _dependency(book, names, piece) == (roster, False):
+            denied = True
+            continue
+        affirmation = _affirmed_role(book, names, piece.payload)
+        if affirmation not in ((roster, "roster"), (fact, "fact")):
+            return False
+        confirmed |= affirmation == (roster, "roster")
+    if not (denied and confirmed) or _objections(proposal, _source_events(book)[0]):
+        return False
+    prior = Sources({"materials": prefix, "tables": book.tables})
+    return source_roles(prior, lambda p: not NONBINDING.search(p.body))[:2] == ({fact}, {roster})
 
 
 def _declarations(book, sections, events):
