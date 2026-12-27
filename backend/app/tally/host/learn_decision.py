@@ -9,9 +9,47 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
+from ..contracts import digest
 from .learn_claim_guard import exact_atom
-from .learn_review import COUNT, INPUTS, SUM, UNIT, anchors, slot_match, terms
-from .learn_sources import ROLES, Sources, clauses, prose, root
+from .learn_review import COUNT, INPUTS, SUM, UNIT, anchors, differing, effects, slot_match, terms
+from .learn_sources import ROLES, Sources, clauses, encode, prose, root
+
+
+_OPERATORS = {"eq": "=", "ne": "≠", "gt": ">", "ge": "≥", "lt": "<", "le": "≤",
+              "in": "属于", "not_in": "不属于", "is_null": "为空", "present": "非空"}
+
+
+def _predicate(test):
+    op, values = test["op"], test["values"]
+    condition = f'{encode(test["field"])} {_OPERATORS[op]}'
+    if not values:
+        return condition
+    return condition + " " + encode(values if op in ("in", "not_in") else values[0])
+
+
+def _conditions(expr):
+    if not expr:
+        return "不限"
+    groups = [" 且 ".join(map(_predicate, branch)) for branch in expr]
+    return groups[0] if len(groups) == 1 else " 或 ".join(f"（{group}）" for group in groups)
+
+
+def _summary(rule):
+    conditions = dict(terms(rule))
+    parts = ["总体 " + _conditions(conditions["population"])]
+    for side, label in (("left", "分子" if rule.get("right") else "第一输入"), ("right", "分母")):
+        if item := rule.get(side):
+            measure = "计数" if item["op"] == "count" else f'对 {encode(item["field"])} 求和'
+            parts.append(f"{label} {measure}（条件 {_conditions(conditions[side])}）")
+    return "。".join(parts)
+
+
+def executable_choices(prop):
+    """Project the normalized offer using the very same effect IDs as the ledger."""
+    plans = effects(prop)
+    paths = differing(plans)
+    return [dict(id=digest(plan), number=i, summary=_summary(rule), paths=list(paths))
+            for i, (rule, plan) in enumerate(zip(prop["variants"], plans), 1)]
 
 
 _ACTOR = re.compile(

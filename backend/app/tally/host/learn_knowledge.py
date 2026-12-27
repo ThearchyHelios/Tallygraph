@@ -14,7 +14,7 @@ from .learn_claims import (
     publish, question_terms, replay, same_subject, signature, statements,
 )
 from .learn_decision import (
-    affirmative, boundary, components, ordinal, parse, position, positioned, references, selector_spans,
+    affirmative, boundary, components, executable_choices, ordinal, parse, position, positioned, references, selector_spans,
     withdrawal, withdrawal_owner,
 )
 from .learn_review import (
@@ -99,10 +99,16 @@ def offered_choices(state, issue_id):
     display, = displays
     for event in (asked, display):
         if (event["revision"] != asked["revision"] or event["scope"] != ledger.get("scope")
+                or event["source"] != asked["source"]
                 or event["id"] != digest({k: v for k, v in event.items() if k != "id"})):
             return
+    execution = executable_choices(display["value"])
+    question = asked["value"]
+    if (len(execution) != question["options"]
+            or question["order"] and question["order"] != [choice["id"] for choice in execution]):
+        return
     return {"revision": asked["revision"], "question": asked["value"]["question"],
-            "variants": display["value"]["variants"]}
+            "variants": display["value"]["variants"], "execution": execution}
 
 
 def scoped_choice(options, hits, paths, obligations):
