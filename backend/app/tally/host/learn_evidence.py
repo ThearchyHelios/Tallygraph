@@ -142,13 +142,31 @@ def _declarations_in(book, part):
 
     text = prose(part.body)
     names = named(text, book.tables)
-    if (len(names) == 2 and not part.background and not part.choice and not part.fields
+    if (len(names) >= 2 and not part.background and not part.choice
             and not (_DERIVATION.search(text) or _DISCLAIMER.search(text) or _INDIRECT.search(text)
-                     or _MAP.search(text) or _CONTINGENT.search(text) or NONBINDING.search(text))):
+                     or _CONTINGENT.search(text) or NONBINDING.search(text))):
         for join in _JOIN.finditer(text):
             left, right = text[:join.start()], text[join.end():]
-            first, second = named(left, book.tables), named(right, book.tables)
-            if len(first) != 1 or second != names - first:
+            if part.fields:
+                # Keep a shared grain intact. Only detach an independent
+                # conjunct whose two complete role heads resolve on their
+                # own, under the original statement's authority.
+                if not BOTH.search(text):
+                    break
+                for lo, hi, grain in ((part.start, part.start + join.start(), right),
+                                      (part.start + join.end(), part.end, left)):
+                    if not (BOTH.search(grain) and book.fields(grain) and not named(grain, book.tables)
+                            and {"time", "identity"}.intersection(roles(grain))):
+                        continue
+                    heads = book._part(lo, hi, False)
+                    if not heads.fields and len(found := list(_declarations_in(book, heads))) == 2:
+                        yield from found
+                        return
+                continue
+            if _MAP.search(text):
+                break
+            first, second = _role_names(book, left), _role_names(book, right)
+            if len(first) != 1 or len(second) != 1 or first == second:
                 continue
             a, = first
             b, = second
@@ -169,7 +187,7 @@ def _role_excerpt(book, item, start, end):
         # The occurrence can also be the whole second premise of a
         # uniquely attributed register. Only a named head can be shortened.
         return True
-    if named(text, book.tables) != {table}:
+    if _role_names(book, text) != {table}:
         return False
     i, width, _ = _operands(book, {table}, text)[0]
     left, right = text[:i], text[i+width:]
@@ -207,7 +225,7 @@ def _assertions(book, sections):
         text = prose(part.body)
         if _DISCLAIMER.search(text):
             continue
-        names = named(text, book.tables)
+        names = _role_names(book, text)
         if not names:
             if _INDEPENDENT.search(text) and _REGISTER.search(text):
                 independent.append(part)
@@ -278,6 +296,23 @@ def _object_role(text):
     fact = bool(_FACT_ROLE.search(text))
     if control != fact:
         return "roster" if control else "fact"
+
+
+def _role_names(book, text):
+    """An alias inside a fully consumed role noun is not a second subject.
+
+    Require a separately unambiguous identifier. Keep any competing
+    identifier, unconsumed operand or provenance relation unresolved.
+    """
+    found = named(text, book.tables)
+    if len(found) > 1:
+        tags = {tag for tag in found if mentions(text, tag)}
+        if len(tags) == 1:
+            tag, = tags
+            obj = _END_ACT.sub("", text.replace(tag, "¤").strip())
+            if named(tag, book.tables) == tags and _object_role(_DENY_ROLE.sub("", obj)):
+                return tags
+    return found
 
 
 def _operands(book, names, text):
@@ -372,7 +407,7 @@ def _source_events(book):
             if not (scope["active"] or scope["currency"] == "retired" or past_object):
                 continue
             text = (QUOTED.sub(lambda m: m[0][1:-1], piece.payload) if direct else prose(raw))
-            names = named(text, book.tables)
+            names = _role_names(book, text)
             if len(names) > 1:
                 # A following unqualified objection belongs to this subject
                 # within this sentence. Never transfer it to a different
@@ -579,7 +614,7 @@ def _subjects(book):
         previous, subject = None, None
         for sentence, part in sections:
             text = prose(part.body)
-            owners = named(text, book.tables)
+            owners = _role_names(book, text)
             if previous is None or not (sentence.start <= previous.start
                                         and re.fullmatch(r"\s*[,，]\s*", book.text[previous.end:part.start])):
                 subject = None
@@ -1031,14 +1066,25 @@ class _Endpoints:
             self.mapping = _mapping(book, self.sections, a, b, [fact["day"], *fact["keys"]],
                                     [control["day"], *control["keys"]], proposal.get("axes", ()))
         self.pairs, spans = self.mapping or ([], set())
+        # A local Need may inherit the roster slot of the full statement.
+        # Shared fields still belong to both endpoints when that very
+        # statement contains their two separately proven role heads.
+        heads = {}
+        for name, role, pointer in self.declarations:
+            if (name, role) in ((a, "fact"), (b, "roster")):
+                for statement in book._overlapping(*pointer[:2]):
+                    heads.setdefault(statement.start, set()).add(role)
         for n in self.needs:
-            if n.kind == "axis" or any((s.start, s.end) in spans for s in book._overlapping(n.start, n.end)):
+            statements = list(book._overlapping(n.start, n.end))
+            if n.kind == "axis" or any((s.start, s.end) in spans for s in statements):
                 continue
             owner = _owner(book, n.start, n.end)
             names = named(prose(n.text(book)), book.tables)
+            joint = (len(statements) == 1 and heads.get(statements[0].start) == {"fact", "roster"}
+                     and BOTH.search(prose(book.text[statements[0].start:statements[0].end])))
             if owner or len(names) == 1:
                 targets = {owner} if owner else names
-            elif not names and n.slot == "roster":
+            elif not names and n.slot == "roster" and not joint:
                 targets = {b}
             elif not names or names == self.sides.keys():
                 # A shared declaration governs the same operand on both sides.

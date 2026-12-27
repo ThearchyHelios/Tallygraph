@@ -77,6 +77,11 @@ def _supports(book, claim, item):
     a, b, _ = item["ref"]
     if hi <= a or lo >= b:
         return False
+    # A single located quotation can span several declarations with
+    # different uses. Only this operand's own authority can support it.
+    force = book.authority(a, b)
+    if not (force["active"] or kind == "requirement" and force["kind"] == "domain"):
+        return False
     if item["kind"] == "source":
         return evidence._role_excerpt(book, item, lo, hi)
     if item["kind"] == "identity":
@@ -102,10 +107,7 @@ def verify(book, prop, claims, *, needs=None, usable=None, exclusions=(), relati
                 raise agent.Repair("计算条件或度量列指向了其他来源。")
             continue
         pointer = claim["ref"]
-        force = book.authority(*pointer[:2])
-        if (not book.read(pointer) or not (force["active"] or
-                claim["kind"] == "requirement" and force["kind"] == "domain")
-                or any(k in claim for k in ("branch", "op", "values"))
+        if (not book.read(pointer) or any(k in claim for k in ("branch", "op", "values"))
                 or not any(_supports(book, claim, item) for item in items)):
             raise agent.Repair(f"引文区间 {pointer[:2]} 未能证实 {claim['slot']} 的来源、用途或身份对应。")
 
