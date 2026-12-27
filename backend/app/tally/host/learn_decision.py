@@ -283,6 +283,26 @@ def mentions_withdrawal(text):
     return bool(_RETRACT.search(prose(text)))
 
 
+def indirect_withdrawal(pieces):
+    """An embedded or quoted verb alone does not address a decision."""
+    from .active_learning import _CONTINGENT
+
+    found = False
+    for piece in pieces:
+        if piece.act in ("withdraw", "choose", "change"):
+            return False
+        if not _RETRACT.search(piece.body):
+            continue
+        found = True
+        visible = prose(piece.body)
+        verb = _RETRACT.search(visible)
+        if verb and piece.act == "statement":
+            before = visible[:verb.start()]
+            if _ACTOR.match(before) and not _CONTINGENT.search(before):
+                return False  # The speaker may be challenging their own decision.
+    return found
+
+
 def previous_vote(piece):
     return bool(_PREVIOUS.fullmatch(piece.payload))
 

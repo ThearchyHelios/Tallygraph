@@ -14,8 +14,9 @@ from .learn_claims import (
     publish, question_terms, replay, same_subject, signature, statements,
 )
 from .learn_decision import (
-    affirmative, boundary, components, description_conflicts, executable_choices, mentions_withdrawal, named_indices,
-    ordinal, parse, position, positioned, previous_vote, references, selector_spans, withdrawal, withdrawal_owner,
+    affirmative, boundary, components, description_conflicts, executable_choices, indirect_withdrawal,
+    mentions_withdrawal, named_indices, ordinal, parse, position, positioned, previous_vote, references,
+    selector_spans, withdrawal, withdrawal_owner,
 )
 from .learn_review import (
     INPUTS, MEASURE, SLOTS, UNCERTAIN, anchors, atom_key, candidates, covers, differing, effects, facets, guess,
@@ -72,7 +73,8 @@ def proposal_input(stored):
 
 
 def live(issue):
-    return issue["state"] not in CLOSED
+    # A challenge blocks new use, but cannot silently change a recorded vote.
+    return bool(issue.get("concern")) or issue["state"] not in CLOSED
 
 
 def linked_display(item, asked):
@@ -88,7 +90,7 @@ def offered_choices(state, issue_id, *, include_execution=False):
     """Derive the response controls from the exact interview, never a later draft."""
     ledger = state.get("knowledge") or {}
     item = next((i for i in ledger.get("issues", ()) if i["id"] == issue_id), None)
-    if (not item or item.get("kind") != "decision" or item["state"] not in ("asked", "partial")
+    if (not item or item.get("kind") != "decision" or not (item["state"] in ("asked", "partial") or item.get("concern"))
             or not item.get("interview")):
         return
     events = ledger.get("events", ())
@@ -533,6 +535,10 @@ class Knowledge:
         if "withdraws" in record and record["state"] != "decision":
             # The second act may be unresolved. It cannot revive an earlier
             # vote explicitly withdrawn in the first part of the same reply.
+            target = next((r for r in self.issues if r["id"] == record["issue_id"]
+                           and r.get("answer") == record["withdraws"]), None)
+            if target and self.current_vote(target):
+                self.revoke(target, "已撤回前次决定，需重新核对候选。", "withdrawn")
             record["state"] = "withdrawal"
         if record["state"] in ("decision", "withdrawal", "correction"):
             record["change"] = "changed"
@@ -585,11 +591,14 @@ class Knowledge:
                                and not report_matches(n, display, rule, self.book) for n in claims)
             if not (challenge or conflict or rejection and record["issue_id"] == row["id"]):
                 continue
-            row.update(state="partial", concern=self.rev,
-                       reason="补述可能改变原决定，尚未定位。请针对原问题确认、改选或明确撤销。")
+            row.update(concern=self.rev, reason="补述可能改变原决定，尚未定位。请针对原问题确认、改选或明确撤销。")
             affected.append(row["id"])
         if affected:
-            record.update(state="partial", affected=affected)
+            # A new factual assertion must still reach Review.discover for
+            # independent comparison against the prior rule and its evidence.
+            if record["kind"] != "fact" or not claims or challenge or rejection:
+                record["state"] = "partial"
+            record["affected"] = affected
             self.actions.append("已暂停受影响的决定，原答复仍保留。请指明要更正的原问题及决定。")
         elif len(unchanged) == 1:
             row, prior = unchanged[0]
@@ -827,6 +836,30 @@ class Knowledge:
             targets.append(item)
         if len(targets) == 1:
             return targets[0]
+
+    def unrelated_attribute(self, piece, record):
+        """An unused source attribute cannot retract the role of that source."""
+        from .learn_evidence import named, source_revocations
+
+        if (not self.last or record["scope"] or piece.side or withdrawal(piece) or roles(piece.payload)
+                or not self.book.fields(piece.payload)):
+            return False
+        tables = named(piece.payload, self.book.tables)
+        fields = set(self.book.fields(piece.payload))
+        if len(tables) != 1 or len(fields) != 1:
+            return False
+        table, = tables
+        links = [self.last[k] for k in ("fact", "roster") if self.last.get(k) and self.last[k]["table"] == table]
+        if not links or fields.intersection(self.book.fields(self.book.text[:record["ref"][0]])):
+            return False
+        used = {c for link in links for c in [link["day"], *link["keys"]]}
+        used.update(self.last.get("axes", {}))
+        used.update(self.last.get("types", {}))
+        for rule in self.last["variants"]:
+            used.update(t["field"] for _, t in candidates(rule))
+            used.update(rule[k].get("field") for k in ("left", "right") if rule.get(k))
+        return not fields.intersection(used) and not source_revocations(
+            {"tables": self.book.tables, "materials": self.book.text, "proposal": self.last})
 
     def reselection(self, text, pieces, record, explicit):
         """Identify a change of vote before treating a predicate as a new edit.
@@ -1107,7 +1140,8 @@ class Knowledge:
             if item and live(item):
                 item.update(state="limited", reason="答复有额外适用范围，不能扩为长期定义")
             return
-        if mentions_withdrawal(text) and re.search(rf"{REFERENCE}|{DENIED}", prose(text), re.I):
+        if (indirect_withdrawal(pieces)
+                or mentions_withdrawal(text) and re.search(rf"{REFERENCE}|{DENIED}", prose(text), re.I)):
             record.update(state="partial", no_change=True, act="reference")
             return
         if kind in ("fact", "correction", "decision") and self.withdraw_document(text, record, item if explicit else None):
@@ -1117,22 +1151,29 @@ class Knowledge:
             first = pieces[0]
             claim = withdrawn_predicate(first, self.book)
             if first.act == "withdraw" and not re.search(r"[?？]", text):
+                if not explicit and len(pieces) == 1 and not claim and self.unrelated_attribute(first, record):
+                    record.update(state="partial", no_change=True, act="reference")
+                    return
                 item = self.withdrawal_target(first, record, explicit, claim)
                 if not item:
                     record["state"] = "unbound"
                     return
-                prior = self.revoke(item, "已撤回前次决定，需重新核对候选。", "withdrawn")
-                record.update(state="withdrawal", issue_id=item["id"], applies=list(prior["applies"]),
-                              withdraws=prior["revision"], interview=item["interview"])
+                prior = self.current_vote(item)
+                record.update(state="partial", issue_id=item["id"], interview=item["interview"])
+                # A predicate mentioned as the old half of an edit can also
+                # be a source assertion. Check both halves before replacing
+                # it. A direct retraction of the vote stands on its own.
+                if len(pieces) == 1 or withdrawal(first):
+                    record.update(state="withdrawal", applies=list(prior["applies"]), withdraws=prior["revision"])
+                    if "choice_id" in prior:
+                        record["withdrawn_choice_id"] = prior["choice_id"]
                 if "display" in prior:
                     record["display"] = prior["display"]
-                if "choice_id" in prior:
-                    record["withdrawn_choice_id"] = prior["choice_id"]
                 if len(pieces) == 1 or pieces[1].act not in ("change", "choose"):
                     return
                 pieces = pieces[1:]
                 text = text[pieces[0].start:]
-                kind = "decision"
+                replacing = True
                 record["basis"] = ref(self.book.text, pointer[1]-len(text), pointer[1])
             else:
                 replacing, target = self.reselection(text, pieces, record, explicit)
@@ -1291,7 +1332,7 @@ class Knowledge:
             original = self.answer_for(item)
             if index is None or not original:
                 return
-            if original.get("choice") == index:
+            if original.get("choice") == index and "withdraws" not in record:
                 self.confirm_vote(item, original)
                 return
             # The replacement is established against the same immutable offer
