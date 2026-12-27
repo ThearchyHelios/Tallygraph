@@ -36,8 +36,12 @@ def _variants(claim, count):
     return (variant,)
 
 
-def _candidate_source(book, loc):
-    status = book.authority(*loc[:2])
+def _candidate_source(book, need):
+    # A verbatim quote may span a measure, a question and other clauses.
+    # Re-enter the source index at this operand, preserving its own context.
+    if need.background:
+        return False
+    status = book.authority(*(need.span or (need.start, need.end)))
     if status["active"]:
         return True
     # A question can evidence options, including the original of a later
@@ -45,6 +49,12 @@ def _candidate_source(book, loc):
     # An observation framed as a question remains an observation.
     return status["kind"] == "unresolved" and not any(
         re.search(OBSERVED, prose(book.read(pointer)), re.I) for pointer in status["basis"])
+
+
+def _supported(book, matches):
+    # A single quote pointing at indistinguishable occurrences of different
+    # force needs a more precise citation. Other operands have no vote.
+    return matches and all(_candidate_source(book, n) for n in matches)
 
 
 def _values(values):
@@ -79,7 +89,8 @@ def _condition(book, prop, rule, claim, needs):
             if test["field"] != field or op is not None and (
                     op != test["op"] or _values(values) != _values(test["values"])):
                 continue
-            if any(_compare(_single(n), [[test]], book, prop) == "equal" for n in sources):
+            matches = [n for n in sources if _compare(_single(n), [[test]], book, prop) == "equal"]
+            if _supported(book, matches):
                 found.add((role, row, index))
     if not found:
         raise agent.Repair(f'{claim["slot"]} 的引文未证实该位置、分支、运算和完整原值。')
@@ -91,28 +102,30 @@ def _projection(book, prop, rule, claim, needs):
     lo, hi, _ = claim["ref"]
     if any(key in claim for key in ("op", "values", "branch")):
         raise agent.Repair("聚合和分组引用不应附带条件分支或原子运算。")
+    matches = []
     for n in needs:
         if n.end <= lo or hi <= n.start:
             continue
-        visible = prose(book.text[max(lo, n.start):min(hi, n.end)])
+        visible = prose(n.text(book))[max(lo-n.start, 0):hi-n.start]
         if claim["kind"] == "axis":
             if (n.kind == "axis" and n.slot == slot and n.value in prop["axes"]
                     and claim.get("field", n.value) == n.value and n.value in book.fields(visible)
                     and _AXIS.search(visible)):
-                return
+                matches.append(n)
         elif (n.kind == "input" and slot in ("left", "right") and _on_side(n, slot, rule)
               and (term := rule.get(slot)) and term["op"] == n.op
               and claim.get("field", term.get("field")) == term.get("field")
               and re.search(SUM if n.op == "sum" else COUNT, visible, re.I)
               and (n.op == "count" or n.value == term["field"] and n.value in book.fields(visible))):
-            return
-    raise agent.Repair(f"{slot} 的引文未证实该输入的聚合或分组列。")
+            matches.append(n)
+    if not _supported(book, matches):
+        raise agent.Repair(f"{slot} 的引文未证实该输入的聚合或分组列。")
 
 
 def bind(book: Sources, prop: dict, claims: list[dict]) -> list[dict]:
     """Return sealed, quote-free claims without changing the proposal or notes."""
     rules = prop["variants"]
-    needs = [n for n in anchors(book) if not n.background and n.kind in ("test", "input", "axis")]
+    needs = [n for n in anchors(book) if n.kind in ("test", "input", "axis")]
     missing = {(i, role, row, index) for i, rule in enumerate(rules, 1)
                for role, groups in terms(rule) for row, group in enumerate(groups, 1)
                for index in range(len(group))}
@@ -126,8 +139,6 @@ def bind(book: Sources, prop: dict, claims: list[dict]) -> list[dict]:
         if kind in ("source", "identity", "requirement"):
             # Source, identity and obligation checks consume these same refs.
             continue
-        if not _candidate_source(book, claim["ref"]):
-            raise agent.Repair("该位置不能支持候选规则，请核对原文自身的用途和时态。")
         if claim.get("table", prop["fact"]["table"]) != prop["fact"]["table"]:
             raise agent.Repair("主张没有指向本次事实表。")
         for i in variants:

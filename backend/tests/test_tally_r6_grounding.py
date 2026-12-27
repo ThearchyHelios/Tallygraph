@@ -92,6 +92,30 @@ def test_all_source_claims_are_exact_and_sealed(kind, slot):
         bind(book, prop, [dict(claim, quote="档案明细。 按流水 记录。")])
 
 
+@pytest.mark.parametrize("field,limit", [("水压", 18), ("存期", 5)])
+def test_full_sentence_can_locate_a_measure_and_distinct_pending_predicates(field, limit):
+    text = f"第一输入按记录计数，第一输入按 {field}>={limit} 还是 {field}>{limit} 待定。"
+    tests = [atom(field, limit, op) for op in ("ge", "gt")]
+    book, prop = study(text, {field: "INT"}, *(variant(text, t) for t in tests))
+    claims = [condition(t, text, variant=i) for i, t in enumerate(tests, 1)]
+    claims.append(dict(kind="measure", slot="left", quote=text))
+    assert book.authority(0, len(text))["kind"] == "unknown"
+    assert [c["ref"] for c in bind(book, prop, claims)] == [ref(text, 0, len(text))] * 3
+    for other in (dict(claims[0], variant=2), dict(claims[0], quote="第一输入按记录计数"),
+                  dict(claims[1], slot="right." + field), dict(claims[2], quote=f"{field}>{limit}")):
+        with pytest.raises(agent.Repair):
+            bind(book, prop, [*claims, other])
+
+
+@pytest.mark.parametrize("other", ["旧版第一输入", "样本第一输入", "假设第一输入", "第二输入"])
+def test_valid_neighbor_does_not_supply_the_force_or_role_of_a_predicate(other):
+    text = f"第一输入按记录计数，{other}水压>=18。"
+    test = atom("水压", 18, "ge")
+    book, prop = study(text, {"水压": "INT"}, variant(text, test))
+    with pytest.raises(agent.Repair):
+        bind(book, prop, [condition(test, text)])
+
+
 @pytest.mark.parametrize("text,quotes", [
     ("第一项介质=A还是介质=B？", ("介质=A", "介质=B")),
     ("待确认第一项介质=A。待确认第一项介质=B。", ("待确认第一项介质=A", "待确认第一项介质=B")),
