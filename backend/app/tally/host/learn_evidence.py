@@ -679,8 +679,36 @@ def _supplement(book, usable, proposal, fixed, exclusions):
 
 
 BOTH = re.compile(r"两(?:张)?表|双方|两侧|二者|两份|\bboth\b", re.I)
+_BY = re.compile(r"按|依据|基于|以|\bby\b", re.I)
 _MAP = re.compile(r"(?:分别|依次|逐项|一一)?(?:对应(?:于|到)?|映射(?:到|至|为)?|等同于)|"
                   r"↔|→|->|\b(?:maps? to|corresponds? to)\b", re.I)
+
+
+def _denied_grain(book, text):
+    """Check the governing position before each role, column or join.
+
+    An anchor can start *after* its governor. Keep codes opaque and do not
+    transfer a denial through another operand or an unrelated predicate.
+    """
+    from .active_learning import _NEGATED_ACTION
+    from .learn_sources import ROLES
+
+    columns = list(book.names.finditer(text))
+    masked = book.names.sub(lambda m: " " * len(m[0]), text)
+    markers = [*columns, *_MAP.finditer(masked)]
+    for role in ("time", "identity"):
+        markers.extend(re.finditer(ROLES[role], masked, re.I))
+    end = 0
+    for marker in sorted(markers, key=lambda m: m.start()):
+        before = text[end:marker.start()].strip()
+        end = marker.end()
+        if _NEGATED_ACTION.search(before):
+            return True
+        for neg in _DENY_ROLE.finditer(before):
+            action = before[neg.end():].strip()
+            if not action or _BY.fullmatch(action) or _END.fullmatch(action) or _LINK.fullmatch(action):
+                return True
+    return False
 
 
 def _pair_events(book, a, b):
@@ -773,17 +801,44 @@ def _mapping(book, sections, a, b, fk, rk, axes=()):
     targets = set(rk) if rk else set(book.tables[b]["columns"])
     grouping = set(axes) - set(fk)
     projected = set(fk) | grouping
-    denied = set()
+    denied, opposed = set(), set()
     for part, section in sections:
         text = prose(section.body)
-        tables = named(text, book.tables) or named(prose(part.body), book.tables)
+        owners = named(text, book.tables)
+        tables = owners or named(prose(part.body), book.tables)
         if tables - {a, b}:
             continue
         fields = list(section.fields)
+        join = _MAP.search(text)
+        roles_here = frozenset(section.roles).intersection(("time", "identity"))
+        if fields and (roles_here or join):
+            owner = _owner(book, section.start, section.end)
+            subjects = frozenset(owners or ({owner} if owner else {a, b}))
+            scope = (subjects, frozenset(fields), roles_here, bool(join))
+            if _denied_grain(book, text):
+                spans.add((section.start, section.end))
+                if not join or not book.fields(text[join.end():]):
+                    for name, columns in ((a, fk), (b, rk)):
+                        if name not in subjects or not columns:
+                            continue
+                        relevant = columns if join else (
+                            (columns[:1] if "time" in roles_here else []) +
+                            (columns[1:] if "identity" in roles_here else []))
+                        if set(fields).intersection(relevant):
+                            opposed.add(scope)
+                    continue
+                # A two-sided denial concerns only the directed pair below.
+                left, right = book.fields(text[:join.start()]), book.fields(text[join.end():])
+                if any((p in left and q in right) or (q in left and p in right) for p, q in expected):
+                    opposed.add(scope)
+                denied.update((p, q) for p in left for q in right)
+                denied.update((q, p) for p in left for q in right)
+                continue
+            if _REINSTATE.match(_CORRECTION.sub("", text.strip())):
+                opposed.discard(scope)
         if (not _DISCLAIMER.search(text) and (not tables or tables == {a})
                 and set(fields) == set(fk) and "identity" in section.roles):
             definitions.append((text, section))
-        join = _MAP.search(text)
         if not join or not fields:
             continue
         left, right = text[:join.start()], text[join.end():]
@@ -800,12 +855,13 @@ def _mapping(book, sections, a, b, fk, rk, axes=()):
             continue
         if (not y and not right.strip() and set(x) == set(fk) == targets
                 and BOTH.search(left)
-                and re.search(r"按|依据|基于|以|\bby\b", left, re.I)
+                and _BY.search(left)
                 and not re.search(r"[不未无]\s*$", left)):
             dates = {field for field in x if re.search(
                 rf"(?:业务日|日期|归期)\s*{re.escape(field)}|{re.escape(field)}\s*(?:业务日|日期|日)", left)}
             if dates == {fk[0]} and fk == rk:
                 links.extend((field, field, section) for field in x)
+                spans.add((section.start, section.end))
             continue
         if not y and tables == {b} and (set(x) == targets or not rk and len(x) == len(fk)):
             labels = [label.strip() for label in re.split(r"、|及|和|\band\b", right)]
@@ -835,6 +891,8 @@ def _mapping(book, sections, a, b, fk, rk, axes=()):
             x, y = y, x
         links.extend((col, other, section) for col, other in zip(x, y))
         spans.add((section.start, section.end))
+    if opposed:
+        return None
     for assignment, statement in labeled:
         for sentence, definition in definitions:
             positions = [(m[0], sentence[:m.start()].rstrip()) for m in book.names.finditer(sentence)]
@@ -845,7 +903,7 @@ def _mapping(book, sections, a, b, fk, rk, axes=()):
                     links.extend(((name, target, definition), (name, target, statement)))
     if labeled and not links:
         return None
-    left, right = _labeled_columns(book, sections, a, b)
+    left, right = _labeled_columns(book, ((p, s) for p, s in sections if (s.start, s.end) not in spans), a, b)
     for label in sorted(left.keys() & right.keys()):
         if len(left[label]) != 1 or len(right[label]) != 1:
             return None
@@ -977,7 +1035,8 @@ def _binding(book, proposal, usable, needs, exclusions, audit):
     # Check both sides against the original, excluding explicit alignment
     # clauses that name columns from both relations.
     requirements = [n for n in needs if n.kind in ("key", "day") and not (n.background or n.choice)
-                    and (n.start, n.end) not in mapping_spans and book.authority(n.start, n.end)["active"]]
+                    and book.authority(n.start, n.end)["active"]
+                    and not any((s.start, s.end) in mapping_spans for s in book._overlapping(n.start, n.end))]
     supplement = None
     sides = {name: [] for name in (a, b)}
     common = set()
