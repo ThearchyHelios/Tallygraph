@@ -680,6 +680,7 @@ def _supplement(book, usable, proposal, fixed, exclusions):
 
 BOTH = re.compile(r"两(?:张)?表|双方|两侧|二者|两份|\bboth\b", re.I)
 _BY = re.compile(r"按|依据|基于|以|\bby\b", re.I)
+ORDERED = re.compile(r"分别|依次|逐项|一一|\brespectively\b", re.I)
 _MAP = re.compile(r"(?:分别|依次|逐项|一一)?(?:对应(?:于|到)?|映射(?:到|至|为)?|等同于)|"
                   r"↔|→|->|\b(?:maps? to|corresponds? to)\b", re.I)
 
@@ -879,7 +880,7 @@ def _mapping(book, sections, a, b, fk, rk, axes=()):
         # An intervening assertion (or a negation) is not a positive link.
         if not re.fullmatch(r"\s*(?:列|字段)?\s*", suffix):
             continue
-        if len(x) != len(y) or len(x) > 1 and not re.search(r"分别|依次|逐项|一一|\brespectively\b", text, re.I):
+        if len(x) != len(y) or len(x) > 1 and not ORDERED.search(text):
             return None
         # An explicit owner cannot be overridden by an apparently unique
         # catalog match. Resolve direction before comparing ordered pairs.

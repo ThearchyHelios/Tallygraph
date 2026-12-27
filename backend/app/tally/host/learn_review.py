@@ -451,7 +451,6 @@ _OPEN = {"(": ")", "（": "）", "[": "]", "{": "}"}
 _COLUMN_ROLE = re.compile(rf"{_ROLE_HEAD}|{_KEY.pattern}|{ROLES['time']}|{_AXIS.pattern}", re.I)
 _AXIS_BINDING = re.compile(r"分组|分析轴|维度|切分|分层|按.+分类|分区|group by|dimension", re.I)
 _COLUMN_LABEL = re.compile(r"^\s*(?:\([^()（）<>=≠≥≤]+\)|（[^()（）<>=≠≥≤]+）)")
-_ORDER = re.compile(r"分别|依次|逐项|一一|\brespectively\b", re.I)
 _COLUMN_META = re.compile(r"^\s*(?:列|字段)|(?:列|字段)\s*$")
 _COPULA = ("为", "是", "is", "：", ":")
 
@@ -510,7 +509,7 @@ def _ordered_uses(body, fields, markers):
             continue
         gap = _role_gap(_after_column(body[left[-1][1].end():right[0][1].start()]))
         suffix = _role_gap(body[right[-1][1].end():])
-        ordered = _ORDER.search(gap) or _ORDER.fullmatch(suffix)
+        ordered = learn_evidence.ORDERED.search(gap) or learn_evidence.ORDERED.fullmatch(suffix)
         parallel = min(len(left), len(right)) > 1 and (
             learn_evidence._MAP.fullmatch(gap) or len(runs) == 2 and gap.lower() in _COPULA)
         if not ordered and not parallel:
@@ -518,7 +517,7 @@ def _ordered_uses(body, fields, markers):
         prefix = body[:left[0][1].start()].rstrip()
         denied = re.search(rf"(?:{learn_evidence._DENY_ROLE.pattern}|{learn_evidence._DISCLAIMER.pattern}"
                            rf"|{NEGATIVE})$", prefix, re.I)
-        link = _ORDER.sub("", gap, count=1).strip()
+        link = learn_evidence.ORDERED.sub("", gap, count=1).strip()
         if (denied or not ordered or len(left) != len(right) or
                 not (link.lower() in _COPULA or learn_evidence._MAP.fullmatch(link)
                      or learn_evidence._LINK.fullmatch(link))):
