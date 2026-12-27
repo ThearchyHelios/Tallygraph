@@ -48,7 +48,7 @@ kind 可为 decision 业务裁决、fact 事实、material 资料。slot 可为 
 在完整提议顶层提交 grounding={"version":1,"claims":[...]}。逐项从资料列出原文主张，交叉核对所有解释共同遗漏的限定和应报要求。
 每项写 kind（condition、exception、measure、axis、identity、source、requirement）、slot、quote（完整连续原文，多处重复可用零基字符 start 定位）。
 每项条件或例外注明 population.列、left.列或 right.列，写明与实际原子一致的 op 和 values。按需标从 1 起的 variant 和规范化 branch，省略 variant 表示所有解释共用。
-来源用途写 fact 或 roster 和 table，身份及日期用 identity 或 time 和 field，核查义务用 goal。保留有争议的选项，不以观察、历史、转述自作决定。修订时仍需覆盖保留的主张。
+度量位置用 left 或 right，分组用 axes.列名。来源用途写 fact 或 roster 和 table，身份及日期用 identity 或 time 和 field，核查义务用 goal。保留有争议的选项，不以观察、历史、转述自作决定。修订时仍需覆盖保留的主张。
 """
 
 
@@ -1003,6 +1003,13 @@ class Session:
         else:
             protected = self.memory.protect(prop)
         if protected:
+            # No prior draft or answer exists in a new study. The guard can
+            # only be comparing the displayed statements with the calculation.
+            if self.turn.fresh and not self.memory.last:
+                self.steps[-1]["rejected"] = "description"
+                problem = "、".join(protected[:5])
+                help_text = "请逐项核对候选说明、问题和实际执行条件。"
+                return self.repair("protected", problem + "。" + help_text, Stop("semantic", problem, help_text))
             return self.repair("protected", "须保留未涉及的原规则及已选解释，恢复这些位置：" + "、".join(protected),
                                Stop("semantic", "草案改变了未授权修改的位置。", "仅修订已指明的 " + "、".join(protected[:5])))
         if gaps:

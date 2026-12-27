@@ -122,3 +122,20 @@ async def test_prior_method_only_replays_its_trial_and_cannot_charge_a_fresh_one
     async with SessionLocal() as session:
         assert learning.view(await learning.study(session, p, uid)) == old
         assert len(transport.requests) == 1
+
+
+async def test_misleading_label_on_initial_proposal_is_not_a_change_to_a_previous_rule(example):
+    import json
+    from tests.test_tally_r4_guard_models import reply
+
+    p, _, transport, body, plan = await example([("AA", "J"), ("BB", "K")])
+    v = plan["variants"][0]
+    v["meaning"] = "第一输入只计 " + v["left"]["where"]["field"] + "=BB。"
+    transport.responses.clear()
+    transport.responses.extend(reply(json.dumps(plan, ensure_ascii=False)) for _ in range(6))
+    async with SessionLocal() as session:
+        result = await learning.begin(session, p, body.model_copy(update={"request_id": new_id()}))
+    assert not result["progress"]["can_submit"] and not result.get("trial")
+    assert result["progress"]["checks"][-1]["rejected"] == "description"
+    assert "说明" in result["progress"]["reason"]
+    assert "未授权修改" not in result["progress"]["reason"]
