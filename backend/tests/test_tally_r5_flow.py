@@ -397,3 +397,29 @@ async def test_column_is_checked_on_the_required_side(example, request, mode):
         reason = {"other": "outside_domain", "missing": "unobserved"}.get(mode, "unresolved")
         assert result["issue"]["proof"]["checks"]["errors"][0]["reason"] == reason
     await reload_and_check(p, view, ok)
+
+
+@pytest.mark.parametrize("context", ["prior_subject", "subject_switch", "separate", "same", "rebound"])
+async def test_joint_axis_follows_subject_within_one_statement(example, request, context):
+    _, _, y = request.node.callspec.params["example"]
+    intro = "两表采用业务日 stamp 和标识 serial，"
+    words = {"prior_subject": f"按 {y} 分组，编码共用。",
+             "subject_switch": f"T1 按 {y} 分组。",
+             "same": f"按 {y} 分组。",
+             "rebound": f"分别存储，T1 保存 {y}，按 {y} 分组。",
+             "separate": f"分别存储。T1 按 {y} 分组。"}
+    person, state, wire, _, _ = await example([("AA", "a"), ("CC", "b")], notice=intro+words[context],
+                                              assignment=["a", "b"] if context == "same" else ["b", "a"])
+    assert state.get("trial"), (state["progress"]["reason"], state["knowledge"]["gaps"])
+    result, = state["trial"]["feedback"]["results"]
+    valid = context != "prior_subject"
+    if not valid:
+        checks = result["issue"]["proof"]["checks"]
+        assert checks["errors"][0]["reason"] == "assignment"
+    elif context == "same":
+        assert result["proof"]["checks"]["complete"]
+    else:
+        assert "checks" not in result["proof"]
+    await reload_and_check(person, state, valid)
+    if valid:
+        await submit_and_reopen(person, state)

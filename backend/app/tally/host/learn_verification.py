@@ -5,17 +5,13 @@ program is not rewritten. These checks apply to the learning revision only.
 """
 from __future__ import annotations
 
-import re
-
 from ..contracts import Refusal, digest, exact
 from ..tse import calendar, qualified
 from ..tsm import predicates
-from .learn_evidence import named
+from .learn_evidence import BOTH, named
 from .learn_review import _AXIS
 from .learn_sources import Sources, prose
 
-
-_BOTH = re.compile(r"两(?:张)?表|双方|两侧|二者|两份|\bboth\b", re.I)
 
 
 def _common_axes(book, prop, sides):
@@ -27,22 +23,26 @@ def _common_axes(book, prop, sides):
     for part in book.parts:
         if not axes.intersection(part.fields):
             continue
+        # A relation subject can govern more than one clause. Its authority
+        # ends at a new subject, a modality boundary or the sentence end.
+        owners, premise = set(), None
         for section in book.statements(part):
-            fields = axes.intersection(section.fields)
-            if not fields or not book.authority(section.start, section.end)["active"]:
+            force = book.authority(section.start, section.end)
+            if not force["active"] or section.choice:
+                owners, premise = set(), None
                 continue
             text = prose(section.body)
-            owners = named(text, book.tables)
-            if not owners:
-                owners = named(prose(part.body), book.tables)
-            if owners and owners != both:
-                continue
-            if not (owners == both or (len(book.tables) == 2 and _BOTH.search(text))):
-                continue
-            if not _AXIS.search(text) or section.choice:
+            explicit = named(text, book.tables)
+            pair = BOTH.search(text)
+            if explicit or pair:
+                owners = explicit or (both if set(book.tables) == both else set())
+                premise = book.reference(section)
+            fields = axes.intersection(section.fields)
+            if owners != both or not fields or not _AXIS.search(text):
                 continue
             for field in sorted(fields):
-                yield dict(kind="same", field=field, sides=list(sides), ref=book.reference(section))
+                yield dict(kind="same", field=field, sides=list(sides),
+                           ref=book.reference(section), subject=premise)
 
 
 def obligations(state):
