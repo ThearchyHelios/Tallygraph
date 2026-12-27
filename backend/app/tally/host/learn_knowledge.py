@@ -84,7 +84,7 @@ def linked_display(item, asked):
             and asked["options"] == 2 and all(p in asked["refs"] for p in proof["pair"]))
 
 
-def offered_choices(state, issue_id):
+def offered_choices(state, issue_id, *, include_execution=False):
     """Derive the response controls from the exact interview, never a later draft."""
     ledger = state.get("knowledge") or {}
     item = next((i for i in ledger.get("issues", ()) if i["id"] == issue_id), None)
@@ -105,13 +105,16 @@ def offered_choices(state, issue_id):
                 or event["source"] != asked["source"]
                 or event["id"] != digest({k: v for k, v in event.items() if k != "id"})):
             return
-    execution = executable_choices(display["value"])
+    prop = display["value"]
+    order = [digest(plan) for plan in effects(prop)]
     question = asked["value"]
-    if (len(execution) != question["options"] or description_conflicts(display["value"], state["tables"])
-            or question["order"] and question["order"] != [choice["id"] for choice in execution]):
+    if (len(order) != question["options"] or description_conflicts(prop, state["tables"])
+            or question["order"] and question["order"] != order):
         return
-    return {"revision": asked["revision"], "question": asked["value"]["question"],
-            "variants": display["value"]["variants"], "execution": execution}
+    offer = {"revision": asked["revision"], "question": question["question"], "variants": prop["variants"]}
+    if include_execution:
+        offer["execution"] = executable_choices(prop)
+    return offer
 
 
 def scoped_choice(options, hits, paths, obligations):
@@ -391,6 +394,11 @@ class Knowledge:
                    "impact": impact or IMPACT[root(slot)], "reason": reason, "paths": []}
             self.issues.append(row)
         if live(row):
+            if (options and question and self.new and self.new["state"] == "withdrawal"
+                    and row["id"] == self.new["issue_id"]):
+                # A fresh comparison after withdrawal has its own revision.
+                # Never project the earlier order onto the new question.
+                row["reopened"] = self.rev
             if question and (not row["asked"] or row.get("reopened") == self.rev):
                 row["question"] = question[:700]
             elif question and question != row["question"] and question not in row.get("aliases", ()):
@@ -770,8 +778,8 @@ class Knowledge:
         if state == "withdrawn" and item.get("polar") and not self.display(item):
             item["withdrawn_support"] = item["support"][0]
         asked = self.interview(item)
-        reuse = (state == "withdrawn" and asked and linked_display(item, asked)
-                 and (not asked["options"] or self.display(item)))
+        reuse = (state == "withdrawn" and asked and asked["options"] and not item.get("conflicts")
+                 and self.display(item))
         for key in ("selected", "answer", "decision_end", "support", "polar", "contrast", "options", "order", "concern"):
             item.pop(key, None)
         if reuse:

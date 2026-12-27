@@ -59,7 +59,8 @@ def test_original_display_survives_draft_reordering_and_rejects_damaged_event():
     assert executable_choices(prop) == original
     prop["variants"].reverse()
     uid = state["progress"]["issue_id"]
-    display = offered_choices(state, uid)
+    display = offered_choices(state, uid, include_execution=True)
+    assert offered_choices(state, uid) == {key: display[key] for key in ("revision", "question", "variants")}
     assert display["revision"] == 1 and display["question"] == prop["question"]
     assert display["execution"] == original
     assert [x["number"] for x in original] == [1, 2]
