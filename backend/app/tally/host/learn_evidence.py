@@ -11,7 +11,7 @@ from copy import deepcopy
 from ..contracts import digest
 from ..tsm.knowledge import Proposal
 from .learn_authority_coverage import check_coverage as check_coverage, coverage_basis as coverage_basis
-from .learn_sources import OPTIONAL, _PAST, mentions, prose, roles
+from .learn_sources import OPTIONAL, QUOTED, _PAST, mentions, prose, roles
 
 
 def relation_key(table):
@@ -78,12 +78,15 @@ def _designation(text, tag, meta):
         return "record"
     if (re.match(r"\s*(?:表格?|文件)?\s*(?:为|是|系|作为|用作|提供)\s*", right)
             and re.fullmatch(r"[\w ]{1,40}(?:表|记录|簿|清单|名册|册|台账|档案|文件|明细)", noun)):
+        if (_REGISTER.search(noun) and _INDEPENDENT.search(noun) and not _FACT_ROLE.search(noun)
+                and not _DISCLAIMER.search(noun)):
+            return "roster"
         # A named artifact has a purpose but does not yet establish direction.
         return "register" if _CONTROL_ROLE.search(noun) and _REGISTER.search(noun) else "designated"
     return None
 
 
-def _declarations(book, sections):
+def _assertions(book, sections):
     """Bind one current table declaration to its original subject and location."""
     from .learn_review import SUM
 
@@ -136,6 +139,131 @@ def _declarations(book, sections):
                     yield name, "measure", book.reference(measure)
 
 
+# A withdrawal is an assertion about an existing designation. It need not
+# itself be usable as a new positive premise (in particular a withdrawn
+# sentence is deliberately absent from _current). Resolve the speech act,
+# its object, and the table separately, retaining original offsets.
+_CORRECTION = re.compile(r"^(?:(?:业务方补充或纠正（最新）|更正|补充|纠正|修正|经核实|经复核)[：:]\s*)+")
+_END_ACT = re.compile(r"(?:现(?:予|已)?|已(?:经)?(?:被)?|予以)?(?:撤回|撤销|收回|取消|作废|失效|废止|不成立|有误)$")
+_DENY_ROLE = re.compile(r"(?:并非|不是|不再|并不|不具备|不属于|非|不)(?:是|作为|作|用作|具有|具备|属于|能作为)?")
+_OBJECT = re.compile(
+    r"(?:¤|原(?:来|先|有)?|上次|前次|此前|先前|之前|我方|我|对|关于|所称|所作|所作出|前述|以上|上述|"
+    r"该|此|那份|本次|当前|的|是|为|系|来自|作为|用作|作|充当|提供|用于|作出|"
+    r"独立性?|应报|应有|登记|清单|名册|实报|事实|实收|实际|明细|记录|表|数据|来源|源|"
+    r"依据|说明|声明|结论|判断|认定|说法|假设|确认|保证|承诺|证明|资格|身份|角色|有效性|信息|意见|决定|"
+    r"断言|表述|描述|申明|主张|前提|认定|了|\s)")
+_REINSTATE = re.compile(r"^(?:经(?:过)?(?:核实|复核|核对|查证)(?:后)?|现(?:已)?|正式|再次|重新|"
+                        r"恢复|确认|核实|查明|证明|[：:\s])+")
+
+
+def _object_role(text):
+    """Consume a role noun, not a quotation, third-party report or conditional."""
+    rest = text
+    while token := _OBJECT.match(rest):
+        rest = rest[token.end():]
+    if rest:
+        return
+    control = bool(_INDEPENDENT.search(text) or _REGISTER.search(text))
+    fact = bool(_FACT_ROLE.search(text))
+    if control != fact:
+        return "roster" if control else "fact"
+
+
+def _source_events(book):
+    """Project current, scoped objections and their explicit positive replacements."""
+    from .learn_decision import parse
+
+    withdrawn, restored = {}, {}
+    if not re.search(r"撤|回收|收回|取消|作废|失效|废止|有误|[不非]", book.text):
+        return withdrawn, restored
+    declared = {"fact": set(), "roster": set()}
+    for sentence in book.parts:
+        if sentence.body.endswith(("?", "？")):
+            continue
+        for part in book.statements(sentence):
+            raw = _CORRECTION.sub("", part.body.strip())
+            if not raw:
+                continue
+            scope = book.authority(part.start, part.end)
+            pieces = parse(raw)
+            if len(pieces) != 1 or scope["kind"] in ("hypothesis", "observation", "unresolved"):
+                continue
+            piece, = pieces
+            direct = piece.act == "withdraw"
+            text = (QUOTED.sub(lambda m: m[0][1:-1], piece.payload) if direct else prose(raw))
+            names = named(text, book.tables)
+            if len(names) > 1:
+                continue
+            name = next(iter(names), None)
+            obj = text
+            if name:
+                meta = book.tables[name]
+                for alias in (name, meta.get("table"), meta.get("name")):
+                    if alias and mentions(obj, alias):
+                        obj = obj.replace(alias, "¤")
+            obj = re.sub(r"\s+", "", obj)
+            objection = None
+            if direct:
+                objection = _object_role(obj)
+            elif end := _END_ACT.search(obj):
+                objection = _object_role(obj[:end.start()])
+            elif denied := _DENY_ROLE.search(obj):
+                objection = _object_role(obj[:denied.start()] + obj[denied.end():])
+            if objection:
+                # A role-only reference needs a uniquely designated earlier
+                # subject. Never resolve one by physical elimination.
+                targets = {name} if name else declared[objection]
+                if len(targets) == 1:
+                    table, = targets
+                    key = table, objection
+                    reason = ("应报清单的独立性或来源依据已撤回。" if objection == "roster"
+                              else "事实来源的原件声明已撤回。")
+                    withdrawn[key] = dict(table=table, role=objection, reason=reason, ref=book.reference(part))
+                    restored.pop(key, None)
+                continue
+            if not name or not scope["active"] or _DISCLAIMER.search(text):
+                continue
+            role = _designation(text, name, book.tables[name])
+            if role in declared:
+                declared[role].add(name)
+            # Repeating a proposal or negating a withdrawal does not provide
+            # new evidence. Require a fresh, positive role assertion or a
+            # concrete account of the origin of the independent register.
+            frame = _REINSTATE.match(obj)
+            positive = _object_role(obj[frame.end():]) if frame else None
+            if (re.match(r"^¤(?:由|系由)", obj) and _INDEPENDENT.search(obj) and _REGISTER.search(obj)
+                    and not _DERIVATION.search(obj)):
+                positive = "roster"
+            key = name, positive
+            if key in withdrawn and (positive == "fact" or _INDEPENDENT.search(obj)):
+                withdrawn.pop(key)
+                restored[key] = book.reference(part)
+    return withdrawn, restored
+
+
+def _objections(proposal, withdrawn):
+    return [withdrawn[link["table"], role] for role in ("fact", "roster")
+            if (link := proposal.get(role)) and (link.get("table"), role) in withdrawn]
+
+
+def source_revocations(state):
+    """Current proposal only. Recompute from authorized text, including on manual replay."""
+    if not state.get("materials") or not state.get("tables") or not state.get("proposal"):
+        return []
+    from .learn_sources import Sources
+    return _objections(state["proposal"], _source_events(Sources(state))[0])
+
+
+def _declarations(book, sections, events):
+    withdrawn, restored = events
+    for name, role, pointer in _assertions(book, sections):
+        side = "roster" if role in ("register", "roster", "schedule", "independence", "obligation") else "fact"
+        if (name, side) not in withdrawn:
+            yield name, role, pointer
+    for (name, role), pointer in restored.items():
+        yield name, role, pointer
+
+
 def _roles(declarations):
     actual, controls, references, cited = set(), set(), [], {}
     for table, role, pointer in declarations:
@@ -156,22 +284,23 @@ def _roles(declarations):
 
 def source_roles(book, usable):
     """Locate named role and independence assertions before any physical comparison."""
-    return _roles(_declarations(book, _current(book, usable)))
+    return _roles(_declarations(book, _current(book, usable), _source_events(book)))
 
 
 def control_hypotheses(book, fact, usable):
     """Hypotheses only, bounded by the existing same-snapshot correspondence tool."""
     sections = list(_current(book, usable))
-    declarations = list(_declarations(book, sections))
+    events = _source_events(book)
+    declarations = list(_declarations(book, sections, events))
     actual, controls, _, cited = _roles(declarations)
     source = book.tables[fact["table"]]
-    if actual and actual != {fact["table"]}:
+    if (fact["table"], "fact") in events[0] or actual and actual != {fact["table"]}:
         return
     columns = [fact["day"], *fact["keys"]]
     derived = {name for name, kind, _ in declarations if kind == "derived"}
     for name, table in book.tables.items():
         if (name == fact["table"] or not table.get("snapshot_id") or controls and name not in controls
-                or name in derived or len(cited) >= 2 and name not in cited
+                or (name, "roster") in events[0] or name in derived or len(cited) >= 2 and name not in cited
                 or any(table.get(k) != source.get(k) for k in ("source_id", "snapshot_id"))
                 or not all(table["columns"].get(col) == source["columns"][col] for col in columns)):
             continue
@@ -349,8 +478,11 @@ def source_binding(book, proposal, usable, *, needs=(), exclusions=()):
     snapshots = [catalog[k].get("snapshot_id") for k in (a, b)]
     if (cross and not all(snapshots)) or (not cross and catalog[a].get("source_id") and snapshots[0] != snapshots[1]):
         return "事实与清单缺少可核对的同版快照，不能借用其他批次的证据。", {}
+    events = _source_events(book)
+    if issues := _objections(proposal, events[0]):
+        return " ".join(i["table"] + " " + i["reason"] for i in issues), {}
     sections = list(_current(book, usable))
-    declarations = list(_declarations(book, sections))
+    declarations = list(_declarations(book, sections, events))
     direction = _direction(book, sections, declarations, a, b, cols, fk, rk, cross)
     if not direction:
         return "原件与目录未能唯一支持当前事实和独立清单的方向。请核对来源角色、独立性与字段对应。", {}
