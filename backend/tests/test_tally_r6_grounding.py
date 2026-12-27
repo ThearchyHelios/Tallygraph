@@ -1,0 +1,92 @@
+"""Fresh synthetic material only. Use the same wire normalization as the host."""
+from copy import deepcopy
+
+import pytest
+
+from app.tally.host import agent
+from app.tally.host.learn_grounding import bind
+from app.tally.host.learn_sources import Sources, ref
+from app.tally.host.learning import validate_proposal
+
+
+def study(text, columns, *variants, axes=None):
+    schema = {"流水": "TEXT", "归档日": "DATE", **columns}
+    tables = {"T1": {"columns": schema, "table": "合成明细", "name": "合成来源"}}
+    obj = dict(name="合成指标", unit="", fact=dict(table="T1", keys=["流水"], day="归档日"),
+               axes=axes or {}, variants=list(variants), question="采用哪项？" if len(variants) > 1 else "")
+    book = Sources(dict(materials=text, tables=tables))
+    return book, validate_proposal(obj, tables, text)["proposal"]
+
+
+def variant(quote, where=None, **changes):
+    return dict(dict(meaning=quote, quote=quote, left=dict(op="count", where=where)), **changes)
+
+
+def atom(field, value, op="eq"):
+    return dict(field=field, op=op, values=[value])
+
+
+def condition(test, quote, role="left", **changes):
+    return dict(dict(slot=role + "." + test["field"], kind="condition", quote=quote,
+                     op=test["op"], values=test["values"]), **changes)
+
+
+def test_archive_count_preserves_locations_literals_and_wire():
+    phrase = "介质为“ A-7，B ”"
+    text = f"🗂旧版第一项{phrase}。现行第一项{phrase}才计数。"
+    test = atom("介质", " A-7，B ")
+    book, prop = study(text, {"介质": "TEXT"}, variant("现行第一项", test))
+    start = text.rindex(phrase)
+    claim = condition(test, phrase, start=start)
+    before = deepcopy((claim, prop))
+    assert bind(book, prop, [claim]) == [
+        dict(slot="left.介质", kind="condition", start=start, op="eq", values=test["values"],
+             ref=ref(text, start, start + len(phrase)))]
+    assert (claim, prop) == before
+    for invalid in (condition(test, phrase), dict(claim, start=text.index(phrase)),
+                    dict(claim, start=start + 1), dict(claim, quote=phrase[:-1]),
+                    dict(claim, quote=phrase.replace(" ", "  ")), dict(claim, values=["A-7，B"]),
+                    dict(claim, op="ne"), dict(claim, slot="population.介质"),
+                    dict(claim, variant=2), dict(claim, branch=2)):
+        with pytest.raises(agent.Repair):
+            bind(book, prop, [invalid])
+    with pytest.raises(agent.Repair):
+        bind(book, prop, [])
+
+
+@pytest.mark.parametrize("status", ["假设", "旧版", "样本", "历史规则"])
+def test_non_rules_cannot_borrow_authority(status):
+    text = f"{status}第一项介质=A，现行第一项介质=A。"
+    test = atom("介质", "A")
+    book, prop = study(text, {"介质": "TEXT"}, variant("现行第一项", test))
+    active = condition(test, "现行第一项介质=A")
+    assert bind(book, prop, [active])
+    for invalid in (condition(test, "介质=A", start=text.index("介质")), condition(test, text)):
+        with pytest.raises(agent.Repair):
+            bind(book, prop, [active, invalid])
+
+
+def test_irrigation_ratio_uses_both_inputs_and_real_branches():
+    text = "分子只计水压≥12或水压<3。分母只计水压≥12。"
+    high = atom("水压", 12, "ge")
+    low = atom("水压", 3, "lt")
+    rule = variant(text, {"any": [high, low]}, right=dict(op="count", where=high))
+    book, prop = study(text, {"水压": "INT"}, rule)
+    claims = [condition(high, "分子只计水压≥12", branch=1), condition(low, "水压<3", branch=2),
+              condition(high, "分母只计水压≥12", role="right")]
+    assert [book.read(c["ref"]) for c in bind(book, prop, claims)] == [c["quote"] for c in claims]
+    for invalid in (claims[:-1], claims[1:], [*claims, dict(claims[0], branch=2)],
+                    [*claims, dict(claims[0], slot="right.水压")],
+                    [*claims, dict(claims[1], values=["3"])]):
+        with pytest.raises(agent.Repair):
+            bind(book, prop, invalid)
+
+
+@pytest.mark.parametrize("kind,slot", [("identity", "identity"), ("source", "fact"), ("requirement", "goal")])
+def test_all_source_claims_are_exact_and_sealed(kind, slot):
+    text = "档案明细。\n按流水  记录。"
+    book, prop = study(text, {}, variant("档案明细"))
+    claim = dict(kind=kind, slot=slot, quote=text)
+    assert bind(book, prop, [claim]) == [dict(kind=kind, slot=slot, ref=ref(text, 0, len(text)))]
+    with pytest.raises(agent.Repair):
+        bind(book, prop, [dict(claim, quote="档案明细。 按流水 记录。")])
