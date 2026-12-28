@@ -15,10 +15,12 @@ from ..tsm.graph import compile_rule
 from . import governance, learn_eligibility, learn_registration, learning
 from .access import authorize, validate_actor
 from .learning_checks import read_projection
+from .learn_completeness import Observation
 
 
 class Trial(Contract):
     revision: int
+    observation: Observation | None = None
     period: Period | None = None
     request_id: str = Field(default="", max_length=128)
     acknowledge_action: str = Field(default="", max_length=32)
@@ -60,6 +62,9 @@ async def _plan(s, p, task):
         for name, link in d.program.links().items():
             fields = sorted(set(link.fields.values()) | (set(links[name].fields.values()) if name in links else set()))
             links[name] = link.model_copy(update={"fields": {f"v{i}": col for i, col in enumerate(fields)}})
+    from .learn_completeness import batch_link
+    if batch := batch_link(state):
+        links["batch"] = batch
     return defs, links, old
 
 
@@ -70,6 +75,7 @@ def _key(state, period, method):
     rules = [{k: v[k] for k in ("population", "left", "right")} for v in prop["variants"]]
     basis = learn_registration.coverage(state)
     return {**({"coverage": digest(basis)} if basis else {}),
+            **({"observation": digest(state["observation"])} if state.get("observation") else {}),
             "version": 1, "method": method, "zone": state.get("zone"), "previous": state.get("previous"),
             "period": period, "tables": digest(state["tables"]),
             "rule": digest([prop["unit"], prop["fact"], prop.get("roster"), prop["axes"], prop.get("types"), rules])}
@@ -85,13 +91,13 @@ def _binding(task, trial):
 def _period(definition, links, raw):
     key = "expected" if "expected" in links else "base"
     try:
-        days = [calendar.locate(r["row"][links[key].date_column], "business_date", definition.binding.calendar)[0]
+        days = [calendar.locate(r["row"][links[key].date_column], links[key].date_kind, definition.binding.calendar)[0]
                 for r in raw[key]]
         require(days, "missing_period", "未读到有效日期，请核对应报材料。")
         # Without an explicit window neither the latest year nor the roster's
         # own endpoints prove which actual rows can be silently excluded.
         if key == "expected":
-            days.extend(calendar.locate(r["row"][links["base"].date_column], "business_date",
+            days.extend(calendar.locate(r["row"][links["base"].date_column], links["base"].date_kind,
                                         definition.binding.calendar)[0] for r in raw["base"])
         require((max(days) - min(days)).days < 3660, "period_required",
                 "资料超过单次核对跨度，请明确选择有依据的试算期间。")
@@ -104,13 +110,16 @@ def _short(key):
     return all(len(part) <= 128 for part in (key if isinstance(key, (tuple, list)) else [key]))
 
 
-def _result(d, raw, period):
+def _result(d, raw, period, *, observed=False, batch=None):
     try:
         clock = calendar.resolve(period, d.binding.calendar)
-        rows, proof, members = qualified.qualify(d, raw, clock)
-        point = qualified.reduce(d, clock, rows, proof, [])
-        amount = point["parent"]["value"]
-        return {"value": amount, "inputs": point["parent"]["states"], "proof": proof,
+        if observed:
+            parent, proof, members = qualified.observe(d, raw, clock, batch=batch)
+        else:
+            rows, proof, members = qualified.qualify(d, raw, clock)
+            parent = qualified.reduce(d, clock, rows, proof, [])["parent"]
+        amount = parent["value"]
+        return {"value": amount, "inputs": parent["states"], "proof": proof,
                 "types": {k: v.wire() for k, v in d.program.domains.items()},
                 "display": display(number(amount) * (100 if d.model.format == "percent" else 1), 4)
                 + d.model.unit}, members
@@ -241,7 +250,8 @@ async def evaluate(s, p, state, turn, period=None):
             # The two projections can agree yet both omit a required member.
             # These independent obligations apply only to the current proposals.
             current = len(state["proposal"]["variants"])
-            runs = [_result(d, raw, window) for d in defs]
+            runs = [_result(d, raw, window, observed=bool(state.get("observation")),
+                            batch=links.get("batch")) for d in defs]
             if basis:
                 for i in range(current):
                     runs[i] = learn_registration.compare_external(basis, window.wire(), *runs[i])

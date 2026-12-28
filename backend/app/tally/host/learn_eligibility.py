@@ -111,4 +111,6 @@ def projection(task):
                          and remaining.get("steps") and remaining.get("turns") and remaining.get("seconds")),
         submit=report["ready"],
     )
+    from .learn_completeness import levels
+    report["levels"] = levels(task, report)
     return report["ready"], report

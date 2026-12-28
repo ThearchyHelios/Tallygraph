@@ -85,6 +85,11 @@ async def authority(session, p, state):
             return None
         origins[tag] = sorted((item, raw, build) for item, raw, build in parts)
     prop = state.get("proposal") or {}
+    if batch := ((state.get("observation") or {}).get("decision") or {}).get("batch"):
+        base = origins[prop["fact"]["table"]]
+        if batch["table"] not in origins or {r[1] for r in base}.intersection(
+                r[1] for r in origins[batch["table"]]):
+            return None
     if prop.get("roster"):
         # A common raw object defeats an independence claim. Distinct hashes
         # only remove this objection. They do not establish independence.
@@ -167,6 +172,11 @@ async def _anchor(session, task, last):
                 and command["action"] == last["action_id"], "invalid_registration",
                 "结构化答复与原派发不符。", status=409)
     if kind == "trial":
+        if current := last["current"].get("observation"):
+            require(usage.get("observation") == digest(current)
+                    and current["action"] == last["action_id"] and current["actor"] == task.actor_id
+                    and current["revision"] == last["revision"],
+                    "invalid_history", "探索依据与原派发不一致。", status=409)
         trial = last["current"]["trial"]
         expected = digest({k: trial[k] for k in ("feedback", "receipts", "vector")})
         matches = [r for r in usage["reads"] if r["kind"] == "trial" and r["status"] in ("received", "reused")
@@ -202,6 +212,7 @@ async def _pins(session, state):
 async def authenticate(session, task, p=None):
     """A failure leaves a readable history but no live command/approval capability."""
     task.learning_head = task.registration_grant = task.live_signature = None
+    task.observation_verified = False
     task.learning_gap = "registration_missing"
     if not task.state.get("learning_events"):
         return
@@ -217,6 +228,18 @@ async def authenticate(session, task, p=None):
         task.registration_grant = grant
         if not grant:
             task.learning_gap = "registration_authority"
+            return
+        if obs := last["current"].get("observation"):
+            from . import trials
+            trial = last["current"]["trial"]
+            require(last["kind"] == "trial" and obs["authority"] == grant
+                    and not last["current"]["proposal"].get("roster")
+                    and trial["binding"] == trials._binding(task, trial)
+                    and trial["method"] == trials.active("observation", True)["fingerprint"]
+                    and last["current"]["resources"]["method"] == learning_turn.implementation(),
+                    "observation_scope", "探索依据已失效。")
+            await _pins(session, last["current"])
+            task.observation_verified = True
             return
         signed = registry.confirmed(last["current"])
         if not signed:

@@ -207,7 +207,7 @@ async def run(s, p, state, consent, turn):
         context["已批准版本"] = state["base"]
     # Preserve event history. New information never silently reinstates an earlier vote.
     for key in ("proposal", "locations", "grounding", "suggestions", "notices", "mandate", "trial",
-                "question", "progress", "probes", "factored_day", "review_basis"):
+                "question", "progress", "probes", "factored_day", "review_basis", "observation"):
         state.pop(key, None)
 
     async def finish(obj):

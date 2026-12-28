@@ -75,6 +75,54 @@ def qualify(d: Scoped, raw, window, filters=(), logic=None):
              "complete": not any(errors.values())}
     require(proof["complete"], "population_gap", "应报日、应报键与实收键未能逐一对应。未把缺报算作零。",
             proof=proof, examples={k: v[:6] for k, v in errors.items() if v})
+    return _members(d, actual, window, proof, filters, logic)
+
+
+def _control_total(batch, records, members, window):
+    """A control total covers only its dates and counts. It cannot establish member identity."""
+    start = date.fromisoformat(window["start"])
+    dates = {(start + timedelta(days=i)).isoformat() for i in range(window["days"])}
+    observed = Counter(k[0] for k in members)
+    counts = {}
+    day, total = batch.date_column, batch.fields["total"]
+    read_day = pred.domain(batch._physical[day], "date").read
+    read_value = pred.domain(batch._physical[total], "number").read
+    for record in records:
+        row = record["row"]
+        value = read_day(row[day])
+        require(value is not None, "invalid_date", "控制记录缺少归属日期。")
+        key = value.isoformat()
+        if key not in dates:
+            continue
+        amount = read_value(row[total])
+        require(amount is not None and amount >= 0 and amount == int(amount) and key not in counts,
+                "invalid_control", "控制表每天应有唯一非负整数。")
+        counts[key] = int(amount)
+    return dict(snapshot=batch.snapshot_id, table=batch.table, day=day, count=total,
+                days=len(dates), received=len(counts), control=digest(counts),
+                matched=counts.keys() == dates and all(counts[k] == observed[k] for k in dates))
+
+
+def observe(d: Scoped, raw, window, *, batch=None):
+    """Measure an explicitly confirmed visible projection. Never manufacture expected keys."""
+    pg = d.program
+    require(pg.roster is None and set(raw) == ({"base", "batch"} if batch else {"base"}) and pg.domains, "unbound_observation",
+            "仅允许在单一已绑定事实来源上探索。")
+    require(window == resolve(Period(start=window["start"], end=window["end"]), d.binding.calendar),
+            "window_drift", "期间与时区不一致。")
+    actual, duplicates = index_rows(raw["base"], pg.fact, window, d.binding.calendar, pg.domains)
+    require(not duplicates, "duplicate_fact", "实际记录出现重复的日键，不能按唯一事实计算。")
+    require(actual, "empty_population", "期间没有可见记录，无法推断零值。")
+    proof = dict(observed=len(actual), expected=None, complete=False, observed_keys=digest(sorted(actual)))
+    if batch:
+        proof["batch"] = _control_total(batch, raw["batch"], actual, window)
+    rows, proof, members = _members(d, actual, window, proof, (), None)
+    require(rows and all(proof["qualified"].values()), "empty_input", "缺少计入项，不能将缺报推断为零。")
+    return cell(d, rows, True), proof, members
+
+
+def _members(d, actual, window, proof, filters, logic):
+    pg, rule = d.program, d.program.rule
     if logic is None:
         logic = pred.conjunction(list(range(len(filters))))
     pred.validate(logic, len(filters))
@@ -130,7 +178,7 @@ def qualify(d: Scoped, raw, window, filters=(), logic=None):
                                          [f.wire() for f in filters], term.wire(),
                                          {k: v.wire() for k,v in pg.domains.items()}])
                            for name, term in inputs.items()})
-    require(selected, "empty_population", "应报依据已核对，但没有符合统计总体和查询范围的对象。", proof=proof)
+    require(selected, "empty_population", "当前可见记录中没有符合统计总体和查询范围的对象。", proof=proof)
     return rows, proof, membership
 
 

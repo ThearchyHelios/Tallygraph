@@ -218,6 +218,10 @@ def view(row):
         registration = learn_registration.present(current["current"], current, enabled)
         if registration:
             progress.update(registration=registration, issue_id=registration["issue_id"],
+                            observation_allowed=bool(enabled and registration["status"] == "open"
+                                and not facts["proposal"].get("roster") and not facts.get("notices")
+                                and not facts["proposal"].get("unresolved") and not facts.get("question")
+                                and len(registration["options"]) == 1),
                             reusable=bool(submit and enabled and facts.get("based_on") is None))
     else:
         progress.update(trial_readonly=True, issue_id="", status="history",
@@ -338,8 +342,13 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
                     "缺少同版原始事件，旧记录仅可复看。", status=409)
         choice = getattr(request, "selection", None)
         if evaluate:
-            require(state.get("proposal") and state["proposal"].get("roster"),
-                    "no_proposal", "请先提供完整的候选及应报来源。")
+            require(state.get("proposal") and bool(state["proposal"].get("roster")) != bool(request.observation),
+                    "no_proposal", "需提供应报来源，或在无应报来源时单独确认探索范围。")
+            if request.observation:
+                from .learn_completeness import record
+                record(state, turn, request, await learn_signing.authority(s, p, state))
+                require(state["observation"]["authority"] == await learn_signing.authority(s, p, state),
+                        "batch_scope", "批次控制依据与数据来源重复或不可核实。")
             signed = learn_registration.confirmed(state)
             period = request.period
             if signed:

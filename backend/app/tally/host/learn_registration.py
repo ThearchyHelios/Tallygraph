@@ -211,6 +211,7 @@ def apply_selection(state, issue, choice, *, task_id, revision, action_id, actor
         m["status"] = "deferred" if choice.action == "defer" else "withdrawn"
     m["command"] = dict(kind=choice.action, action=action_id, digest=digest([issue, choice.wire()]))
     state.pop("trial", None)
+    state.pop("observation", None)
 
 
 def confirmed(state):

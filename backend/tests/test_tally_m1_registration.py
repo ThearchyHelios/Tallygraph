@@ -678,3 +678,50 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(replacement["progress"]["can_submit"])
         after_restore = learning.view(await learning.study(self.s, self.actor, current["id"]))
         self.assertFalse(after_restore["progress"]["can_submit"])
+
+    async def test_exploration_and_batch_control_have_no_submit_path(self):
+        raw = proposed()
+        raw["roster"] = None
+        for total in (2, 7):
+            src = DataSource(id=new_id(), name="control" + str(total), kind="sqlite", readonly=True, origin="upload")
+            data = f"day,count\n2026-01-01,{total}\n".encode()
+            await table_versions.publish_upload(self.s, src, data, "daily.csv")
+            await self.s.refresh(src)
+            table, = src.schema_cache["tables"]
+            self.choices.append(learning.Source(source_id=src.id, table=table))
+        with self.transport(raw):
+            start = await learning.begin(self.s, self.actor, self.request())
+        self.assertFalse(start.get("trial"))
+        self.assertTrue(start["progress"]["observation_allowed"])
+        reg = start["progress"]["registration"]
+        option, = reg["options"]
+        period = dict(start="2026-01-01", end="2026-01-02")
+        choice = dict(version=reg["version"], option_id=option["id"], item_ids=[i["id"] for i in option["items"]])
+
+        async def run(current, observation):
+            body = trials.Trial(request_id=new_id(), revision=current["revision"],
+                                period=period, observation=observation)
+            return await trials.trial(self.s, self.actor, start["id"], body)
+
+        for wrong in (None, dict(choice, item_ids=choice["item_ids"][1:]), dict(choice, option_id="unknown")):
+            with self.assertRaises(Refusal):
+                await run(start, wrong)
+        item = start
+        for batch, expected in [(None, "L1"), (dict(table="T3", day="day", count="count"), "L2"),
+                                (dict(table="T4", day="day", count="count"), "L1")]:
+            item = await run(item, dict(choice, batch=batch))
+            self.assertFalse(item["progress"]["can_submit"])
+            self.assertEqual(item["progress"]["verification"]["levels"], [expected])
+            result, = item["trial"]["feedback"]["results"]
+            self.assertEqual(result["value"], "2")
+            self.assertIsNone(result["proof"]["expected"])
+            self.assertFalse(result["proof"]["complete"])
+            with self.assertRaises(Refusal):
+                await trials.decide(self.s, self.actor, start["id"], self.send_body(item), preview=True)
+        self.assertEqual(await self.s.scalar(select(func.count()).select_from(TallyDraft)), 0)
+
+    async def test_independent_keys_require_matching_evidence_for_l3(self):
+        for key, expected in (("b", "L3"), ("c", "L1")):
+            trial = await self.compute(await self.command(await self.start(), "register", key))
+            self.assertEqual(trial["progress"]["can_submit"], expected == "L3")
+            self.assertEqual(trial["progress"]["verification"]["levels"], [expected])

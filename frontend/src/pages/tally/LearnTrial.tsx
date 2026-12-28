@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { actionKey, submitDraft, periodText, send, type Data } from './api'
 import { Field, Raw, Table } from './common'
-import { registrationView } from './LearnSelection'
+import { registrationView, type Option } from './LearnSelection'
 
 export function Types({ domains }: { domains?: Data }) {
   if (!domains) return null
@@ -74,8 +74,9 @@ function Result({ result: r, name }: { result: Data; name: string }) {
   return <div className="tg-note">
     <div className="tg-line"><b>{name}　{r.display}</b>
       <span>{r.inputs.left.value}{r.inputs.right && ' ÷ ' + r.inputs.right.value}</span></div>
-    <p>应报 {r.proof.expected} · 实收 {r.proof.observed} · 实际计入 {r.proof.qualified.left}
+    <p>{r.proof.expected == null ? '无独立清单' : '应报 ' + r.proof.expected} · 实收 {r.proof.observed} · 实际计入 {r.proof.qualified.left}
       {r.inputs.right && ' / ' + r.proof.qualified.right} 条</p>
+    {r.proof.batch && <p>每日控制数覆盖 {r.proof.batch.received} / {r.proof.batch.days} 天 · {r.proof.batch.matched ? '逐日相符' : '存在差异，按探索结果处理'}</p>}
     {r.proof.zeros && <p>总体 {r.proof.population} · 各项均无资格 {r.proof.ineligible} · 各输入实际零值 {Object.values(r.proof.zeros).join(' / ')}</p>}
     <Types domains={r.types} />
   </div>
@@ -86,6 +87,53 @@ type Props = {
   item: Data; run: Run; review: (id: string) => void
   blocked: boolean; uncertain?: Data
   manual: (path: string, body: Data) => Promise<void>
+}
+
+const levelNames: Record<string, string> = {
+  L1: 'L1 探索，仅描述可见数据',
+  L2: 'L2 逐日批次控制数相符，成员身份未获独立核对',
+  L3: 'L3 已核实独立清单和成员身份',
+}
+
+function Explore({ item, option, version, blocked, submit }: {
+  item: Data; option: Option; version: string; blocked: boolean; submit: (v: Data) => void
+}) {
+  const [start, from] = useState(''), [end, until] = useState('')
+  const [table, select] = useState(''), [day, date] = useState(''), [count, total] = useState('')
+  const [signed, sign] = useState(false)
+  const choices = Object.keys(item.tables).filter(t =>
+    item.tables[t].source_id !== item.tables[option.execution.fact.table].source_id)
+  const columns = Object.keys(item.tables[table]?.columns || {})
+  const ready = start && end && start < end && (!table || (day && count && day !== count))
+  return <fieldset className="tg-stack" disabled={blocked}>
+    <legend>确认探索范围</legend>
+    <p>当前没有独立应报清单。只计算可见记录，不能据此送审或发布。</p>
+    <div className="tg-line">
+      <Field label="起日"><input type="date" className="field" value={start} onChange={e => { from(e.target.value); sign(false) }} /></Field>
+      <Field label="截止日（不含）"><input type="date" className="field" value={end} onChange={e => { until(e.target.value); sign(false) }} /></Field>
+    </div>
+    <Field label="另选批次控制表（可选）"><select className="field" value={table}
+      onChange={e => { select(e.target.value); date(''); total(''); sign(false) }}>
+      <option value="">只看实收</option>
+      {choices.map(k => <option key={k} value={k}>{k} · {item.tables[k].table}</option>)}
+    </select></Field>
+    {table && <div className="tg-line">
+      <Field label="控制表业务日"><select className="field" value={day} onChange={e => { date(e.target.value); sign(false) }}>
+        <option value="">请选择日期列</option>{columns.map(c => <option key={c}>{c}</option>)}
+      </select></Field>
+      <Field label="控制表每日应收行数"><select className="field" value={count} onChange={e => { total(e.target.value); sign(false) }}>
+        <option value="">请选择数量列</option>{columns.map(c => <option key={c}>{c}</option>)}
+      </select></Field>
+    </div>}
+    <Raw title="核对本次执行项及绑定" data={option.items} />
+    <label className="tg-pick"><input type="checkbox" checked={signed} disabled={!ready}
+      onChange={e => sign(e.target.checked)} />我已核对执行定义、期间和来源用途，仅用于本次探索。</label>
+    <div><button type="button" className="btn" disabled={!signed || !ready} onClick={() =>
+      submit({ revision: item.revision, period: { start, end }, observation: {
+        option_id: option.id, version, item_ids: option.items.map(x => x.id),
+        batch: table ? { table, day, count } : null,
+      } })}>确认范围并试算</button></div>
+  </fieldset>
 }
 
 export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Props) {
@@ -108,12 +156,18 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
       <span className="tg-pill">仅供核对</span>
     </div>
     {f && <>
-      {f.results.map((r: Data, i: number) => <Result key={i} result={r} name={nameOf(i, confirmed)} />)}
+      {f.results.map((r: Data, i: number) => <div className="tg-stack" key={i}>
+        <strong>{levelNames[verification?.levels?.[i]] || '完整性未核定'}</strong>
+        <Result result={r} name={nameOf(i, confirmed)} />
+      </div>)}
       {f.prior && <Result result={f.prior} name="原发布同批复算" />}
       <Comparison feedback={f} confirmed={confirmed} />
       <Raw title="核对试算方法、来源和回执" data={item.trial} />
     </>}
     {view && !item.progress.trial_readonly && <>
+      {item.progress.observation_allowed && view.options.length === 1 &&
+        <Explore item={item} option={view.options[0]} version={view.version} blocked={!!blocked}
+          submit={body => run(() => manual(path + '/trial', body))} />}
       {trial && confirmed && period && <div className="tg-line">
         <button className="btn" disabled={blocked} onClick={() => run(() =>
           manual(path + '/trial', { revision: item.revision, period: { start: period.start, end: period.end } }))}>
