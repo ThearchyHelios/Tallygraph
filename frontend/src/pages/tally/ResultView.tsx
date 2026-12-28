@@ -166,8 +166,8 @@ function Review({ checked, result }: { checked: Verification; result: Result }) 
   </div>
 }
 
-export function ResultView({ result, builder, onDone, onRefresh }: {
-  result: Result; builder: boolean; onDone: Done; onRefresh: () => void
+export function ResultView({ result, builder, onDone, onRefresh, askRefresh }: {
+  result: Result; builder: boolean; onDone: Done; onRefresh: () => void; askRefresh?: number
 }) {
   const verify = useJob()
   const [checked, setChecked] = useState<Verification>()
@@ -203,8 +203,10 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
         {n.details.replacement && <Link className="tg-link" to={'/tally/records/' + n.details.replacement}>查看更正</Link>}
       </p>)}
       {result.analysis && result.validity?.state === 'partial' && <Retained result={result} onDone={onDone} />}
-      {!r.learned && (result.analysis || raw) && result.request?.question &&
-        <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>原话　{result.request.question}</p>}
+      {!r.learned && (result.analysis || raw) && result.request?.question && <>
+        <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>原话　{result.request.question}</p>
+        {(result.plan as Data)?.context?.intent?.summary?.map((s: string, i: number) => <p key={i}>{s}</p>)}
+      </>}
       {checked && !verify.error && <Review checked={checked} result={result} />}
       <ErrorLine message={verify.error} />
       {(result.analysis || raw) && <Summary result={result} />}
@@ -215,7 +217,7 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
     {result.version_analysis && <VersionResult result={result} />}
     {result.report && <Report result={result} enabled={enabled} />}
     {r.learned && <section className="tg-panel tg-stack"><h2>问题与证据范围</h2>
-      {result.request?.question && <p>原话　{result.request.question}</p>}
+      {result.request?.question && <p style={{ whiteSpace: 'pre-wrap' }}>原话　{result.request.question}</p>}
       {(result.plan as Data)?.context?.intent?.summary?.map((s: string, i: number) => <p key={i}>{s}</p>)}
       {points.map((ep: Data) => {
         const proof = ep.coverage?.base?.obligation
@@ -235,7 +237,9 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
     {r.learned && builder && (result.analysis?.views.C06 || result.analysis?.views.C05) &&
       <Probe key={`probe:${result.id}`} uid={result.id} enabled={enabled} />}
     {r.learned && result.analysis && <Revision key={`revision:${result.id}`} result={result} builder={builder} onDone={onDone} />}
-    {r.learned && r.active && result.analysis && enabled && <SemanticQuestion releases={[r]} previous={result.id} onDone={onDone} />}
+    {result.analysis && enabled && r.uses.includes('explore') && !r.needs_types &&
+      <SemanticQuestion key={JSON.stringify([result.id, result.fingerprint, askRefresh])}
+        releases={[r]} previous={result.id} scope={result.request.source_ids} onDone={onDone} />}
     {result.analysis && result.owned && enabled && <Followup result={result} onDone={onDone} />}
     {(result.analysis || raw) && enabled && <Inquiry result={result} onDone={onDone} />}
     {result.owned && enabled && !raw && !result.report && r.uses.includes('report') && <Issue result={result} onDone={onDone} />}

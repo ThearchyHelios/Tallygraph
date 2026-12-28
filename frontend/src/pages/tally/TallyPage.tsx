@@ -10,7 +10,7 @@ import { History } from './History'
 import { Modeling } from './Modeling'
 import { Inbox } from './Report'
 import { Watches } from './Watch'
-import { Ask } from './Ask'
+import { Ask, SemanticQuestion } from './Ask'
 import { InquiryDesk } from './Inquiry'
 import './tally.css'
 
@@ -84,15 +84,18 @@ export default function TallyPage() {
         <ErrorLine message={error || record.error} />
         {!data && !error && <p role="status">正在加载指标目录…</p>}
         {data && section === 'records' && record.data && <ResultView key={record.data.id} result={record.data}
-          builder={data.builder} onDone={done} onRefresh={reload} />}
+          builder={data.builder} onDone={done} onRefresh={reload} askRefresh={epoch} />}
         {data && section === 'history' && <History onDone={done} refresh={epoch} />}
         {data && section === 'investigations' && <InquiryDesk releases={data.releases} onDone={done} />}
         {data && section === 'ask' && (releases.length ?
-          <Ask key={location.key} releases={releases} onDone={done} /> : <Welcome catalog={data} onDone={done} />)}
+          <Ask key={location.key + '/' + epoch} releases={releases} onDone={done} /> : <Welcome catalog={data} onDone={done} />)}
         {data && section === 'inbox' && <Inbox refresh={epoch} reload={reload} />}
         {data && section === 'watches' && <Watches key={id} uid={id} refresh={epoch} reload={reload} />}
         {data?.builder && section === 'models' && <Modeling catalog={data} refresh={epoch} reload={reload} />}
         {data && !section && (!from || record.data) && (releases.length > 0 ?
+          seed?.question ? <SemanticQuestion key={JSON.stringify([from, record.data?.fingerprint, epoch])}
+            initial={seed.question} initialRelease={seed.release_id} scope={seed.source_ids}
+            releases={releases} onDone={done} /> :
           <div className="tg-stack">
             <Link to="/tally/ask" className="tg-link">用业务问题匹配口径、日期和维度 <ArrowRight size={14} aria-hidden /></Link>
             <QueryForm key={from || chosen || releases[0].release_id} releases={releases} seed={seed} onDone={done} />

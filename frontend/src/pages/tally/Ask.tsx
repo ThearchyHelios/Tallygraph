@@ -1,117 +1,282 @@
-import { useEffect, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { Search } from 'lucide-react'
-import { actionKey, operations, send, useJob, useRemote, type Data, type Query, type Release, type Result } from './api'
-import { ModelChoice } from './Learn'
+import { useAuth, usePrincipal } from '../../store/auth'
+import { ApiError } from '../../api/http'
+import { actionKey, send, useJob, useRemote, type Data, type Plan, type Release, type Result } from './api'
 import { ErrorLine, Field, Raw } from './common'
-import { QueryForm } from './QueryForm'
+import {
+  account, available, contextKey, current, decisionBody, executionBody, executionFields, hasPath, readPreview, reviewedRequest,
+  type Pending, type Planned, type Preview, type Question, type QuestionContext, type SegmentId,
+} from './AskReview'
 
-export function Ask({ releases, onDone }: { releases: Release[]; onDone: (result: Result) => void }) {
+type Props = { releases: Release[]; onDone: (result: Result) => void }
+type Input = Props & QuestionContext
+
+export function Ask({ releases, onDone }: Props) {
   const state = useLocation().state as { question?: string; scope?: { name: string; id: string }[] } | null
-  const [text, update] = useState(state?.question?.trim() || '')
-  const [answer, set] = useState<Data>()
-  const job = useJob()
   const scope = state?.scope || []
-  const [learned, mode] = useState(releases.some(r => r.learned))
-  const ask = (id?: string) => job.run(async () => {
-    set(undefined)
-    set(await send<Data>('/resolve', { text, release_id: id, source_ids: scope.map(x => x.id) }))
-  })
-  const seed = answer?.request as Query | undefined
-  const release = releases.find(r => r.release_id === seed?.release_id)
-  useEffect(() => {
-    if (!learned && state?.question?.trim()) void ask()
-  }, [])
+  return <SemanticQuestion initial={state?.question} scope={scope.map(s => s.id)} names={scope.map(s => s.name)}
+    releases={releases} onDone={onDone} />
+}
+
+export function SemanticQuestion(props: Input) {
+  const principal = usePrincipal()
+  const actor = account(principal)
+  const location = useLocation()
+  const key = contextKey(actor, location.key, props)
+  return <section className="tg-panel tg-stack">
+    <div className="tg-line">
+      <h2>{props.previous ? '沿用这次问数的条件追问' : '用已发布的业务定义问数'}</h2>
+      {!props.previous && <Link to="/tally" className="tg-link tg-actions">直接填写查询条件</Link>}
+    </div>
+    {actor ? <QuestionForm key={key} {...props} actor={actor} username={principal!.username!} /> :
+      <p role="status" className="tg-warn">请先登录。问数和复核须由同一登录账号完成。</p>}
+  </section>
+}
+
+const literal = { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } as const
+
+function Value({ value }: { value: unknown }) {
+  if (value === null) return <>未指定</>
+  if (Array.isArray(value) && !value.length) return <>空列表</>
+  if (typeof value === 'string') return <span style={literal}>{value || '（空字符串）'}</span>
+  return <code style={literal}>{JSON.stringify(value, null, 2)}</code>
+}
+
+function Meaning({ preview }: { preview: Preview }) {
   return <div className="tg-stack">
-    {releases.some(r => r.learned) && releases.some(r => !r.learned) && <div className="tg-line">
-      <button className="btn" aria-pressed={learned} onClick={() => mode(true)}>学习发布</button>
-      <button className="btn" aria-pressed={!learned} onClick={() => mode(false)}>历史格式发布</button>
-    </div>}
-    {learned ? <SemanticQuestion initial={text} scope={scope.map(x => x.id)} releases={releases} onDone={onDone} /> :
-    <section className="tg-panel tg-stack">
-      <div className="tg-line"><h2>从业务问题开始</h2><Link to="/tally" className="tg-link tg-actions">直接填写查询条件</Link></div>
-      <form className="tg-stack" method="post" action="/api/tally/resolve" onSubmit={e => { e.preventDefault(); void ask() }}>
-        <Field label="业务问题">
-          <textarea className="field" rows={2} required maxLength={1000} value={text} name="text" disabled={job.busy}
-            placeholder="输入指标、期间和维度。可用「产线=甲线」指定成员。"
-            onChange={e => { update(e.target.value); set(undefined); job.clear() }} />
-        </Field>
-        <div className="tg-line">
-          <button className="btn btn-primary" disabled={!text.trim() || job.busy} type="submit">
-            <Search size={14} aria-hidden />匹配批准口径</button>
-          {scope.length > 0 ? <span>限定来源 · {scope.map(x => x.name).join('、')}</span> :
-            <span className="tg-meta">仅匹配指标目录，不读取业务数据</span>}
-          {releases.some(x => x.object_id === 'factory_teep') && <button type="button" className="tg-link tg-actions"
-            onClick={() => { update('2026年12月22日的 TEEP 相比 2026年12月15日为什么下降？按产线和班次拆解。'); set(undefined) }}>填入示例问题</button>}
-        </div>
-      </form>
-      <ErrorLine message={job.error} />
-      {answer && !seed && <div className="tg-tight">
-        <p role="status">{answer.message}</p>
-        <div className="tg-line">{answer.choices.map((x: Data) =>
-          <button className="btn btn-ghost" key={x.release_id} type="button" onClick={() => void ask(x.release_id)}>
-            {x.name} · {x.space}/{x.binding} v{x.version}
-          </button>)}</div>
-      </div>}
-      {answer && seed && <div className="tg-note" role="status">
-        <b>{answer.recognition.metric} · {answer.recognition.calendar}
-          {seed.operations.length > 0 && ' · ' + seed.operations.map(x => operations[x]).join('、')}</b>
-        <p>{answer.review}</p>
-        {answer.clarifications.map((note: string) => <p key={note}>• {note}</p>)}
-      </div>}
-      {answer && seed && !release && <p role="alert">指标已下线，请刷新并重新选择。</p>}
-    </section>}
-    {!learned && release && seed && <QueryForm key={seed.release_id + text} seed={seed} releases={[release]} onDone={onDone} />}
+    <h3>核对最终执行条件</h3>
+    <div className="tg-note">
+      {preview.summary.map((line, i) => <p key={i} style={literal}>{line}</p>)}
+    </div>
+    <dl className="tg-grid-list">
+      {Object.entries(executionFields).map(([field, label]) => <Fragment key={field}>
+        <dt>{label}</dt>
+        <dd><Value value={preview.execution[field as keyof typeof executionFields]} /></dd>
+      </Fragment>)}
+    </dl>
+    <p>请核对期间、每个条件作用的输入、继承和自动选择的内容。组合条件中，all 表示同时满足，any 表示至少满足一项，not 对其包含的整组条件取反。若遗漏或误读了限制，请拒绝并修改问题。</p>
   </div>
 }
 
-
-
-export function SemanticQuestion({ releases, onDone, previous, scope = [], initial = '' }: {
-  releases: Release[]; onDone: (r: Result) => void; previous?: string; scope?: string[]; initial?: string
+function Confirm({ pending, name, decide }: {
+  pending: Pending
+  name: string
+  decide: (choice: 'accept' | 'reject', ids: Set<SegmentId>, whole: boolean) => void
 }) {
-  const [consent, choose] = useState<Data>({})
+  const [ids, mark] = useState(new Set<SegmentId>())
+  const [whole, affirm] = useState(false)
+  const { preview } = pending
+  const all = preview.segments.every(s => ids.has(s.id))
+  return <fieldset className="tg-stack">
+    <legend>逐段核对用途 · {ids.size} / {preview.segments.length}</legend>
+    <div className="tg-note">
+      <p style={literal}>{preview.text}</p>
+      <p className="tg-meta">{name}（{preview.release_id}） · 第 {preview.version} 版 · {preview.learned ? '学习定义' : '手工定义'} ·
+        日期依据 {preview.today}（{preview.zone}） · 待本人复核</p>
+    </div>
+    {preview.segments.map((segment, i) => <div className="tg-path tg-tight" key={segment.id}>
+      <p><b>第 {i + 1} 段</b>　「<span style={literal}>{segment.quote}</span>」</p>
+      <dl className="tg-grid-list">
+        <dt>用途</dt><dd style={literal}>{segment.use}</dd>
+        <dt>含义</dt><dd><Value value={segment.meaning} /></dd>
+        <dt>作用位置</dt><dd><Value value={segment.destination} /></dd>
+      </dl>
+      <label className="tg-pick"><input type="checkbox" checked={ids.has(segment.id)} onChange={e => {
+        const next = new Set(ids)
+        if (e.target.checked) next.add(segment.id)
+        else next.delete(segment.id)
+        mark(next)
+        affirm(false)
+      }} />我已核对第 {i + 1} 段的用途与含义</label>
+    </div>)}
+    <Meaning preview={preview} />
+    <label className="tg-pick"><input type="checkbox" disabled={!all} checked={whole}
+      onChange={e => affirm(e.target.checked)} />我已逐项核对完整执行条件，确认没有遗漏或误读我的限制。</label>
+    <div className="tg-line">
+      <button type="button" className="btn btn-primary" disabled={!all || !whole}
+        onClick={() => decide('accept', ids, whole)}>确认并生成计划</button>
+      <button type="button" className="btn" onClick={() => decide('reject', ids, whole)}>拒绝本次提议</button>
+    </div>
+  </fieldset>
+}
+
+function PlannedQuery({ reviewed, execute }: { reviewed: Planned; execute: () => void }) {
+  const { preview, plan } = reviewed
+  const partial = plan.status === 'partial'
+  return <div className="tg-stack">
+    <h3>本次复核后的查询计划</h3>
+    <div className="tg-note">{preview.summary.map((line, i) => <p key={i} style={literal}>{line}</p>)}</div>
+    <Raw title="核对复核后的请求与来源计划" data={{ request: reviewed.request,
+      selected: plan.selected, windows: plan.windows, needs: plan.needs, choices: plan.choices }} />
+    {partial && <p className="tg-warn">部分材料不足。请核对来源计划，决定是否只取可用部分。</p>}
+    {plan.choices.flatMap(c => c.checks?.filter((v: Data) => v.state === 'violated')
+      .map((v: Data, i: number) => <p key={c.key + i} className="tg-warn">{v.message}</p>))}
+    {hasPath(plan) ?
+      <div><button type="button" className="btn btn-primary" onClick={execute}>
+        {partial ? '接受上述限制并取可用部分' : '按复核后的请求执行计算'}</button></div> :
+      <p className="tg-warn">本次计划没有可执行的路径。</p>}
+  </div>
+}
+
+const expired = '本次复核已失效。请核对账号、日期和授权后重新发起。'
+
+function QuestionForm({ releases, previous, initial = '', initialRelease = '', scope = [], names, onDone,
+  actor, username }: Input & { actor: string; username: string }) {
   const [text, edit] = useState(initial)
-  const [selected, select] = useState('')
-  const [answer, set] = useState<Data>()
-  const models = useRemote<Data>('/models', 0)
+  const [selected, select] = useState(initialRelease)
+  const [provider, choose] = useState('')
+  const [approved, approve] = useState(false)
+  const [review, show] = useState<Pending | Planned>()
+  const [notice, inform] = useState('')
+  const generation = useRef(0)
   const job = useJob()
-  const ask = () => job.run(async () => {
-    set(undefined)
-    const reading = await send<Data>('/understand', { text, release_id: selected || null, previous, source_ids: scope, consent })
-    if (!reading.request) { set(reading); return }
-    const plan = await send<Data>('/plan', reading.request)
-    set({ ...reading, plan, key: actionKey() })
+  const models = useRemote<Data>('/models')
+  const providers: Data[] = models.data?.providers || []
+  const matches = providers.filter(p => provider && p.id === provider)
+  const model = matches.length === 1 ? matches[0] : undefined
+  const choices = releases.filter(available)
+  const reset = useCallback((message = '') => {
+    generation.current++
+    show(undefined)
+    approve(false)
+    inform(message)
+  }, [])
+
+  useLayoutEffect(() => () => { generation.current++ }, [])
+  useEffect(() => {
+    if (!approved) return
+    const id = generation.current
+    let timer: number
+    const check = () => {
+      window.clearTimeout(timer)
+      if (!review || id !== generation.current) return
+      if (!current(review)) reset(expired)
+      else timer = window.setTimeout(check, Math.min(60000, review.expires - Date.now()))
+    }
+    const resume = async () => {
+      check()
+      if (document.hidden || id !== generation.current) return
+      const me = await useAuth.getState().load()
+      if (id === generation.current && account(me) !== actor) reset(expired)
+    }
+    const leave = () => reset(expired)
+    check()
+    window.addEventListener('pagehide', leave)
+    window.addEventListener('focus', resume)
+    document.addEventListener('visibilitychange', resume)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('pagehide', leave)
+      window.removeEventListener('focus', resume)
+      document.removeEventListener('visibilitychange', resume)
+    }
+  }, [actor, approved, review, reset])
+
+  // Check the live session before transmission. Never advance an old response
+  // after a refresh, logout, navigation, time change or edit.
+  const run = (work: (guard: () => void) => Promise<void>) => job.run(async () => {
+    const id = generation.current
+    const guard = () => {
+      if (id !== generation.current || account(useAuth.getState().me) !== actor ||
+          (review && !current(review))) throw new Error(expired)
+    }
+    try {
+      guard()
+      if (account(await useAuth.getState().load()) !== actor) throw new Error(expired)
+      guard()
+      await work(guard)
+    } catch (error) {
+      if (id !== generation.current) return
+      // Failed operations are never replayed. Do not surface raw confirmation payloads.
+      reset(error instanceof ApiError && error.status === 0
+        ? '请求结果未明，请先核对记录。页面不会自动重试。'
+        : '未能核对本次请求，原预览已清空。请检查输入、版本、授权和有效期后重新发起。')
+    }
   })
-  return <section className="tg-panel tg-stack">
-    <h2>{previous ? '沿用这次问数的条件追问' : '用已学习的业务定义问数'}</h2>
-    {!previous && <Field label="正式发布"><select className="field" value={selected} disabled={job.busy}
-      onChange={e => { select(e.target.value); set(undefined) }}>
-      <option value="">在授权目录中自动匹配</option>
-      {releases.filter(x => x.learned && !x.needs_types).map(x => <option key={x.release_id} value={x.release_id}>{x.name} · v{x.version}</option>)}
-    </select></Field>}
-    <Field label="业务问题"><textarea className="field" rows={3} value={text} maxLength={1000} disabled={job.busy}
-      onChange={e => { edit(e.target.value); set(undefined) }} /></Field>
-    <ModelChoice providers={models.data?.providers || []} value={consent} change={choose} />
+
+  const canStart = !review && !!text.trim() && Array.from(text).length <= 1000 &&
+    !!choices.length && (!selected || choices.some(r => r.release_id === selected)) &&
+    !!model?.host && !!model.destination && approved
+  const start = () => run(async guard => {
+    if (!canStart || !model) return
+    inform('')
+    const original: Question = {
+      text, release_id: selected || null, ...(previous ? { previous } : {}), source_ids: [...scope],
+      consent: { provider: model.id, destination: model.destination, approved: true },
+    }
+    const sentAt = Date.now()
+    const response = await send<Data>('/understand', original)
+    guard()
+    if (typeof response.question === 'string' && response.question) {
+      reset(response.question + ' 请补充问题并重新核对。')
+      return
+    }
+    show(readPreview(response, original, choices, sentAt))
+  })
+
+  const decide = (choice: 'accept' | 'reject', ids: Set<SegmentId>, whole: boolean) => run(async guard => {
+    if (review?.stage !== 'pending') return
+    const response = await send<Data>('/understand', decisionBody(review, choice, ids, whole))
+    guard()
+    if (choice === 'reject') {
+      reset(response.rejected === true ? '已拒绝本次提议。如需继续，请重新发起。' : expired)
+      return
+    }
+    const request = reviewedRequest(response, review)
+    if (account(await useAuth.getState().load()) !== actor) throw new Error(expired)
+    guard()
+    const plan = await send<Plan>('/plan', request)
+    guard()
+    if (!plan?.plan_id || !['blocked', 'partial', 'ready'].includes(plan.status) ||
+        !Array.isArray(plan.choices) || plan.choices.some(c => !c || !Array.isArray(c.checks)))
+      throw new Error(expired)
+    show({ stage: 'planned', preview: review.preview, expires: review.expires, day: review.day,
+      request, plan, key: actionKey() })
+  })
+
+  const execute = () => run(async guard => {
+    if (review?.stage !== 'planned') return
+    const result = await send<Result>('/execute', executionBody(review))
+    guard()
+    reset()
+    onDone(result)
+  })
+
+  return <fieldset className="tg-stack" disabled={job.busy} aria-busy={job.busy}>
+    {previous ? <p>沿用记录 <code>{previous}</code> · {releases[0]?.name}，请复核继承的期间和限制。</p> :
+      <Field label="正式发布"><select className="field" value={selected}
+        onChange={e => { reset(); select(e.target.value) }}>
+        <option value="">在授权目录中自动匹配</option>
+        {choices.map(r => <option key={r.release_id} value={r.release_id}>
+          {r.name} · {r.learned ? '学习定义' : '手工定义'} · v{r.version}</option>)}
+      </select></Field>}
+    {(!choices.length || selected && !choices.some(r => r.release_id === selected)) &&
+      <p className="tg-warn">当前定义不可用于问数，请刷新目录或重新选择。</p>}
+    <Field label="业务问题"><textarea className="field" rows={3} value={text} maxLength={1000}
+      onChange={e => { reset(); edit(e.target.value) }} /></Field>
+    <Field label="允许使用的模型"><select className="field" value={provider}
+      onChange={e => { reset(); choose(e.target.value) }}>
+      <option value="">{providers.length ? '选择接入' : '请先在设置中启用真实模型'}</option>
+      {providers.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model} · {p.host}</option>)}
+    </select></Field>
+    <p className="tg-meta">当前账号　{username}　来源范围　{scope.length
+      ? scope.map((id, i) => names?.[i] ? names[i] + '（' + id + '）' : id).join('、')
+      : previous ? '沿用原记录，由服务端复核' : '当前授权目录'}</p>
+    {model && <label className="tg-pick"><input type="checkbox" checked={approved}
+      onChange={e => { reset(); approve(e.target.checked) }} />
+      我有权将本次问题、授权目录{previous && '和追问所需的原记录条件'}交给 {model.host} 提出候选。由我本人复核。</label>}
     <ErrorLine message={models.error || job.error} />
-    <div><button className="btn" onClick={ask} disabled={!text.trim() || !consent.approved || job.busy}>
-      {job.busy ? '处理中…' : '核对问题和计算范围'}</button></div>
-    {answer?.question && <p className="tg-warn">{answer.question} 请在上方补充并重新核对。</p>}
-    {answer?.plan && <>
-      <div className="tg-note">{answer.summary.map((v: string, i: number) => <p key={i}>{v}</p>)}</div>
-      {answer.reading?.clauses?.map((c: Data, i: number) => {
-        const op = ({ and: '同时满足', or: '任选', not: '取反', open: '分组开始', close: '分组结束',
-          extend: '追加限制', alternative: '与原条件任选', replace: '替换整组限制',
-          filter: c.op === 'clear' ? '清除限制' : c.op === 'exclude' ? '排除成员' : '限定成员' } as Data)[c.use]
-        return op && <span key={i}>「{c.quote}」 → {op} {c.role}</span>
-      })}
-      <Raw title="逐段对应、模型复读和来源计划" data={answer.plan} />
-      {answer.plan.choices.flatMap((x: Data) => x.checks.filter((c: Data) => c.state === 'violated')
-        .map((c: Data) => <p key={c.operation} className="tg-warn">{c.message}</p>))}
-      {answer.plan.selected && <div><button className="btn btn-primary" disabled={job.busy}
-        onClick={() => job.run(async () => onDone(await send<Result>('/execute', {
-          request: answer.request, plan_id: answer.plan.plan_id, key: answer.key, allow_partial: answer.plan.status === 'partial',
-        })))}>{answer.plan.status === 'partial' ? '接受上述限制并取可用部分' : '确认原话和范围，执行计算'}</button></div>}
+    {notice && <p role="status" className="tg-warn" style={literal}>{notice}</p>}
+    {!review && <div><button className="btn" type="button" disabled={!canStart} onClick={start}>
+      <Search size={14} aria-hidden /> 核对问题和计算范围</button></div>}
+    {review && <>
+      <p className="tg-meta">本次有效至 {new Date(review.expires).toLocaleString('zh-CN')}（本机时间）</p>
+      {review.stage === 'pending' ? <Confirm pending={review}
+        name={choices.find(r => r.release_id === review.preview.release_id)!.name} decide={decide} /> :
+        <PlannedQuery reviewed={review} execute={execute} />}
     </>}
-  </section>
+    {job.busy && <span role="status">正在处理…</span>}
+  </fieldset>
 }
