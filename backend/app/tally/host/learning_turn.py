@@ -581,6 +581,9 @@ class Turn:
                 self.source_log.append(dict(action=self.action_id, revision=self.revision, actor=self.actor,
                                             start=0, end=len(original), digest=digest(original),
                                             kind="material", issue="", scope=""))
+            elif getattr(self.body, "retry_format", False):
+                require(state.get("retry_of") and state["retry_of"] == self.usage.get("retry_of")
+                        and not self.usage.get("supplement"), "lost_material", "重试缺少对应的原失败记录。")
             else:
                 require(state.get("answers") and self.usage.get("supplement") == digest(state["answers"][-1])
                         and all(getattr(self.body, k) == v for k, v in self.incoming.items()),

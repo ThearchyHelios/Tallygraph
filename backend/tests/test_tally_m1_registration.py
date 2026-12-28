@@ -768,6 +768,37 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task["trial"]["feedback"]["results"][0]["value"], "2")
         self.assertFalse(task["inquiry"]["ask"])
 
+    async def test_format_retry_cannot_rewrite_answers_or_reset_usage(self):
+        request = self.request()
+        request.observed_only = True
+        with self.transport({"name": "broken"}):
+            first = await learning.begin(self.s, self.actor, request)
+        self.assertTrue(first["proposal_failed"])
+        self.assertFalse(first["progress"]["can_submit"])
+        body = dict(request_id=new_id(), revision=first["revision"], retry_format=True, consent=request.consent)
+        for extra in ({"response": "decide"}, {"share_values": True}, {"share_trial": True}, {"issue_id": "x"}):
+            with self.assertRaises(ValidationError):
+                learning.Continue(**body, **extra)
+        raw = proposed()
+        raw["roster"] = None
+        with self.transport(raw):
+            second = await learning.respond(self.s, self.actor, first["id"], learning.Continue(**body))
+        self.assertFalse(second["progress"]["can_submit"])
+        self.assertTrue(second["progress"]["observation_allowed"])
+        self.assertTrue(second["retry_of"])
+        self.assertTrue(second["observed_only"])
+        self.assertEqual(second.get("answers", []), [])
+        self.assertEqual(second["materials"], first["materials"])
+        self.assertEqual(second["resources"]["used"]["model_dispatches"],
+                         first["resources"]["used"]["model_dispatches"] + 1)
+        self.assertEqual(second["resources"]["used"]["interviews"], 0)
+        self.assertEqual(second["resources"]["used"]["turns"], 2)
+        self.assertEqual((await learning.study(self.s, self.actor, first["id"])).revision, second["revision"])
+        body.update(revision=second["revision"], request_id=new_id())
+        with self.assertRaises(Refusal) as invalid:
+            await learning.respond(self.s, self.actor, first["id"], learning.Continue(**body))
+        self.assertEqual(invalid.exception.code, "no_failed_proposal")
+
     async def test_difference_examples_are_json_before_persist_and_after_lookup(self):
         source = DataSource(id=new_id(), name="gapped", kind="sqlite", readonly=True, origin="upload")
         await table_versions.publish_upload(self.s, source, b"day,id\n2026-01-01,c\n2026-01-01,c\n", "gap.csv")

@@ -164,7 +164,18 @@ async def _anchor(session, task, last):
     require(usage and usage["action"] == last["action_id"] == resources["action"]
             and usage["scope"] == resources["scope"] and usage["method"] == resources["method"],
             "invalid_history", "原始派发和已保存动作不一致。", status=409)
-    if last["kind"] == "propose" and kind == "answer":
+    if last["kind"] == "propose" and kind == "answer" and usage.get("retry_of"):
+        previous = task.state["learning_events"][-2]
+        prior = previous["payload"]
+        current = last["current"]
+        require(previous["head"] == usage["retry_of"] == current.get("retry_of")
+                and previous["kind"] == "propose" and prior.get("proposal_failed") is True
+                and not prior.get("proposal") and not prior.get("mandate")
+                and all(prior.get(k) == current.get(k) for k in
+                        ("materials", "source_log", "answers", "zone", "tables", "observed_only"))
+                and not usage.get("supplement") and not usage.get("share_values") and not usage.get("share_trial"),
+                "invalid_history", "原失败派发或重试范围不一致。", status=409)
+    elif last["kind"] == "propose" and kind == "answer":
         supplement = last["current"]["answers"][-1]
         require(usage.get("supplement") == digest(supplement) and supplement["actor"] == task.actor_id
                 and supplement["action"] == last["action_id"] and supplement["revision"] == last["revision"]

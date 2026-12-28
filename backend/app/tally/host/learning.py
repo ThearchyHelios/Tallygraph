@@ -42,6 +42,7 @@ class Begin(Permission):
 
 
 class Continue(Permission):
+    retry_format: StrictBool = False
     revision: StrictInt = Field(ge=1)
     consent: agent.Consent | None = None
     selection: learn_registration.Selection | None = None
@@ -52,7 +53,11 @@ class Continue(Permission):
 
     @model_validator(mode="after")
     def one_action(self):
-        if self.selection is not None:
+        if self.retry_format:
+            if (not self.request_id or not self.consent or self.model_fields_set -
+                    {"revision", "retry_format", "request_id", "acknowledge_action", "consent"}):
+                raise ValueError("重试只接受新操作编号、原修订和本轮模型授权，不能附加答复或共享数据")
+        elif self.selection is not None:
             if (not self.request_id or not self.issue_id or self.model_fields_set -
                     {"revision", "issue_id", "request_id", "selection", "acknowledge_action"}):
                 raise ValueError("登记需要原事项、修订及操作编号，且不能与模型补充混发")
@@ -371,7 +376,15 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
         else:
             from . import active_learning
             if row is not None:
-                turn.attach_answer(state, learn_signing.projection(row))
+                prior = learn_signing.projection(row)
+                state.pop("retry_of", None)
+                if request.retry_format:
+                    require(prior["kind"] == "propose" and prior["current"].get("proposal_failed") is True
+                            and not prior["current"].get("proposal") and not prior["current"].get("mandate"),
+                            "no_failed_proposal", "只能在未形成候选的失败版本上重试。", status=409)
+                    state["retry_of"] = turn.usage["retry_of"] = prior["head"]
+                else:
+                    turn.attach_answer(state, prior)
             from .learn_inventory import pin
             pin(turn.uid, state)
             with turn.model_scope():

@@ -314,6 +314,12 @@ export function Learn({ sources, refresh, reload, review }: {
         <button className="btn btn-primary" disabled={stale || blocked || !approved || !text.trim() || (!item &&
           (text.trim().length < 5 || !selected.length || selected.length > 12 || !zone.trim()))}
           onClick={submit}>{item ? '提交新材料并继续学习' : uncertain ? '以新编号重新发起首次学习' : '开始学习'}</button>
+        {item?.proposal_failed && !item.proposal && <button className="btn" type="button"
+          disabled={stale || blocked || !approved || !!text || shareTrial || shareValues}
+          onClick={() => run(async () => show(await request('/learning/' + item.id + '/answer',
+            { consent, revision: item.revision, retry_format: true })))}>
+          按原材料重试（使用本任务剩余额度，不共享试算及数据值）
+        </button>}
         {!item && selected.length > 12 && <p className="tg-warn">一次最多选择 12 张表。</p>}
         {!item && text && text.trim().length < 5 && <p className="tg-warn">请至少填写 5 个字。</p>}
         {job.busy && <span role="status">正在处理本次请求…</span>}

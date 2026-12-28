@@ -307,6 +307,16 @@ async def run(s, p, state, consent, turn):
         "observation": "缺少独立应报依据时，只能由操作人逐项核对并指定期间后进行探索，禁止据此宣称完整。",
         "unresolved": "列出会改变业务定义的未决定事项。执行时填入的参数和系统已有的限制不属于待定口径。"
     }
+    if state.get("retry_of"):
+        from ..tsm.knowledge import Input, Interpretation, Proposal, Relation
+        from .learn_protocol import Claim
+        context["按原材料重新组织一次候选"] = {
+            "说明": "检查每层必填字段。每个 variants 元素均须有 left 对象，分母另填 right。保留全部约束。",
+            "必填字段": {name: [key for key, v in model.model_fields.items() if v.is_required()]
+                       for name, model in (("顶层", Proposal), ("fact", Relation),
+                                           ("variants[]", Interpretation), ("left 或 right", Input),
+                                           ("grounding.claims[]", Claim))}
+        }
     if state.get("observed_only"):
         context["本次任务的授权目的"] = {
             "mode": "observed_only",
