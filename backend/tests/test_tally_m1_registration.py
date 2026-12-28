@@ -768,6 +768,45 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task["trial"]["feedback"]["results"][0]["value"], "2")
         self.assertFalse(task["inquiry"]["ask"])
 
+    async def test_proposal_repairs_use_public_paths_and_preserve_rejection(self):
+        invalid = proposed()
+        invalid["axes"] = []
+        invalid["variants"][0]["left"]["field"] = "untrusted-raw-name"
+        invalid["unexpected_property_1234"] = "sensitive_text"
+        with self.transport(invalid):
+            item = await learning.begin(self.s, self.actor, self.request())
+        self.assertFalse(item["progress"]["can_submit"])
+        self.assertFalse(item.get("proposal"))
+        self.assertEqual(item["audit"]["error"], "agent_incomplete")
+        first, second = item["audit"]["steps"]
+        self.assertEqual(first["reason"], second["reason"])
+        self.assertTrue(second["repeated"])
+        self.assertIn("axes dict_type", first["reason"])
+        self.assertIn("variants.0.left value_error", first["reason"])
+        self.assertNotIn("untrusted-raw-name", first["reason"])
+        self.assertNotIn("unexpected_property_1234", first["reason"])
+        self.assertNotIn("sensitive_text", first["reason"])
+        self.assertEqual(item["resources"]["used"]["model_dispatches"], 2)
+
+    async def test_repair_exposes_grounding_path_then_allows_a_corrected_proposal(self):
+        raw = proposed()
+        raw["roster"] = None
+        raw["grounding"] = dict(version=1, claims=[dict(slot="unknown_slot", kind="requirement", quote="αβ")])
+        seen = []
+
+        def reply(messages):
+            seen.append(messages[-1]["content"])
+            if len(seen) == 2:
+                raw["grounding"]["claims"][0]["slot"] = "goal"
+            return raw
+
+        with self.transport(reply):
+            item = await learning.begin(self.s, self.actor, self.request())
+        self.assertIn("grounding.claims.0 value_error", seen[1])
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(item["progress"]["observation_allowed"])
+        self.assertFalse(item["progress"]["can_submit"])
+
     async def test_one_bound_action_can_guide_revision_using_original_model_budget(self):
         seen = []
         def respond(messages):

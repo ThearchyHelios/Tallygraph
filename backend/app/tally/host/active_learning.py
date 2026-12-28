@@ -26,12 +26,12 @@ PROMPT = """
 不能为了试算通过删条件。修订只改有依据的位置，保留未受影响的名称、角色、列、单位和条件。仅有线索或需取证不代表已决定。总量和比率须分清，按数值累加用 sum，按对象计数才用 count。
 不要求使用工具，不能依次调用全部工具。优先提交可试算的完整候选，业务待选时也提交。系统会自动组织试算。最后一步须提交，不要自行批准或发布。
 输出 JSON 如下。name 名称，unit 单位（百分比写%），fact 明细、roster 独立逐日应报清单均为 {table:表标识,keys:[唯一键列],day:业务日期列}。
-table 必须填获准表第一列的标识（如 T1），不要填名称。键逐一对应，day 已计入身份不再列入 keys。缺少独立清单写 null 并说明。axes 为 {分类列:业务角色名}。分组和归属列不自动属于身份。
+table 必须填获准表第一列的标识（如 T1），不要填名称。键逐一对应，day 已计入身份不再列入 keys。缺少独立清单写 "roster":null，系统仅允许标明缺口的探索观察。axes 必须为对象 {分类列:业务角色名}，无分组时写 "axes":{}。分组和归属列不自动属于身份。
 原文明确每个对象有单一分类或归属时，用对应列保留分析轴，必要时 check_identity 加 dependent 查反例。仅有唯一键不代表分类。
 总体、局部计入条件、聚合共同构成一个解释，不拆成多个变体。仅补交数据或证据时不得增添无条件版本。候选共享的限制在各变体逐项保留。
 可选 types 为 {事实列:number/text/code/boolean/date之一}，默认沿用物理类型。文本数值须有依据才声明 number。日期与键由角色决定。
 variants 为数组，每项 {"meaning":"业务含义","quote":"连续原文，不超过180字","population":null,"left":{"op":"count","field":null,"where":null},"right":null}。
-population 只放所有输入共同的总体条件，left 第一输入，right 分母或 null。sum 须有数值 field，count 按身份不填 field。
+population 只放所有输入共同的总体条件，left 第一输入，right 分母或 null。sum 须有数值 field，count 按身份计数且 field 必须为 null。执行期间由试算指定，不能凭空构造业务过滤条件。
 where 只放该输入自己的计入条件，不能把总体和局部互换。无条件写 null。条件为 {"all":[原子,...]}、{"any":[条件,...]}、{"not":条件} 或原子，可嵌套。
 原子 {field:原列名,op:eq/ne/gt/ge/lt/le/in/not_in/is_null/present之一,values:[原值]}。具体值须有依据。资料给出含义和记载方式时，逐一核对列和原值，只能用原值，不能把含义当原值。仅有前缀线索时先核实完整值，不能把前缀当原值。
 只给真正不同的完整计算解释。多解释时必填 question，问最小业务差异。无问题写空串。unresolved 为其他必要未决项的字符串数组。
@@ -40,7 +40,8 @@ where 只放该输入自己的计入条件，不能把总体和局部互换。�
 kind 可为 decision 业务裁决、fact 事实、material 资料。slot 可为 goal/identity/time/roster/unit/population/left/right/scope/types/axes，条件可加 .原列名。
 原文与列名不同可加 basis 字典 {位置:连续原句}。无关示例可用 aside 数组 [{quote:原句,reason:不适用原因}]。不确定的保留待核，勿漏报。
 在完整提议顶层提交 grounding={"version":1,"claims":[...]}。逐项从资料列出原文主张，交叉核对所有解释共同遗漏的限定和应报要求。
-每项写 kind（condition、exception、measure、axis、identity、source、requirement）、slot、quote（完整连续原文，多处重复可用零基字符 start 定位）。
+每项仅写 kind、slot、quote 和适用的 field、table、op、values、start、variant、branch。quote 为完整连续原文，多处重复可用零基字符 start 定位。
+kind 和 slot 只能按以下取值配对。source → fact 或 roster，identity → identity 或 time，measure → left 或 right，requirement → goal 或 scope，axis → axes.原列名，condition 或 exception → population.原列名 或 left.原列名 或 right.原列名。
 每项条件或例外注明 population.列、left.列或 right.列，写明与实际原子一致的 op 和 values。按需标从 1 起的 variant 和规范化 branch，省略 variant 表示所有解释共用。
 度量位置用 left 或 right，分组用 axes.列名。来源用途写 fact 或 roster 和 table，身份及日期用 identity 或 time 和 field，核查义务用 goal。保留有争议的选项，不以观察、历史、转述自作决定。修订时仍需覆盖保留的主张。
 """
@@ -65,6 +66,32 @@ class Notes(Contract):
     basis: dict[str, str] = Field(default_factory=dict, max_length=40)
     aside: list[Aside] = Field(default_factory=list, max_length=24)
 
+
+def repair_hint(error: ValidationError) -> str:
+    """Report protocol field names and constraints only. Data and dynamic keys stay private."""
+    from ..tsm.knowledge import Input, Interpretation, Proposal, Relation, Test
+    from .learn_protocol import Claim
+
+    known = {key for cls in (Proposal, Relation, Interpretation, Input, Test, Notes,
+                              Issue, Aside, Grounding, Claim) for key in cls.model_fields}
+    prefix = "grounding." if error.title == "Grounding" else ""
+    issues = []
+    for problem in error.errors(include_input=False, include_url=False)[:4]:
+        path = ".".join(str(x) if isinstance(x, int) or x in known else "*" for x in problem["loc"])
+        reason = problem["type"]
+        # Pydantic builds this enumeration from the declared Literal, never its input.
+        if reason == "literal_error":
+            reason += " " + problem["ctx"]["expected"][:130]
+        if reason == "extra_forbidden":
+            reason += " 删除协议外字段"
+        elif reason == "dict_type":
+            reason += " 必须是 JSON 对象，空对象写 {}"
+        elif reason == "value_error" and problem["loc"][-1:] in (("left",), ("right",)):
+            reason += " count 的 field 为 null，sum 需原列名，条件按非空分支表达"
+        elif reason == "value_error" and prefix and problem["loc"][:1] == ("claims",):
+            reason += " 核对 kind 和 slot，身份列用 identity，日期用 time，资料约束用 goal 或 scope，不能把字段名当 slot"
+        issues.append(f"{prefix}{path or 'object'} {reason}")
+    return "请修正候选结构，保留全部业务约束。" + " | ".join(issues)[:388]
 
 
 def hint_offset(text, query):
@@ -264,14 +291,23 @@ async def run(s, p, state, consent, turn):
     state["probes"] = []
     tools = tools_for(s, p, state, turn)
 
+    rejected = set()
+
     async def finish(obj):
         try:
             parsed = candidate(state, obj)
             if "proposal" not in parsed and turn.steps_left > 0:
                 raise agent.Repair("单问缺少可核对的候选。请先查阅未读材料或核对获准来源，列出可试算的具体解释。")
             return parsed
-        except ValidationError:
-            raise agent.Repair("请核对候选的结构、引用及允许字段。") from None
+        except ValidationError as error:
+            hint = repair_hint(error)
+            key = json.dumps(obj, sort_keys=True, ensure_ascii=True)
+            if key in rejected:
+                if trace:
+                    trace[-1].update(action="repair", reason=hint, repeated=True)
+                raise Refusal("agent_incomplete", "同一无效结构已重复提交，停止本轮修订。") from None
+            rejected.add(key)
+            raise agent.Repair(hint) from None
 
     trace = []
     token = invocation_trace.set(trace)
