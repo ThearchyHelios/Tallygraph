@@ -199,6 +199,29 @@ def _visible(state):
             if k not in ("learning_events", "mandate", "review_basis", "knowledge")}
 
 
+_READ_ONLY = {
+    "prior_method": "学习方法已变更，原记录仅供复核。",
+    "missing_evidence": "未找到试算的原始读取凭据。",
+    "invalid_evidence": "原始读取凭据与试算回执不一致。",
+    "invalid_trial": "无法核对本次试算的唯一读取回执。",
+    "invalid_history": "当前修订无法与原始事件或派发记录核对。",
+}
+
+
+def _read_only_code(row):
+    if learning_turn.prior_method(row.state):
+        return "prior_method"
+    gap = getattr(row, "learning_gap", None)
+    return gap if gap in _READ_ONLY else "invalid_history"
+
+
+def _require_current(row):
+    if (not getattr(row, "learning_head", None) or row.learning_head != row.state.get("review_basis")
+            or learning_turn.prior_method(row.state)):
+        code = _read_only_code(row)
+        raise Refusal(code, _READ_ONLY[code], status=409)
+
+
 def view(row):
     result = {"id": row.id, "revision": row.revision, **_visible(row.state)}
     result.setdefault("resources", {"history": "unknown"})
@@ -229,8 +252,10 @@ def view(row):
                             retained=pending or [],
                             reusable=bool(submit and enabled and facts.get("based_on") is None))
     else:
+        code = _read_only_code(row)
         progress.update(trial_readonly=True, issue_id="", status="history",
-                        reason="缺少可复核的事件和原始派发，当前记录只读。", resume="请以当前原件另行建模。")
+                        reason=_READ_ONLY[code], resume="请以当前原件另行建模。" if code == "prior_method"
+                        else "本版只读。请先复核原操作记录和读取凭据。")
     if getattr(row, "in_flight", False):
         progress.update(status="error", reason="另有操作进行中或结果未明。",
                         resume="核对操作记录，待操作结束或明确恢复后继续。")
@@ -333,6 +358,10 @@ async def save(s, p, row, state, *, turn=None, reuse_id=None):
 async def _advance(s, p, row, state, request, *, evaluate=None):
     from agentlab_harness.agent.structured import invocation_meter
     learn_signing.event_store()
+    # A saved request from an older revision must still reach idempotent replay.
+    # Refuse fresh work on a broken head before allocating a revision slot.
+    if row is not None and row.revision == request.revision:
+        _require_current(row)
     kind = "trial" if evaluate else ("begin" if row is None else "answer")
     turn = learning_turn.Turn(s, p, state, row, request, kind)
     async with learn_eligibility.reservation(row.id if row is not None else None):
@@ -342,9 +371,7 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
     token = invocation_meter.set(turn.invoke)
     try:
         if row is not None:
-            require(getattr(row, "learning_head", None) and row.learning_head == row.state.get("review_basis")
-                    and not learning_turn.prior_method(row.state), "prior_method",
-                    "缺少同版原始事件，旧记录仅可复看。", status=409)
+            _require_current(row)
         choice = getattr(request, "selection", None)
         if evaluate:
             require(state.get("proposal") and bool(state["proposal"].get("roster")) != bool(request.observation),
@@ -415,7 +442,7 @@ async def respond(s, p, uid, request: Continue):
     row = await study(s, p, uid)
     state = deepcopy(row.state)
     if row.revision == request.revision and not request.selection:
-        require(getattr(row, "learning_head", None), "prior_method", "旧记录仅可复看。", status=409)
+        _require_current(row)
         issue = learn_signing.issue_of(learn_signing.projection(row))
         require(not request.issue_id or request.issue_id == issue, "stale_issue",
                 "答复必须对应当前待决事项。", status=409)

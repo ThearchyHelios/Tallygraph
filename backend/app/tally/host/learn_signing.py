@@ -209,10 +209,11 @@ async def check_original(session, task, source_id, expected, dispatch):
     reads = [r for r in record.usage["reads"] if r["kind"] == "trial" and r["status"] == "received"
              and r.get("digest") == expected and r.get("adopted") and r.get("complete")]
     original = record.evidence.get(reads[0]["key"]) if len(reads) == 1 else None
-    require(original and original.get("source") == source_id
-            and original.get("digest") == digest(original["value"]) == expected
-            and all(r["execution_id"] == source_id for r in original["value"]["receipts"]),
-            "missing_evidence", "试算原始凭据已缺失或内容不一致。", status=409)
+    require(original is not None, "missing_evidence", "未找到试算的原始读取凭据。", status=409)
+    require(original.get("source") == source_id
+            and original.get("digest") == digest(original.get("value")) == expected
+            and all(r.get("execution_id") == source_id for r in original["value"]["receipts"]),
+            "invalid_evidence", "原始读取凭据与试算回执不一致。", status=409)
 
 
 async def _pins(session, state):
@@ -229,12 +230,17 @@ async def authenticate(session, task, p=None):
     task.observation_verified = False
     task.learning_gap = "registration_missing"
     if not task.state.get("learning_events"):
+        task.learning_gap = ("invalid_history" if (task.state.get("resources") or {}).get("method")
+                             == learning_turn.implementation() else "prior_method")
         return
     try:
         learning_events = event_store()
         last = projection(task)
         require(task.state.get("review_basis") == last["head"], "invalid_history", "修订摘要已变化。")
         await _anchor(session, task, last)
+        if learning_turn.prior_method(last["current"]):
+            task.learning_gap = "prior_method"
+            return
         owner = p if p is not None else await resolve_person(session, uid=task.actor_id)
         require(identity(owner) == task.actor_id, "identity_changed", "任务所有人不一致。")
         task.learning_head = last["head"]

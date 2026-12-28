@@ -111,7 +111,8 @@ def projection(task):
         period=(state.get("trial") or {}).get("feedback", {}).get("period"),
         trial_basis=ready and has_basis,
         share_values=bool(resources.get("share_values")), share_trial=bool(resources.get("share_trial")),
-        probe_basis=bool(ready and resources.get("share_values") and remaining.get("reads")
+        probe_basis=bool(ready and getattr(task, "learning_head", None)
+                         and resources.get("share_values") and remaining.get("reads")
                          and remaining.get("steps") and remaining.get("turns") and remaining.get("seconds")),
         submit=report["ready"],
     )

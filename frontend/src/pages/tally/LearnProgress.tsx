@@ -145,6 +145,8 @@ const gapReasons: Record<string, string> = {
   trial_missing: '登记或恢复后需要按登记期间重新试算。',
   invalid_history: '无法核对事件与原始回执。',
   invalid_trial: '缺少本版已完成的试算回执。',
+  prior_method: '原学习方法已变更，仅可复看历史。',
+  invalid_evidence: '原始读取凭据与试算回执不一致。',
   trial_changed: '试算与当前规则或来源不一致。',
   trial_method: '试算方法已变化。',
   missing_evidence: '缺少该项所需的证据。',

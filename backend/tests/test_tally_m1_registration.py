@@ -496,6 +496,82 @@ class Joined(unittest.IsolatedAsyncioTestCase):
     def send_body(self, current):
         return trials.Decision(request_id=new_id(), revision=current["revision"], basis="Q", independent=True, index=0)
 
+    async def test_reopened_trial_is_read_only_when_original_disappears_or_changes(self):
+        from app.db.models_tally import TallyLearningAction as Action
+        signed = await self.command(await self.start(), "register")
+        trial = await self.compute(signed)
+        # Include a real cache hit: later actions may not supply their own
+        # copy of a previous read when the original can no longer be proven.
+        again = await self.compute(trial)
+        uid = again["id"]
+        action = await self.s.get(Action, again["resources"]["action"])
+        read, = [r for r in action.usage["reads"] if r["kind"] == "trial"]
+        self.assertEqual(read["status"], "reused")
+        origin = await self.s.get(Action, read["source"])
+        original = deepcopy(origin.evidence)
+        altered = deepcopy(original)
+        record = next(r for r in altered.values() if r["digest"] == read["digest"])
+        record["value"]["feedback"]["results"][0]["value"] = "999"
+        record["digest"] = digest(record["value"])
+        total = select(func.count()).select_from(Action).where(Action.study_id == uid)
+        before = await self.s.scalar(total)
+        for value, code in (({}, "missing_evidence"), (altered, "invalid_evidence")):
+            with self.subTest(code=code):
+                origin.evidence = value
+                await self.s.commit()
+                current = learning.view(await learning.study(self.s, self.actor, uid))
+                progress = current["progress"]
+                self.assertFalse(progress["can_submit"] or progress["verification"]["ready"])
+                self.assertTrue(progress["trial_readonly"])
+                self.assertEqual(progress["verification"]["gaps"], [{"reason": code}])
+                self.assertNotIn("registration", progress)
+                with self.assertRaises(Refusal) as denied:
+                    await self.compute(current)
+                self.assertEqual((denied.exception.code, denied.exception.status), (code, 409))
+                self.assertEqual(await self.s.scalar(total), before)
+                with self.assertRaises(Refusal):
+                    await trials.decide(self.s, self.actor, uid, self.send_body(current), preview=True)
+                self.assertEqual(await self.s.scalar(select(func.count()).select_from(TallyDraft)), 0)
+        origin.evidence = original
+        await self.s.commit()
+        restored = learning.view(await learning.study(self.s, self.actor, uid))
+        self.assertEqual(restored, again)
+
+    async def test_method_change_keeps_previous_receipt_without_reserving_a_new_action(self):
+        from app.db.models_tally import TallyLearningAction as Action
+        signed = await self.command(await self.start(), "register")
+        uid = signed["id"]
+        body = trials.Trial(request_id=new_id(), revision=signed["revision"])
+        original = await trials.trial(self.s, self.actor, uid, body)
+        total = select(func.count()).select_from(Action).where(Action.study_id == uid)
+        before = await self.s.scalar(total)
+        with patch.object(learning_turn, "implementation", return_value="99.0.0"):
+            old = await trials.trial(self.s, self.actor, uid, body)
+            self.assertFalse(old["progress"]["can_submit"] or old["progress"]["verification"]["ready"])
+            self.assertTrue(old["progress"]["trial_readonly"])
+            self.assertNotIn("registration", old["progress"])
+            self.assertEqual(old["trial"], original["trial"])
+            self.assertEqual(old["resources"], original["resources"])
+            with self.assertRaises(Refusal) as denied:
+                await self.compute(old)
+            self.assertEqual(denied.exception.code, "prior_method")
+            self.assertEqual(await self.s.scalar(total), before)
+
+    async def test_missing_event_chain_in_this_version_is_not_an_old_method(self):
+        first = await self.start()
+        task = await learning.study(self.s, self.actor, first["id"])
+        task.state = {k: v for k, v in task.state.items() if k != "learning_events"}
+        await self.s.commit()
+        blocked = learning.view(await learning.study(self.s, self.actor, first["id"]))
+        progress = blocked["progress"]
+        self.assertFalse(progress["can_submit"] or progress["verification"]["ready"])
+        self.assertTrue(progress["trial_readonly"])
+        self.assertFalse(progress["verification"]["trial_basis"] or progress["verification"]["probe_basis"])
+        self.assertEqual(progress["verification"]["gaps"], [{"reason": "invalid_history"}])
+        with self.assertRaises(Refusal) as denied:
+            await self.command(first, "register")
+        self.assertEqual(denied.exception.code, "invalid_history")
+
     async def test_registered_submission_replay_and_withdrawal(self):
         fresh = await self.start()
         uid = fresh["id"]

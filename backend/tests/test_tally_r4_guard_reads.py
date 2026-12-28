@@ -14,7 +14,7 @@ from app.db.base import new_id, utcnow
 from app.db.models import DataSource, SourceSnapshot
 from app.db.models_tally import TallyEvent, TallyLearningAction as Action, TallyStudy
 from app.tally.contracts import Refusal, digest
-from app.tally.host import learning, learning_checks, learning_turn, trials
+from app.tally.host import learn_signing, learning, learning_checks, learning_turn, trials
 from app.tally.host.learn_guard_reads import current_read
 from app.tally.host.trials import Trial
 from tests.test_tally_learning_runtime import task, turn, unsigned_proposal
@@ -246,21 +246,55 @@ async def test_complete_read_is_not_necessarily_adopted(sources, failure):
 
 async def test_pinned_reuse_must_match_original_action_and_digest(sources):
     t = sources
-
-    async def evaluate(s, p, state, op, period):
-        return await op.evidence("trial", {"rule": "same"}, callback(t))
-
-    saved = await learning.manual_trial(t.s, t.p, t.uid, Trial(revision=1), evaluate)
+    saved = await trials.trial(t.s, t.p, t.uid, Trial(revision=1))
+    assert not saved["progress"]["can_submit"]
+    issue = saved["trial"]["feedback"]["results"][0]["issue"]
+    assert issue["code"] == "population_gap" and issue["proof"]["observed"] == 3
+    original = await learning.study(t.s, t.p, t.uid, revision=2)
+    assert original.learning_head == learn_signing.projection(original)["head"]
     action = await t.s.get(Action, saved["resources"]["action"], populate_existing=True)
     data = deepcopy(action.evidence)
     entry, = data.values()
-    entry["value"]["summary"]["T1"] = 99
+    assert entry["value"]["receipts"] == saved["trial"]["receipts"]
+    # Corrupt the returned count and its local digest, leaving the dispatch receipt untouched.
+    entry["value"]["feedback"]["results"][0]["issue"]["proof"]["observed"] = 99
     entry["digest"] = digest(entry["value"])
     action.evidence = data
     await t.s.commit()
     with pytest.raises(Refusal) as exc:
-        await learning.manual_trial(t.s, t.p, t.uid, Trial(revision=2), evaluate)
+        await trials.trial(t.s, t.p, t.uid, Trial(revision=2))
     assert exc.value.code == "invalid_evidence"
+
+
+async def test_old_window_cannot_borrow_the_current_windows_original(sources):
+    t = sources
+    early = {"start": "2030-03-01", "end": "2030-03-03"}
+    late = {"start": "2030-03-02", "end": "2030-03-04"}
+    first = await trials.trial(t.s, t.p, t.uid, Trial(revision=1, period=early))
+    assert not first["progress"]["can_submit"]
+    second = await trials.trial(t.s, t.p, t.uid, Trial(revision=2, period=late))
+    assert not second["progress"]["can_submit"]
+    for saved, period in ((first, early), (second, late)):
+        feedback = saved["trial"]["feedback"]
+        assert feedback["period"] == period and feedback["results"][0]["value"] == "2"
+        assert {r["execution_id"] for r in saved["trial"]["receipts"]} == {saved["resources"]["action"]}
+    assert second["resources"]["used"]["reads"] == 2 and not second["resources"]["used"]["cache_hits"]
+    # Lose only the earlier original. Both dispatch receipts and the later original still exist.
+    action = await t.s.get(Action, first["resources"]["action"], populate_existing=True)
+    assert action.evidence
+    action.evidence = {}
+    await t.s.commit()
+    async with t.sessions() as session:
+        current = await learning.study(session, t.p, t.uid, revision=3)
+        assert current.learning_head == learn_signing.projection(current)["head"]
+        assert current.state["trial"] == second["trial"] and not learning.view(current)["progress"]["can_submit"]
+        with pytest.raises(Refusal) as exc:
+            await trials.trial(session, t.p, t.uid, Trial(revision=3, period=early))
+        assert exc.value.code == "invalid_evidence"
+        failed = await session.get(Action, exc.value.details["action"], populate_existing=True)
+        assert failed.status == "failed" and not failed.usage["reads"]
+        reopened = await learning.study(session, t.p, t.uid, revision=3)
+        assert reopened.state["trial"] == second["trial"] and not learning.view(reopened)["progress"]["can_submit"]
 
 
 async def test_one_turn_rejects_overlapping_read_and_late_lease(sources):

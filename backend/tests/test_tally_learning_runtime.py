@@ -1,5 +1,7 @@
 """Runtime invariants tested with disposable sessions, never an external provider."""
 from copy import deepcopy
+from hashlib import sha256
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -7,23 +9,35 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.deps import Principal
+from app.data import engine as data_engine
 from app.db.base import Base, new_id, utcnow
 from app.db.models import DataSource, Provider, SourceSnapshot
 from app.db.models_tally import TallyEvent, TallyLearningAction, TallyStudy
 from app.tally.contracts import Refusal
-from app.tally.host import learn_signing, learning, learning_turn
+from app.tally.host import learn_signing, learning, learning_turn, trials
 from app.tally.host.agent import Consent, destination
+from app.tally.host.learn_guard_reads import current_read
 from app.tally.host.trials import Trial
 
 
-async def unsigned_proposal(session, principal, body):
+def write_tables(path, rows):
+    with sqlite3.connect(path) as db:
+        for name in ("events", "expected"):
+            db.execute(f"CREATE TABLE {name} (day DATE, seq INTEGER PRIMARY KEY)")
+            db.executemany(f"INSERT INTO {name} VALUES (?, ?)", rows)
+    db.close()
+
+
+async def unsigned_proposal(session, principal, body, *, variants=None, question=""):
     """Two typed table references for diagnostic reads. No authority, approval, or registration."""
     tables = await learning.tables(session, body.sources, principal)
     raw = dict(name="备选", unit="项", axes={},
                fact=dict(table="T1", keys=["seq"], day="day"),
                roster=dict(table="T2", keys=["seq"], day="day"),
-               variants=[dict(meaning="计数", quote=body.materials, left=dict(op="count"))])
-    return dict(tables=tables, materials=body.materials, zone=body.zone, object=new_id(),
+               question=question,
+               variants=variants if variants is not None else [
+                   dict(meaning="计数", quote=body.materials, left=dict(op="count"))])
+    return dict(tables=tables, materials=body.materials, zone=body.zone, object="m_" + new_id(),
                 **learning.validate_proposal(raw, tables, body.materials))
 
 
@@ -43,7 +57,10 @@ async def task(tmp_path):
                              for name in ("events", "expected")}}
         src = DataSource(name=source, id=source, kind="sqlite", origin="upload",
                          schema_cache=schema, current_snapshot_id=snapshot)
-        snap = SourceSnapshot(id=snapshot, source_id=source, db_sha256="f" * 64, schema_cache=schema)
+        path = tmp_path / "trial.sqlite"
+        write_tables(path, [("2025-01-01", 1), ("2025-01-01", 2), ("2025-01-02", 3)])
+        snap = SourceSnapshot(id=snapshot, source_id=source, db_path=str(path),
+                              db_sha256=sha256(path.read_bytes()).hexdigest(), schema_cache=schema)
         prov = Provider(name=new_id(), kind="openai_compatible", base_url="http://127.0.0.1:1", default_model="unused")
         s.add_all([src, snap, prov])
         await s.commit()
@@ -58,6 +75,22 @@ async def task(tmp_path):
         yield SimpleNamespace(sessions=sessions, s=s, p=user, row=row, body=body, src=src, snap=snap, prov=prov,
                               state=deepcopy(row.state), uid=row.id)
     await engine.dispose()
+
+
+@pytest.fixture
+async def trial_reads(task, monkeypatch):
+    """Observe physical dispatches without replacing the reader or its receipts."""
+    calls = []
+    run_query = data_engine.run_query
+    source = task.src.id
+
+    async def observe(*args, **kwargs):
+        calls.append(current_read.get().turn.body.period)
+        return await run_query(*args, **kwargs)
+
+    monkeypatch.setattr(data_engine, "run_query", observe)
+    yield calls
+    await data_engine.engines.invalidate(source, broadcast=False)
 
 
 class Metered:
@@ -165,27 +198,24 @@ async def test_step_and_interview_budget(task, monkeypatch):
     assert model.calls == 6
 
 
-async def test_same_pinned_proof_is_not_re_read_or_recharged(task):
-    seen = []
-
-    async def read():
-        seen.append(1)
-        return {"receipts": [{"rows": 3}], "summary": {"distinct": 3}}
-
-    async def evaluate(s, p, state, op, period):
-        return await op.evidence("trial", {"period": None, "rule": 1}, read)
-
+async def test_same_pinned_proof_is_not_re_read_or_recharged(task, trial_reads):
+    seen = trial_reads
     trial = Trial(revision=1)
-    a = await learning.manual_trial(task.s, task.p, task.uid, trial, evaluate)
-    b = await learning.manual_trial(task.s, task.p, task.uid, trial, evaluate)
+    a = await trials.trial(task.s, task.p, task.uid, trial)
+    assert not a["progress"]["can_submit"]
+    receipt, = a["trial"]["receipts"]
+    assert receipt["row_count"] == 6 and receipt["execution_id"] == a["resources"]["action"]
+    b = await trials.trial(task.s, task.p, task.uid, trial)
     assert a == b
-    c = await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=2), evaluate)
+    c = await trials.trial(task.s, task.p, task.uid, Trial(revision=2))
+    assert not c["progress"]["can_submit"]
+    assert c["trial"]["receipts"] == [receipt] and c["resources"]["action"] != receipt["execution_id"]
     assert c["resources"]["used"]["reads"] == c["resources"]["used"]["cache_hits"] == 1
     assert len(seen) == 1
     task.snap.retired_at = utcnow()
     await task.s.commit()
     with pytest.raises(Refusal, match="批次"):
-        await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=3), evaluate)
+        await trials.trial(task.s, task.p, task.uid, Trial(revision=3))
     assert len(seen) == 1
 
 
@@ -329,23 +359,28 @@ async def test_simultaneous_reservations_only_one_winner(task):
     assert len(ids) == 1 and [r for r in results if r] == ids
 
 
-async def test_manual_live_source_rechecks_instead_of_reusing_stale_evidence(task):
+async def test_manual_live_source_rechecks_instead_of_reusing_stale_evidence(task, tmp_path, trial_reads):
+    live = tmp_path / "live.sqlite"
+    write_tables(live, [("2025-01-01", 1)])
     task.src.origin = "manual"
     task.src.current_snapshot_id = None
+    task.src.database = str(live)
     await task.s.commit()
     initial = await unsigned_proposal(task.s, task.p, task.body)
     task.uid = (await learning.save(task.s, task.p, None, initial))["id"]
-    reads = []
-
-    async def execute(s, p, state, op, period):
-        async def read():
-            reads.append(True)
-            return {"receipts": [{"row_count": 2}], "observation": len(reads)}
-        return await op.evidence("trial", {"rule": "A"}, read)
-
     for i in (1, 2):
-        result = await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=i), execute)
-        assert result["trial"]["observation"] == i
+        if i == 2:
+            with sqlite3.connect(live) as db:
+                db.execute("UPDATE events SET day = '2025-01-02'")
+                db.execute("UPDATE expected SET day = '2025-01-02'")
+            db.close()
+        result = await trials.trial(task.s, task.p, task.uid, Trial(revision=i))
+        assert not result["progress"]["can_submit"]
+        assert len(trial_reads) == i
+        assert result["trial"]["feedback"]["period"]["start"] == f"2025-01-0{i}"
+        receipt, = result["trial"]["receipts"]
+        assert receipt["execution_id"] == result["resources"]["action"]
+        assert result["resources"]["used"]["cache_hits"] == 0
         assert result["resources"]["used"]["queries"] == i
         assert result["resources"]["used"]["rows"] == 2*i
 
@@ -402,21 +437,23 @@ def test_automatic_window_preserves_scope_and_exposes_outside_actuals():
         _period(d, links, dates)
 
 
-async def test_auto_trial_resolved_period_reuses_only_the_exact_range(task):
+async def test_auto_trial_resolved_period_reuses_only_the_exact_range(task, trial_reads):
     days = {"start": "2025-01-01", "end": "2025-01-03"}
-    calls = []
-
-    async def run(s, p, state, op, period):
-        async def read():
-            calls.append(period)
-            return {"feedback": {"period": period.wire() if period else days}}
-        return await op.evidence("trial", {"period": period.wire() if period else None, "rule": 1}, read)
-
-    await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=1), run)
-    same = await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=2, period=days), run)
+    calls = trial_reads
+    first = await trials.trial(task.s, task.p, task.uid, Trial(revision=1))
+    assert not first["progress"]["can_submit"]
+    assert first["trial"]["feedback"]["period"] == days
+    assert first["trial"]["feedback"]["results"][0]["value"] == "3"
+    same = await trials.trial(task.s, task.p, task.uid, Trial(revision=2, period=days))
+    assert not same["progress"]["can_submit"]
+    assert same["trial"]["receipts"] == first["trial"]["receipts"]
     assert same["resources"]["used"]["cache_hits"] == 1
     another = Trial(revision=3, period={**days, "start": "2025-01-02"})
-    await learning.manual_trial(task.s, task.p, task.uid, another, run)
+    changed = await trials.trial(task.s, task.p, task.uid, another)
+    assert not changed["progress"]["can_submit"]
+    assert changed["trial"]["feedback"]["period"] == another.period.wire()
+    assert changed["trial"]["feedback"]["results"][0]["value"] == "1"
+    assert changed["trial"]["receipts"][0]["execution_id"] == changed["resources"]["action"]
     assert len(calls) == 2 and calls[1] == another.period
 
 
@@ -477,6 +514,40 @@ def test_manual_window_never_clears_an_unrelated_block(eligible):
     state["question"] = "尚需决定"
     learning._manual_progress(state)
     assert progress["can_submit"] is False
+
+
+async def test_multi_candidate_reuse_keeps_the_complete_comparison_and_its_open_issue(task, trial_reads):
+    body = task.body.model_copy(update={"materials": "按天核验。按编号 9 计数、全部计数或按编号 1 计数。"})
+    proposal = await unsigned_proposal(task.s, task.p, body, question="计入哪些编号？", variants=[
+        dict(meaning="仅编号 9", quote="按编号 9 计数", left=dict(op="count"),
+             population=dict(field="seq", op="eq", values=[9])),
+        dict(meaning="全部", quote="全部计数", left=dict(op="count")),
+        dict(meaning="仅编号 1", quote="按编号 1 计数", left=dict(op="count"),
+             population=dict(field="seq", op="eq", values=[1])),
+    ])
+    opened = await learning.save(task.s, task.p, None, proposal)
+    assert not opened["progress"]["can_submit"]
+    uid = opened["id"]
+    first = await trials.trial(task.s, task.p, uid, Trial(revision=1))
+    assert not first["progress"]["can_submit"]
+    feedback = first["trial"]["feedback"]
+    missing, all_rows, one = feedback["results"]
+    assert missing["issue"]["code"] == "empty_population"
+    assert all_rows["value"] == "3" and one["value"] == "1"
+    assert feedback["effects"]["complete"] == [False, True, True]
+    assert [pair["status"] for pair in feedback["comparisons"]] == [
+        "missing_evidence", "missing_evidence", "different"]
+    assert len(feedback["examples"]) == 2
+
+    second = await trials.trial(task.s, task.p, uid, Trial(revision=2, period=feedback["period"]))
+    assert not second["progress"]["can_submit"]
+    assert second["trial"]["feedback"] == feedback
+    assert second["trial"]["receipts"] == first["trial"]["receipts"]
+    assert len(trial_reads) == second["resources"]["used"]["cache_hits"] == 1
+    async with task.sessions() as session:
+        row = await learning.study(session, task.p, uid, revision=3)
+        assert row.learning_head == learn_signing.projection(row)["head"]
+        assert not learning.view(row)["progress"]["can_submit"]
 
 
 @pytest.mark.parametrize(("override", "expected"), [
