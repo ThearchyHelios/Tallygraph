@@ -200,12 +200,15 @@ def apply_selection(state, issue, choice, *, task_id, revision, action_id, actor
         signed = dict(action_id=action_id, actor=actor, authority=authority, revision=revision,
                       kind=choice.action, option_id=option_id, agreement=agreement,
                       replaces=prior.get("registration_id"), rule=deepcopy(option["execution"]))
+        # Generated once from the registration, before any evidence is resolved.
+        signed["policy"] = digest(policy(state, signed)["controls"])
         signed["registration_id"] = digest([task_id, m["version"], signed])
         m.update(signed=signed, status="confirmed")
         state["proposal"], state["locations"] = selected(m, option)
         state["question"] = ""
     else:
         m["status"] = "deferred" if choice.action == "defer" else "withdrawn"
+    m["command"] = dict(kind=choice.action, action=action_id, digest=digest([issue, choice.wire()]))
     state.pop("trial", None)
 
 
@@ -217,6 +220,7 @@ def confirmed(state):
     signed = m["signed"]
     option = next((o for o in options(m) if o["id"] == signed["option_id"]), None)
     if (not option or not eligible_offer(state, m) or signed["rule"] != option["execution"]
+            or signed["policy"] != digest(policy(state, signed)["controls"])
             or signed["actor"] != m["actor"] or m["scope"] != scope_of(state)
             or m["material"] != digest(state["materials"]) or state.get("question")
             or selected(m, option) != (state.get("proposal"), state.get("locations"))
@@ -253,6 +257,7 @@ def literal(state):
 def _spec(rule):
     for path, value in atoms(rule):
         yield path, value, ["human"]
+    yield "@decision", "chosen", ["human"]
     yield "@source", "literal", ["literal"]
     yield "@control", "independent", ["human", "catalog"]
     yield "@coverage", "exact", ["human", "tse"]
@@ -264,8 +269,8 @@ def _position(scope, target, period, grain, path, value):
                 grain=grain, atom=digest(value))
 
 
-def obligations(state, signed):
-    """Compile all controls before accessing any references or trial evidence."""
+def policy(state, signed):
+    """No candidate text, references, actual trial outcomes or supplied proof paths."""
     m = state["mandate"]
     rule, agreement = signed["rule"], signed["agreement"]
     grain = digest([rule["fact"], rule["roster"]])
@@ -275,8 +280,14 @@ def obligations(state, signed):
         controls.append(dict(id="c" + digest(fields), **fields, expr={
             "op": "ALL", "independent": path in ("@control", "@coverage"),
             "children": [dict(need=r, role=r) for r in roles]}))
-    snapshot = dict(version=digest(controls), coverage="closed" if agreement["complete"] else "unknown",
-                    controls=controls, evidence=[])
+    return dict(version=digest(controls), coverage="closed" if agreement["complete"] else "unknown",
+                controls=controls, evidence=[])
+
+
+def obligations(state, signed):
+    """Bind the complete frozen controls against the independently compiled execution."""
+    snapshot = policy(state, signed)
+    agreement = signed["agreement"]
     actual = execution(state["proposal"], 0)
     grain = digest([actual["fact"], actual["roster"]])
     uses = []
@@ -355,6 +366,8 @@ def prove(state, signed):
                     start = len(signed_ids)
                 elif c["purpose"] == "@coverage" and signed["agreement"]["complete"]:
                     start = len(signed_ids) + 1
+                elif c["purpose"] == "@decision" and signed["option_id"] and signed["kind"] in ("register", "restore"):
+                    start = len(signed_ids) + 2
                 elif item_id in signed_ids:
                     start = signed_ids[item_id]
                 else:
@@ -377,4 +390,18 @@ def prove(state, signed):
     report["dependencies"] = dict(material=digest(state["materials"]), grant=signed["authority"],
                                   registration=signature, scope=scope_of(state), trial=trial.get("binding"))
     report["positions"] = {k: v["purpose"] for k, v in controls.items()}
+    kinds = {"@decision": "assumption", "@coverage": "fact", "@source": "fact", "@execution": "derivation"}
+    report["claims"] = {k: kinds.get(v["purpose"], "norm") for k, v in controls.items()}
+    report["evidence"] = snapshot["evidence"]
     return report
+
+
+def review_receipt(state):
+    """A bounded audit locator for the draft. Never disclose the signed member list."""
+    signed = confirmed(state)
+    require(signed, "registration_missing", "未找到同版完整登记。")
+    return dict(id=signed["registration_id"], revision=signed["revision"], decision=signed["kind"],
+                issue=state["mandate"]["issue_id"], action=signed["action_id"],
+                option=signed["option_id"], grant=signed["authority"], scope=scope_of(state),
+                period=signed["agreement"]["period"], obligations=signed["policy"],
+                keys=coverage(state)["members"], trial=state["trial"]["binding"])

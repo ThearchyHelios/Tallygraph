@@ -21,7 +21,7 @@ from ..tse.reader import describe_sources, describe_tables
 from ..tsm.binding import Definition, Tables
 from ..tsm.importer import signature
 from ..tsm import graph
-from . import learn_eligibility, learn_signing, native
+from . import learn_eligibility, learn_registration, learn_signing, native
 from .access import Release, definition, event, identity, manager, signer, validate_actor
 
 
@@ -143,6 +143,7 @@ async def _current_learning(s, d, *, pending=False):
     require(not await learn_eligibility.in_flight(s, task.id),
             "busy_study", "学习操作尚未结束或结果不明，请先核对操作记录。", status=409)
     require(learn_eligibility.current(task) and evidence.get("review_basis") == state["review_basis"]
+            and evidence.get("registration") == learn_registration.review_receipt(state)
             and evidence.get("choice") == 0 and evidence.get("location") == state["locations"][0]
             and evidence.get("previous") == state.get("previous")
             and evidence.get("pins") == {k: digest([v["snapshot"], v["sha"], v["source"]])

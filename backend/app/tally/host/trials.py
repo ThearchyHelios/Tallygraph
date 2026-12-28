@@ -325,7 +325,9 @@ async def decide(s, p, uid, body, *, preview=False):
     task = await learning.study(s, p, uid, body.revision)
     require(learn_eligibility.current(task) and task.state["review_basis"] == state["review_basis"],
             "pending_knowledge", "本版依据失效或历史记录不完整，请重新核对。")
-    evidence = {"review_basis": state.get("review_basis"), "method": trial["method"], "choice": body.index, "basis": body.basis, "material": digest(state["materials"]),
+    evidence = {"review_basis": state["review_basis"], "method": trial["method"], "choice": body.index,
+                "basis": body.basis, "material": digest(state["materials"]),
+                "registration": learn_registration.review_receipt(state),
                 "pins": {k: digest([v["snapshot"], v["sha"], v["source"]]) for k, v in vector.items()},
                 "location": state["locations"][body.index], "feedback": trial["feedback"],
                 "receipts": digest(trial["receipts"]), "actor": p.username or "工作区"}

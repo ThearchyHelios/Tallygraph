@@ -108,7 +108,8 @@ def _usage(history):
     queries = [q for r in reads for q in r.get("queries", ())]
     legacy = sum(r.get("receipts", 0) for r in reads if "queries" not in r)
     return {
-        "turns": sum(u["kind"] != "trial" for u in history),
+        "turns": sum(u["kind"] != "trial" and not u.get("registration") for u in history),
+        "registration_actions": sum(bool(u.get("registration")) for u in history),
         "retries": sum(u.get("attempt", 1) > 1 for u in history),
         "interviews": sum(u["interview"] for u in history),
         "reads": len(reads), "steps": len(models),
@@ -329,6 +330,9 @@ class Turn:
                                   Action.status == previous.status).values(status="abandoned", slot=None))
             require(res.rowcount == 1, "busy_study", "操作状态已改变，请刷新。", status=409)
         self.usage["action"] = new_id()
+        if choice := getattr(self.body, "selection", None):
+            self.usage["registration"] = dict(kind=choice.action, action=self.usage["action"],
+                                              digest=digest([self.body.issue_id, choice.wire()]))
         self.usage["acknowledged"] = acknowledged
         self.slot = slot
         self.record = Action(id=self.usage["action"], actor_id=self.actor, study_id=self.uid,

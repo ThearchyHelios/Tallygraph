@@ -17,7 +17,6 @@ from ..tsm import predicates
 from ..tsm.knowledge import Test
 from . import agent, learning
 from .learn_guard_reads import current_read
-from .learn_sources import column_evidence
 
 _LIMIT = "只描述本次可见数据。反例仅针对所查断言，未见反例不能证明完整性、独立性或业务含义。"
 
@@ -240,16 +239,7 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
         def prepare():
             specs = domains(table, sorted(columns), {})
             return {table: specs}, lambda raw: _profile(raw[table], specs)
-        result = await run("profile", {"table": table, "columns": sorted(columns)}, prepare)
-        if "summary" in result:
-            # Derive this per turn, outside the cached read. The same projection
-            # can answer a new question under different material revisions.
-            for part in state.get("mapping_checks", ()):
-                hint = column_evidence(part, result["summary"])
-                if hint:
-                    result["对应核对"] = hint
-                    break
-        return result
+        return await run("profile", {"table": table, "columns": sorted(columns)}, prepare)
 
     @tool(args_schema=_Identity)
     async def check_identity(table: str, keys: list[str], day=None, dependent=None) -> dict:

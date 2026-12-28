@@ -11,7 +11,6 @@ from app.data.engine import masked_columns
 from app.db.base import new_id
 from app.db.models import DataSource
 from app.db.models_tally import TallyEvent, TallyStudy
-from app.ledger.docdraft import verify_quote
 
 from ..contracts import Contract, Json, Member, Refusal, digest, require
 from ..tse import reader
@@ -49,7 +48,6 @@ class Continue(Permission):
     answer_kind: Literal["unspecified", "decision", "fact", "need_evidence", "correction"] = "unspecified"
     issue_id: str = Field(default="", max_length=128)
     scope: str = Field(default="", max_length=500)
-
 
     @model_validator(mode="after")
     def one_action(self):
@@ -152,10 +150,10 @@ def validate_proposal(obj, tables, text):
             graph.type_rule(prop, item, catalog)
         except Refusal as exc:
             raise agent.Repair(exc.message + " 请核对类型和业务依据，不能丢弃条件。") from None
-        loc = verify_quote(text, item.quote)
-        if not loc:
+        at = text.find(item.quote)
+        if at < 0:
             raise agent.Repair("候选依据未在原文定位，请逐字引用连续原文。")
-        locations.append(list(loc))
+        locations.append([at, at + len(item.quote)])
     return {"proposal": prop.wire(), "locations": locations, "question": prop.question,
             "factored_day": normalized}
 
@@ -287,6 +285,13 @@ async def save(s, p, row, state, *, turn=None):
     if not row:
         if turn is None:
             state = {**state, "origin": "revision"}
+            if state.get("previous") and not state.get("source_log"):
+                from .access import authorize
+                original = await authorize(s, p, state["previous"])
+                state["source_log"] = [dict(kind="release", release=state["previous"],
+                                           digest=digest(state["materials"]), base=digest(state["base"]),
+                                           fingerprint=original.row.fingerprint, start=0,
+                                           end=len(state["materials"]), revision=1, actor=identity(p))]
         uid = turn.uid if turn else new_id()
         await learn_signing.seal(s, p, state, uid, 1, turn)
         row = TallyStudy(id=uid, actor_id=identity(p), revision=1, state=state)
@@ -307,6 +312,7 @@ async def save(s, p, row, state, *, turn=None):
 
 async def _advance(s, p, row, state, request, *, evaluate=None):
     from agentlab_harness.agent.structured import invocation_meter
+    learn_signing.event_store()
     kind = "trial" if evaluate else ("begin" if row is None else "answer")
     turn = learning_turn.Turn(s, p, state, row, request, kind)
     async with learn_eligibility.reservation(row.id if row is not None else None):

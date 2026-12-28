@@ -1,7 +1,6 @@
 """Metered proposal generation and diagnostic trials. No business decisions here."""
 from __future__ import annotations
 
-from copy import deepcopy
 import json
 from typing import Literal
 
@@ -136,7 +135,6 @@ def candidate(state, obj):
         return dict(question=raw["question"], notices=[i.wire() for i in notes.issues])
     answer = learning.validate_proposal(raw, state["tables"], text)
     variants = answer["proposal"]["variants"]
-    answer["locations"] = [_locate(text, v["quote"]) for v in variants]
     if notes.grounding is not None:
         grounding = Grounding.model_validate(notes.grounding)
         for claim in grounding.claims:
@@ -160,9 +158,30 @@ def candidate(state, obj):
                 if claim.kind == "source" and (slot not in ("fact", "roster")
                         or not answer["proposal"][slot] or claim.table != answer["proposal"][slot]["table"]):
                     raise agent.Repair("引文来源与映射不符。")
-                if claim.kind == "axis" and field not in answer["proposal"]["axes"]:
+                if claim.kind == "axis" and (field not in answer["proposal"]["axes"]
+                                             or (claim.field and claim.field != field)):
                     raise agent.Repair("引文声明与分组不符。")
+                if claim.kind == "identity":
+                    links = [answer["proposal"][r] for r in ("fact", "roster")]
+                    bound = [link for link in links if link and (not claim.table or claim.table == link["table"])]
+                    if (slot not in ("identity", "time") or not claim.field or not bound
+                            or not all(claim.field in (x["keys"] if slot == "identity" else [x["day"]])
+                                       for x in bound)):
+                        raise agent.Repair("身份及日期须逐侧对应实际字段。")
+                if claim.kind in ("condition", "exception", "measure", "axis") and claim.table:
+                    if claim.table != answer["proposal"]["fact"]["table"]:
+                        raise agent.Repair("执行分量须绑定事实来源。")
         answer["grounding"] = grounding.wire()
+    # A repeated literal may be located by an explicit proposal interval.
+    # It cannot be projected onto all matching sources or resolve a business choice.
+    for index, v in enumerate(variants):
+        quote = v["quote"]
+        if text.find(quote, answer["locations"][index][0] + 1) >= 0:
+            starts = {c["start"] for c in answer.get("grounding", {}).get("claims", [])
+                      if c["quote"] == quote and c["start"] is not None and c["variant"] in (None, index+1)}
+            if len(starts) != 1:
+                raise agent.Repair("重复原文须标明本次引用的唯一位置。")
+            answer["locations"][index] = _locate(text, quote, starts.pop())
     answer["notices"] = [i.wire() for i in notes.issues]
     answer["suggestions"] = {"basis": notes.basis, "aside": [a.wire() for a in notes.aside]}
     return answer

@@ -1,6 +1,7 @@
 """Isolated learning checks. Only the proposed model message crosses a test transport."""
 from __future__ import annotations
 
+import ast
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -65,6 +66,16 @@ def confirmation(version, option, member="b"):
 
 
 class Structural(unittest.TestCase):
+    def test_no_text_judge_on_the_active_path(self):
+        retired = {"learn_review", "learn_evidence", "learn_knowledge", "learn_sources",
+                   "learn_logic_text", "learn_assessment"}
+        for mod in (active_learning, learning, trials, learn_eligibility, registry, learn_signing):
+            tree = ast.parse(Path(mod.__file__).read_text())
+            for statement in ast.walk(tree):
+                if isinstance(statement, (ast.Import, ast.ImportFrom)):
+                    names = [alias.name for alias in statement.names] + [getattr(statement, "module", None) or ""]
+                    self.assertFalse({name.split(".")[-1] for name in names} & (retired | {"re", "regex"}))
+
     def test_quote_and_hints_cannot_define_obligations(self):
         signatures = []
         for quote in ("αβ", "γδ"):
@@ -78,6 +89,29 @@ class Structural(unittest.TestCase):
             self.assertFalse(registry.core.check(snapshot, uses, [])["ready"])
             self.assertIsNone(registry.coverage(state))
         self.assertEqual(*signatures)
+
+    def test_literal_selection_needs_a_unique_position(self):
+        state = structural()
+        state["materials"] += " αβ"
+        with self.assertRaises(agent.Repair):
+            offer(state, proposed())
+        raw = proposed()
+        raw["grounding"] = dict(version=1, claims=[
+            dict(kind="source", slot="fact", quote="αβ", table="T1", start=6)])
+        offer(state, raw)
+        self.assertEqual(state["locations"], [[6, 8]])
+
+    def test_v1_identity_order_and_source(self):
+        raw = proposed()
+        claim = dict(slot="identity", kind="identity", quote="αβ", field="id", table="T2")
+        raw["grounding"] = dict(version=1, claims=[claim])
+        offer(structural(), raw)
+        claim["table"] = "T1"
+        with self.assertRaises(agent.Repair):
+            offer(structural(), raw)
+        claim.update(slot="time", field="k")
+        with self.assertRaises(agent.Repair):
+            offer(structural(), raw)
 
     def test_same_column_distinct_positions(self):
         raw = proposed()
@@ -162,8 +196,7 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(engine.dispose)
         async with engine.begin() as db:
             await db.run_sync(Base.metadata.create_all)
-        self.s = self.enterAsyncContext(async_sessionmaker(engine, expire_on_commit=False)())
-        self.s = await self.s
+        self.s = await self.enterAsyncContext(async_sessionmaker(engine, expire_on_commit=False)())
         user = User(username="local-test", role="admin", kind="person")
         provider = Provider(name=new_id(), kind="openai_compatible", base_url="https://local.invalid/v1",
                             default_model="offline", enabled=True)
@@ -249,6 +282,28 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         report = registry.prove(state, signed)
         self.assertTrue(report["ready"], report["gaps"])
         self.assertTrue(all(r["witness"] for r in report["proofs"]))
+        self.assertEqual({"fact", "assumption", "norm", "derivation"}, set(report["claims"].values()))
+        self.assertEqual(report["plan"]["version"], registry.review_receipt(state)["obligations"])
+        self.assertNotIn("members", registry.review_receipt(state))
+        with patch.object(active_learning, "hint_offset", return_value=-1) as disabled:
+            await active_learning.Materials(state).retrieve(query="γδ")
+            disabled.assert_called_once()
+            self.assertEqual(report, registry.prove(state, signed))
+        # The exact same declarative forest is retained for every deleted proof.
+        snapshot, uses = registry.obligations(state, signed)
+        snapshot["evidence"] = report["evidence"]
+        quotes = [{k: c[k] for k in ("source", "use", "start", "end")} for c in report["citations"]]
+        for i in range(len(quotes)):
+            result = registry.core.check(snapshot, uses, quotes[:i] + quotes[i+1:])
+            self.assertFalse(result["ready"])
+            self.assertEqual(report["plan"], result["plan"])
+        for entry in snapshot["evidence"]:
+            entry["active"] = False
+            result = registry.core.check(snapshot, uses, quotes)
+            self.assertFalse(result["ready"])
+            self.assertEqual(report["plan"], result["plan"])
+            entry["active"] = True
+        self.assertTrue(registry.core.check(snapshot, uses, quotes)["ready"])
         # No saved learning action/event means that even a positive local proof cannot submit.
         self.assertFalse(learn_eligibility.current(task))
         for change in ("keys", "membership", "external"):
@@ -290,16 +345,92 @@ class Offline(unittest.IsolatedAsyncioTestCase):
     async def test_heuristic_off_preserves_all_proofs_and_gaps(self):
         state = self.state
         signed = await self.signed_inputs()
-        book = active_learning.Materials(state)
+        book = active_learning.Materials(dict(state, materials="z"*256 + state["materials"]))
         before = await book.retrieve(query="γδ")
         original = registry.prove(state, signed)
         with patch.object(active_learning, "hint_offset", return_value=-1) as disabled:
             after = await book.retrieve(query="γδ")
             disabled.assert_called_once()
             replay = registry.prove(state, signed)
-        self.assertTrue(before and after)
+        self.assertNotEqual(before, after)
         self.assertFalse(original["ready"])
         self.assertEqual(original, replay)
+
+    async def test_read_meter_preserves_the_initial_receipt(self):
+        # Exercise the real dispatch and receipt check inside an uncommitted
+        # unit of work, without constructing a saved study or an event.
+        state = self.state
+        offer(state, proposed(), actor=self.actor.user_id)
+        body = trials.Trial(request_id=new_id(), revision=1)
+        turn = learning_turn.Turn(self.s, self.actor, state, None, body, "trial")
+        await turn.reserve()
+        try:
+            trial = await trials.evaluate(self.s, self.actor, state, turn)
+            await turn.finish(state)
+            task = SimpleNamespace(id=turn.uid, actor_id=turn.actor, revision=turn.revision)
+            value = {k: trial[k] for k in ("feedback", "receipts", "vector")}
+            await learn_signing.check_original(self.s, task, turn.action_id, digest(value), turn.usage)
+            value["receipts"].pop()
+            with self.assertRaises(Refusal):
+                await learn_signing.check_original(self.s, task, turn.action_id, digest(value), turn.usage)
+        finally:
+            await self.s.rollback()
+
+    async def test_common_raw_object_is_not_independent(self):
+        source = DataSource(id=new_id(), name=new_id(), kind="sqlite", readonly=True, origin="upload")
+        content = b"d,k,x\n2026-01-01,a,x\n2026-01-01,b,y\n"
+        await table_versions.publish_upload(self.s, source, content, "copy.csv")
+        await self.s.refresh(source)
+        table, = source.schema_cache["tables"]
+        state = material(await learning.tables(self.s, [self.choices[0],
+            learning.Source(source_id=source.id, table=table)], self.actor))
+        raw = proposed()
+        raw["roster"].update(day="d", keys=["k"])
+        offer(state, raw, actor=self.actor.user_id)
+        self.assertIsNone(await learn_signing.authority(self.s, self.actor, state))
+
+    async def test_changed_scope_and_rule_retire_the_signature(self):
+        await self.signed_inputs()
+        for field in ("object", "zone", "materials"):
+            state = deepcopy(self.state)
+            state[field] += "-other"
+            self.assertIsNone(registry.confirmed(state))
+        state = deepcopy(self.state)
+        state["proposal"]["variants"][0]["left"]["op"] = "sum"
+        self.assertIsNone(registry.confirmed(state))
+        state = deepcopy(self.state)
+        state["tables"]["T1"]["snapshot_id"] = "changed"
+        self.assertIsNone(registry.confirmed(state))
+
+    async def test_option_switch_and_new_material_reopen(self):
+        raw = proposed()
+        raw["question"] = "?"
+        other = dict(meaning="op2", quote="γδ", population=dict(field="x", op="eq", values=["x"]),
+                     left=dict(op="count", field=None, where=None), right=None)
+        raw["variants"].append(other)
+        state = self.state
+        offer(state, raw, actor=self.actor.user_id)
+        m = state["mandate"]
+        options = list(registry.options(m))
+        ids = []
+        for i, option in enumerate(options):
+            command = registry.Selection(**confirmation(m["version"], option))
+            registry.apply_selection(state, m["issue_id"], command, task_id="task", revision=i+2,
+                                     action_id=new_id(), actor=self.actor.user_id,
+                                     authority=await learn_signing.authority(self.s, self.actor, state))
+            signed = registry.confirmed(state)
+            ids.append(signed["registration_id"])
+            self.assertEqual(state["proposal"]["variants"], [m["original"]["variants"][i]])
+            self.assertEqual(signed["rule"], option["execution"])
+        self.assertNotEqual(*ids)
+        self.assertEqual(signed["replaces"], ids[0])
+        state["materials"] += " ε"
+        registry.propose(state, "task", 4, self.actor.user_id)
+        self.assertIsNone(registry.confirmed(state))
+        with self.assertRaises(Refusal):
+            registry.apply_selection(state, m["issue_id"], command, task_id="task", revision=5,
+                                     action_id=new_id(), actor=self.actor.user_id,
+                                     authority=await learn_signing.authority(self.s, self.actor, state))
 
     async def test_non_admin_cannot_sign(self):
         user = User(username="builder-test", role="builder", kind="person")

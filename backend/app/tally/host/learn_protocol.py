@@ -1,15 +1,16 @@
 """Study-only proposal references. The compiled rule and the event ledger stay authoritative."""
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import ConfigDict, Field, StrictInt, StrictStr, ValidationError, model_validator
 
 from ..contracts import Contract, digest
 from ..tsm.knowledge import Test
-from . import agent, learn_grounding, learn_obligations
-from .learn_claims import append_event
-from .learn_sources import Sources
+from . import agent
+
+if TYPE_CHECKING:
+    from .learn_sources import Sources
 
 
 class Claim(Contract):
@@ -53,6 +54,7 @@ def prepare(book, prop, raw, *, needs=None, usable=None, exclusions=(), relation
         # Do not echo rejected data into a subsequent model request.
         at = ".".join(map(str, exc.errors(include_input=False)[0]["loc"]))
         raise agent.Repair(f"grounding 的 {at} 结构错误，请核对版本、类型、原列、原值和连续原文。") from None
+    from . import learn_grounding, learn_obligations
     from .learn_review import anchors
     bound = learn_grounding.locate(book, claims)
     occurrences = tuple(anchors(book) if needs is None else needs)
@@ -67,6 +69,7 @@ def validate(book, answer, raw):
 
 def finish(book, answer, prepared, *, review=None):
     """Only literals may be normalized by evidence between source and rule checks."""
+    from . import learn_grounding
     prop = answer["proposal"]
     located, duties, occurrences = prepared
     bound = learn_grounding.check(book, prop, located, occurrences, review)
@@ -80,6 +83,7 @@ def latest(ledger):
 
 def record(ledger, binding):
     # Failed revisions keep the protocol obligation, never a stale candidate or a failed model draft.
+    from .learn_claims import append_event
     append_event(ledger, "grounding", binding or {"version": 1, "pending": True})
 
 

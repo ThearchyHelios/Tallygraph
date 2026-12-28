@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from app.db.base import new_id
 from app.data.rls import has_rls_policies
-from app.db.models import DataSource, SourceSnapshot
+from app.db.models import DataSource, SnapshotActivation, SourceSnapshot, TableImport
 from app.db.models_identity import AuditEvent, GroupMember, User
 from app.db.models_tally import TallyEvent, TallyLearningAction as Action
 
@@ -22,8 +22,17 @@ def facts(state):
             if k not in ("learning_events", "progress", "review_basis", "audit", "retrievals", "probes")}
 
 
+def event_store():
+    # A split installation must fail before spending any learning budget.
+    try:
+        from . import learning_events
+    except ImportError:
+        raise Refusal("learning_events_unavailable", "当前安装缺少学习事件服务。", status=503) from None
+    return learning_events
+
+
 def projection(task):
-    from . import learning_events
+    learning_events = event_store()
     state = task.state
     chain = state.get("learning_events", [])
     last = learning_events.project(chain)
@@ -50,17 +59,36 @@ async def authority(session, p, state):
     scope, fixed = await learning_turn.scope(session, p, state)
     if not user or not fixed:
         return None
-    for asset in state["tables"].values():
+    origins = {}
+    for tag, asset in state["tables"].items():
         source = await session.get(DataSource, asset["source_id"], populate_existing=True)
         if (not source or has_rls_policies(source) or source.origin != "upload"
                 or (not state.get("previous") and source.current_snapshot_id != asset["snapshot_id"])):
             return None
+        snap = await session.get(SourceSnapshot, asset["snapshot_id"], populate_existing=True)
+        if not snap or not snap.imports:
+            return None
+        parts = (await session.execute(select(TableImport.id, TableImport.raw_sha256, TableImport.build_id)
+                                       .where(TableImport.id.in_(snap.imports), TableImport.source_id == source.id,
+                                              TableImport.status != "retired"))).all()
+        if len(parts) != len(snap.imports) or any(not raw or not build for _, raw, build in parts):
+            return None
+        origins[tag] = sorted((item, raw, build) for item, raw, build in parts)
+    prop = state.get("proposal") or {}
+    if prop.get("roster"):
+        # A common raw object defeats an independence claim. Distinct hashes
+        # only remove this objection. They do not establish independence.
+        left, right = (origins[prop[slot]["table"]] for slot in ("fact", "roster"))
+        if {r[1] for r in left}.intersection(r[1] for r in right):
+            return None
     memberships = (await session.execute(select(GroupMember.id, GroupMember.group_id)
                                          .where(GroupMember.user_id == uid))).all()
     subjects = {uid, *(r.group_id for r in memberships), *(t["source_id"] for t in state["tables"].values())}
+    sources = {t["source_id"] for t in state["tables"].values()}
+    changes = await session.scalars(select(SnapshotActivation.id).where(SnapshotActivation.source_id.in_(sources)))
     audit = await session.scalars(select(AuditEvent.id).where(AuditEvent.subject_id.in_(subjects)))
     return digest([uid, p.username, p.mode, p.role, sorted(p.groups), sorted(r.id for r in memberships),
-                   sorted(audit), scope, registry.scope_of(state), learning_turn.implementation()])
+                   sorted(audit), sorted(changes), scope, origins, registry.scope_of(state), learning_turn.implementation()])
 
 
 def _receipt(last):
@@ -69,7 +97,7 @@ def _receipt(last):
 
 
 async def seal(session, p, state, task_id, revision, turn):
-    from . import learning_events
+    learning_events = event_store()
     selection = getattr(turn.body, "selection", None) if turn else None
     kind = selection.action if selection else ("trial" if turn and turn.kind == "trial" else "propose")
     actor = identity(p)
@@ -119,12 +147,34 @@ async def _anchor(session, task, last):
     require(usage and usage["action"] == last["action_id"] == resources["action"]
             and usage["scope"] == resources["scope"] and usage["method"] == resources["method"],
             "invalid_history", "原始派发和已保存动作不一致。", status=409)
+    if last["kind"] in ("register", "restore", "withdraw", "defer"):
+        command = last["current"]["mandate"]["command"]
+        require(usage.get("registration") == command and command["kind"] == last["kind"]
+                and command["action"] == last["action_id"], "invalid_registration",
+                "结构化答复与原派发不符。", status=409)
     if kind == "trial":
         trial = last["current"]["trial"]
         expected = digest({k: trial[k] for k in ("feedback", "receipts", "vector")})
-        require(any(r["kind"] == "trial" and r["status"] in ("received", "reused")
-                    and r.get("adopted") and r.get("digest") == expected for r in usage["reads"]),
-                "invalid_trial", "试算缺少已完成的同版读取回执。", status=409)
+        matches = [r for r in usage["reads"] if r["kind"] == "trial" and r["status"] in ("received", "reused")
+                   and r.get("adopted") and r.get("complete") and r.get("digest") == expected]
+        require(len(matches) == 1, "invalid_trial", "试算缺少唯一同版读取回执。", status=409)
+        await check_original(session, task, matches[0].get("source", last["action_id"]), expected, usage)
+
+
+async def check_original(session, task, source_id, expected, dispatch):
+    """A cache hit must still have its original authorized action and measured read."""
+    record = (await session.execute(select(Action.usage, Action.evidence).where(
+        Action.id == source_id, Action.study_id == task.id, Action.actor_id == task.actor_id,
+        Action.revision <= task.revision, Action.status == "saved", Action.kind == "trial"))).one_or_none()
+    require(record and all(record.usage[k] == dispatch[k] for k in ("scope", "method")),
+            "missing_evidence", "试算派发已失效。", status=409)
+    reads = [r for r in record.usage["reads"] if r["kind"] == "trial" and r["status"] == "received"
+             and r.get("digest") == expected and r.get("adopted") and r.get("complete")]
+    original = record.evidence.get(reads[0]["key"]) if len(reads) == 1 else None
+    require(original and original.get("source") == source_id
+            and original.get("digest") == digest(original["value"]) == expected
+            and all(r["execution_id"] == source_id for r in original["value"]["receipts"]),
+            "missing_evidence", "试算原始凭据已缺失或内容不一致。", status=409)
 
 
 async def _pins(session, state):
@@ -141,8 +191,8 @@ async def authenticate(session, task, p=None):
     task.learning_gap = "registration_missing"
     if not task.state.get("learning_events"):
         return
-    from . import learning_events
     try:
+        learning_events = event_store()
         last = projection(task)
         require(task.state.get("review_basis") == last["head"], "invalid_history", "修订摘要已变化。")
         await _anchor(session, task, last)
