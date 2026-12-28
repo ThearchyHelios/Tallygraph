@@ -11,7 +11,7 @@ from app.db.base import Base, new_id, utcnow
 from app.db.models import DataSource, Provider, SourceSnapshot
 from app.db.models_tally import TallyEvent, TallyLearningAction, TallyStudy
 from app.tally.contracts import Refusal
-from app.tally.host import learning, learning_turn
+from app.tally.host import learn_signing, learning, learning_turn
 from app.tally.host.agent import Consent, destination
 from app.tally.host.trials import Trial
 
@@ -21,9 +21,8 @@ async def task(tmp_path):
     # Do not make this synthetic provider visible to other application tests.
     engine = create_async_engine("sqlite+aiosqlite:///" + str(tmp_path / "study.db"))
     async with engine.begin() as conn:
-        tables = [t.__table__ for t in (TallyStudy, TallyEvent, TallyLearningAction, DataSource,
-                                       SourceSnapshot, Provider)]
-        await conn.run_sync(Base.metadata.create_all, tables=tables)
+        # The current event and authorization records share the disposable test database.
+        await conn.run_sync(Base.metadata.create_all)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     async with sessions() as s:
         user = Principal(username=None, via="off")
@@ -40,7 +39,7 @@ async def task(tmp_path):
                               sources=[learning.Source(source_id=source, table="events")],
                               consent=Consent(provider=prov.id, destination=destination(prov), approved=True))
         state = dict(tables=await learning.tables(s, body.sources, user), zone=body.zone,
-                     materials=body.materials, object=new_id(), proposal={"name": "备选"})
+                     materials=body.materials, object=new_id(), proposal=None)
         saved = await learning.save(s, user, None, state)
         row = await learning.study(s, user, saved["id"])
         yield SimpleNamespace(sessions=sessions, s=s, p=user, row=row, body=body, src=src, snap=snap, prov=prov,
@@ -67,8 +66,15 @@ def answer(t, **kw):
 
 def turn(t, **kw):
     body = answer(t, **kw)
-    state = {**t.state, "materials": t.state["materials"] + "\n" + body.response}
-    return learning_turn.Turn(t.s, t.p, state, t.row, body, "answer")
+    state = deepcopy(t.row.state)  # The reply belongs to the pending event, not the original.
+    class AnswerTurn(learning_turn.Turn):
+        async def reserve(self):
+            result = await super().reserve()
+            if result is None:
+                self.attach_answer(self.state, learn_signing.projection(t.row))
+            return result
+
+    return AnswerTurn(t.s, t.p, state, t.row, body, "answer")
 
 
 async def test_charges_survive_rollback_and_reconnect(task):
@@ -104,7 +110,8 @@ async def test_concurrent_slots_and_revision_replay(task):
     changed = x.body.model_copy(update={"response": "其他"})
     with pytest.raises(Refusal, match="请求编号"):
         await learning.respond(task.s, task.p, task.uid, changed)
-    event = await task.s.scalar(select(TallyEvent).where(TallyEvent.subject_id == task.uid))
+    event = await task.s.scalar(select(TallyEvent).where(TallyEvent.subject_id == task.uid,
+                                                         TallyEvent.kind == "study_revision"))
     assert "materials" not in event.details["delta"]["replaced"]
     assert learning.restore_prior(task.row.state, event.details) == task.state
     assert learning.restore_prior({}, {"prior": task.state}) == task.state
@@ -372,7 +379,7 @@ def test_automatic_window_preserves_scope_and_exposes_outside_actuals():
     from app.tally.tsm.binding import Calendar
 
     d = SimpleNamespace(binding=SimpleNamespace(calendar=Calendar(zone="UTC")))
-    links = {k: SimpleNamespace(date_column="d") for k in ("base", "expected")}
+    links = {k: SimpleNamespace(date_column="d", date_kind="business_date") for k in ("base", "expected")}
     dates = {"base": [{"row": {"d": "2027-04-09"}}],
              "expected": [{"row": {"d": "2025-01-02"}}, {"row": {"d": "2027-04-08"}}]}
     assert _period(d, links, dates).wire() == {"start": "2025-01-02", "end": "2027-04-10"}

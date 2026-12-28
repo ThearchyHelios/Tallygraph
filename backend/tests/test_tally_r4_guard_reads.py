@@ -37,9 +37,15 @@ async def sources(task, tmp_path):
         snap.db_path, snap.db_sha256 = str(path), sha256(path.read_bytes()).hexdigest()
     await task.s.commit()
     chosen = [*task.body.sources, learning.Source(source_id=sid, table="events")]
-    task.state["tables"] = await learning.tables(task.s, chosen, task.p)
-    task.row.state = deepcopy(task.state)
-    await task.s.commit()
+    # A changed source vector starts a distinct, unconfirmed study. Never edit a sealed revision.
+    task.body = task.body.model_copy(update={"sources": chosen})
+    initial = dict(tables=await learning.tables(task.s, chosen, task.p), zone=task.body.zone,
+                   materials=task.body.materials, object=new_id(), proposal=None)
+    saved = await learning.save(task.s, task.p, None, initial)
+    task.uid = saved["id"]
+    task.row = await learning.study(task.s, task.p, task.uid)
+    task.state = deepcopy(task.row.state)
+    assert not saved["progress"]["can_submit"]
     task.links = {t: learning.projection(tab, ["day"]) for t, tab in task.state["tables"].items()}
     first = task.src.id
     yield task
