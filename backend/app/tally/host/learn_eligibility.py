@@ -20,10 +20,27 @@ def reservation(uid):
     return lock("tally-learning:" + uid) if uid else nullcontext()
 
 
+async def _outstanding(session, uid):
+    a = TallyLearningAction
+    return (await session.execute(select(a.id, a.actor_id, a.revision, a.slot).where(
+        a.study_id == uid, a.status.in_(("active", "unknown"))).limit(2))).all()
+
+
 async def in_flight(session, uid):
-    action = TallyLearningAction
-    return await session.scalar(select(action.id).where(
-        action.study_id == uid, action.status.in_(("active", "unknown"))).limit(1)) is not None
+    return bool(await _outstanding(session, uid))
+
+
+async def load_activity(session, task):
+    """Bind the view to the operation occupying this revision. Never release its slot here."""
+    from .learning_turn import revision_slot
+    operations = await _outstanding(session, task.id)
+    task.in_flight = bool(operations)
+    task.waiting_for = None
+    if len(operations) == 1:
+        op = operations[0]
+        if (op.actor_id == task.actor_id and op.revision == task.revision + 1
+                and op.slot == revision_slot(op.actor_id, task.id, op.revision)):
+            task.waiting_for = op.id
 
 
 def _provisional(state):
@@ -222,10 +239,15 @@ def projection(task):
     remaining = resources.get("remaining", {})
     ready = not getattr(task, "in_flight", False)
     revoked = learn_evidence.source_revocations(state) if proposal.get("roster") else []
+    has_basis = bool(proposal.get("roster") and not revoked)
+    # An index refresh may report this operation as unknown after the study was read.
+    # The id only correlates the two views. Turn.reserve still validates every acknowledgement.
+    if not ready and has_basis and getattr(task, "waiting_for", None):
+        report["trial_after"] = task.waiting_for
     report.update(
         study_revision=task.revision, method=resources.get("method"),
         period=(state.get("trial") or {}).get("feedback", {}).get("period"),
-        trial_basis=bool(ready and proposal.get("roster") and not revoked),
+        trial_basis=ready and has_basis,
         share_values=bool(resources.get("share_values")), share_trial=bool(resources.get("share_trial")),
         probe_basis=bool(ready and resources.get("share_values") and remaining.get("reads")
                          and remaining.get("steps") and remaining.get("turns") and remaining.get("seconds")),

@@ -170,6 +170,10 @@ def _failure(exc):
     return exc.code if isinstance(exc, Refusal) else type(exc).__name__
 
 
+def revision_slot(actor, uid, revision):
+    return digest([actor, uid, revision])
+
+
 class Turn:
     def __init__(self, s, p, state, row, body, kind):
         self.s, self.p, self.state, self.body = s, p, state, body
@@ -316,7 +320,7 @@ class Turn:
         self.interviews_left = max(0, self.caps["interviews"] - used["interviews"])
         require(not self.consent or used["turns"] < self.caps["turns"],
                 "turn_budget", "学习操作额度已耗尽，不能再次调用模型。", status=409)
-        slot = digest(["begin", intent]) if self.fresh else digest([self.actor, self.uid, self.revision])
+        slot = digest(["begin", intent]) if self.fresh else revision_slot(self.actor, self.uid, self.revision)
         acknowledged = getattr(self.body, "acknowledge_action", "")
         require(not acknowledged or any(a.slot == slot and a.id == acknowledged for a in history),
                 "stale_confirmation", "确认编号与当前学习输入或修订不匹配，请核对原操作。", status=409)

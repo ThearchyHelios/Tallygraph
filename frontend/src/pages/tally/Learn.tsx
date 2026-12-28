@@ -245,7 +245,7 @@ export function Learn({ sources, refresh, reload, review }: {
       {item.proposal && <>
         <Proposal item={item} />
         <LearnTrial key={item.id + '/' + item.revision} item={item} review={review} run={run}
-          blocked={blocked} uncertain={!!uncertain}
+          blocked={blocked} uncertain={uncertain}
           manual={async (path, body) => show(await request(path, body), true)} />
       </>}
       <Raw title="模型、工具调用与证据位置" data={{ audit: item.audit, probes: item.probes, locations: item.locations }} />

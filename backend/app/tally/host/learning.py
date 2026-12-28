@@ -172,7 +172,7 @@ async def study(s, p, uid, revision=None):
     require(row and row.actor_id == identity(p), "study_missing", "找不到可访问的建模任务。", status=404)
     require(revision is None or row.revision == revision, "stale_study", "任务已有更新，请刷新。", status=409)
     await learning_turn.scope(s, p, row.state)
-    row.in_flight = await learn_eligibility.in_flight(s, uid)
+    await learn_eligibility.load_activity(s, row)
     return row
 
 
@@ -297,7 +297,7 @@ async def save(s, p, row, state, *, turn=None):
         require(res.rowcount == 1, "stale_study", "任务已有更新，请刷新。", status=409)
     await s.commit()
     await s.refresh(row)
-    row.in_flight = await learn_eligibility.in_flight(s, row.id)
+    await learn_eligibility.load_activity(s, row)
     return view(row)
 
 

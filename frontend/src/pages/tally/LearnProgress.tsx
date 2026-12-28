@@ -138,7 +138,7 @@ function Verification({ check }: { check: Data }) {
     <summary>本版核验依据 · {check.support.length} 处引用 · {check.decisions.length} 项决定</summary>
     <dl className="tg-grid-list">
       <dt>取值探查</dt><dd>{check.probe_basis ? '已有分享授权和剩余额度，执行前复核' : '当前缺少探查授权、额度或有操作在途'}</dd>
-      <dt>本地试算</dt><dd>{check.trial_basis ? '具备核对对象，读取前复核权限' : '当前无可用的试算依据'}</dd>
+      <dt>本地试算</dt><dd>{check.trial_basis ? '具备核对对象，读取前复核权限' : check.trial_after ? '等待当前操作结束。结果未知时，可核对并确认后重新试算。' : '当前无可用的试算依据'}</dd>
       <dt>模型反馈</dt><dd>取值{check.share_values ? '已授权' : '关闭'} · 试算摘要{check.share_trial ? '已授权' : '关闭'}</dd>
       <dt>送审</dt><dd>{check.submit ? '可提交待审副本，正式使用仍需审核' : '尚未满足本版送审条件'}</dd>
     </dl>

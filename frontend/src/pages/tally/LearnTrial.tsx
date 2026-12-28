@@ -82,7 +82,7 @@ function Result({ result: r, name }: { result: Data; name: string }) {
 type Run = (fn: () => Promise<unknown>) => Promise<void>
 type Props = {
   item: Data; run: Run; review: (id: string) => void
-  blocked: boolean; uncertain: boolean
+  blocked: boolean; uncertain?: Data
   manual: (path: string, body: Data) => Promise<void>
 }
 
@@ -92,6 +92,10 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
   const f = item.trial?.feedback
   // Only the Host grants eligibility. A partial or contradictory response cannot enable controls.
   const verification = item.progress?.verification
+  // "blocked" also covers a missing or stale confirmation of the current unknown action.
+  const sameOperation = !!uncertain && uncertain.status === 'unknown' && uncertain.study === item.id &&
+    uncertain.revision === item.revision + 1 && verification?.study_revision === item.revision &&
+    verification.trial_after === uncertain.action && verification.revoked?.length === 0
   const canSubmit = item.progress?.can_submit === true && item.progress.status === 'review' &&
     !item.progress.open?.length && !item.progress.conflicts?.length && !item.question &&
     !item.proposal.question && item.proposal.unresolved?.length === 0 && item.proposal.variants?.length === 1 &&
@@ -122,7 +126,7 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
           <Field label="截止日（不含）"><input className="field" type="date" value={end} onChange={e => until(e.target.value)} /></Field>
         </div>
         {invalid && <p className="tg-warn">请同时填入两端日期，截止日晚于起日。</p>}
-        <div><button className="btn" disabled={blocked || invalid || verification?.trial_basis === false} onClick={() => run(() =>
+        <div><button className="btn" disabled={blocked || invalid || (verification?.trial_basis === false && !sameOperation)} onClick={() => run(() =>
           manual(path + '/trial', { revision: item.revision, period: start ? { start, end } : null }))}>
           同批数据试算全部解释</button></div>
       </div>
