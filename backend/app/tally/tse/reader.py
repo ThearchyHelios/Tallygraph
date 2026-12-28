@@ -180,10 +180,13 @@ async def read(session: AsyncSession, links: dict[str, Link], vector: Json, prin
             name, positions = layout[int(raw[0])]
             row = {k: raw[j] for k, j in positions.items()}
             rows[name].append({"row": row, "query_id": query_id, "index": i})
+        # Seal the same plain JSON that will be read back from the event ledger.
+        # Keep integer branch keys only for the in-memory row decoder above.
+        receipt_layout = {str(index): [name, positions] for index, (name, positions) in layout.items()}
         receipts.append({"execution_id": action, "query_id": query_id, "attempt": attempt, "source_id": sid,
                          "node": "projection", "started": started.isoformat(), "ended": datetime.now(UTC).isoformat(),
                          "elapsed_ms": result.elapsed_ms, "row_count": result.row_count, "truncated": result.truncated,
                          "snapshot": expected["snapshot"], "domain": expected["domain"],
                          "statement_hash": digest(result.sql), "compiled_hash": digest(sql),
-                         "columns": result.columns, "content": digest(result.rows), "layout": layout})
+                         "columns": result.columns, "content": digest(result.rows), "layout": receipt_layout})
     return rows, receipts

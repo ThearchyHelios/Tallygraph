@@ -64,7 +64,7 @@ async def authority(session, p, state):
 
 
 def _receipt(last):
-    return dict(action_id=last["action_id"], revision=last["revision"], kind=last["kind"],
+    return dict(action_id=last["action_id"], revision=last["revision"], learning_kind=last["kind"],
                 head=last["head"], payload=digest(last["current"]))
 
 
