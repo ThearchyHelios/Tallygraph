@@ -117,14 +117,14 @@ export function BeginRecovery({ actions, selected, select }: {
   </fieldset>
 }
 
-export function Recovery({ action, checked, confirm, begin = false }: {
-  action: Data; checked: boolean; confirm: (id: string) => void; begin?: boolean
+export function Recovery({ action, checked, setAcknowledged, begin = false }: {
+  action: Data; checked: boolean; setAcknowledged: (id: string) => void; begin?: boolean
 }) {
   return <section className="tg-note tg-stack" aria-label="核对未确认的操作">
     <p className="tg-warn" role="alert">这次操作结果未知，可能已发生调用。请先核对操作记录与用量。</p>
     <ActionDetail action={action} />
     <label className="tg-pick"><input type="checkbox" checked={checked}
-      onChange={e => confirm(e.target.checked ? action.action : '')} />
+      onChange={e => setAcknowledged(e.target.checked ? action.action : '')} />
       {begin ? '我已核对操作 ' + action.action + '，确认使用相同输入重新发起首次学习，可能再次消耗额度。' :
         '我已核对以上操作。下次提交回答或手动试算时，确认发起一次新操作，可能再次消耗额度。'}</label>
   </section>

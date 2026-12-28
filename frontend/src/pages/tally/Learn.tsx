@@ -124,7 +124,7 @@ export function Learn({ sources, refresh, reload, review }: {
   const [zone, pickZone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone)
   const [latest, repin] = useState(false)
   const [beginChoice, pickBegin] = useState('')
-  const [acknowledged, confirm] = useState('')
+  const [acknowledged, setAcknowledged] = useState('')
   const [checking, checkActions] = useState(false)
   const [pending, remember] = useState<Attempt>()
   const actions: Data[] = index.data?.actions || []
@@ -142,14 +142,14 @@ export function Learn({ sources, refresh, reload, review }: {
   const { last, active, unsaved, uncertain, changed, needsSelection } = recovery
   const blocked = checking || !index.data || recovery.blocked
   const changeConsent = (next: Data) => {
-    if (!item) confirm('')
+    if (!item) setAcknowledged('')
     choose(next); shareData(false); shareResults(false)
   }
   const show = (next?: Data, preserveText = false) => {
     set(next)
     invalidate(false)
     pickBegin('')
-    confirm('')
+    setAcknowledged('')
     if (!preserveText) edit('')
     remember(undefined)
     changeConsent(next?.id === item?.id ? { ...consent, approved: false } : {})
@@ -189,7 +189,7 @@ export function Learn({ sources, refresh, reload, review }: {
     if (checking || !index.data) throw new Error('请先读取最新操作记录。')
     const { attempt, payload } = nextAttempt(path, body, actions, recovery, pending)
     remember(attempt)
-    confirm(''); pickBegin('')
+    setAcknowledged(''); pickBegin('')
     try {
       const result = await send<Data>(path, payload)
       return result.historical ? await read<Data>('/learning/' + encodeURIComponent(result.id)) : result
@@ -220,14 +220,14 @@ export function Learn({ sources, refresh, reload, review }: {
         {tasks.map(t => <option key={t.id} value={t.id}>{t.name} · 第 {t.revision} 版</option>)}
       </select>
       {item && <button className="btn" onClick={() => restore(item.id)}>读取最新进度</button>}
-      <button className="btn" onClick={() => { confirm(''); checkActions(true); reload() }}>更新操作记录</button>
+      <button className="btn" onClick={() => { setAcknowledged(''); checkActions(true); reload() }}>更新操作记录</button>
     </div>
     <ErrorLine message={index.error || catalog.error || job.error} />
     <RecentActions actions={actions} latest={item ? last : actions[0]} restore={restore} />
     {checking && !index.error && <p role="status">正在读取操作记录…</p>}
     {active && <p className="tg-warn" role="status">操作 {active.action} 正在处理，请稍后更新操作记录。</p>}
     {!checking && !active && !!unsaved.length && <BeginRecovery actions={unsaved} selected={beginChoice}
-      select={id => { confirm(''); pickBegin(id) }} />}
+      select={id => { setAcknowledged(''); pickBegin(id) }} />}
     {!item && catalog.data?.releases.some((r: Data) => r.learned) && <details className="tg-details">
       <summary>修订已有业务定义</summary>
       <label><input type="checkbox" checked={latest} onChange={e => repin(e.target.checked)} />
@@ -237,7 +237,7 @@ export function Learn({ sources, refresh, reload, review }: {
           onClick={() => revise(r.release_id)}>修订 {r.name} · v{r.version}</button>)}</div>
     </details>}
     {!item && <Field label="业务日期所属时区（IANA，需使用已归期的日期列）">
-      <input className="field" value={zone} onChange={e => { confirm(''); pickZone(e.target.value) }} /></Field>}
+      <input className="field" value={zone} onChange={e => { setAcknowledged(''); pickZone(e.target.value) }} /></Field>}
     {!item && <fieldset className="tg-toggles"><legend>选择授权资料表，含明细和独立应报依据</legend>
       {tables.map(t => <label key={t.id}><input type="checkbox" checked={picked.includes(t.id)}
         onChange={e => {
@@ -250,7 +250,7 @@ export function Learn({ sources, refresh, reload, review }: {
     {stale && <p className="tg-warn">版本或来源已变更，请先读取最新进度，核对内容后再继续。</p>}
     {item && !stale && <>
       <Progress item={item} />
-      {uncertain && !checking && !active && <Recovery action={uncertain} checked={acknowledged === uncertain.action} confirm={confirm} />}
+      {uncertain && !checking && !active && <Recovery action={uncertain} checked={acknowledged === uncertain.action} setAcknowledged={setAcknowledged} />}
       {item.base && <div className="tg-note">修订 {item.base.name}　{item.base.rule.meaning}
         <Raw title="原批准规则及本地映射" data={item.base} /></div>}
       {item.lead && <p className="tg-warn">调查待核问题，仅供追问　{item.lead}</p>}
@@ -270,10 +270,10 @@ export function Learn({ sources, refresh, reload, review }: {
     {(!item || !historical(item)) && <>
       <Field label={item ? '补充新材料（单独提交给模型）' : '业务资料与希望建立的概念'}>
         <textarea className="field" maxLength={item ? 6000 : 24000} value={text} rows={6}
-          onChange={e => { if (!item) confirm(''); edit(e.target.value) }} />
+          onChange={e => { if (!item) setAcknowledged(''); edit(e.target.value) }} />
       </Field>
       {!stale && <ModelChoice providers={providers} value={consent} change={changeConsent} learning />}
-      {approved && <fieldset className="tg-stack" onChange={() => { if (!item) confirm('') }}>
+      {approved && <fieldset className="tg-stack" onChange={() => { if (!item) setAcknowledged('') }}>
         <legend>另行授权本轮模型使用数据（可选）</legend>
         <label className="tg-pick"><input type="checkbox" checked={shareTrial} onChange={e => shareResults(e.target.checked)} />
           允许读取试算比较结论、失败类别与缺口数量，不含明细样件</label>
@@ -282,7 +282,7 @@ export function Learn({ sources, refresh, reload, review }: {
       </fieldset>}
       {!item && !active && !checking && uncertain && (changed ?
         <p className="tg-warn">输入已改变。请恢复本页上次提交的材料、时区、表和授权设置，再核对操作编号。</p> :
-        <Recovery action={uncertain} begin checked={acknowledged === uncertain.action} confirm={confirm} />)}
+        <Recovery action={uncertain} begin checked={acknowledged === uncertain.action} setAcknowledged={setAcknowledged} />)}
       {needsSelection && !active && !checking && <p className="tg-warn">恢复相同输入时，请先选择具体的未明操作。</p>}
       <div className="tg-line">
         <button className="btn btn-primary" disabled={stale || blocked || !approved || !text.trim() || (!item &&
