@@ -101,10 +101,13 @@ function Explore({ item, option, version, blocked, submit }: {
   const [start, from] = useState(''), [end, until] = useState('')
   const [table, select] = useState(''), [day, date] = useState(''), [count, total] = useState('')
   const [signed, sign] = useState(false)
+  const pending: Data[] = item.progress.retained || []
+  const [retained, keep] = useState<string[]>([])
   const choices = Object.keys(item.tables).filter(t =>
     item.tables[t].source_id !== item.tables[option.execution.fact.table].source_id)
   const columns = Object.keys(item.tables[table]?.columns || {})
-  const ready = start && end && start < end && (!table || (day && count && day !== count))
+  const ready = start && end && start < end && (!table || (day && count && day !== count)) &&
+    pending.every(u => retained.includes(u.id)) && (!pending.length || !table)
   return <fieldset className="tg-stack" disabled={blocked}>
     <legend>确认探索范围</legend>
     <p>当前没有独立应报清单。只计算可见记录，不能据此送审或发布。</p>
@@ -112,11 +115,18 @@ function Explore({ item, option, version, blocked, submit }: {
       <Field label="起日"><input type="date" className="field" value={start} onChange={e => { from(e.target.value); sign(false) }} /></Field>
       <Field label="截止日（不含）"><input type="date" className="field" value={end} onChange={e => { until(e.target.value); sign(false) }} /></Field>
     </div>
-    <Field label="另选批次控制表（可选）"><select className="field" value={table}
+    {pending.map(u => <label key={u.id} className="tg-pick">
+      <input type="checkbox" checked={retained.includes(u.id)} onChange={e => {
+        keep(e.target.checked ? [...retained, u.id] : retained.filter(id => id !== u.id))
+        sign(false)
+      }} />
+      保留以下未决项，仅核算当前假设下的可见记录。{u.text}
+    </label>)}
+    {!pending.length && <Field label="另选批次控制表（可选）"><select className="field" value={table}
       onChange={e => { select(e.target.value); date(''); total(''); sign(false) }}>
       <option value="">只看实收</option>
       {choices.map(k => <option key={k} value={k}>{k} · {item.tables[k].table}</option>)}
-    </select></Field>
+    </select></Field>}
     {table && <div className="tg-line">
       <Field label="控制表业务日"><select className="field" value={day} onChange={e => { date(e.target.value); sign(false) }}>
         <option value="">请选择日期列</option>{columns.map(c => <option key={c}>{c}</option>)}
@@ -131,7 +141,7 @@ function Explore({ item, option, version, blocked, submit }: {
     <div><button type="button" className="btn" disabled={!signed || !ready} onClick={() =>
       submit({ revision: item.revision, period: { start, end }, observation: {
         option_id: option.id, version, item_ids: option.items.map(x => x.id),
-        batch: table ? { table, day, count } : null,
+        batch: table ? { table, day, count } : null, retained: pending.map(u => u.id),
       } })}>确认范围并试算</button></div>
   </fieldset>
 }
@@ -174,6 +184,8 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
         </>}
     </div>}
     {f && <>
+      {item.observation?.decision?.retained?.length > 0 &&
+        <p className="tg-warn">仅为当前假设下的条件试算。下列事项仍未解决，不能据此做正式判断。{item.proposal.unresolved.join(' · ')}</p>}
       {f.results.map((r: Data, i: number) => <div className="tg-stack" key={i}>
         <strong>{levelNames[verification?.levels?.[i]] || '完整性未核定'}</strong>
         <Result result={r} name={nameOf(i, confirmed)} />
@@ -184,7 +196,7 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
     </>}
     {view && !item.progress.trial_readonly && <>
       {item.progress.observation_allowed && view.options.length === 1 &&
-        <Explore item={item} option={view.options[0]} version={view.version} blocked={!!blocked}
+        <Explore key={[item.id, item.revision, view.version].join("/")} item={item} option={view.options[0]} version={view.version} blocked={!!blocked}
           submit={body => run(() => manual(path + '/trial', body))} />}
       {trial && confirmed && period && <div className="tg-line">
         <button className="btn" disabled={blocked} onClick={() => run(() =>

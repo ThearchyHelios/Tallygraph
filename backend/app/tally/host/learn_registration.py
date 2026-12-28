@@ -97,8 +97,11 @@ def atoms(rule):
 
 
 def scope_of(state):
-    return digest([state["object"], state.get("previous"), state.get("base"), state.get("feedback"),
-                   state["zone"], state["tables"]])
+    scope = [state["object"], state.get("previous"), state.get("base"), state.get("feedback"),
+             state["zone"], state["tables"]]
+    if state.get("observed_only"):
+        scope.append("observed_only")
+    return digest(scope)
 
 
 def items(scope, rule):
@@ -138,7 +141,7 @@ def selected(m, option):
 
 def eligible_offer(state, m):
     original = m["original"]
-    if (original["unresolved"] or state.get("notices") or not original["roster"]
+    if (state.get("observed_only") or original["unresolved"] or state.get("notices") or not original["roster"]
             or (original["question"] and len(original["variants"]) < 2)):
         return False
     a, b = original["fact"], original["roster"]

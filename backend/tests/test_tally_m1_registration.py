@@ -768,6 +768,55 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task["trial"]["feedback"]["results"][0]["value"], "2")
         self.assertFalse(task["inquiry"]["ask"])
 
+    async def test_retained_unknowns_only_in_explicit_observation(self):
+        raw = proposed()
+        raw.update(roster=None, unresolved=["pending", "pending"])
+        for mode, request in [(False, self.request()), (True, self.request())]:
+            with self.transport(raw):
+                request.observed_only = mode
+                start = await learning.begin(self.s, self.actor, request)
+            progress = start["progress"]
+            self.assertEqual(progress["observation_allowed"], mode)
+            self.assertFalse(progress["can_submit"])
+            reg = progress["registration"]
+            self.assertNotIn("register", reg["actions"])
+            option, = reg["options"]
+            offer = dict(version=reg["version"], option_id=option["id"], item_ids=[i["id"] for i in option["items"]])
+            pending = [i["id"] for i in progress["retained"]]
+            self.assertEqual(len(set(pending)), 2 if mode else 0)
+
+            async def explore(retained, control=None):
+                body = trials.Trial(request_id=new_id(), revision=start["revision"],
+                                    period=dict(start="2026-01-01", end="2026-01-02"),
+                                    observation=dict(offer, retained=retained, batch=control))
+                return await trials.trial(self.s, self.actor, start["id"], body)
+
+            for missing in [[], ["invented"], pending[:1], pending[::-1]]:
+                with self.assertRaises(Refusal) as caught:
+                    await explore(missing)
+                self.assertIn(caught.exception.code, ("observation_unresolved", "observation_scope"))
+            if not mode:
+                continue
+            with self.assertRaises(Refusal) as rejected:
+                await explore(pending, dict(table="T2", day="day", count="id"))
+            self.assertEqual(rejected.exception.code, "observation_unresolved")
+            item = await explore(pending)
+            self.assertFalse(item["progress"]["can_submit"])
+            self.assertEqual(item["progress"]["verification"]["levels"], ["L1"])
+            self.assertEqual(item["proposal"]["unresolved"], raw["unresolved"])
+            self.assertEqual(item["observation"]["decision"]["retained"], pending)
+            with self.assertRaises(Refusal):
+                await trials.decide(self.s, self.actor, start["id"], self.send_body(item), preview=True)
+
+    async def test_observed_only_scope_never_acquires_a_roster(self):
+        state = structural()
+        normal = registry.scope_of(state)
+        state["observed_only"] = True
+        self.assertNotEqual(registry.scope_of(state), normal)
+        with self.assertRaises(agent.Repair):
+            active_learning.candidate(state, proposed())
+        self.assertFalse(registry.eligible_offer(state, {"original": proposed()}))
+
     async def test_proposal_repairs_use_public_paths_and_preserve_rejection(self):
         invalid = proposed()
         invalid["axes"] = []

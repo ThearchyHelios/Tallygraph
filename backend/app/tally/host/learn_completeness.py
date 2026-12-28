@@ -21,6 +21,23 @@ class Observation(Contract):
     option_id: Member
     item_ids: list[Member] = Field(min_length=1, max_length=4096)
     batch: Batch | None = None
+    retained: list[Member] = Field(default_factory=list, max_length=12)
+
+
+def observation_scope(state):
+    """Conditional exploration never discharges a question or a missing proof."""
+    m = state.get("mandate")
+    if not m or m["status"] != "open":
+        return None
+    original = m["original"]
+    if (original["roster"] or original["question"] or state.get("question") or state.get("notices")
+            or len(original["variants"]) != 1 or state["proposal"] != original):
+        return None
+    if original["unresolved"] and state.get("observed_only") is not True:
+        return None
+    # Index the occurrence, including identical comments, against this exact offer.
+    return [dict(id=digest([m["version"], "unresolved", index, value]), text=value)
+            for index, value in enumerate(original["unresolved"])]
 
 
 def record(state, turn, request, grant):
@@ -31,9 +48,11 @@ def record(state, turn, request, grant):
             and m["actor"] == turn.actor and m["task_id"] == turn.uid and m["status"] == "open"
             and m["scope"] == learn_registration.scope_of(state) and m["material"] == digest(state["materials"])
             and m["answers"] == digest(state.get("answers", [])) and state["proposal"] == m["original"]
-            and not m["original"]["roster"] and not m["original"]["unresolved"]
-            and not m["original"]["question"] and not state.get("notices"),
+            and (pending := observation_scope(state)) is not None,
             "observation_scope", "探索必须绑定授权、原提议、明确期间和已核对的单表范围。")
+    require(choice.retained == [u["id"] for u in pending]
+            and (not pending or choice.batch is None),
+            "observation_unresolved", "逐项保留未决前提。存在未决前提时只可做最低等级的条件试算。")
     opt, *others = list(learn_registration.options(m))
     require(not others and choice.option_id == opt["id"]
             and choice.item_ids == [i["id"] for i in opt["items"]],

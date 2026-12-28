@@ -162,6 +162,8 @@ def candidate(state, obj):
     if set(raw) == {"question"} and isinstance(raw["question"], str) and 0 < len(raw["question"].strip()) <= 700:
         return dict(question=raw["question"], notices=[i.wire() for i in notes.issues])
     answer = learning.validate_proposal(raw, state["tables"], text)
+    if state.get("observed_only") and answer["proposal"].get("roster"):
+        raise agent.Repair("本任务只允许探索实收记录。不得据此建立应报关系。")
     variants = answer["proposal"]["variants"]
     if notes.grounding is not None:
         grounding = Grounding.model_validate(notes.grounding)
@@ -278,6 +280,20 @@ async def run(s, p, state, consent, turn):
         ]
     context.update(步数上限=steps, 剩余访谈=turn.interviews_left, 时区=state["zone"],
                    允许模型读取探查值=turn.share_values, 允许模型读取试算摘要=turn.share_trial)
+    # Distinguish parameters supplied by the execution API from unsettled business policy.
+    context["执行契约"] = {
+        "period": "试算期间按业务日指定，起日含、止日不含。试算窗口本身不是定义的筛选条件。",
+        "observation": "缺少独立应报依据时，只能由操作人逐项核对并指定期间后进行探索，禁止据此宣称完整。",
+        "unresolved": "列出会改变业务定义的未决定事项。执行时填入的参数和系统已有的限制不属于待定口径。"
+    }
+    if state.get("observed_only"):
+        context["本次任务的授权目的"] = {
+            "mode": "observed_only",
+            "roster": None,
+            "period": "操作人在试算时提供。",
+            "限制": "本次仅描述可见数据。系统始终标记缺少完整性证明，不要求推断应报范围。",
+            "unresolved": "只列仍影响本次可见数据计算的未决问题，没有则写 []。"
+        }
     if state.get("trial") and turn.share_trial and turn.share_values:
         context["原候选试算差异"] = trials.model_feedback(state["trial"], share=True)
     if state.get("base") and len(json.dumps(state["base"], ensure_ascii=False)) <= 5200:

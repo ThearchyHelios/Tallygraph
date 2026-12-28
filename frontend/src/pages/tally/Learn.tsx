@@ -122,6 +122,7 @@ export function Learn({ sources, refresh, reload, review }: {
   const index = useRemote<Data>('/learning', refresh)
   const catalog = useRemote<Data>('/catalog', refresh)
   const [zone, pickZone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone)
+  const [observedOnly, setObservedOnly] = useState(false)
   const [latest, repin] = useState(false)
   const [beginChoice, pickBegin] = useState('')
   const [acknowledged, setAcknowledged] = useState('')
@@ -136,7 +137,7 @@ export function Learn({ sources, refresh, reload, review }: {
     ({ name: s.name, table, source_id: s.id, id: s.id + '/' + table })))
   const selected = tables.filter(t => picked.includes(t.id))
   const access = { consent, share_trial: shareTrial, share_values: shareValues }
-  const begin = { ...access, zone, materials: text,
+  const begin = { ...access, zone, materials: text, observed_only: observedOnly,
     sources: selected.map(({ table, source_id }) => ({ table, source_id })) }
   const recovery = recoveryFor(actions, item?.id, beginChoice, acknowledged, begin, pending)
   const { last, active, unsaved, uncertain, changed, needsSelection } = recovery
@@ -153,7 +154,7 @@ export function Learn({ sources, refresh, reload, review }: {
     if (!preserveText) edit('')
     remember(undefined)
     changeConsent(next?.id === item?.id ? { ...consent, approved: false } : {})
-    if (next?.id !== item?.id) select([])
+    if (next?.id !== item?.id) { select([]); setObservedOnly(false) }
     if ((next?.id || '') !== initial) {
       const query = new URLSearchParams(params)
       if (next) query.set('study', next.id)
@@ -244,7 +245,11 @@ export function Learn({ sources, refresh, reload, review }: {
     </details>}
     {!item && <Field label="业务日期所属时区（IANA，需使用已归期的日期列）">
       <input className="field" value={zone} onChange={e => { setAcknowledged(''); pickZone(e.target.value) }} /></Field>}
-    {!item && <fieldset className="tg-toggles"><legend>选择授权资料表，含明细和独立应报依据</legend>
+    {!item && <label className="tg-pick"><input type="checkbox" checked={observedOnly}
+      onChange={e => { setObservedOnly(e.target.checked); changeConsent({ ...consent, approved: false }) }} />
+      只探索可见记录，保留所有未决项。本任务不能转为正式登记或送审。</label>}
+    {item?.observed_only && <p>本任务只探索可见记录。待证事项仍然有效，结果不能送审或发布。</p>}
+    {!item && <fieldset className="tg-toggles"><legend>{observedOnly ? '选择本次探索的数据来源' : '选择授权资料表，含明细和独立应报依据'}</legend>
       {tables.map(t => <label key={t.id}><input type="checkbox" checked={picked.includes(t.id)}
         onChange={e => {
           select(e.target.checked ? [...picked, t.id] : picked.filter(k => k !== t.id))

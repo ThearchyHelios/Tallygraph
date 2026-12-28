@@ -17,7 +17,7 @@ from ..tse import reader
 from ..tsm.binding import Calendar, FactBinding, Table, TableRef
 from ..tsm.knowledge import Proposal
 from ..tsm import graph, predicates
-from . import agent, learn_eligibility, learn_registration, learn_signing, learning_turn
+from . import agent, learn_completeness, learn_eligibility, learn_registration, learn_signing, learning_turn
 from .access import current_sources, identity, manager, validate_actor
 
 
@@ -35,6 +35,7 @@ class Permission(Contract):
 
 
 class Begin(Permission):
+    observed_only: StrictBool = False
     materials: str = Field(min_length=5, max_length=24000)
     zone: str = Field(min_length=1, max_length=80)
     sources: list[Source] = Field(min_length=1, max_length=12)
@@ -217,11 +218,10 @@ def view(row):
         enabled = bool(not row.in_flight and row.registration_grant)
         registration = learn_registration.present(current["current"], current, enabled)
         if registration:
+            pending = learn_completeness.observation_scope(facts)
             progress.update(registration=registration, issue_id=registration["issue_id"],
-                            observation_allowed=bool(enabled and registration["status"] == "open"
-                                and not facts["proposal"].get("roster") and not facts.get("notices")
-                                and not facts["proposal"].get("unresolved") and not facts.get("question")
-                                and len(registration["options"]) == 1),
+                            observation_allowed=bool(enabled and pending is not None and not facts.get("question")),
+                            retained=pending or [],
                             reusable=bool(submit and enabled and facts.get("based_on") is None))
     else:
         progress.update(trial_readonly=True, issue_id="", status="history",
@@ -393,6 +393,8 @@ async def begin(s, p, request: Begin):
         raise Refusal("unknown_zone", "请选择业务日历使用的 IANA 时区。") from None
     state = {"object": "m_" + new_id(), "tables": await tables(s, request.sources, p),
              "zone": calendar.zone, "materials": request.materials}
+    if request.observed_only:
+        state["observed_only"] = True
     return await _advance(s, p, None, state, request)
 
 
