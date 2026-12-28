@@ -5,7 +5,8 @@ from app.db.models_tally import TallyAction, TallyRecord
 
 from .. import editions
 from ..contracts import Json, Refusal, digest, require
-from ..tse import facts, planning
+from ..tse import planning
+from ..tsm import predicates
 from ..tse.request import Request, obligations
 from ..tsm.binding import Tables
 from ..tsm.graph import Scoped
@@ -147,7 +148,10 @@ def retained_facts(path: Tables, bound: planning.Bound, body: Json, original: Js
     for name, rows in original["facts"].items():
         source = links[name].source_id
         version = body["vector"][source]
-        population = bound.definition.model.facts[name].population
+        if not scoped:
+            membership = predicates.Membership(
+                predicates.fixed_population(bound.definition.model.facts[name].population),
+                predicates.member_filter(bound.request.filters))
         for item in rows:
             query_id, index = coordinate(item)
             receipt = receipts.get(query_id)
@@ -167,8 +171,7 @@ def retained_facts(path: Tables, bound: planning.Bound, body: Json, original: Js
                         "无业务键事实的身份与原取数坐标不一致。")
             members = item["members"]
             require(window["start"] <= item["day"] < window["end"]
-                    and facts.match(bound.request.filters, members)
-                    and all(members[k] in allowed for k, allowed in population.items()),
+                    and membership.classify(members)[1],
                     "scope_mismatch", "留存的有效事实不符合原始期间、筛选或固定总体。")
 
 
