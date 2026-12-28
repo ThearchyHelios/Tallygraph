@@ -17,7 +17,7 @@ from app.tally.contracts import Refusal, digest
 from app.tally.host import learning, learning_checks, learning_turn, trials
 from app.tally.host.learn_guard_reads import current_read
 from app.tally.host.trials import Trial
-from tests.test_tally_learning_runtime import task, turn
+from tests.test_tally_learning_runtime import task, turn, unsigned_proposal
 from tests.test_tally_trial_feedback import study
 
 
@@ -31,16 +31,15 @@ async def sources(task, tmp_path):
     for snap, count in ((task.snap, 3), (second, 4)):
         path = tmp_path / (snap.id + ".sqlite")
         with sqlite3.connect(path) as db:
-            db.execute("CREATE TABLE events (day DATE)")
-            db.executemany("INSERT INTO events VALUES (?)", [(f"2030-03-0{i+1}",) for i in range(count)])
+            db.execute("CREATE TABLE events (day DATE, seq INTEGER PRIMARY KEY)")
+            db.executemany("INSERT INTO events(day) VALUES (?)", [(f"2030-03-0{i+1}",) for i in range(count)])
         db.close()
         snap.db_path, snap.db_sha256 = str(path), sha256(path.read_bytes()).hexdigest()
     await task.s.commit()
-    chosen = [*task.body.sources, learning.Source(source_id=sid, table="events")]
+    chosen = [task.body.sources[0], learning.Source(source_id=sid, table="events")]
     # A changed source vector starts a distinct, unconfirmed study. Never edit a sealed revision.
     task.body = task.body.model_copy(update={"sources": chosen})
-    initial = dict(tables=await learning.tables(task.s, chosen, task.p), zone=task.body.zone,
-                   materials=task.body.materials, object=new_id(), proposal=None)
+    initial = await unsigned_proposal(task.s, task.p, task.body)
     saved = await learning.save(task.s, task.p, None, initial)
     task.uid = saved["id"]
     task.row = await learning.study(task.s, task.p, task.uid)

@@ -16,6 +16,17 @@ from app.tally.host.agent import Consent, destination
 from app.tally.host.trials import Trial
 
 
+async def unsigned_proposal(session, principal, body):
+    """Two typed table references for diagnostic reads. No authority, approval, or registration."""
+    tables = await learning.tables(session, body.sources, principal)
+    raw = dict(name="备选", unit="项", axes={},
+               fact=dict(table="T1", keys=["seq"], day="day"),
+               roster=dict(table="T2", keys=["seq"], day="day"),
+               variants=[dict(meaning="计数", quote=body.materials, left=dict(op="count"))])
+    return dict(tables=tables, materials=body.materials, zone=body.zone, object=new_id(),
+                **learning.validate_proposal(raw, tables, body.materials))
+
+
 @pytest.fixture
 async def task(tmp_path):
     # Do not make this synthetic provider visible to other application tests.
@@ -27,7 +38,9 @@ async def task(tmp_path):
     async with sessions() as s:
         user = Principal(username=None, via="off")
         source, snapshot = new_id(), new_id()
-        schema = {"tables": {"events": {"columns": [{"name": "day", "type": "DATE"}]}}}
+        schema = {"tables": {name: {"columns": [{"name": "day", "type": "DATE"},
+                                                  {"name": "seq", "type": "INTEGER"}]}
+                             for name in ("events", "expected")}}
         src = DataSource(name=source, id=source, kind="sqlite", origin="upload",
                          schema_cache=schema, current_snapshot_id=snapshot)
         snap = SourceSnapshot(id=snapshot, source_id=source, db_sha256="f" * 64, schema_cache=schema)
@@ -36,11 +49,11 @@ async def task(tmp_path):
         await s.commit()
         await s.refresh(prov)
         body = learning.Begin(materials="一般技术记录，按天核验", zone="UTC",
-                              sources=[learning.Source(source_id=source, table="events")],
+                              sources=[learning.Source(source_id=source, table=t) for t in ("events", "expected")],
                               consent=Consent(provider=prov.id, destination=destination(prov), approved=True))
-        state = dict(tables=await learning.tables(s, body.sources, user), zone=body.zone,
-                     materials=body.materials, object=new_id(), proposal=None)
+        state = await unsigned_proposal(s, user, body)
         saved = await learning.save(s, user, None, state)
+        assert not saved["progress"]["can_submit"]
         row = await learning.study(s, user, saved["id"])
         yield SimpleNamespace(sessions=sessions, s=s, p=user, row=row, body=body, src=src, snap=snap, prov=prov,
                               state=deepcopy(row.state), uid=row.id)
@@ -273,10 +286,12 @@ async def test_reasoning_hint_failure_cannot_double_send(task, monkeypatch):
 
 async def test_first_request_locked_even_when_client_changes_id(task):
     first = task.body.model_copy(update={"request_id": "new"})
-    start = learning_turn.Turn(task.s, task.p, task.state, None, first, "begin")
+    # A genuinely new action must not inherit the fixture study's event chain.
+    initial = await unsigned_proposal(task.s, task.p, first)
+    start = learning_turn.Turn(task.s, task.p, initial, None, first, "begin")
     await start.reserve()
     next_request = first.model_copy(update={"request_id": "refresh"})
-    duplicate = learning_turn.Turn(task.s, task.p, task.state, None, next_request, "begin")
+    duplicate = learning_turn.Turn(task.s, task.p, initial, None, next_request, "begin")
     with pytest.raises(Refusal, match="正在处理"):
         await duplicate.reserve()
     with pytest.raises(TimeoutError):
@@ -285,11 +300,11 @@ async def test_first_request_locked_even_when_client_changes_id(task):
     with pytest.raises(Refusal, match="结果未明"):
         await duplicate.reserve()
     ack = next_request.model_copy(update={"acknowledge_action": start.action_id})
-    resumed = learning_turn.Turn(task.s, task.p, task.state, None, ack, "begin")
+    resumed = learning_turn.Turn(task.s, task.p, initial, None, ack, "begin")
     await resumed.reserve()
     assert start.uid == resumed.uid and resumed.resources["used"]["turns"] == 2
     assert resumed.resources["used"]["output_unknown"] == 1
-    final = await resumed.finish({**task.state, "progress": {"status": "review"}})
+    final = await resumed.finish({**initial, "progress": {"status": "review"}})
     saved = await learning.save(task.s, task.p, None, final, turn=resumed)
     assert saved["source_log"][0]["start"] == 0 and saved["source_log"][0]["end"] == len(first.materials)
     assert await learning.begin(task.s, task.p, ack) == saved
@@ -318,9 +333,8 @@ async def test_manual_live_source_rechecks_instead_of_reusing_stale_evidence(tas
     task.src.origin = "manual"
     task.src.current_snapshot_id = None
     await task.s.commit()
-    source = await learning.tables(task.s, task.body.sources, task.p)
-    task.row.state = {**task.row.state, "tables": source}
-    await task.s.commit()
+    initial = await unsigned_proposal(task.s, task.p, task.body)
+    task.uid = (await learning.save(task.s, task.p, None, initial))["id"]
     reads = []
 
     async def execute(s, p, state, op, period):
