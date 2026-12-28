@@ -465,7 +465,7 @@ def components(pieces):
     """
     for piece in pieces:
         number = _OPTION.match(piece.payload)
-        if not number or piece.act not in ("choose", "change", "statement"):
+        if not number or piece.act not in ("choose", "change", "statement", "withdraw"):
             yield piece
             continue
         rest = piece.payload[number.end():].strip()
@@ -482,6 +482,25 @@ def components(pieces):
         yield replace(piece, payload=number[0], body=piece.body[:-len(rest)].strip())
         for clause in parse(text):
             yield replace(clause, act="explanation") if clause.act == "statement" else clause
+
+
+def withdrawal_object(pieces):
+    """Keep an ordinal's enclosed and following qualifications with the old act.
+
+    An inner act never starts a replacement. Keep each qualification's
+    original role, which speech() has already removed from its payload.
+    """
+    first, *details = components(pieces[:1])
+    if first is not pieces[0] and not details:
+        return first, None, ()  # The group contained no verifiable clause.
+    end = 1
+    while end < len(pieces) and pieces[end].act == "explanation":
+        details.append(pieces[end])
+        end += 1
+    if any(p.act != "explanation" for p in details):
+        return first, None, ()
+    objects = [p.body[m.end():] if (m := _EXPLANATION.match(p.body)) else p.body for p in details]
+    return first, objects, pieces[end:]
 
 
 def selector_spans(text, choice, options, paths, book):

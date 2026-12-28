@@ -16,7 +16,7 @@ from .learn_claims import (
 from .learn_decision import (
     affirmative, boundary, choice_paths, components, description_conflicts, description_differences, executable_choices,
     indirect_withdrawal, mentions_withdrawal, named_indices, ordinal, parse, position, positioned, previous_vote, references,
-    selector_spans, withdrawal, withdrawal_owner,
+    selector_spans, withdrawal, withdrawal_object, withdrawal_owner,
 )
 from .learn_review import (
     INPUTS, MEASURE, SLOTS, UNCERTAIN, anchors, atom_key, candidates, covers, differing, effects, facets, guess,
@@ -704,6 +704,12 @@ class Knowledge:
         row.pop("concern", None)
         row.update(state="decided", reason="已确认原业务决定，仍需正式审核")
 
+    def suspend_votes(self, rows):
+        for row in rows:
+            row.update(concern=self.rev, reason="补述可能改变原决定，尚未定位。请针对原问题确认、改选或明确撤销。")
+        self.new["affected"] = [row["id"] for row in rows]
+        self.actions.append("已暂停受影响的决定，原答复仍保留。请指明要更正的原问题及决定。")
+
     def answer_effect(self, incoming):
         """Record what changed in this revision, never infer consent from silence."""
         record = self.new
@@ -722,7 +728,7 @@ class Knowledge:
             record.update(change="unchanged", no_change=True)
             return
         record["change"] = "unknown"
-        if record["state"] not in ("partial", "unbound", "lead", "fact", "out_of_scope"):
+        if record.get("affected") or record["state"] not in ("partial", "unbound", "lead", "fact", "out_of_scope"):
             return
         text = incoming["response"]
         explicit = incoming.get("issue_id")
@@ -766,15 +772,13 @@ class Knowledge:
                                and not report_matches(n, display, rule, self.book) for n in claims)
             if not (challenge or conflict or rejection and record["issue_id"] == row["id"]):
                 continue
-            row.update(concern=self.rev, reason="补述可能改变原决定，尚未定位。请针对原问题确认、改选或明确撤销。")
-            affected.append(row["id"])
+            affected.append(row)
         if affected:
             # A new factual assertion must still reach Review.discover for
             # independent comparison against the prior rule and its evidence.
             if record["kind"] != "fact" or not claims or challenge or rejection:
                 record["state"] = "partial"
-            record["affected"] = affected
-            self.actions.append("已暂停受影响的决定，原答复仍保留。请指明要更正的原问题及决定。")
+            self.suspend_votes(affected)
         elif len(unchanged) == 1:
             row, prior = unchanged[0]
             if (not rejection and record["kind"] in ("decision", "correction") and self.interview(row)
@@ -1361,10 +1365,11 @@ class Knowledge:
         replacing = False
         if kind in ("correction", "decision") and pieces:
             first = pieces[0]
-            claim = withdrawn_predicate(first, self.book)
             if first.act == "withdraw" and not re.search(r"[?？]", text):
                 if self.withdraw_parts(pieces, record, explicit):
                     return
+                first, details, following = withdrawal_object(pieces)
+                claim = withdrawn_predicate(first, self.book)
                 if not explicit and len(pieces) == 1 and not claim and self.unrelated_attribute(first, record):
                     record.update(state="partial", no_change=True, act="reference")
                     return
@@ -1374,19 +1379,25 @@ class Knowledge:
                     return
                 prior = self.current_vote(item)
                 record.update(state="partial", issue_id=item["id"], interview=prior["interview"])
+                # A contradiction in the object suspends use of the vote.
+                # Do not record a withdrawal until every reference agrees.
+                if details is None or any(
+                        self.prior_match(item, prior, self.display(item), part, statements(part, self.book)) is not True
+                        for part in details):
+                    self.suspend_votes([item])
+                    return
                 # A predicate mentioned as the old half of an edit can also
                 # be a source assertion. Check both halves before replacing
                 # it. A direct retraction of the vote stands on its own.
-                if len(pieces) == 1 or withdrawal(first):
+                if not following or withdrawal(first):
                     record.update(state="withdrawal", applies=list(prior["applies"]), withdraws=prior["revision"])
                     if "choice_id" in prior:
                         record["withdrawn_choice_id"] = prior["choice_id"]
                 if "display" in prior:
                     record["display"] = prior["display"]
-                if len(pieces) == 1 or pieces[1].act not in ("change", "choose"):
+                if not following or following[0].act not in ("change", "choose"):
                     return
-                pieces = pieces[1:]
-                text = text[pieces[0].start:]
+                text = text[following[0].start:]
                 replacing = True
                 record["basis"] = ref(self.book.text, pointer[1]-len(text), pointer[1])
             else:
