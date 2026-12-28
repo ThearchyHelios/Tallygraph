@@ -1,0 +1,218 @@
+"""Directional counterevidence at the learning service, with disposable uploads only."""
+from contextlib import closing
+import hashlib
+import json
+import sqlite3
+
+import pytest
+
+from app.api.deps import Principal
+from app.db.base import SessionLocal, new_id
+from app.db.models import DataSource, Provider, SourceSnapshot
+from app.providers import factory
+from app.tally.contracts import Refusal, digest
+from app.tally.host import agent, learn_eligibility, learning, trials
+from app.tally.host.learn_sources import Sources
+from tests.test_tally_r4_guard_models import reply, wire  # noqa: F401
+
+DAY = "2037-03-11"
+PERIOD = {"start": DAY, "end": "2037-03-12"}
+FACT = "T1 是实际记录"
+ROSTER = "T2 是独立应报清单"
+
+
+async def upload(session, scratch_source, path, relations):
+    with closing(sqlite3.connect(path)) as db, db:
+        for table, schema, rows in relations:
+            db.execute(f"CREATE TABLE {table} ({schema})")
+            slots = ",".join("?" for _ in rows[0])
+            db.executemany(f"INSERT INTO {table} VALUES ({slots})", rows)
+    sid = await scratch_source(new_id(), path, schema=True)
+    source = await session.get(DataSource, sid)
+    snapshot = SourceSnapshot(id=new_id(), source_id=sid, schema_cache=source.schema_cache, db_path=str(path),
+                              db_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    source.origin, source.current_snapshot_id = "upload", snapshot.id
+    session.add(snapshot)
+    await session.commit()
+    return [learning.Source(source_id=sid, table=t) for t, _, _ in relations]
+
+
+@pytest.fixture(params=["locker", "bench"])
+async def study(request, scratch_source, tmp_path, monkeypatch, wire):
+    monkeypatch.setattr(factory, "_resolve_key", lambda _: "synthetic")
+    person = Principal(username=None, via="off")
+    async with SessionLocal() as session:
+        provider = Provider(name=new_id(), kind="openai_compatible", base_url="http://127.0.0.1:1",
+                            default_model="unused")
+        session.add(provider)
+        await session.commit()
+        await session.refresh(provider)
+        consent = agent.Consent(provider=provider.id, destination=agent.destination(provider), approved=True)
+        if request.param == "locker":
+            x, y, common = "scan_no", "order_no", []
+            title, quote, term = "归还柜", "第一输入按记录计数。", dict(op="count")
+            schema = "stamp TEXT, scan_no TEXT, order_no TEXT"
+            uploads = [[("returns_log", schema, [(DAY, "A7", "L1"), (DAY, "B9", "L2")]),
+                        ("dispatch", schema, [(DAY, "Z2", "B9"), (DAY, "Z1", "A7")])]]
+            roster, members, amounts = "A7、B9", [(DAY, "A7"), (DAY, "B9")], ["1", "1"]
+        else:
+            x, y, common = "probe", "fixture", ["panel"]
+            title, quote, term = "工位校验", "第一输入合计 amount。", dict(op="sum", field="amount")
+            schema = "stamp TEXT, panel TEXT, probe TEXT, fixture TEXT"
+            uploads = [[("tests_done", schema + ", amount INTEGER",
+                         [(DAY, "P3", "U5", "L1", 4), (DAY, "P3", "U6", "L2", 7)])],
+                       [("work_plan", schema, [(DAY, "P3", "Z2", "U6"), (DAY, "P3", "Z1", "U5")])]]
+            roster = "(P3, U5)、(P3, U6)"
+            members, amounts = [(DAY, "P3", "U5"), (DAY, "P3", "U6")], ["4", "7"]
+        sources = []
+        for i, tables in enumerate(uploads):
+            sources.extend(await upload(session, scratch_source, tmp_path / f"{i}.sqlite", tables))
+
+        async def begin(case, *, grounded=False):
+            mapping = f"T1 {x} 对应 T2 {y}。"
+            opposite = f"T2 {x} 不对应 T1 {y}。"
+            direct = f"T1 {x} 不对应 T2 {y}。"
+            if case == "reversed_link":
+                mapping = f"T2 {y} 对应 T1 {x}。"
+            elif case == "no_link":
+                mapping = ""
+            counter = {
+                "unrelated": opposite, "reversed_link": opposite, "no_link": opposite,
+                "reversed_counter": f"T1 {y} 不对应 T2 {x}。", "same_name": opposite, "swapped": opposite,
+                "conflict": direct, "reversed_conflict": f"T2 {y} 不对应 T1 {x}。",
+                "ambiguous": f"{x} 不对应 {y}。", "past": "旧版 " + direct,
+                "copy": "T2 是 T1 的副本。",
+            }.get(case, "")
+            fact, control = [*common, x], [*common, y]
+            grain = f"T1 联合身份 {'、'.join(fact)}。T2 联合身份 {'、'.join(control)}。"
+            text = (f"计算{title}。{FACT}。{ROSTER}。双方采用业务日 stamp。"
+                    f"{grain}{mapping}{counter}每日应报成员为 {roster}。{quote}")
+            if case == "separate":
+                text = text.replace("双方采用业务日 stamp", "T1 业务日 stamp。T2 业务日 stamp")
+            elif case == "missing_day":
+                text = text.replace("双方采用业务日 stamp", "T1 业务日 stamp")
+            elif case == "no_origin":
+                text = text.replace("独立", "")
+            elif case == "substitution":
+                text = text.replace("B9", "C8").replace("U6", "U8")
+            if case == "same_name":
+                control[-1] = x
+            elif case == "swapped":
+                fact[-1], control[-1] = y, x
+            plan = dict(name=title, unit="", axes={}, fact=dict(table="T1", day="stamp", keys=fact),
+                        roster=dict(table="T2", day="stamp", keys=control),
+                        variants=[dict(quote=quote, meaning=title, left=term)])
+            if grounded:
+                plan["grounding"] = dict(version=1, claims=[
+                    dict(kind="source", slot="fact", table="T1", quote=FACT),
+                    dict(kind="source", slot="roster", table="T2", quote=FACT if case == "wrong_ref" else ROSTER),
+                    dict(kind="measure", slot="left", quote=quote),
+                ])
+            body = learning.Begin(sources=sources, consent=consent, zone="UTC", materials=text, request_id=new_id())
+            wire.responses.extend(reply(json.dumps(plan, ensure_ascii=False)) for _ in range(6))
+            saved = await learning.begin(session, person, body)
+            return saved, plan
+
+        yield begin, person, consent, wire, members, amounts
+        await session.delete(provider)
+        await session.commit()
+
+
+async def check_eligibility(person, saved, eligible):
+    async with SessionLocal() as session:
+        task = await learning.study(session, person, saved["id"], saved["revision"])
+        assert learning.view(task)["progress"] == saved["progress"]
+        decision = trials.Decision(revision=task.revision, index=0, independent=True, basis="合成技术核验")
+        if eligible:
+            assert (await trials.decide(session, person, task.id, decision, preview=True))["risk"] == "new"
+        else:
+            with pytest.raises(Refusal):
+                await trials.decide(session, person, task.id, decision, preview=True)
+        assert learn_eligibility.current(task) is eligible
+
+
+def check_result(saved, members, amounts, *, substitution=False):
+    trial = saved["trial"]
+    result, = trial["feedback"]["results"]
+    assert trial["feedback"]["period"] == PERIOD
+    if substitution:
+        assert result["issue"]["code"] == "population_gap"
+        proof = result["issue"]["proof"]
+        assert not proof["complete"] and not proof["external"]["complete"]
+        assert [e["reason"] for e in proof["external"]["errors"]] == ["missing"]
+    else:
+        proof = result["proof"]
+        assert proof["complete"] and proof["external"]["complete"]
+        assert result["value"] == str(sum(map(int, amounts)))
+    assert proof["observed"] == proof["expected"] == len(members)
+    assert proof["keys"] == digest(members)
+    records = [(key, dict(scope=True, population=True, left=True, values={"left": amount}))
+               for key, amount in zip(members, amounts, strict=True)]
+    assert proof["membership"] == digest(records)
+
+
+@pytest.mark.parametrize("case,grounded", [
+    *((case, False) for case in ("base", "unrelated", "reversed_counter", "reversed_link", "past", "conflict",
+                                 "reversed_conflict", "ambiguous", "same_name", "swapped", "no_link")),
+    *((case, True) for case in ("base", "unrelated", "reversed_counter", "conflict", "wrong_ref")),
+])
+async def test_counterevidence_is_specific_to_the_endpoints(study, case, grounded):
+    begin, person, _, wire, members, amounts = study
+    saved, plan = await begin(case, grounded=grounded)
+    eligible = case in {"base", "unrelated", "reversed_counter", "reversed_link", "past"}
+    progress = saved["progress"]
+    counts = saved["resources"]["used"]
+    assert progress["can_submit"] is eligible, (progress["reason"], counts)
+    await check_eligibility(person, saved, eligible)
+    if eligible:
+        assert counts["read_dispatches"] == len(wire.requests) == 1
+        relation = saved["knowledge"]["relation"]
+        assert relation["pair"] == {slot: plan[slot] for slot in ("fact", "roster")}
+        book = Sources(saved)
+        refs = [book.read(r) for r in relation["references"]]
+        assert all(text and "不对应" not in text for text in refs)
+        assert any("对应" in text for text in refs)
+        assert [book.read(r) for r in relation["independence"]] == [ROSTER]
+        check_result(saved, members, amounts)
+    else:
+        assert not saved.get("trial") and not counts["read_dispatches"]
+
+
+@pytest.mark.parametrize("case", ["separate", "missing_day", "no_origin", "copy", "substitution"])
+async def test_endpoint_and_set_guards(study, case):
+    begin, person, _, _, members, amounts = study
+    saved, _ = await begin(case)
+    await check_eligibility(person, saved, case == "separate")
+    if case in {"separate", "substitution"}:
+        check_result(saved, members, amounts, substitution=case == "substitution")
+
+
+@pytest.mark.parametrize("case", ["base", "unrelated"])
+async def test_same_receipt_loses_eligibility_after_withdrawal(study, case):
+    begin, person, consent, wire, members, amounts = study
+    first, plan = await begin(case)
+    assert first["progress"]["can_submit"], first["progress"]["reason"]
+    uid = first["id"]
+    action = trials.Trial(revision=first["revision"], period=PERIOD, request_id=new_id())
+    async with SessionLocal() as session:
+        saved = await trials.trial(session, person, uid, action)
+        assert saved["progress"]["manual"]["scheduled"][0]["status"] == "reused"
+        check_result(saved, members, amounts)
+    async with SessionLocal() as session:
+        replay = await trials.trial(session, person, uid, action)
+        assert replay == saved and len(wire.requests) == 1
+        x, y = plan["fact"]["keys"][-1], plan["roster"]["keys"][-1]
+        change = learning.Continue(revision=saved["revision"], consent=consent, answer_kind="correction",
+                                   response=f"撤回 T1 {x} 对应 T2 {y} 的声明。", request_id=new_id())
+        revised = await learning.respond(session, person, uid, change)
+        assert revised["resources"]["used"]["read_dispatches"] == saved["resources"]["used"]["read_dispatches"]
+    await check_eligibility(person, revised, False)
+    async with SessionLocal() as session:
+        old = await trials.trial(session, person, uid, action)
+        assert old["historical"] and not old["progress"]["can_submit"]
+        assert old["trial"] == saved["trial"] and old["resources"] == saved["resources"]
+        assert learning.view(await learning.study(session, person, uid)) == revised
+        with pytest.raises(Refusal) as stale:
+            await trials.decide(session, person, uid, trials.Decision(
+                revision=saved["revision"], index=0, independent=True, basis="已撤回"), preview=True)
+        assert stale.value.status == 409

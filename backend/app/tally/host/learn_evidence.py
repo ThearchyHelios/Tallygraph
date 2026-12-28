@@ -840,6 +840,21 @@ def _labeled_columns(book, sections, a, b):
     return labels[a], labels[b]
 
 
+def _denied_pairs(book, a, b, left, right):
+    """Orient an objection only when both endpoints are independently named."""
+    first, second = named(left, book.tables), named(right, book.tables)
+    x, y = book.fields(left), book.fields(right)
+    if first == {b} and second == {a}:
+        first, second = second, first
+        x, y = y, x
+    pairs = {(p, q) for p in x for q in y}
+    # A proposal cannot decide the direction of an ambiguous objection.
+    if (first != {a} or second != {b} or not set(x) <= book.tables[a]["columns"].keys()
+            or not set(y) <= book.tables[b]["columns"].keys()):
+        pairs.update((q, p) for p in x for q in y)
+    return pairs
+
+
 def _mapping(book, sections, a, b, fk, rk, axes=()):
     """Join explicit column pairs or two declarations of the same semantic labels.
 
@@ -879,12 +894,10 @@ def _mapping(book, sections, a, b, fk, rk, axes=()):
                         if set(fields).intersection(relevant):
                             opposed.add(scope)
                     continue
-                # A two-sided denial concerns only the directed pair below.
-                left, right = book.fields(text[:join.start()]), book.fields(text[join.end():])
-                if any((p in left and q in right) or (q in left and p in right) for p, q in expected):
+                objections = _denied_pairs(book, a, b, text[:join.start()], text[join.end():])
+                if expected & objections:
                     opposed.add(scope)
-                denied.update((p, q) for p in left for q in right)
-                denied.update((q, p) for p in left for q in right)
+                denied.update(objections)
                 continue
             if _REINSTATE.match(_CORRECTION.sub("", text.strip())):
                 opposed.discard(scope)
@@ -899,11 +912,10 @@ def _mapping(book, sections, a, b, fk, rk, axes=()):
             continue
         suffix = left.rpartition(x[-1])[2]
         if _DISCLAIMER.search(text) or _NEGATED_ACTION.search(suffix) or _DENY_ROLE.search(suffix):
-            if (any((p in x and q in y) or (q in x and p in y) for p, q in expected)
-                    or not y and BOTH.search(left) and set(x).intersection(fk, targets)):
+            objections = _denied_pairs(book, a, b, left, right)
+            if expected & objections or not y and BOTH.search(left) and set(x).intersection(fk, targets):
                 return None
-            denied.update((p, q) for p in x for q in y)
-            denied.update((q, p) for p in x for q in y)
+            denied.update(objections)
             continue
         if (not y and not right.strip() and set(x) == set(fk) == targets
                 and BOTH.search(left)
