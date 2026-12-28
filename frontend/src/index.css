@@ -83,6 +83,7 @@
   --nt-validate: #ebb1fd;
   --nt-metrics: #cbaddb;
   --nt-analysis: #c09dd9;
+  --nt-tally: #83cfce;
   --nt-report: #a9b0ec;
   --nt-dual_check: #a98ee0;
   --nt-challenge: #dcb7ef;
@@ -153,6 +154,7 @@
   --nt-validate: #885398;
   --nt-metrics: #6e557b;
   --nt-analysis: #674a82;
+  --nt-tally: #256663;
   --nt-report: #4f5694;
   --nt-dual_check: #5a4a91;
   --nt-challenge: #7d4c8f;
@@ -217,6 +219,7 @@
     --nt-validate: #885398;
     --nt-metrics: #6e557b;
     --nt-analysis: #674a82;
+    --nt-tally: #256663;
     --nt-report: #4f5694;
     --nt-dual_check: #5a4a91;
     --nt-challenge: #7d4c8f;
@@ -433,6 +436,7 @@
 .nt-subgraph   { --nt: var(--nt-subgraph); }
 .nt-metrics    { --nt: var(--nt-metrics); }
 .nt-analysis   { --nt: var(--nt-analysis); }
+.nt-tally      { --nt: var(--nt-tally); }
 .nt-report     { --nt: var(--nt-report); }
 .nt-dual_check { --nt: var(--nt-dual_check); }
 .nt-challenge  { --nt: var(--nt-challenge); }

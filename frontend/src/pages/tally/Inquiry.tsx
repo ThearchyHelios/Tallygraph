@@ -50,7 +50,7 @@ function Action({ base, onDone, children, disabled = false }: {
         <p>调查对象 {plan.request.subject} {plan.asset} · 发生窗口 {plan.request.start} 至 {plan.request.end}</p>
         <p>知识截止 {plan.request.known_at}，此后录入的材料不会进入本次判断。</p>
         <p>将独立执行 {plan.queries} 次只读查询，检查支持、反证、时间覆盖和同源记录。原分析保持不变。</p>
-        <p>竞争解释为“{plan.alternative}”。{plan.limit}</p>
+        <p>竞争解释为「{plan.alternative}」。{plan.limit}</p>
         {plan.coverage.some((c: Data) => !c.window_covered || !c.reporting_closed) &&
           <p>所选时点尚不能确认全部记录已到齐。未见记录时保留未知。</p>}
         <Raw title="窗口覆盖和原件依据" data={{ coverage: plan.coverage, lead: plan.lead, method: plan.method_fingerprint }} />
@@ -140,7 +140,7 @@ export function Inquiry({ result, onDone }: { result: Result; onDone: Done }) {
         </Field>
       </div>
       {!selected && <p className="tg-warn">当前原件无法确定对象。请先按{r.dimensions[axis]?.label}分组或指定唯一成员。</p>}
-      <p>竞争解释为“{h[rule].alternative}”。{h[rule].limit}</p>
+      <p>竞争解释为「{h[rule].alternative}」。{h[rule].limit}</p>
       <div className="tg-dates">
         <Field label="发生窗口开始"><input name="start" className="field" required value={start} onChange={e => setStart(e.target.value)} /></Field>
         <Field label="发生窗口结束"><input name="end" className="field" required value={end} onChange={e => setEnd(e.target.value)} /></Field>

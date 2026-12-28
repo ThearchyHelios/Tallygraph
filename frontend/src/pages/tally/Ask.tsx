@@ -33,7 +33,7 @@ export function Ask({ releases, onDone }: { releases: Release[]; onDone: (result
       <form className="tg-stack" method="post" action="/api/tally/resolve" onSubmit={e => { e.preventDefault(); void ask() }}>
         <Field label="业务问题">
           <textarea className="field" rows={2} required maxLength={1000} value={text} name="text" disabled={job.busy}
-            placeholder="输入指标、期间和维度。可用“产线=甲线”指定成员。"
+            placeholder="输入指标、期间和维度。可用「产线=甲线」指定成员。"
             onChange={e => { update(e.target.value); set(undefined); job.clear() }} />
         </Field>
         <div className="tg-line">

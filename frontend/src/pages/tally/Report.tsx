@@ -188,6 +188,6 @@ export function Inbox({ refresh, reload }: { refresh: number; reload: () => void
           </td>
         </>}
       </tr>)}
-    </Table> : <p>暂无交付。打开一份分析，选择“固定结果并出具报告”。</p>)}
+    </Table> : <p>暂无交付。打开一份分析，选择「固定结果并出具报告」。</p>)}
   </section>
 }

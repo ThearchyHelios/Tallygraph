@@ -39,7 +39,7 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
   const state = local || current.data
   const job = useJob()
   const [materials, notes] = useState(''), [lineage, origin] = useState('')
-  const [exhaustive, confirm] = useState(false)
+  const [exhaustive, setExhaustive] = useState(false)
   const [consent, choose] = useState<Data>({})
   const [selected, select] = useState('')
   const [checked, mark] = useState<Data>()
@@ -81,7 +81,7 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
     }
     save(await send<Data>(path, { ...request, proposal: plan.proposal, ...(reviewed ? { links, basis, continuity: continuity.map(k => k === "new" ? null : k) } : {}) }))
     preview(undefined)
-    notes(''); origin(''); confirm(false); choose({}); select('')
+    notes(''); origin(''); setExhaustive(false); choose({}); select('')
   })
   return <section className="tg-panel tg-stack">
     <h2>用独立材料核查竞争解释</h2>
@@ -143,7 +143,7 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
       <Field label="原始出处（同源副本填写同一出处）"><input className="field" maxLength={180} value={lineage} onChange={e => origin(e.target.value)} /></Field>
       <Field label="说明资料记录的含义、对应对象和日期，以及掌握的业务经验">
         <textarea className="field" rows={4} maxLength={6000} value={materials} onChange={e => notes(e.target.value)} /></Field>
-      <label><input type="checkbox" checked={exhaustive} onChange={e => confirm(e.target.checked)} />
+      <label><input type="checkbox" checked={exhaustive} onChange={e => setExhaustive(e.target.checked)} />
         已独立确认该来源完整覆盖本期该对象，可用未出现的记录判断缺席</label>
       <ModelChoice providers={models.data?.providers || []} value={consent} change={choose} />
       </fieldset>

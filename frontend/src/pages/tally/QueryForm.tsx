@@ -28,12 +28,12 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
   const [plan, setPlan] = useState<Plan>()
   const [key, setKey] = useState('')
   const [partial, allow] = useState(false)
-  const [reviewed, confirm] = useState(false)
+  const [reviewed, setReviewed] = useState(false)
   const job = useJob()
   const ref = query.reference
   const refChoice = ref?.kind === 'actual' ? (ref.previous ? 'previous' : 'actual') : ref?.approved_id ? 'id-' + ref.approved_id : 'none'
   const setQuery = (update: Partial<Query>) => {
-    setPlan(undefined); allow(false); confirm(false); job.clear()
+    setPlan(undefined); allow(false); setReviewed(false); job.clear()
     set({ ...query, ...update, ...(release.learned ? { question: "" } : {}) })
   }
   const active = !release.paused && release.active && !release.needs_types
@@ -86,7 +86,7 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
         <Field label="已发布指标">
           <select name="release" className="field" value={release.release_id} onChange={e => {
             const r = releases.find(item => item.release_id === e.target.value)
-            if (r) { set(initial(r)); setPlan(undefined); job.clear(); allow(false); confirm(false) }
+            if (r) { set(initial(r)); setPlan(undefined); job.clear(); allow(false); setReviewed(false) }
           }}>{releases.map(r => <option key={r.release_id} value={r.release_id}>{r.name} · {r.binding_key} v{r.version}</option>)}</select>
         </Field>
         <div className="tg-dates">
@@ -198,7 +198,7 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
         {plan?.status === 'partial' && <label className="tg-warn"><input name="partial" type="checkbox" checked={partial}
           onChange={e => allow(e.target.checked)} /> 接受仅交付当前可用的结果</label>}
         {plan && query.question && <label className="tg-pick">
-          <input type="checkbox" required name="confirmed" checked={reviewed} onChange={e => confirm(e.target.checked)} />
+          <input type="checkbox" required name="confirmed" checked={reviewed} onChange={e => setReviewed(e.target.checked)} />
           已核对原问题中的范围、筛选、期间和参照，以当前计划为准
         </label>}
         {!active && <p className="tg-warn">{release.needs_types ? "旧学习定义缺少字段类型。可在建模与发布中从原定义修订、试算并复审。" : "当前发布已暂停或被其他版本替代。"}</p>}
