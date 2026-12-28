@@ -194,7 +194,7 @@ def levels(request: Request, *, scoped: bool, planned: bool, analysis: Json, tie
         text = {"status": "not_applicable", "reason": "本次请求没有原话。"}
         intent = {"status": "not_applicable", "reason": "没有需要重建的自然语言意图。"}
     grade = {"formal": "正式出具", "degraded": "受限出具", "withheld": "暂缓出具"}[tier]
-    basis = f"必需项缺口 {len(analysis['missing'])} 项，期望项缺口 {len(missing_expected)} 项，复算与原等级“{grade}”一致。"
+    basis = f"必需项缺口 {len(analysis['missing'])} 项，期望项缺口 {len(missing_expected)} 项，复算与原等级「{grade}」一致。"
     return {
         "text": text, "intent": intent,
         "request": {"status": "verified", "reason": "已核对结构化请求、批准定义、观测范围和分析选项。"},

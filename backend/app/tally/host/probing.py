@@ -1,6 +1,7 @@
 """Short, bounded investigations from an actual contribution, not a configured dashboard."""
 from __future__ import annotations
 
+import json
 import sqlite3
 from copy import deepcopy
 from typing import Literal
@@ -303,9 +304,10 @@ def register(plan, source, scope, archive, history, links, continuity):
 
 
 def followup(verdict, history):
-    return ('根据已核查的预测和分歧，仅返回 {"next":"一个可区分剩余解释的下一步取证问题"}。'
-                '优先核查反证和来源矛盾，避免索取已有材料，不给出原因断言。',
-                {"判断": verdict, "已核查": [[i["probe"]["question"], i["finding"]] for i in history]})
+    schema = json.dumps({"next": "一个可区分剩余解释的下一步取证问题"}, ensure_ascii=False, separators=(",", ":"))
+    return (f"根据已核查的预测和分歧，仅返回 {schema}。"
+            "优先核查反证和来源矛盾，避免索取已有材料，不给出原因断言。",
+            {"判断": verdict, "已核查": [[i["probe"]["question"], i["finding"]] for i in history]})
 
 
 async def run(s, p, uid, body):
