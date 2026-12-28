@@ -16,10 +16,10 @@
 ### 判断依据与限度
 
 - 对照[本轮对话](codex://threads/01a2a776-2668-7102-a2c7-58db4c5531ec)和[此前 M6–M10 对话](codex://threads/01a2a746-6d3c-77c1-b831-b1bd22524640)。旧对话中出现过“数字有出处、报告核对通过、业务含义仍然错误”的反馈。这是问题背景，不作为当前版本仍有相同数值错误的证据。
-- 原始产品的工程承诺见 [主线 README L5–16](../../../README.zh-CN.md#L5)。受控编排、证据追溯、固定版本和人类批准值得保留。面向陌生企业的学习能力是本轮明确的更高验收标准。两者结合，要求平台既能解释一个数字怎样得到，也能解释它为何对应用户所指的业务。
-- 产品 V1 直接把“第二次搭建和第一次升级”列为价值检验，见 [产品 V1 L3–11](../../../outputs/AgentLab-Product-V1.md#L3)、[产品 V1 L333–354](../../../outputs/AgentLab-Product-V1.md#L333)。V2 在跨客户复用之上增加异常调查、相反证据和修订，已要求上传规范后提取冲突、确认和独立试算，见 [产品 V2 L5–7](../../../outputs/AgentLab-Product-V2.md#L5)、[产品 V2 L51–58](../../../outputs/AgentLab-Product-V2.md#L51)。这意味着 AI 建模与知识演进是早期产品承诺的一部分。此次进一步要求用开发阶段未见过的业务独立检验。
-- 两版架构稿都要求客户差异在核心之外表达。V1 允许部分复杂逻辑由预处理视图提供，V2 记录的工程起点还含当时未提交的源码，见 [架构 V1 L99–109](../../../outputs/AgentLab-Architecture-V1.md#L99)、[架构 V2 L5–9](../../../outputs/AgentLab-Architecture-V2.md#L5) 和 [架构 V2 L71–73](../../../outputs/AgentLab-Architecture-V2.md#L71)。本评审用它们还原产品目标。能力判断只依据当前源码。既有受管视图可复用，但新客户必须请工程师预写核心业务逻辑时，不能计作 AI 自主适配。
-- 正式契约以 [基线 L5–13](../../../docs/tallygraph/README.md#L5) 指向的三卷和手册为准。下文 M、E、A 代表 TSM、TSE、TAE 主规范，J 为联合评审，R01–R19 为其裁决编号。文内链接指向本机工作区，源码行号按受审提交记录。产品和架构原稿取本机留存文本，未将其视为该提交的实现。旧业务分支用提交号、路径和行号标识，避免误跳到当前分支的同名文件。
+- 原始产品的工程承诺见 [主线 README L5–16](../../../README.zh-CN.md#agentlab)。受控编排、证据追溯、固定版本和人类批准值得保留。面向陌生企业的学习能力是本轮明确的更高验收标准。两者结合，要求平台既能解释一个数字怎样得到，也能解释它为何对应用户所指的业务。
+- 产品 V1 直接把“第二次搭建和第一次升级”列为价值检验，见 产品 V1 L3–11（本提交未附原稿 `AgentLab-Product-V1.md`）、产品 V1 L333–354（本提交未附原稿 `AgentLab-Product-V1.md`）。V2 在跨客户复用之上增加异常调查、相反证据和修订，已要求上传规范后提取冲突、确认和独立试算，见 产品 V2 L5–7（本提交未附原稿 `AgentLab-Product-V2.md`）、产品 V2 L51–58（本提交未附原稿 `AgentLab-Product-V2.md`）。这意味着 AI 建模与知识演进是早期产品承诺的一部分。此次进一步要求用开发阶段未见过的业务独立检验。
+- 两版架构稿都要求客户差异在核心之外表达。V1 允许部分复杂逻辑由预处理视图提供，V2 记录的工程起点还含当时未提交的源码，见 架构 V1 L99–109（本提交未附原稿 `AgentLab-Architecture-V1.md`）、架构 V2 L5–9（本提交未附原稿 `AgentLab-Architecture-V2.md`） 和 架构 V2 L71–73（本提交未附原稿 `AgentLab-Architecture-V2.md`）。本评审用它们还原产品目标。能力判断只依据当前源码。既有受管视图可复用，但新客户必须请工程师预写核心业务逻辑时，不能计作 AI 自主适配。
+- 正式契约以 [基线 L5–13](../../../docs/tallygraph/README.md#tallygraph-10-统一开发基线) 指向的三卷和手册为准。下文 M、E、A 代表 TSM、TSE、TAE 主规范，J 为联合评审，R01–R19 为其裁决编号。文内链接指向本机工作区，源码行号按受审提交记录。产品和架构原稿取本机留存文本，未将其视为该提交的实现。旧业务分支用提交号、路径和行号标识，避免误跳到当前分支的同名文件。
 - 本次采用源码静态追踪、契约对照和反例推理。没有切换分支、修改项目文件、重新跑用例或访问生产数据。下述反例说明代码允许何种结果，未声称真实企业已发生这些错误。未知客户盲验尚未开展，不能给出成功率、成熟度百分比或性能承诺。
 
 ### 六项能力的真实成熟度
@@ -37,7 +37,7 @@
 
 ### 偏移发生在哪里
 
-路线图已把“真实资产与条件去向”放在 S0、S1，监控、分发和外部适配放在后段。[实施路线图 L93–119](../../../docs/tallygraph/joint-review-1.0/TallyGraph-Implementation-Roadmap-1.0.md#L93) 还明确示例不能代替实际资产。当前分支已经横向推进到若干 S6、S7 功能，S1 的业务建模与条件闭合、S2 的事实覆盖尚未过关。**缺口出在交付顺序和放行判断**。有一个按钮、一条接口、一份可复算输出，只能证明这条产品路径存在。
+路线图已把“真实资产与条件去向”放在 S0、S1，监控、分发和外部适配放在后段。[实施路线图 L93–119](../../../docs/tallygraph/joint-review-1.0/TallyGraph-Implementation-Roadmap-1.0.md#统一分期与原计划对照) 还明确示例不能代替实际资产。当前分支已经横向推进到若干 S6、S7 功能，S1 的业务建模与条件闭合、S2 的事实覆盖尚未过关。**缺口出在交付顺序和放行判断**。有一个按钮、一条接口、一份可复算输出，只能证明这条产品路径存在。
 
 设计本身也要修订。S7 用第二客户重绑已有模型，能检查迁移，不能检查陌生业务的发现能力。两种验收必须分开。
 
@@ -45,10 +45,10 @@
 
 | 问题起点 | 已有设计明确要求什么 | 还需补足的设计与责任 |
 |---|---|---|
-| 从企业知识直接跳到完整指标草案 | [TSM L370–381](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#L370) 已有发现、消歧、验证、发布、纠正，[TSM L392–405](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#L392) 要求变体和替代规则 | 把主张、矛盾、适用范围、缺失前提与决定定义成有生命周期的记录。宿主处理访谈，TSM 判断每条影响计算的主张能否落进规则，跨文档和修订持续追踪 |
-| 从原话直接跳到可执行请求 | [TSE L28](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#L28)、[TSE L75–85](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#L75)、[TSE L130–134](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#L130) 已要求宿主保存原话、条件来源、澄清和节点实例 | 先找到请求里还没有的要求，再核对已表达的要求。宿主必须交付对原话的解释和未决项，TSE 必须交回每项的实际去向。缺少任意一端都会出现自洽的错答 |
-| 从已读行直接跳到业务全集 | [TSM L96–100](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#L96)、[TSE L254](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#L254)、[联合评审 L264](../../../docs/tallygraph/joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.md#L264) 明确了覆盖责任和独立性 | 缺可执行的应有范围、闭合条件及来源依赖。分开证明“所有已读行被正确分配”“所有应读行已经取得”“上游的业务事实足够可信”。后两项在开放世界中可能永远未知 |
-| 从可执行操作直接跳到成立的结论 | [TSM L261–282](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#L261) 和 [TAE L169–178](../../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.md#L169) 已有逐项判定、方法规划与核验 | 让每项上游证明都指向具体声明。分析保留未决、已驳回、证据冲突与可继续调查的原因。宿主不能再用整次执行或整个面板的成功代替逐项判断 |
+| 从企业知识直接跳到完整指标草案 | [TSM L370–381](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#一份模型如何从资料变成可用定义) 已有发现、消歧、验证、发布、纠正，[TSM L392–405](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#业务规则冲突与实现替代) 要求变体和替代规则 | 把主张、矛盾、适用范围、缺失前提与决定定义成有生命周期的记录。宿主处理访谈，TSM 判断每条影响计算的主张能否落进规则，跨文档和修订持续追踪 |
+| 从原话直接跳到可执行请求 | [TSE L28](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#三个模块各自拥有的决定权)、[TSE L75–85](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#结构化请求-queryrequest)、[TSE L130–134](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#绑定按以下顺序收敛) 已要求宿主保存原话、条件来源、澄清和节点实例 | 先找到请求里还没有的要求，再核对已表达的要求。宿主必须交付对原话的解释和未决项，TSE 必须交回每项的实际去向。缺少任意一端都会出现自洽的错答 |
+| 从已读行直接跳到业务全集 | [TSM L96–100](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#核心对象字典)、[TSE L254](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#明确成员全集和缺失原因)、[联合评审 L264](../../../docs/tallygraph/joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.md#还有四个容易被合计掩盖的问题) 明确了覆盖责任和独立性 | 缺可执行的应有范围、闭合条件及来源依赖。分开证明“所有已读行被正确分配”“所有应读行已经取得”“上游的业务事实足够可信”。后两项在开放世界中可能永远未知 |
+| 从可执行操作直接跳到成立的结论 | [TSM L261–282](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#06从模型推导查询与解释能力) 和 [TAE L169–178](../../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.md#从问题反推一个可执行的步骤图) 已有逐项判定、方法规划与核验 | 让每项上游证明都指向具体声明。分析保留未决、已驳回、证据冲突与可继续调查的原因。宿主不能再用整次执行或整个面板的成功代替逐项判断 |
 | 各入口各自维护正确性 | 联合评审允许原生实现、旧读者和新语义并存 | 明确每个输出的写入权、业务变体、实施版本和读者迁移状态。区分多种等价执行实现与多个相互竞争的业务定义 |
 
 **对本轮工作方式的复盘。** 我之前把“能沿一条已选路径执行、核验和回读”当成继续增加下游能力的理由，对上游业务前提缺少同样严格的检查。接口越完整，同一个未落实的条件就越容易被多个入口一致地传播。接下来每项工程投入都应回答一个问题，它让系统多理解了哪条业务规则、排除了哪种错误答案，或让业务人员能独立完成哪项原先依赖工程师的工作。
@@ -80,7 +80,7 @@
 
 考虑抽象表达 `F(X | P ∧ Q) / F(X | P)`，只显示满足 `D` 的行。`P` 是共同范围，`Q` 只作用于左侧，`D` 只改变展示。若把 `Q` 传给两边，结果可能变成 1。若把 `D` 提前应用，总体又会变化。
 
-- M 已明确不同计算节点可有不同上下文，E 要求每个分支记录条件去向，见 [TSM L168–196](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#L168)、[TSE L146–164](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#L146)。
+- M 已明确不同计算节点可有不同上下文，E 要求每个分支记录条件去向，见 [TSM L168–196](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#业务日与时间窗口)、[TSE L146–164](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#条件及其去向)。
 - 实际 [host/service.py L84–92](../../../backend/app/tally/host/service.py#L84) 对同一端点的每个事实传入同一组请求筛选和分组。[tse/facts.py L107–122](../../../backend/app/tally/tse/facts.py#L107) 在事实层统一匹配。[evaluation.py L12–43](../../../backend/app/tally/tsm/evaluation.py#L12) 只按节点键取一次值，没有对同一引用实例化不同范围。[tse/planning.py L103–108](../../../backend/app/tally/tse/planning.py#L103) 在事实缺分组角色时整体拒绝该分组，这比无依据分摊安全，也说明受管总量与局部分组还不能合法组合。
 - 通过复制事实、预制视图或拆成多个独立指标，可以手工处理部分固定情况。这样做无法推导动态筛选该走哪条路径，也不能证明两个引用是同一输入的不同求值实例。
 
@@ -98,7 +98,7 @@
 | 贡献 | [contributions.py L26–60](../../../backend/app/tally/tae/contributions.py#L26) 分别重构两端基础量，验证净额守恒 | 使用的是同一个已读集合。两期都少一个对象时，成员并集里甚至不会出现它 |
 | 复核 | [host/service.py L223–277](../../../backend/app/tally/host/service.py#L223) 从保留的有效事实重建状态和声明，核实行坐标在回执范围内 | 能复现当时所算内容。未保存所有选择前材料及未入选原因，无法借此重建传输前遗漏和应到事实 |
 
-即使遗漏对象的净影响恰好为零，成员结构、贡献排序、调查路径也可能改变。仅增加总量对账仍不足以证明成员齐全。J 已在 [联合评审 L264](../../../docs/tallygraph/joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.md#L264) 说明这一区别，R09 对业务总体独立证明的要求尚未落实。
+即使遗漏对象的净影响恰好为零，成员结构、贡献排序、调查路径也可能改变。仅增加总量对账仍不足以证明成员齐全。J 已在 [联合评审 L264](../../../docs/tallygraph/joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.md#还有四个容易被合计掩盖的问题) 说明这一区别，R09 对业务总体独立证明的要求尚未落实。
 
 **第二个风险**　[Sources.tsx L105](../../../frontend/src/pages/tally/Sources.tsx#L105) 可全局确认缺席即零暴露。[tse/aggregate.py L55–75](../../../backend/app/tally/tse/aggregate.py#L55)、[contributions.py L71–94](../../../backend/app/tally/tae/contributions.py#L71) 有缺失拦截和分母保护，但获准的 `structural_zero` 策略可能代替某成员某时段实际缺席原因的证据。进入、退出、无资格和漏报需要逐期判定。**声明允许怎样处理已证明的零，不能制造零的证明。**
 
@@ -108,7 +108,7 @@
 
 ### 3.1　TSM 的可执行边界
 
-M 的最小对象集合见 [TSM L83–100](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#L83)，五种关系见 [TSM L122–145](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#L122)。下表依据字段在下游的实际用途判定。序列化、进入摘要、作为展示文字和参与计算是不同能力。
+M 的最小对象集合见 [TSM L83–100](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#核心对象字典)，五种关系见 [TSM L122–145](../../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md#03同一套定义的五种关系视图)。下表依据字段在下游的实际用途判定。序列化、进入摘要、作为展示文字和参与计算是不同能力。
 
 | 业务能力 | 实际生效 | 尚停在描述、校验或局部实现 |
 |---|---|---|
@@ -124,7 +124,7 @@ M 的最小对象集合见 [TSM L83–100](../../../outputs/tallygraph-semantic-
 
 **两个被字段名称掩盖的风险。** [tse/aggregate.py L20–39](../../../backend/app/tally/tse/aggregate.py#L20) 中 `distinct` 统计原始类型和值的组合。它可用于一个已对齐的唯一键，未解决跨来源的同一成员识别。[tse/aggregate.py L81–88](../../../backend/app/tally/tse/aggregate.py#L81) 对跨事实分组先用成员元组相合，再要求标签相同。标签一致不能证明来自同一身份域，改名也未必表示身份发生变化。[tse/facts.py L109–115](../../../backend/app/tally/tse/facts.py#L109) 在同一期内会拒绝同一成员出现两个标签。这些行为需要由生效期明确的身份和别名规则决定。
 
-再看时点量。[tse/aggregate.py L44–49](../../../backend/app/tally/tse/aggregate.py#L44) 取得格内最晚时刻的一个值。若多个对象各自最后一次有效记录的时间不同，在父级直接求最晚时刻会丢掉其他对象。[TSE L263](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#L263) 要求先保留逐对象状态，再按获准的轴合并。当前 [tse/planning.py L99–103](../../../backend/app/tally/tse/planning.py#L99) 已限制一类合并，但原值如何定义仍需显式区分“整个格最后一次观测”和“每个对象的末态汇总”。
+再看时点量。[tse/aggregate.py L44–49](../../../backend/app/tally/tse/aggregate.py#L44) 取得格内最晚时刻的一个值。若多个对象各自最后一次有效记录的时间不同，在父级直接求最晚时刻会丢掉其他对象。[TSE L263](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#状态决定可以做的优化) 要求先保留逐对象状态，再按获准的轴合并。当前 [tse/planning.py L99–103](../../../backend/app/tally/tse/planning.py#L99) 已限制一类合并，但原值如何定义仍需显式区分“整个格最后一次观测”和“每个对象的末态汇总”。
 
 **综合判断**　现有元模型适合表达由人事先整理好的部分事实和算术关系。它无法系统地回答“此角色可以沿哪条路径映射、在哪个时间粒度、以什么资格总体、对哪个节点应用哪条规则”。再增加指标字段或公式枚举不能补齐这组能力。
 
@@ -132,7 +132,7 @@ M 的最小对象集合见 [TSM L83–100](../../../outputs/tallygraph-semantic-
 
 [host/service.py L48–75](../../../backend/app/tally/host/service.py#L48) 的顺序符合 R05。先绑定请求，再问 TAE 需要什么材料，再选择实施路径。[tse/planning.py L122–185](../../../backend/app/tally/tse/planning.py#L122) 构造每条路径的条件、输入、分组与成本。[reader.py L112–136](../../../backend/app/tally/tse/reader.py#L112) 为同源分支生成互不碰撞的投影列，合并读取，只有受限日期条件可以下推。大部分有效性筛选、成员映射和状态聚合在应用进程完成。多事实分别处理避免了直接明细连接造成的一类重复计数。
 
-E 要求绑定、逻辑计划、物理计划可分别核查，节点带业务语义和证明责任，见 [TSE L166–210](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#L166)、[TSE L214–253](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#L214)。当前 `steps` 是步骤名称列表，真正的顺序存在 Python 函数中。没有通用关系路径搜索、粒度变化、规则重写与等价检查。随着数据规模增大，明细搬运还会触及读取预算。当前拒绝截断是正确行为。下推优化要在语义等价可证之后进行。
+E 要求绑定、逻辑计划、物理计划可分别核查，节点带业务语义和证明责任，见 [TSE L166–210](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#04逻辑计划与算子契约)、[TSE L214–253](../../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md#05路径粒度和多事实规划)。当前 `steps` 是步骤名称列表，真正的顺序存在 Python 函数中。没有通用关系路径搜索、粒度变化、规则重写与等价检查。随着数据规模增大，明细搬运还会触及读取预算。当前拒绝截断是正确行为。下推优化要在语义等价可证之后进行。
 
 固定工作流会核发布事件、执行坐标、口径卡、入参和查询回执，这是重要资产。[native.py L74–104](../../../backend/app/tally/host/native.py#L74)、[native.py L126–154](../../../backend/app/tally/host/native.py#L126) 中标量路径直接给工作流端点设置覆盖为真。它能证明本次固定执行成功，但不会由此额外获得原工作流未提供的业务总体证明。应把“接口按契约返回标量”与“标量覆盖业务总体”分成两项证据。
 
@@ -147,13 +147,13 @@ E 要求绑定、逻辑计划、物理计划可分别核查，节点带业务语
 | C09 调查 | 从贡献或独立授权对象起步，区分事件时间与已知时间，核对支持、反证、冲突、区间交并和已有响应，可追加修订。[host/investigation.py L69–155](../../../backend/app/tally/host/investigation.py#L69) | 预列假设和状态匹配占主导。缺竞争解释的分别预测、反证选择、追查计划迭代和经验转化 |
 | C10 口径演进 | 两格重述、三格顺序法和四格对称法可区分，交叉求值前核共同域。[host/versions.py L28–79](../../../backend/app/tally/host/versions.py#L28) | 仅部分公式变化可重用保留材料。资格、映射、日历或事实选择变化通常要另取数据。明确拒绝不相容输入应保留 |
 
-[requirements.py L7–36](../../../backend/app/tally/tae/requirements.py#L7) 把请求操作展开为预设材料名和基础量列表。[drivers.py L21–71](../../../backend/app/tally/tae/drivers.py#L21) 从已有 C05、C06 结果计算权重、组内或净贡献信号，按固定类别、信号、幅度和成本排序。与 [TAE L168–206](../../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.md#L168)、[TAE L415–443](../../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.md#L415) 规定的搜索、方法选择及多轮调查相比，缺口是从问题与企业知识推导下一步，尤其是选择哪些证据最可能推翻当前解释。
+[requirements.py L7–36](../../../backend/app/tally/tae/requirements.py#L7) 把请求操作展开为预设材料名和基础量列表。[drivers.py L21–71](../../../backend/app/tally/tae/drivers.py#L21) 从已有 C05、C06 结果计算权重、组内或净贡献信号，按固定类别、信号、幅度和成本排序。与 [TAE L168–206](../../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.md#从问题反推一个可执行的步骤图)、[TAE L415–443](../../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.md#将为什么缩小成能被反驳的命题) 规定的搜索、方法选择及多轮调查相比，缺口是从问题与企业知识推导下一步，尤其是选择哪些证据最可能推翻当前解释。
 
 ### 3.4　“通过”在不同页面上会被误读
 
 [tae/investigation.py L82–130](../../../backend/app/tally/tae/investigation.py#L82) 先根据支持和反证决定方向，再计算适用窗口和覆盖。存在支持但没有匹配窗口时，同时出现 `supported` 与 `missing_prerequisite` 是可能的。它可以表示有支持性记录且尚缺作用条件。不能把这个字段单独解释成机制成立。
 
-[tae/analysis.py L51–53](../../../backend/app/tally/tae/analysis.py#L51) 构造的声明状态为 `verified`。[reports.py L68–100](../../../backend/app/tally/host/reports.py#L68) 对调查和跨版面板先赋 `formal`，组合时不逐一核对调查目标要求的必要证据。[issuance.py L484–525](../../../backend/app/engine/issuance.py#L484) 本身接受必需项、期望项、未决和缺口，但必须由上游准确传入。完整交付一份“仍未确定”的核查记录可以合理，A 的 [TAE L538](../../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.md#L538) 明确允许。**当前缺少的是按交付目的区分“核查过程完整”“存在支持记录”“机制已获佐证”的可执行条件。** 这一点应在声明生成时处理，不能只换页面文案。
+[tae/analysis.py L51–53](../../../backend/app/tally/tae/analysis.py#L51) 构造的声明状态为 `verified`。[reports.py L68–100](../../../backend/app/tally/host/reports.py#L68) 对调查和跨版面板先赋 `formal`，组合时不逐一核对调查目标要求的必要证据。[issuance.py L484–525](../../../backend/app/engine/issuance.py#L484) 本身接受必需项、期望项、未决和缺口，但必须由上游准确传入。完整交付一份“仍未确定”的核查记录可以合理，A 的 [TAE L538](../../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.md#逐条声明与宿主三档出具r14) 明确允许。**当前缺少的是按交付目的区分“核查过程完整”“存在支持记录”“机制已获佐证”的可执行条件。** 这一点应在声明生成时处理，不能只换页面文案。
 
 ## 4　平台现在有几套业务判定
 
@@ -162,7 +162,7 @@ E 要求绑定、逻辑计划、物理计划可分别核查，节点带业务语
 - **原问数归因。** [turn_attribution.py L407–485](../../../backend/app/chat/turn_attribution.py#L407) 依赖原生语义指标、会话线索和查询证据，调用 [attribution/__init__.py L386–425](../../../packages/harness/src/agentlab_harness/attribution/__init__.py#L386) 的 L0–L3 流程。[diagnostics.py L196–215](../../../packages/harness/src/agentlab_harness/attribution/diagnostics.py#L196) 在无维度可映射时返回空筛选。对显式筛选不认识的维度会继续处理其他项，最终只交回能识别的子集。这是另一条可丢条件的路径，发生于已经结构化的输入。不能只修新入口。
 - **语义工作台。** [ChatPage.tsx L270–274](../../../frontend/src/pages/ChatPage.tsx#L270) 与 [CaliberCatalog.tsx L263](../../../frontend/src/pages/ledger/CaliberCatalog.tsx#L263) 提供跳转。Tally 路径走自己的发布、规划、观测、分析和复核。新节点与接口已能复用一部分服务，见 [nodes/tally.py L12](../../../backend/app/engine/nodes/tally.py#L12)、[gateway.py L52–99](../../../backend/app/tally/host/gateway.py#L52)。链接和共享接口不能保证旧问数、旧分析卡和工作流都使用同一口径。
 - **独立指标和口径卡。** [models_metrics.py L22–63](../../../backend/app/db/models_metrics.py#L22) 维护启用的指标表达式、模板、维度和驱动关系。[semantic_metrics.py L1423–1479](../../../backend/app/data/semantic_metrics.py#L1423) 的固定行偏移和从结果列求占比有特定适用域。[importer.py L55–127](../../../backend/app/tally/tsm/importer.py#L55) 只转换受限表达式，并提示核对单位、空值及原关系。[host/governance.py L35–51](../../../backend/app/tally/host/governance.py#L35) 在发布时核对原指标版本与内容，运行时检查启用状态。固定旧定义重放有道理，但若旧入口用新指标、Tally 入口引用旧发布，必须显式给出分歧和选择。
-- **实体和目录。** [models_ontology.py L21–49](../../../backend/app/db/models_ontology.py#L21) 已维护别名、成员、关系、事件绑定、动作和约束。[ontology_probe.py L30](../../../backend/app/data/ontology_probe.py#L30) 及其余探针能为关系提供校验线索。导入时取一个实体键，不等于把这些角色和约束变成计算依据。[TSM 手册 L216–229](../../../outputs/tallygraph-semantic-model-1.0/TSM-1.0-Design-Workbook.md#L216) 本已要求补足这座桥。
+- **实体和目录。** [models_ontology.py L21–49](../../../backend/app/db/models_ontology.py#L21) 已维护别名、成员、关系、事件绑定、动作和约束。[ontology_probe.py L30](../../../backend/app/data/ontology_probe.py#L30) 及其余探针能为关系提供校验线索。导入时取一个实体键，不等于把这些角色和约束变成计算依据。[TSM 手册 L216–229](../../../outputs/tallygraph-semantic-model-1.0/TSM-1.0-Design-Workbook.md#现有资产如何进入模型) 本已要求补足这座桥。
 - **客户隔离和迁移。** [models_tally.py L25–55](../../../backend/app/db/models_tally.py#L25) 中 `space_id` 参与版本组织，[host/access.py L66–113](../../../backend/app/tally/host/access.py#L66) 的访问主要依赖角色、读者和群组。现有依据不足以认定一个空间键能提供完整的租户隔离。[api/tally.py L133–137](../../../backend/app/api/tally.py#L133) 只导出模型，优于连绑定一起复制，但模型仍可能含负责人、原文、实际成员、状态码和调查规则。导出不含连接信息，仍不等于可以跨企业传播。
 
 ### 4.2　硬编码和技术债应按影响处理
@@ -479,11 +479,11 @@ E 要求绑定、逻辑计划、物理计划可分别核查，节点带业务语
 
 **数据源无关的边界。** 由已有适配器声明读取、时间、精度、标识符、空值、快照、修订、授权和可返回的证据能力。核心从所需语义操作反推必需能力。受限数据源可以交出能证明的子结果，再由受管执行层合法补齐。缺少连接器属于接入缺口，缺少业务规则表达属于模型缺口。二者分开记录。把客户业务判断藏进连接器、专用视图或数据预处理作业，仍算客户定制。客户已有正式资产可以接入，须说明其定义、前置工作和可核验的上限。
 
-**开源方案定位。** 延续 [实施路线图 L81–84](../../../docs/tallygraph/joint-review-1.0/TallyGraph-Implementation-Roadmap-1.0.md#L81)。吸收 MetricFlow 的依赖与粒度规划、Wren Core 的模型映射与重写边界、WisePizza 的组合提名、DoWhy 的因果问题分层和反驳意识。只在实际资产和方法前提明确时接入相应适配器。[semantic_interchange.py L814](../../../backend/app/data/semantic_interchange.py#L814) 已有交换入口，[TSE 手册 L133–149](../../../outputs/tallygraph-semantic-engine-1.0/TSE-1.0-Adapters-and-Execution.md#L133) 规定等价与覆盖检查，[TAE 手册 L64–78](../../../outputs/tallygraph-attribution-engine-1.0/TAE-1.0-Adapters-and-Investigation.md#L64) 区分不同研究目标。外部工具无法替企业决定总体、签发批准、证明缺报已经消除或替代业务确认。
+**开源方案定位。** 延续 [实施路线图 L81–84](../../../docs/tallygraph/joint-review-1.0/TallyGraph-Implementation-Roadmap-1.0.md#四类开源能力怎样排期)。吸收 MetricFlow 的依赖与粒度规划、Wren Core 的模型映射与重写边界、WisePizza 的组合提名、DoWhy 的因果问题分层和反驳意识。只在实际资产和方法前提明确时接入相应适配器。[semantic_interchange.py L814](../../../backend/app/data/semantic_interchange.py#L814) 已有交换入口，[TSE 手册 L133–149](../../../outputs/tallygraph-semantic-engine-1.0/TSE-1.0-Adapters-and-Execution.md#13适配器怎么选怎么共存) 规定等价与覆盖检查，[TAE 手册 L64–78](../../../outputs/tallygraph-attribution-engine-1.0/TAE-1.0-Adapters-and-Investigation.md#12dowhy-适配与因果边界) 区分不同研究目标。外部工具无法替企业决定总体、签发批准、证明缺报已经消除或替代业务确认。
 
 ### 10.3　联合评审 19 项裁决的复审结果
 
-本表评定的是实现路径与契约的对应度，不能当作部署验收通过清单。原裁决见 [联合评审 L46–76](../../../docs/tallygraph/joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.md#L46)。
+本表评定的是实现路径与契约的对应度，不能当作部署验收通过清单。原裁决见 [联合评审 L46–76](../../../docs/tallygraph/joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.md#原稿四处差异及统一规则)。
 
 | 裁决 | 当前判断与处置 |
 |---|---|
