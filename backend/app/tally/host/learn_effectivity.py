@@ -138,10 +138,16 @@ def resolve(book):
             # An amendment can itself be withdrawn. Preserve its effect on
             # the former rule: annulment alone cannot restore that rule.
             targets = claims.pop(atom, set()) | changes.get(atom, set())
+            opposition = spans(notices)
             for i in targets:
-                rows[i] = rows[i].retired_by(*spans(notices))
+                rows[i] = rows[i].retired_by(*opposition)
             for i in renewed.get(atom, ()):
-                rows[i] = replace(rows[i], opposition=spans(notices))
+                # A fresh assertion overcomes earlier objections only. Keep
+                # them visible, but only subsequent notices retire this span.
+                later = [s for s in opposition if s[0] >= rows[i].end]
+                if later:
+                    rows[i] = rows[i].retired_by(*later)
+                rows[i] = replace(rows[i], opposition=opposition)
 
         for axis in dict.fromkeys(family(atom[0]) for atom in changes):
             revised = [atom for atom in changes if family(atom[0]) == axis]
