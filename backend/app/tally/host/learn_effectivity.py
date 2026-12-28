@@ -14,20 +14,36 @@ from .learn_claim_guard import family
 from .learn_decision import affirmative, parse
 from .learn_evidence import _CORRECTION, _REINSTATE, named
 from .learn_review import INPUTS, anchors, conflict_pairs
-from .learn_sources import CURRENT, _GOVERNING, prose, root
+from .learn_sources import CURRENT, _GOVERNING, prose, roles, root
 
 
 def _subject(book, need, raw):
     """A name shared by physical relations cannot identify a change target."""
     owners = {k for k, t in book.tables.items() if need.field in t["columns"]}
-    names = named(prose(raw), book.tables)
+    # Neither the column nor a code inside its operand names a relation.
+    lo, hi = need.span
+    visible = prose(raw)
+    prefix = visible[:lo - need.start]
+    names = named(prefix + " " + visible[hi - need.start:], book.tables)
     if names:
         owners &= names
-    if len(owners) == 1:
-        return next(iter(owners)), need.slot, need.period
+    if len(owners) != 1:
+        return
+    owner, = owners
+    # Only a whole catalog identifier before the operand can qualify it.
+    # Never consume an alias embedded in prose, another role or a column.
+    qualifier = None
+    if names == owners:
+        labels = {owner, book.tables[owner].get("table")}
+        tokens = [m for m in re.finditer(r"\S+", prefix) if m[0] in labels]
+        if len(tokens) == 1:
+            token, = tokens
+            if not (roles(token[0]) or book.fields(token[0])):
+                qualifier = token.span()
+    return (owner, need.slot, need.period), qualifier
 
 
-def _action(book, row, need):
+def _action(book, row, need, qualifier):
     """Use the existing complete speech frame and original operand offsets."""
     from .learn_knowledge import ASIDE
 
@@ -63,6 +79,10 @@ def _action(book, row, need):
     if not start <= lo < hi <= start + len(body):
         return
     local = replace(need, span=(lo-start, hi-start))
+    if qualifier:
+        a, b = (row.start + pos - start for pos in qualifier)
+        if 0 <= a < b <= local.span[0]:
+            body = body[:a] + " " * (b-a) + body[b:]
     if affirmative(replace(piece, act="statement", body=body), [local]):
         return "reference" if reported else act
 
@@ -86,8 +106,11 @@ def _declarations(book, rows):
                 or n.disjunct or root(n.slot) not in INPUTS):
             continue
         raw = book.text[row.start:row.end]
-        key = _subject(book, n, raw)
-        if key and (act := _action(book, row, n)):
+        subject = _subject(book, n, raw)
+        if not subject:
+            continue
+        key, qualifier = subject
+        if act := _action(book, row, n, qualifier):
             yield key, i, act, n
 
 
