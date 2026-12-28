@@ -8,6 +8,7 @@ from typing import Any
 from ..contracts import Constraint, Json, Period, condition, digest, require
 from .request import Request, tree
 from ..tsm.binding import Definition, Tables, Workflow
+from ..tsm.predicates import literals, member_filter
 from .materials import negotiate
 from .calendar import resolve
 
@@ -36,12 +37,8 @@ def bind(d: Definition, q: Request, purpose: str) -> Bound:
             "unknown_role", "该版本没有对应的角色或维度。请明确业务范围。")
     if hasattr(d, "program"):
         require(d.program.domains, "untyped_release", "旧学习发布缺少类型约定。请从原定义修订并重新试算。")
-        tree(q)
-        from ..tsm.knowledge import Test
-        from ..tsm.predicates import literals
-        for atom in q.filters:
-            col = d.program.roles[atom.dimension]
-            literals(Test(field=col, op="in", values=atom.members), d.program.domains[col])
+        for atom in member_filter(q.filters, tree(q), program=d.program).terms:
+            literals(atom, atom.domain)
     else:
         require(getattr(q, "logic", None) is None, "unsupported_logic", "该历史格式不能承载条件树。")
     for key, dim in m.dimensions.items():

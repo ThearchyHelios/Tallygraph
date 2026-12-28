@@ -9,26 +9,16 @@ from typing import Any, Iterable
 from ..contracts import Constraint, Json, Refusal, digest, number, require
 from ..tsm.binding import Calendar, FactBinding, Predicate, Role
 from ..tsm.model import Fact, ModelRevision
-from ..tsm.predicates import reject_float
+from ..tsm import predicates as pred
 from .calendar import instant, locate, shift
 
 
 def accepts(value: Any, predicate: Predicate) -> bool:
-    op, values = predicate.op, predicate.values
-    if op == "is_null":
-        return value is None
-    if op == "present" or value is None:
-        return value is not None
-    if op in ("in", "not_in"):
-        same = any(accepts(value, Predicate(column=predicate.column, op="eq", values=[v])) for v in values)
-        return same if op == "in" else not same
-    a, b = (str(value), values[0]) if isinstance(values[0], str) else (number(int(value) if isinstance(value, bool)
-                                                                    else value), number(int(values[0])))
-    return {"eq": a == b, "ne": a != b, "lt": a < b, "gt": a > b, "le": a <= b, "ge": a >= b}[op]
+    return pred.source_condition(predicate).truth({predicate.column: value}) is True
 
 
 def match(filters: list[Constraint], members: dict[str, str]) -> bool:
-    return all((members[f.dimension] in f.members) == (f.op == "in") for f in filters)
+    return pred.member_filter(filters).truth(members) is True
 
 
 def role_value(role: Role, row: Json, day: date, at: datetime, cal: Calendar, *,
@@ -38,6 +28,7 @@ def role_value(role: Role, row: Json, day: date, at: datetime, cal: Calendar, *,
     if role.derive_shift:
         value = shift(day, at, cal)
         return value, value
+    require(role.column in row, "missing_field", "缺少成员字段，不能代作未归属。")
     raw = row[role.column]
     if raw is None or not str(raw).strip():
         require(allow_unknown, "unknown_member", "有计入事实缺少成员身份，不能丢弃未知成员。")
@@ -46,6 +37,7 @@ def role_value(role: Role, row: Json, day: date, at: datetime, cal: Calendar, *,
     if not role.mapping:
         require(member != "__unknown__", "reserved_member", "来源编码与保留的未归属成员冲突。")
         return member, member
+    require(not role.parent_column or role.parent_column in row, "missing_field", "缺少父级成员字段。")
     parent = str(row[role.parent_column]) if role.parent_column else None
     hits = [r for r in role.mapping if r.source_value == member and r.parent == parent
             and (not r.valid or r.valid.start <= day < r.valid.end)]
@@ -64,7 +56,7 @@ def effective(records: list[Json], link: FactBinding, fact: Fact, calendar: Cale
     for item in records:
         row = item["row"]
         for value in row.values():
-            reject_float(value)
+            pred.reject_float(value)
         if link.known_at:
             known = instant(row[link.known_at], calendar, kind=link.known_at_kind)
             if as_of and known > as_of:
@@ -100,9 +92,14 @@ def materialize(model: ModelRevision, fact_id: str, link: FactBinding, records: 
     fact = model.facts[fact_id]
     collected: dict[str, list[Json]] = {side: [] for side in windows}
     labels: dict[str, dict[str, str]] = defaultdict(dict)
+    source = [pred.source_condition(p) for p in link.predicates]
+    membership = pred.Membership(pred.fixed_population(fact.population), pred.member_filter(filters))
+    relevant = sorted(set(groups) | {c.dimension for c in filters} | set(fact.population))
     for key, item in effective(records, link, fact, calendar, as_of):
         row = item["row"]
-        if not all(accepts(row[p.column], p) for p in link.predicates):
+        # Each complete source restriction is a WHERE gate. Only TRUE retains
+        # the effective revision, including for negated and mixed-type tests.
+        if not all(condition.truth(row) is True for condition in source):
             continue
         day, at = locate(row[link.date_column], link.date_kind, calendar)
         date_text = day.isoformat()
@@ -110,14 +107,14 @@ def materialize(model: ModelRevision, fact_id: str, link: FactBinding, records: 
         if not sides:
             continue
         members = {}
-        relevant = set(groups) | {c.dimension for c in filters} | set(fact.population)
-        for dimension in sorted(relevant):
+        for dimension in relevant:
             member, label = role_value(link.roles[dimension], row, day, at, calendar,
                                        allow_unknown=model.dimensions[dimension].allow_unknown)
             members[dimension] = member
             prior = labels[dimension].setdefault(member, label)
             require(prior == label, "member_label_conflict", "同一成员在选定区间内有不同标签，请确认映射。")
-        if not match(filters, members) or not all(members[k] in values for k, values in fact.population.items()):
+        _, selected = membership.classify(members)
+        if not selected:
             continue
         fields = {k: row[col] for k, col in link.fields.items()}
         clock = {}

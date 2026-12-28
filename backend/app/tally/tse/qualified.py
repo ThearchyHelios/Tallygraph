@@ -15,19 +15,18 @@ from . import aggregate
 from .calendar import resolve
 
 
+def _example_domain(value):
+    return pred.domain("BOOLEAN" if type(value) is bool else "INTEGER" if type(value) is int else "TEXT")
+
+
 def test(atom: Test, value, spec=None):
-    if spec is None:
-        physical = "BOOLEAN" if type(value) is bool else "INTEGER" if type(value) is int else "TEXT"
-        spec = pred.domain(physical)
-    return pred.compare(atom, value, spec)
+    return pred.compare(atom, value, spec if spec is not None else _example_domain(value))
 
 
 def matches(expr: Expression, row: Json, domains=None):
-    root, atoms = pred.expression(expr)
-    verdict = pred.evaluate(root, lambda i: test(atoms[i], row[atoms[i].field],
-                                                domains[atoms[i].field] if domains else None))
-    require(verdict is not None, "unknown_membership", "条件依赖的值缺失，不能按不符合处理。请补值或说明空值语义。")
-    return verdict
+    if domains is None:
+        domains = {field: _example_domain(value) for field, value in row.items()}
+    return pred.condition(expr, domains).matches(row)
 
 
 def business_day(row, relation, calendar, domains):
@@ -149,36 +148,33 @@ def observe(d: Scoped, raw, window, *, batch=None):
 
 def _members(d, actual, window, proof, filters, logic):
     pg, rule = d.program, d.program.rule
-    if logic is None:
-        logic = pred.conjunction(list(range(len(filters))))
-    pred.validate(logic, len(filters))
-    atoms = [Test(field=pg.roles[f.dimension], op="in" if f.op == "in" else "not_in",
-                  values=f.members) for f in filters]
-    for atom in atoms:
-        spec = pg.domains[atom.field]
-        domain = {spec.read(i["row"][atom.field]) for i in actual.values()}
-        require(set(pred.literals(atom, spec)) <= domain, "member_unconfirmed",
+    scope = pred.member_filter(filters, logic, program=pg)
+    logic = scope.logic
+    for atom in scope.terms:
+        observed = {atom.domain.read(atom.raw(i["row"])) for i in actual.values()}
+        require(atom.constants <= observed, "member_unconfirmed",
                 "限定成员在该期没有依据，请核对编码或是否适用。")
     rows, membership = [], {}
     inputs = rule.inputs()
+    membership_rule = pred.Membership(pred.condition(rule.population, pg.domains), scope)
+    conditions = {name: pred.condition(term.where, pg.domains) for name, term in inputs.items()}
     footprint = Counter({key: 0 for key in inputs})
     zeros = Counter({key: 0 for key in inputs})
     population = selected = 0
     for key, item in sorted(actual.items()):
         row = item["row"]
-        state = membership[key] = {"scope": False, "population": matches(rule.population, row, pg.domains)}
-        if not state["population"]:
+        included, hit = membership_rule.classify(row)
+        state = membership[key] = {"scope": hit, "population": included}
+        if not included:
             continue
         population += 1
-        hit = pred.evaluate(logic, lambda i: test(atoms[i], row[atoms[i].field], pg.domains[atoms[i].field]))
-        require(hit is not None, "unknown_scope", "限定条件结果未知，缺少必要的角色值。")
         if not hit:
             continue
         selected += 1
         values = {}
-        state.update(scope=True, values=values)
+        state["values"] = values
         for name, term in inputs.items():
-            state[name] = matches(term.where, row, pg.domains)
+            state[name] = conditions[name].matches(row)
             if not state[name]:
                 continue
             value = 1 if term.op == "count" else pg.domains[term.field].read(row[term.field])

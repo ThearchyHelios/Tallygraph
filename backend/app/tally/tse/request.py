@@ -4,7 +4,7 @@ from __future__ import annotations
 from pydantic import Field, JsonValue
 
 from ..contracts import Request as BasicRequest, require
-from ..tsm.predicates import conjunction, validate
+from ..tsm.predicates import conjunction, member_filter, validate
 
 
 class Request(BasicRequest):
@@ -28,21 +28,19 @@ def scope(q):
 def member_scope(q, program):
     """Canonical membership for endpoint equality, separate from verbatim occurrence routes."""
     from ..tsm.identity import predicate, slots
-    from ..tsm.knowledge import Test
     from ..contracts import digest
     refs = slots(program)
+    bound = member_filter(q.filters, tree(q), program=program)
+
     def visit(node):
         if type(node) is int:
-            f = q.filters[node]
-            col = program.roles[f.dimension]
-            test = Test(field=col, op="in" if f.op == "in" else "not_in", values=f.members)
-            return digest(predicate(test, program.domains[col], refs[col]))
+            atom = bound.terms[node]
+            return digest(predicate(atom, atom.domain, refs[atom.field]))
         if "not" in node:
             return digest(["not", visit(node["not"])])
         op, children = next(iter(node.items()))
         return digest([op, sorted(set(map(visit, children)))])
-    root = tree(q)
-    return visit(root) if root is not None else None
+    return visit(bound.logic) if bound.logic is not None else None
 
 
 def explain(q, model):

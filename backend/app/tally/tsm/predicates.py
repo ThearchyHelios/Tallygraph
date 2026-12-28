@@ -2,15 +2,16 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import Literal
 
 from pydantic import Field
 
-from ..contracts import Contract, Refusal, exact, number, require
-from .binding import Calendar, DateKind
+from ..contracts import Contract, Json, Refusal, exact, number, require
+from .binding import Calendar, DateKind, Predicate
 
 Kind = Literal["number", "text", "code", "identity", "boolean", "date"]
 INVERSE = {"eq": "ne", "gt": "le", "lt": "ge", "in": "not_in", "present": "is_null"}
@@ -146,14 +147,55 @@ def domain(physical, kind=None, *, date_kind="business_date", calendar=None):
     return Domain(kind=kind, physical=physical)
 
 
+@dataclass(frozen=True, slots=True)
+class _SourceDomain:
+    """tse/2 source predicates use each literal's type, including lexical order.
+
+    Only the manual binding adapter can select this conversion. Scoped fields
+    always use their declared Domain, even when a literal has a different type.
+    """
+    text: bool
+
+    def read(self, raw, *, literal=False):
+        reject_float(raw)
+        if raw is None:
+            return None
+        if self.text:
+            return str(raw)
+        return number(int(raw) if isinstance(raw, bool) else raw)
+
+
 def literals(atom, spec):
-    require(atom.op not in ("gt", "ge", "lt", "le") or spec.kind in ("number", "date"),
+    require(atom.op not in ("gt", "ge", "lt", "le")
+            or isinstance(spec, _SourceDomain) or spec.kind in ("number", "date"),
             "unordered_type", f"{atom.field} 不具备已确认的数值或日期顺序。")
     return tuple(spec.read(v, literal=True) for v in atom.values)
 
 
+@dataclass(frozen=True)
+class _Term:
+    field: str
+    op: str
+    values: tuple
+    domain: Domain | _SourceDomain
+
+    @cached_property
+    def constants(self):
+        # Bound once per occurrence and execution. Keep short-circuited branches lazy.
+        parsed = literals(self, self.domain)
+        return frozenset(parsed) if self.op in ("in", "not_in") else parsed
+
+    def raw(self, row):
+        require(self.field in row, "missing_field", "缺少条件字段，不能代作空值。")
+        return row[self.field]
+
+
 def compare(atom, raw, spec):
-    values = literals(atom, spec)
+    require(atom.op in INVERSE, "logic_op", "未知的比较运算。")
+    if isinstance(spec, _SourceDomain) and raw is None and atom.op not in ("is_null", "present"):
+        # A source WHERE on NULL never attempts numeric conversion.
+        return None
+    values = atom.constants if isinstance(atom, _Term) and atom.domain is spec else literals(atom, spec)
     if atom.op == "is_null":
         return raw is None
     if atom.op == "present":
@@ -243,3 +285,87 @@ def normalize(value, negate=False, depth=0):
         result = [a+b for a in result for b in terms] if product else result + terms
         require(len(result) <= 32 and all(len(t) <= 32 for t in result), "logic_limit", "组合超出可核验范围，需拆分。")
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class PredicateTree:
+    """One occurrence per leaf. Preserve UNKNOWN until the whole tree is decided."""
+    logic: int | Json | None
+    terms: tuple[_Term, ...]
+
+    def __post_init__(self):
+        validate(self.logic, len(self.terms))
+
+    def truth(self, row: Json) -> bool | None:
+        def leaf(i):
+            term = self.terms[i]
+            return compare(term, term.raw(row), term.domain)
+
+        return evaluate(self.logic, leaf)
+
+    def matches(self, row: Json) -> bool:
+        result = self.truth(row)
+        require(result is not None, "unknown_membership", "条件依赖的值缺失，不能按不符合处理。请补值或说明空值语义。")
+        return result
+
+
+def source_condition(predicate: Predicate) -> PredicateTree:
+    """Lower a manual source test without treating NULL as the complement of a match."""
+    field, op, values = predicate.column, predicate.op, predicate.values
+    if op in ("in", "not_in") and not all(isinstance(v, str) for v in values):
+        # A list may mix strings and integers. Retain ordered, lazy conversions
+        # so a match does not attempt to parse later literals against this row.
+        terms = tuple(_Term(field, "eq", (v,), _SourceDomain(isinstance(v, str))) for v in values)
+        root = 0 if len(terms) == 1 else {"any": list(range(len(terms)))}
+        return PredicateTree({"not": root} if op == "not_in" else root, terms)
+    spec = _SourceDomain(bool(values) and isinstance(values[0], str))
+    return PredicateTree(0, (_Term(field, op, tuple(values), spec),))
+
+
+def condition(branches, domains: dict[str, Domain]) -> PredicateTree:
+    root, atoms = expression(branches)
+    require(all(isinstance(domains.get(a.field), Domain) for a in atoms),
+            "untyped_release", "条件字段缺少已确认类型。")
+    return PredicateTree(root, tuple(_Term(a.field, a.op, tuple(a.values), domains[a.field]) for a in atoms))
+
+
+# A manual role has already been resolved to an opaque member ID. It is not
+# the raw source column and must not acquire numeric or calendar conversions.
+_MEMBER = domain("TEXT")
+
+
+def member_filter(filters, logic=None, *, program=None) -> PredicateTree:
+    if logic is None:
+        logic = conjunction(list(range(len(filters))))
+    terms = []
+    for f in filters:
+        require(f.op in ("in", "exclude"), "logic_op", "未知的成员筛选运算。")
+        if program is None:
+            field, spec = f.dimension, _MEMBER
+        else:
+            field = program.roles.get(f.dimension)
+            require(field, "unknown_role", "限定条件缺少已绑定的角色。")
+            spec = program.domains.get(field)
+            require(isinstance(spec, Domain), "untyped_release", "限定字段缺少已确认类型。")
+        op = "in" if f.op == "in" else "not_in"
+        terms.append(_Term(field, op, tuple(f.members), spec))
+    return PredicateTree(logic, tuple(terms))
+
+
+def fixed_population(population: dict[str, list[str]]) -> PredicateTree:
+    terms = tuple(_Term(k, "in", tuple(members), _MEMBER) for k, members in population.items())
+    return PredicateTree(conjunction(list(range(len(terms)))), terms)
+
+
+@dataclass(frozen=True, slots=True)
+class Membership:
+    """Resolve the statistical population before deciding the question's scope."""
+    population: PredicateTree
+    scope: PredicateTree
+
+    def classify(self, row: Json) -> tuple[bool, bool]:
+        if not self.population.matches(row):
+            return False, False
+        selected = self.scope.truth(row)
+        require(selected is not None, "unknown_scope", "限定条件结果未知，缺少必要的角色值。")
+        return True, selected
