@@ -1,11 +1,16 @@
 """Finite predicates. A tree refers to occurrences, never to deduplicated fields."""
 from __future__ import annotations
 
+import re
 from datetime import date
 from decimal import Decimal
+from functools import lru_cache
 from typing import Literal
 
+from pydantic import Field
+
 from ..contracts import Contract, Refusal, exact, number, require
+from .binding import Calendar, DateKind
 
 Kind = Literal["number", "text", "code", "identity", "boolean", "date"]
 INVERSE = {"eq": "ne", "gt": "le", "lt": "ge", "in": "not_in", "present": "is_null"}
@@ -15,13 +20,23 @@ INVERSE.update({b: a for a, b in INVERSE.items()})
 class Domain(Contract):
     kind: Kind
     physical: str
+    date_kind: DateKind = Field(default="business_date", exclude_if=lambda v: v == "business_date")
+    calendar: Calendar | None = Field(default=None, exclude_if=lambda v: v is None)
 
     def read(self, raw, *, literal=False):
+        family = storage(self.physical)
+        reject_float(raw)
         if raw is None:
             return None
         if not literal:
-            family = storage(self.physical)
-            require({"text": isinstance(raw, str), "number": type(raw) in (int, Decimal),
+            if self.date_kind != "business_date" or family == "timestamp":
+                from ..tse.calendar import locate
+                check_clock(self.physical, self.date_kind, self.calendar)
+                require(self.kind == "date", "clock_required", "时间戳仅支持按声明归入业务日。")
+                return locate(raw, self.date_kind, self.calendar)[0]
+            # Native DECIMAL is sealed as lossless decimal text after driver-type verification.
+            numeric = type(raw) in (int, Decimal) or (isinstance(raw, str) and decimal_type(self.physical))
+            require({"text": isinstance(raw, str), "number": numeric,
                      "boolean": type(raw) is bool, "date": type(raw) in (date, str)}[family],
                     "physical_type", f"实收类型不符合 {self.physical}，请核对列类型和精度。")
         if self.kind == "number":
@@ -61,21 +76,69 @@ class Domain(Contract):
         return str(value)
 
 
+FLOAT_REMEDY = "不接收 FLOAT、REAL 或 DOUBLE。二进制浮点不能证明十进制精度，请在上游以原始精确值提供 DECIMAL、整数或经确认的十进制文本。"
+
+
+def reject_float(value):
+    require(not isinstance(value, float), "binary_precision", FLOAT_REMEDY)
+
+
+def decimal_type(physical):
+    return physical.upper().partition("(")[0].strip() in {"DECIMAL", "NUMERIC", "NUMBER"}
+
+
 def storage(physical):
-    name = physical.upper().partition("(")[0].strip()
-    if name in {"INT", "INTEGER", "SMALLINT", "BIGINT", "TINYINT", "DECIMAL", "NUMERIC", "NUMBER"}:
+    require(isinstance(physical, str) and 0 < len(physical) <= 256, "physical_type", "缺少可核对的列类型。")
+    return _storage(physical)
+
+
+@lru_cache(maxsize=256)
+def _storage(physical):
+    spec = " ".join(physical.upper().split())
+    name = spec.partition("(")[0].strip().removesuffix(" UNSIGNED")
+    if name in {"REAL", "DOUBLE", "DOUBLE PRECISION", "FLOAT", "FLOAT4", "FLOAT8",
+                "BINARY_DOUBLE", "BINARY_FLOAT"}:
+        raise Refusal("binary_precision", FLOAT_REMEDY)
+    # Parse storage declarations, including the zone suffix after a precision. Never
+    # accept an unknown type merely because it starts with a supported type name.
+    if re.fullmatch(r"(?:(?:TIMESTAMPTZ|DATETIME)(?:\([0-6]\))?|"
+                    r"TIMESTAMP(?:\([0-6]\))?(?: WITH(?:OUT)? TIME ZONE)?)", spec):
+        return "timestamp"
+    if re.fullmatch(r"(?:INT|INTEGER|SMALLINT|BIGINT|TINYINT|MEDIUMINT)(?:\([0-9]+\))?(?: UNSIGNED)?", spec):
         return "number"
-    if name in {"TEXT", "VARCHAR", "STRING", "CHAR", "NVARCHAR", "CHARACTER VARYING"}:
+    if re.fullmatch(r"(?:DECIMAL|NUMERIC|NUMBER)(?:\([0-9]+(?:, *-?[0-9]+)?\))?(?: UNSIGNED)?", spec):
+        return "number"
+    if re.fullmatch(r"(?:TEXT|LONGTEXT|MEDIUMTEXT|TINYTEXT|VARCHAR2?|STRING|CHAR|NCHAR|NVARCHAR2?|"
+                    r"CHARACTER VARYING)(?:\([0-9]+(?: CHAR| BYTE)?\))?", spec):
         return "text"
-    if name in {"BOOL", "BOOLEAN"}:
+    if spec in {"BOOL", "BOOLEAN"}:
         return "boolean"
-    if name == "DATE":
+    if spec == "DATE":
         return "date"
-    raise Refusal("physical_type", f"尚不能无损绑定 {physical}，请使用精确且可核对的来源。")
+    raise Refusal("physical_type", "尚不能无损绑定此列类型，请使用精确且可核对的来源。")
 
 
-def domain(physical, kind=None):
+def check_clock(physical, date_kind, calendar):
     family = storage(physical)
+    if date_kind == "business_date":
+        require(family in {"date", "text"}, "clock_required",
+                "业务日须为日期。TIMESTAMP 需声明 local_time 或 instant 转换及业务日历时区。")
+        return
+    require(date_kind in {"local_time", "instant"} and calendar and "zone" in calendar.model_fields_set
+            and family in {"timestamp", "text"}, "clock_required", "时间戳须声明转换方式和业务日历时区。")
+    declared = " ".join(physical.upper().split())
+    if " WITH TIME ZONE" in declared or declared.startswith("TIMESTAMPTZ"):
+        require(date_kind == "instant", "unsafe_cast", "带时区时间戳须按实际时刻转换。")
+    if " WITHOUT TIME ZONE" in declared or declared.startswith("DATETIME"):
+        require(date_kind == "local_time", "unsafe_cast", "无偏移时间戳须明确本地日历时区。")
+
+
+def domain(physical, kind=None, *, date_kind="business_date", calendar=None):
+    family = storage(physical)
+    if family == "timestamp" or date_kind != "business_date":
+        check_clock(physical, date_kind, calendar)
+        require(kind == "date", "clock_required", "时间戳仅可显式转换为业务日。")
+        return Domain(kind=kind, physical=physical, date_kind=date_kind, calendar=calendar)
     kind = kind or family
     require(kind == family or (family == "text" and kind in {"code", "identity", "number", "boolean", "date"})
             or (family == "number" and kind in {"code", "identity", "boolean"}),

@@ -9,6 +9,7 @@ from typing import Any, Iterable
 from ..contracts import Constraint, Json, Refusal, digest, number, require
 from ..tsm.binding import Calendar, FactBinding, Predicate, Role
 from ..tsm.model import Fact, ModelRevision
+from ..tsm.predicates import reject_float
 from .calendar import instant, locate, shift
 
 
@@ -62,8 +63,10 @@ def effective(records: list[Json], link: FactBinding, fact: Fact, calendar: Cale
     seen: dict[tuple[str, tuple[Fraction, ...]], str] = {}
     for item in records:
         row = item["row"]
+        for value in row.values():
+            reject_float(value)
         if link.known_at:
-            known = instant(row[link.known_at], calendar)
+            known = instant(row[link.known_at], calendar, kind=link.known_at_kind)
             if as_of and known > as_of:
                 continue
         if not link.key:
@@ -75,6 +78,8 @@ def effective(records: list[Json], link: FactBinding, fact: Fact, calendar: Cale
         order = tuple(number(row[k]) for k in (link.revision, link.tie_breaker) if k)
         key = digest(identity)
         signature = digest(row)
+        require(fact.revision != "unique" or (key, order) not in seen,
+                "duplicate_fact", "声明唯一的计入键出现多次，请核实跨日重复或改用已批准的修订规则。")
         previous = seen.setdefault((key, order), signature)
         require(previous == signature, "revision_conflict", "存在同一事实、同一修订的冲突记录。")
         if fact.revision == "increments":
@@ -115,8 +120,13 @@ def materialize(model: ModelRevision, fact_id: str, link: FactBinding, records: 
         if not match(filters, members) or not all(members[k] in values for k, values in fact.population.items()):
             continue
         fields = {k: row[col] for k, col in link.fields.items()}
+        clock = {}
+        if link.date_kind != "business_date":
+            value = row[link.date_column]
+            clock["source_clock"] = {"kind": link.date_kind,
+                                     "value": value.isoformat() if isinstance(value, datetime) else value}
         for side in sides:
-            collected[side].append({"id": digest([fact_id, link.source_id, key]), "at": at.isoformat(),
+            collected[side].append({**clock, "id": digest([fact_id, link.source_id, key]), "at": at.isoformat(),
                                     "day": date_text, "members": members, "values": fields, "labels": {
                                         g: labels[g][members[g]] for g in groups},
                                     "coordinate": [item["query_id"], item["index"]]})

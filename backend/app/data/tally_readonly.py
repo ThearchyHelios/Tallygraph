@@ -1,0 +1,129 @@
+"""Dedicated Tally projection connections. No general SQL execution entry point.
+
+One connection per dispatch. Refuse unverified setup, close by rollback and discard
+the session (including timeout settings and any SQLite projection functions).
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
+
+from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from . import engine
+
+LOCAL = {"sqlite", "parquet"}
+POSTGRES = {"postgres", "postgresql"}
+MYSQL = {"mysql", "mariadb"}
+SUPPORTED = LOCAL | POSTGRES | MYSQL | {"oracle"}
+
+
+class ReadUnavailable(Exception):
+    """The provider cannot establish the requested read contract."""
+
+
+def check_source(source: Any) -> None:
+    opts = {} if source.options is None else source.options
+    if (source.kind not in SUPPORTED or source.origin not in {"manual", "upload"}
+            or source.readonly is not True or source.enabled is not True
+            or not isinstance(opts, dict) or engine.query_timeout_problem(opts)
+            or engine.mask_columns_problem(opts) or getattr(source, "prelude", None)
+            or getattr(source, "attach", None) or getattr(source, "forbid_schemas", None)):
+        raise ReadUnavailable
+    if source.kind in LOCAL:
+        if opts.keys() - engine._NON_DRIVER_OPTIONS:
+            raise ReadUnavailable
+        if source.origin != "upload" and (not source.database or source.database == ":memory:"):
+            raise ReadUnavailable
+    else:
+        # Driver overrides may change the target, execute session commands or
+        # change how the driver represents values. Accept only reviewed options.
+        allowed = {"charset"} if source.kind in MYSQL else {"service_name", "sid"} if source.kind == "oracle" else set()
+        if opts.keys() - engine._NON_DRIVER_OPTIONS - allowed:
+            raise ReadUnavailable
+    if source.origin == "upload" and source.kind != "sqlite":
+        raise ReadUnavailable
+
+
+async def _setup(conn: AsyncConnection, kind: str, deadline: float) -> None:
+    ms = int(1000 * (deadline - time.monotonic()))
+    if ms <= 0:
+        raise TimeoutError
+    execute = conn.exec_driver_sql
+    if kind in LOCAL:
+        driver = await engine._driver(conn)
+        await driver.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        await execute(f"PRAGMA busy_timeout={ms}")
+        await execute("PRAGMA query_only=ON")
+        if ((await execute("PRAGMA query_only")).scalar_one() != 1
+                or (await execute("PRAGMA busy_timeout")).scalar_one() != ms):
+            raise ReadUnavailable
+        await execute("BEGIN")
+    elif kind in POSTGRES:
+        await execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        await execute(f"SET LOCAL statement_timeout = {ms}")
+        await execute("SET LOCAL TIME ZONE 'UTC'")
+        settings = await execute("SELECT current_setting('transaction_read_only'), "
+                                 "current_setting('TimeZone'), setting::bigint "
+                                 "FROM pg_catalog.pg_settings WHERE name='statement_timeout' AND unit='ms'")
+        if tuple(settings.one()) != ("on", "UTC", ms):
+            raise ReadUnavailable
+    elif kind in MYSQL:
+        maria = conn.dialect.is_mariadb
+        await execute("SET SESSION time_zone = '+00:00'")
+        if maria:
+            await execute(f"SET SESSION max_statement_time = {ms / 1000:.3f}")
+        else:
+            await execute(f"SET SESSION max_execution_time = {ms}")
+        await execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        await execute("START TRANSACTION READ ONLY")
+        settings = await execute(
+            "SELECT @@session.tx_read_only, @@session.time_zone, ROUND(@@session.max_statement_time * 1000)"
+            if maria else "SELECT @@session.transaction_read_only, @@session.time_zone, @@session.max_execution_time"
+        )
+        if tuple(settings.one()) != (1, "+00:00", ms):
+            raise ReadUnavailable
+    elif kind == "oracle":
+        driver = await engine._driver(conn)
+        driver.call_timeout = ms
+        if driver.call_timeout != ms:
+            raise ReadUnavailable
+        # Must be the first transaction statement. Any failure aborts the dispatch.
+        await execute("SET TRANSACTION READ ONLY")
+    else:
+        raise ReadUnavailable
+
+
+@asynccontextmanager
+async def connection(source: Any, seconds: float) -> AsyncIterator[AsyncConnection]:
+    check_source(source)
+    if type(seconds) not in (int, float) or not 0 < seconds <= engine.query_timeout(source):
+        raise ReadUnavailable
+    deadline = time.monotonic() + seconds
+    async with asyncio.timeout(seconds):
+        pin = None
+        if source.origin == "upload":
+            sha = getattr(source, "expected_sha256", None)
+            if not (sha and getattr(source, "immutable", False) and getattr(source, "snapshot_id", None)):
+                raise ReadUnavailable
+            pin = await engine._verify_snapshot(source, sha)
+        url, options = engine.engine_args(source)
+        db = create_async_engine(url, poolclass=NullPool, hide_parameters=True, **options)
+        try:
+            async with db.connect() as conn:
+                try:
+                    await _setup(conn, source.kind, deadline)
+                    if pin and engine._fingerprint(source.database) != pin:
+                        raise ReadUnavailable
+                    yield conn
+                    if pin and engine._fingerprint(source.database) != pin:
+                        raise ReadUnavailable
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
+                finally:
+                    await conn.rollback()
+        finally:
+            await db.dispose()

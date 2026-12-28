@@ -19,6 +19,7 @@ from ..contracts import Json, Refusal, digest, exact, number, require
 from ..tse.planning import Bound, workflow_inputs
 from ..tse.reader import Meter, domain, source_identity
 from ..tsm.binding import Workflow
+from ..tsm.predicates import FLOAT_REMEDY, reject_float
 
 
 async def publication(session: AsyncSession, p: Workflow, principal: Principal, *, formal: bool) -> Json:
@@ -90,6 +91,10 @@ async def verify_original(session: AsyncSession, receipt: Json, principal: Princ
             "card_ambiguous", "无法唯一定位工作流口径卡。")
     payload = sealed.payload_of([receipt["card"]])
     metrics = [x for x in (payload or {}).get("metrics", []) if x["id"] == receipt["output"]]
+    require(receipt["metric"].get("value_type") in {"integer", "decimal"}, "binary_precision", FLOAT_REMEDY)
+    reject_float(receipt["metric"].get("value"))
+    if len(metrics) == 1:
+        reject_float(metrics[0].get("value"))
     require(len(metrics) == 1 and number(metrics[0].get("value")) == number(receipt["metric"]["value"]),
             "metric_changed", "原始口径卡输出与封存标量不一致。")
     for item in receipt["queries"]:
@@ -138,9 +143,10 @@ async def execute(session: AsyncSession, bound: Bound, p: Workflow, choice: Json
                     r["data_version"] == expected[r["data_source"]]) and not r.get("rebound")
                     and r.get("executed_hash") and r.get("parameters", {}).get("inputs_hash") == r.get("planned_inputs_hash")
                     for r in outcome.queries), "execution_changed", "工作流实际来源、快照或参数与已批准选择不符。")
+        reject_float(metric["value"])
+        require(metric["value_type"] != "number", "binary_precision", FLOAT_REMEDY)
         require(metric["id"] == p.metric_id and metric.get("unit", "") == m.unit
-                and (metric["value_type"] in {"integer", "decimal"} or
-                     m.policy.allow_binary_float and metric["value_type"] == "number"),
+                and metric["value_type"] in {"integer", "decimal"},
                 "workflow_value", "原生标量的输出、单位或精度与批准契约不一致。")
         receipt = {"action_id": action_id, "run_id": outcome.run_id, "execution_run_id": outcome.execution_run_id or outcome.run_id,
                    "queries": list(outcome.queries), "publication": outcome.publication,

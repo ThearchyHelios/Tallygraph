@@ -1,0 +1,167 @@
+"""Execute a bound projection only after checking live metadata on its read transaction."""
+from __future__ import annotations
+
+import time
+from datetime import UTC, date, datetime
+from decimal import Decimal
+
+from sqlalchemy import inspect, text
+
+from app.data import engine, introspect, tally_readonly as ro
+from app.data.guard import QueryLimits
+
+from ..contracts import Refusal, digest, number, require
+from ..tsm.binding import FactBinding
+from ..tsm.predicates import reject_float, storage
+from .calendar import locate
+from .projection import Relation, check_source, columns, compile_bound, policies, verify_schema
+
+
+def _reflect(sync, rel):
+    inspector = inspect(sync)
+    entries = inspector.get_columns(rel.name, schema=rel.schema)
+    return {str(c["name"]): introspect.column_entry(c, sync.dialect) for c in entries}
+
+
+async def _metadata(conn, source, rel: Relation, required: set[str]) -> None:
+    """Inspect only bound objects. Failure to read metadata or SELECT privileges is fatal."""
+    kind = source.kind
+    params = {"schema": rel.schema, "name": rel.name}
+    if kind in ro.LOCAL:
+        obj = (await conn.execute(text("SELECT type FROM main.sqlite_schema WHERE name = :name"),
+                                  {"name": rel.name})).scalar_one_or_none()
+        require(obj == ("view" if rel.view else "table"), "schema_changed", "数据库表或视图已变化。")
+        rows = await conn.execute(text("SELECT name, type FROM pragma_table_xinfo(:name, 'main')"),
+                                  {"name": rel.name})
+        live = {k: {"type": v} for k, v in rows}
+    else:
+        live = await conn.run_sync(_reflect, rel)
+        if kind in ro.POSTGRES:
+            permissions = await conn.execute(text("""
+                SELECT a.attname, has_column_privilege(c.oid, a.attnum, 'SELECT'),
+                       row_security_active(c.oid), c.relkind IN ('v', 'm')
+                FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+                WHERE n.nspname=COALESCE(CAST(:schema AS text), current_schema()) AND c.relname=:name
+                AND a.attnum>0 AND NOT a.attisdropped
+                AND (CAST(:schema AS text) IS NOT NULL OR pg_catalog.pg_table_is_visible(c.oid))
+            """), params)
+            granted = {col for col, ok, restricted, view in permissions if ok and not restricted and view == rel.view}
+        elif kind in ro.MYSQL:
+            permissions = await conn.execute(text("""
+                SELECT c.COLUMN_NAME, c.PRIVILEGES, t.ENGINE, t.TABLE_TYPE
+                FROM information_schema.COLUMNS c JOIN information_schema.TABLES t
+                ON c.TABLE_SCHEMA=t.TABLE_SCHEMA AND c.TABLE_NAME=t.TABLE_NAME
+                WHERE c.TABLE_SCHEMA=COALESCE(:schema,DATABASE()) AND c.TABLE_NAME=:name
+            """), params)
+            granted = {col for col, rights, provider, table_type in permissions
+                       if "select" in rights.lower().split(",") and provider == "InnoDB"
+                       and not rel.view and table_type == "BASE TABLE"}
+        elif kind == "oracle":
+            # ALL_TAB_COLUMNS alone can be visible through non-SELECT grants.
+            permissions = await conn.execute(text("""
+                SELECT column_name FROM all_tab_columns c
+                WHERE c.owner=COALESCE(:schema, USER) AND c.table_name=:name AND (
+                  c.owner=USER OR EXISTS (
+                    SELECT 1 FROM all_tab_privs p WHERE p.table_schema=c.owner AND p.table_name=c.table_name
+                    AND p.privilege='SELECT' AND (p.grantee IN (USER,'PUBLIC')
+                    OR p.grantee IN (SELECT role FROM session_roles))))
+            """), {"schema": rel.schema.upper() if rel.schema else None,
+                   "name": rel.name if rel.quoted else rel.name.upper()})
+            granted = {c if c in rel.quoted_columns else c.lower() for c, in permissions}
+        else:
+            raise ro.ReadUnavailable
+        require(required <= granted, "source_permission", "无法证明当前只读账号有完整投影权限。", status=403)
+    require(required <= live.keys(), "schema_changed", "数据库缺少绑定列。")
+    for col in required:
+        actual = live[col]["type"]
+        storage(actual)
+        declared = "".join(actual.upper().split())
+        cached = "".join(rel.types[col].upper().split())
+        require((declared == cached or kind in ro.LOCAL and {declared, cached} == {"INT", "INTEGER"})
+                and bool(live[col].get("quote_name")) == (col in rel.quoted_columns),
+                "schema_changed", "数据库列类型或标识符已改变，请重新同步并确认绑定。")
+
+
+def _wire(value, physical, kind):
+    if value is None:
+        return None
+    reject_float(value)
+    family = storage(physical)
+    if family == "number":
+        require(type(value) in (int, Decimal), "physical_type", "要求精确整数或十进制驱动值。")
+        number(value)
+        return str(value) if isinstance(value, Decimal) else value
+    if family == "boolean" and kind in ro.LOCAL and type(value) is int and value in (0, 1):
+        return bool(value)
+    if family == "timestamp" and kind in ro.MYSQL and physical.upper().startswith("TIMESTAMP"):
+        require(type(value) is datetime and value.tzinfo is None, "native_clock", "驱动的 UTC 时刻类型不明确。")
+        value = value.replace(tzinfo=UTC)  # The connection sets its session to +00:00.
+    if (family == "date" and (type(value) is date or kind == "oracle" and type(value) is datetime)
+            or family == "timestamp" and type(value) is datetime):
+        return value.isoformat()
+    require(family == "text" and isinstance(value, str) or family == "boolean" and type(value) is bool
+            or family in {"date", "timestamp"} and kind in ro.LOCAL and isinstance(value, str),
+            "physical_type", "驱动值与绑定的列类型不一致。")
+    return value
+
+
+def _sqlite_day(link):
+    def day(value):
+        try:
+            return locate(value, link.date_kind, link._calendar)[0].isoformat()
+        except Refusal:
+            # An invalid date is a candidate, never a false predicate. The authorized
+            # rows are checked after RLS, so hidden rows cannot change the outcome.
+            return None
+    return day
+
+
+async def execute(source, branches, periods, principal, limits: QueryLimits, expected_hash: str):
+    # Recompile from typed inputs. No SQL string, fragment or cursor is accepted from a caller.
+    check_source(source, principal)
+    for link in branches.values():
+        verify_schema(source.schema_cache, source, link, windowed=bool(periods))
+    plan = compile_bound(source, branches, periods, principal)
+    require(digest([plan.sql, plan.params]) == expected_hash, "projection_changed", "派发后投影已变化。")
+    started = time.monotonic()
+    collected = engine.RowCollector(limits)
+    try:
+        async with ro.connection(source, limits.timeout_seconds) as conn:
+            for index, (name, link) in enumerate(branches.items()):
+                rel = plan.relations[name]
+                required = set(columns(link)) | {p.column for p in policies(source, rel, principal)}
+                await _metadata(conn, source, rel, required)
+                if source.kind in ro.LOCAL and periods and isinstance(link, FactBinding) and link.date_kind != "business_date":
+                    driver = await engine._driver(conn)
+                    await driver.create_function(f"tg_day_{index}", 1, _sqlite_day(link), deterministic=True)
+            cursor = await conn.stream(text(plan.sql), plan.params)
+            try:
+                names = list(cursor.keys())
+                width = sum(len(columns(link)) for link in branches.values())
+                require([n.lower() for n in names] == ["tg_branch", *(f"tg_{i}" for i in range(1, width+1))],
+                        "invalid_shape", "返回列名、顺序或宽度与编译计划不一致。")
+                async for row in cursor:
+                    require(type(row[0]) is int and row[0] in plan.layout and len(row) == len(names),
+                            "invalid_shape", "数据库返回了计划之外的结果。")
+                    key, positions = plan.layout[row[0]]
+                    values = [row[0]] + [None] * width
+                    for col, i in positions.items():
+                        values[i] = _wire(row[i], plan.relations[key].types[col], source.kind)
+                    if not collected.take(values):
+                        break
+                    if collected.size > limits.max_bytes:
+                        collected.truncated = True
+                        break
+            finally:
+                await cursor.close()
+    except Refusal:
+        raise
+    except TimeoutError:
+        raise Refusal("read_timeout", "只读查询超时，未使用部分结果。") from None
+    except engine.SnapshotTampered:
+        raise Refusal("snapshot_changed", "快照完整性核验失败。") from None
+    except Exception:
+        raise Refusal("read_unavailable", "无法完成严格只读事务、元数据检查或完整查询，未改用其他路径。") from None
+    return engine.QueryResult(columns=names, rows=collected.rows, row_count=len(collected.rows),
+                              truncated=collected.truncated, elapsed_ms=int((time.monotonic()-started)*1000), sql=plan.sql)

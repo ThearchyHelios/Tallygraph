@@ -5,7 +5,7 @@ from datetime import date, time
 from typing import Annotated, Literal, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, Field, PrivateAttr, model_validator
 
 from ..contracts import Constraint, Contract, Key, Label, Member, Period, Purpose, number
 from .model import ModelRevision
@@ -90,19 +90,31 @@ class Predicate(Contract):
         return self
 
 
+DateKind = Literal["business_date", "local_time", "instant"]
+TimeKind = Literal["local_time", "instant"]
+
+
 class FactBinding(TableRef):
+    # Installed from the enclosing approved calendar. Never accepted from an independent query.
+    _calendar: Calendar | None = PrivateAttr(default=None)
     date_column: Column
-    date_kind: Literal["business_date", "local_time", "instant"] = "business_date"
+    date_kind: DateKind = "business_date"
     key: list[Column] = Field(default_factory=list, max_length=10)
     revision: Column | None = None
     tie_breaker: Column | None = None
     cancelled: Column | None = None
     known_at: Column | None = None
+    known_at_kind: TimeKind | None = Field(default=None, exclude_if=lambda v: v is None)
     roles: dict[Key, Role] = Field(default_factory=dict)
     fields: dict[Key, Column] = Field(default_factory=dict)
     predicates: list[Predicate] = Field(default_factory=list, max_length=64)
     # Upstream attestation or key-level completeness within the actual RLS domain.
     proof: str = Field(default="", max_length=1000)
+
+
+class DayBinding(FactBinding):
+    """Only Program.links can lower a roster or detail keyed by (business day, keys)."""
+    _physical: dict[str, str] = PrivateAttr(default_factory=dict)
 
 
 class LegacyMetric(Contract):
@@ -148,6 +160,8 @@ class Workflow(Contract):
 
 
 class EvidenceBinding(TableRef):
+    _calendar: Calendar | None = PrivateAttr(default=None)
+    time_kind: TimeKind | None = Field(default=None, exclude_if=lambda v: v is None)
     role: Literal["event", "window", "response"] = "event"
     accepted: list[Member] = Field(default_factory=list, max_length=40)
     subject: Column
@@ -236,6 +250,28 @@ class BindingRevision(Contract):
     readers: list[Member] = Field(default_factory=list, max_length=500)
     reader_groups: list[Member] = Field(default_factory=list, max_length=200)
     retention_days: int = Field(default=365, ge=1, le=3650)
+
+    @model_validator(mode="after")
+    def clocks(self) -> Self:
+        explicit = "zone" in self.calendar.model_fields_set
+        for path in self.implementations:
+            if isinstance(path, Tables):
+                for link in path.facts.values():
+                    if link.known_at_kind and not link.known_at:
+                        raise ValueError("知识时点转换需要对应的来源列。")
+                    if link.date_kind != "business_date" or link.known_at_kind:
+                        if not explicit:
+                            raise ValueError("时间戳转换须同时明确业务日历时区。")
+                        link._calendar = self.calendar
+                    if len(set(link.key)) != len(link.key):
+                        raise ValueError("计入键列不得重复。")
+        for links in self.evidence.values():
+            for item in links:
+                if item.time_kind:
+                    if not explicit:
+                        raise ValueError("事件时间戳须明确业务日历时区。")
+                    item._calendar = self.calendar
+        return self
 
 
 class Definition(Contract):

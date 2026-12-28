@@ -1,10 +1,10 @@
 """Lower a host-approved scoped expression to the existing reduction and formula kernels."""
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ..contracts import Contract, Json, Key, Member, digest, require
-from .binding import BindingRevision, Column, Definition, FactBinding, Role, TableRef, Tables
+from .binding import BindingRevision, Calendar, Column, DayBinding, Definition, FactBinding, Role, TableRef, Tables
 from .knowledge import Interpretation, Proposal, Relation
 from . import predicates
 from .model import Dimension, Fact, Formula, Measure, ModelRevision, Policy
@@ -31,20 +31,39 @@ class Program(Contract):
             if rel:
                 projected = {self.roles[r] for r in (self.roles if axes is None else axes)}
                 names = sorted(self.rule.columns() | projected) if key == "base" else []
-                result[key] = FactBinding(**self.sources[rel.table].wire(), date_column=rel.day, key=rel.keys,
-                                          fields={f"c{i}": n for i, n in enumerate(names)})
+                types = self.domains if key == "base" else self.control
+                link = DayBinding(**self.sources[rel.table].wire(), date_column=rel.day, date_kind=rel.date_kind,
+                                  key=rel.keys, fields={f"c{i}": n for i, n in enumerate(names)})
+                link._physical = {k: v.physical for k, v in types.items()}
+                if rel.date_kind != "business_date":
+                    clock = types.get(rel.day)
+                    require(clock and clock.date_kind == rel.date_kind and clock.calendar,
+                            "clock_required", "归期转换未与日期字段绑定。")
+                    link._calendar = clock.calendar
+                result[key] = link
         return result
 
 
 class Scoped(Definition):
     program: Program
 
+    @model_validator(mode="after")
+    def bound_clock(self):
+        p = self.program
+        for rel, types in ((p.fact, p.domains), (p.roster, p.control)):
+            if rel and rel.date_kind != "business_date":
+                clock = types.get(rel.day)
+                if (not clock or clock.kind != "date" or clock.date_kind != rel.date_kind
+                        or clock.calendar != self.binding.calendar or "zone" not in self.binding.calendar.model_fields_set):
+                    raise ValueError("业务日历与时间戳字段的转换声明不符。")
+        return self
+
 
 def decode(data: Json) -> Definition:
     return (Scoped if "program" in data else Definition).model_validate(data)
 
 
-def type_rule(proposal, rule, tables):
+def type_rule(proposal, rule, tables, *, calendar=None):
     relation = proposal.fact
     schema = tables[relation.table]["columns"]
     names = rule.columns() | proposal.axes.keys() | {relation.day, *relation.keys}
@@ -54,7 +73,8 @@ def type_rule(proposal, rule, tables):
         fixed = "date" if field == relation.day else "identity" if field in relation.keys else None
         kind = proposal.types.get(field)
         require(not fixed or not kind or kind == fixed, "identity_type", "日期与身份角色不可被其他类型覆盖。")
-        domains[field] = predicates.domain(schema[field], fixed or kind)
+        domains[field] = predicates.domain(schema[field], fixed or kind, calendar=calendar,
+                                           date_kind=relation.date_kind if field == relation.day else "business_date")
     for term in rule.inputs().values():
         if term.field:
             require(domains[term.field].kind == "number", "measure_type",
@@ -67,7 +87,9 @@ def type_rule(proposal, rule, tables):
     if link := proposal.roster:
         schema = tables[link.table]["columns"]
         for field in (*link.keys, link.day):
-            control[field] = predicates.domain(schema[field], "date" if field == link.day else "identity")
+            control[field] = predicates.domain(schema[field], "date" if field == link.day else "identity",
+                                               calendar=calendar,
+                                               date_kind=link.date_kind if field == link.day else "business_date")
     return domains, control
 
 
@@ -77,7 +99,8 @@ def compile_rule(task, index: int, owner: str, *, review=None, readers=(), inher
     proposal = Proposal.model_validate(state["proposal"])
     require(0 <= index < len(proposal.variants), "invalid_choice", "请确认候选版本。")
     rule = proposal.variants[index]
-    domains, control = type_rule(proposal, rule, state["tables"])
+    calendar = Calendar(zone=state["zone"]) if state.get("zone") else Calendar()
+    domains, control = type_rule(proposal, rule, state["tables"], calendar=calendar)
     slots = {col: (inherited or {}).get(col, digest([task.id, task.revision, i]))
              for i, col in enumerate(sorted(domains))}
     roles = {"d_" + slots[col][:24]: col for col in proposal.axes}
@@ -112,7 +135,7 @@ def compile_rule(task, index: int, owner: str, *, review=None, readers=(), inher
     link = program.links()["base"].model_copy(update={
         "fields": fields, "roles": {k: Role(column=c) for k, c in roles.items()}})
     path = Tables(facts={"base": link}, consistency_basis=(review or {}).get("basis", ""))
-    binding = BindingRevision(basis=(review or {}).get("basis", "未审核试算")[:180],
+    binding = BindingRevision(calendar=calendar, basis=(review or {}).get("basis", "未审核试算")[:180],
                               implementations=[path], readers=list(readers),
                               uses=["explore", "workflow", "investigation", "restate"])
     return Scoped(program=program, model=model, binding=binding)

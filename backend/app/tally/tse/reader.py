@@ -12,28 +12,20 @@ from typing import Any, Iterable, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.data import catalog, engine, rls, table_versions
+from app.data import engine, rls, table_versions, tally_readonly as ro
 from app.data.guard import QueryLimits
-from app.data.names import name_key
-from app.data.semantic_metrics import _format_col_ref, _format_table_ref
 from app.db.base import new_id
 from app.db.models import DataSource, SourceSnapshot
 
 from ..contracts import Json, Period, Refusal, digest, require
-from ..tsm.binding import EvidenceBinding, FactBinding, Tables
-
-Link = FactBinding | EvidenceBinding
+from ..tsm.binding import Calendar, DayBinding, Tables
+from . import database, projection as sql_plan
+from .calendar import locate
+from .projection import Link, check_source, verify_schema
 
 
 def columns(link: Link) -> list[str]:
-    if isinstance(link, EvidenceBinding):
-        names = [link.event_id, link.subject, link.start, link.end, link.status, link.known_at, link.origin, link.asset,
-                 link.revision, link.cancelled]
-    else:
-        names = [link.date_column, *link.key, link.revision, link.tie_breaker, link.cancelled, link.known_at,
-                 *(r.column for r in link.roles.values()), *(r.parent_column for r in link.roles.values()),
-                 *link.fields.values(), *(p.column for p in link.predicates)]
-    return sorted({c for c in names if c})
+    return sql_plan.columns(link)
 
 
 def source_identity(source: DataSource) -> str:
@@ -53,27 +45,15 @@ def by_source(links: dict[str, Link]) -> dict[str, dict[str, Link]]:
     return dict(out)
 
 
-def verify_schema(schema: Json, source: DataSource, link: Link) -> str:
-    table = catalog.resolve_table_name(schema, link.table)
-    require(table and table in schema.get("tables", {}), "table_missing",
-            "数据目录没有对应表。请先同步结构并核对绑定。")
-    metadata = schema["tables"][table]
-    available = {str(c["name"]): str(c.get("type", "")) for c in metadata.get("columns", []) if c.get("name")}
-    masked = {name_key(c.split(".")[-1]) for c in engine.masked_columns(source.options)}
-    required = columns(link)
-    require(set(required) <= available.keys(), "source_columns", "所需字段不在已同步的来源结构中，请核对绑定和大小写。")
-    require(not any(name_key(c) in masked for c in required), "masked_input", "当前实现需使用受遮罩保护的字段。")
-    return digest([table, metadata.get("schema"), {c: available[c] for c in required}])
-
-
 async def describe_sources(session: AsyncSession, links: dict[str, Link], principal: Any,
-                           *, pins: dict[str, str] | None = None) -> Json:
+                           *, pins: dict[str, str] | None = None, windowed: bool = False) -> Json:
     """Only host metadata. No opening customer databases during describe/bind/plan."""
     vector = {}
     for source_id, branches in by_source(links).items():
         row = await session.get(DataSource, source_id, populate_existing=True)
         require(row and row.enabled and row.readonly and row.origin in {"manual", "upload"},
                 "source_unavailable", "需要已启用的只读数据库或版本化上传源。")
+        check_source(row, principal)
         fixed = {l.snapshot_id for l in branches.values() if l.snapshot_id}
         if pins and source_id in pins:
             fixed.add(pins[source_id])
@@ -88,12 +68,14 @@ async def describe_sources(session: AsyncSession, links: dict[str, Link], princi
             schema, sha = snap.schema_cache or {}, snap.db_sha256
         else:
             require(not snapshot_id, "unversioned_source", "手工连接不能指定上传快照。")
-        schemas = {}
+        schemas, day_tables = {}, set()
         for name, link in branches.items():
-            if link.revision and rls.has_rls_policies(row):
-                # An ordinary per-row predicate cannot attest visibility of a full revision chain.
-                raise Refusal("revision_visibility", "行权限下不能证明完整修订链。请绑定获批的上游生效视图。")
-            schemas[name] = verify_schema(schema, row, link)
+            schemas[name] = verify_schema(schema, row, link, windowed=windowed)
+            if isinstance(link, DayBinding):
+                table = sql_plan.relation(schema, row, link)
+                identity = (table.schema, table.name)
+                require(identity not in day_tables, "no_control", "应报清单与实收明细不能指向同一张表。")
+                day_tables.add(identity)
         vector[source_id] = {"snapshot": snapshot_id, "sha": sha, "kind": row.kind, "schemas": schemas,
                              "source": source_identity(row), "domain": domain(row, principal)}
     return {"vector": vector, "queries": len(vector)}
@@ -101,7 +83,7 @@ async def describe_sources(session: AsyncSession, links: dict[str, Link], princi
 
 async def describe_tables(session: AsyncSession, path: Tables, principal: Any, *,
                           pins: dict[str, str] | None = None) -> Json:
-    result = await describe_sources(session, path.facts, principal, pins=pins)
+    result = await describe_sources(session, path.facts, principal, pins=pins, windowed=True)
     if len(result["vector"]) > 1:
         require(path.consistency_basis and all(v["snapshot"] for v in result["vector"].values())
                 and all(f.snapshot_id for f in path.facts.values()), "unproven_consistency",
@@ -110,30 +92,48 @@ async def describe_tables(session: AsyncSession, path: Tables, principal: Any, *
 
 
 def compile_projection(source: Any, branches: dict[str, Link], periods: Iterable[Period]) -> tuple[str, Json]:
-    slots = [(name, col) for name, link in branches.items() for col in columns(link)]
-    require(0 < len(slots) <= 800, "projection_width", "投影字段超出限制。")
-    parts, layout = [], {}
-    windows = list(periods)
-    for branch_id, (key, link) in enumerate(branches.items()):
-        projected = [f"{branch_id} AS tg_branch"]
-        layout[branch_id] = (key, {})
-        for i, (branch, col) in enumerate(slots, 1):
-            if key == branch:
-                field = _format_col_ref(source, link.table, col)
-                layout[branch_id][1][col] = i
-            else:
-                field = "NULL"
-            projected.append(f"{field} AS tg_{i}")
-        statement = f"SELECT {', '.join(projected)} FROM {_format_table_ref(source, link.table)}"
-        # Only a certified business-date column on an already effective view / physical rows.
-        # Revision chains, clocks and scalar filters stay in their original semantic order.
-        if (windows and isinstance(link, FactBinding) and not link.key and not link.revision
-                and link.date_kind == "business_date" and source.kind in {"sqlite", "mysql", "postgres"}):
-            clock = _format_col_ref(source, link.table, link.date_column)
-            statement += " WHERE " + " OR ".join(
-                f"({clock} >= '{p.start.isoformat()}' AND {clock} < '{p.end.isoformat()}')" for p in windows)
-        parts.append(statement)
-    return " UNION ALL ".join(parts), layout
+    """Inspect the structural projection. Execution compiles it with the current principal."""
+    require(not rls.has_rls_policies(source), "principal_required", "行权限投影必须绑定读取主体。")
+    periods = tuple(periods)
+    for link in branches.values():
+        verify_schema(source.schema_cache, source, link, windowed=bool(periods))
+    plan = sql_plan.compile_bound(source, branches, periods, None)
+    return plan.sql, plan.layout
+
+
+def _project(branches, expected, projection, periods):
+    selected = expected.get("selection")
+    if selected is not None:
+        require(selected["periods"] == [p.wire() for p in periods] and selected["roles"].keys() == branches.keys(),
+                "projection_changed", "派发期间或读取分支与计划不同。")
+    if projection is not None:
+        # The host may drop unused axes. No changes to key, clock, mapping, or predicates.
+        result = {k: projection[k] for k in branches}
+        require(all(isinstance(link, DayBinding) and link.model_copy(update={"fields": branches[k].fields}) == branches[k]
+                    and set(link.fields.values()) <= set(branches[k].fields.values()) for k, link in result.items()),
+                "projection", "执行投影超出已授权的字段与身份。")
+    elif selected is not None:
+        result = {k: link.model_copy(update={
+            "roles": {r: link.roles[r] for r in selected["roles"][k]}
+        }) for k, link in branches.items()}
+    else:
+        result = branches
+    if selected is not None:
+        require(selected["columns"] == {k: digest(columns(v)) for k, v in result.items()},
+                "projection_changed", "实读字段与批准计划不同。")
+    return result
+
+
+def _windows(branches, rows, periods):
+    proof = {}
+    for name, link in branches.items():
+        if not isinstance(link, DayBinding):
+            continue
+        calendar = link._calendar or Calendar()
+        dated = [(locate(i["row"][link.date_column], link.date_kind, calendar)[0], i) for i in rows[name]]
+        proof[name] = {digest([p.start.isoformat(), p.end.isoformat()]): digest(
+            [[i["index"], i["row"]] for day, i in dated if p.start <= day < p.end]) for p in periods}
+    return proof
 
 
 class Meter(Protocol):
@@ -146,29 +146,62 @@ async def read(session: AsyncSession, links: dict[str, Link], vector: Json, prin
                meter: Meter, attempt: int = 1, projection=None) -> tuple[dict[str, list[Json]], list[Json]]:
     rows: dict[str, list[Json]] = {k: [] for k in links}
     receipts: list[Json] = []
+    periods = tuple(periods)
+    require(links and set(vector) == set(by_source(links)) and type(timeout) in (int, float)
+            and 0 < timeout <= 300 and type(row_budget) is int and 0 < row_budget <= 250000
+            and all(isinstance(p, Period) for p in periods),
+            "read_plan", "来源、时限或行数上限与读取契约不一致。")
     remaining = row_budget
     for sid, branches in by_source(links).items():
         expected = vector[sid]
         src = await session.get(DataSource, sid, populate_existing=True)
         require(src and src.enabled and src.readonly and domain(src, principal) == expected["domain"],
                 "source_changed", "派发前数据源或访问范围发生变化，请重新规划。", status=409)
-        source = await table_versions.resolve_source(session, src, expected["snapshot"])
-        require({k: verify_schema(source.schema_cache, src, v) for k, v in branches.items()} == expected["schemas"],
+        check_source(src, principal)
+        require(expected["source"] == source_identity(src) and expected["kind"] == src.kind
+                and all(not v.snapshot_id or v.snapshot_id == expected["snapshot"] for v in branches.values()),
+                "source_changed", "来源或固定版本与批准计划不同。")
+        if src.origin == "manual" and src.kind in ro.LOCAL:
+            require(not table_versions.under_uploads(src.database) and not table_versions.reaches_app_files(src.database),
+                    "source_permission", "手工来源不能指向受管版本或应用库。", status=403)
+        if src.origin == "upload":
+            require(expected["snapshot"] and expected["sha"], "snapshot_expired", "不能读取未固定的上传版本。")
+        else:
+            require(not expected["snapshot"] and not expected["sha"], "unversioned_source", "手工来源不能指定上传快照。")
+        try:
+            source = await table_versions.resolve_source(session, src, expected["snapshot"])
+        except table_versions.SnapshotMissing:
+            raise Refusal("snapshot_expired", "指定来源版本不可用。") from None
+        require(getattr(source, "expected_sha256", None) == expected["sha"],
+                "snapshot_changed", "实读快照与批准内容不同。")
+        require({k: verify_schema(source.schema_cache, src, v, windowed=bool(periods))
+                 for k, v in branches.items()} == expected["schemas"],
                 "schema_changed", "来源字段结构已发生变化。")
-        if projection is not None:
-            # Validate the complete pinned binding above, then read just its requested subset.
-            projected = {k: projection[k] for k in branches}
-            require(all(link.model_copy(update={"fields": branches[k].fields}) == branches[k]
-                        and set(columns(link)) <= set(columns(branches[k])) for k, link in projected.items()),
-                    "projection", "执行投影超出已授权的字段与身份。")
-            branches = projected
-        sql, layout = compile_projection(source, branches, periods)
+        approved = branches
+        branches = _project(approved, expected, projection, periods)
+        compiled = sql_plan.compile_bound(source, branches, periods, principal)
+        sql, layout = compiled.sql, compiled.layout
+        statement = digest([sql, compiled.params])
         started, query_id = datetime.now(UTC), new_id()
         require(remaining > 0, "row_budget", "行数预算不足。")
         limits = QueryLimits(max_rows=remaining, max_bytes=32_000_000,
                              timeout_seconds=min(timeout, engine.query_timeout(source)))
-        await meter.begin(query_id, queries=1, request_hash=digest([sql, expected]))
-        result = await engine.run_query(source, sql, limits=limits, principal=principal)
+        await meter.begin(query_id, queries=1, request_hash=digest([statement, expected]))
+        # begin() checkpoints the action and may release its transaction. Refresh
+        # the source again before opening the business connection.
+        current = await session.get(DataSource, sid, populate_existing=True)
+        require(current and current.enabled and current.readonly and domain(current, principal) == expected["domain"],
+                "source_changed", "派发时来源或权限已改变。", status=409)
+        if expected["snapshot"]:
+            snapshot = await session.get(SourceSnapshot, expected["snapshot"], populate_existing=True)
+            require(snapshot and not snapshot.retired_at and snapshot.source_id == sid
+                    and snapshot.db_sha256 == expected["sha"] and snapshot.db_path == source.database,
+                    "snapshot_changed", "派发时固定版本已改变。", status=409)
+        live_schema = snapshot.schema_cache if expected["snapshot"] else current.schema_cache
+        require({k: verify_schema(live_schema, current, v, windowed=bool(periods))
+                 for k, v in approved.items()} == expected["schemas"],
+                "schema_changed", "派发时的字段或绑定已改变。", status=409)
+        result = await database.execute(source, branches, periods, principal, limits, statement)
         await meter.received(query_id, queries=1, rows=result.row_count, evidence={
             "statement_hash": digest(result.sql), "elapsed_ms": result.elapsed_ms,
             "snapshot": expected["snapshot"], "truncated": result.truncated})
@@ -188,5 +221,6 @@ async def read(session: AsyncSession, links: dict[str, Link], vector: Json, prin
                          "elapsed_ms": result.elapsed_ms, "row_count": result.row_count, "truncated": result.truncated,
                          "snapshot": expected["snapshot"], "domain": expected["domain"],
                          "statement_hash": digest(result.sql), "compiled_hash": digest(sql),
-                         "columns": result.columns, "content": digest(result.rows), "layout": receipt_layout})
+                         "columns": result.columns, "content": digest(result.rows), "layout": receipt_layout,
+                         "windows": _windows(branches, rows, periods)})
     return rows, receipts

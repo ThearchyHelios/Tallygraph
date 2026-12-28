@@ -4,14 +4,14 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import date, timedelta
 
-from ..contracts import Json, Refusal, digest, exact, number, require
+from ..contracts import Json, Period, Refusal, digest, exact, number, require
 from ..tsm.graph import Scoped
 from ..tsm.knowledge import Expression, Test
 from ..tsm import predicates as pred
 from ..tsm.evaluation import evaluate
 from .request import tree
 from . import aggregate
-from .calendar import locate
+from .calendar import resolve
 
 
 def test(atom: Test, value, spec=None):
@@ -29,17 +29,26 @@ def matches(expr: Expression, row: Json, domains=None):
     return verdict
 
 
+def business_day(row, relation, calendar, domains):
+    spec = domains[relation.day]
+    require(spec.kind == "date" and spec.date_kind == relation.date_kind
+            and (relation.date_kind == "business_date" or spec.calendar == calendar),
+            "clock_drift", "日期域、时间戳转换与批准日历不一致。")
+    day = spec.read(row[relation.day])
+    require(day is not None, "invalid_date", "日期依据为空，无法判断归期。")
+    return day.isoformat()
+
+
 def index_rows(items, relation, window, calendar, domains):
     indexed, duplicates = {}, set()
     for item in items:
         row = item["row"]
-        domains[relation.day].read(row[relation.day])
-        day, _ = locate(row[relation.day], "business_date", calendar)
-        if not window["start"] <= day.isoformat() < window["end"]:
+        day = business_day(row, relation, calendar, domains)
+        if not window["start"] <= day < window["end"]:
             continue
         parts = [domains[k].key(row[k]) for k in relation.keys]
         require(all(v is not None and str(v).strip() for v in parts), "null_identity", "业务键不完整。")
-        key = (day.isoformat(), *parts)
+        key = (day, *parts)
         if key in indexed:
             duplicates.add(key)
         indexed[key] = item
@@ -51,6 +60,8 @@ def qualify(d: Scoped, raw, window, filters=(), logic=None):
     pg, rule = d.program, d.program.rule
     require(pg.roster and "expected" in raw, "no_control", "没有独立应报清单，只能保留候选。")
     require(pg.domains and pg.control, "untyped_release", "需为旧学习定义补充字段类型后重新试算。")
+    require(window == resolve(Period(start=window["start"], end=window["end"]), d.binding.calendar),
+            "window_drift", "期间边界与已批准日历不一致。")
     actual, duplicates = index_rows(raw["base"], pg.fact, window, d.binding.calendar, pg.domains)
     expected, conflicts = index_rows(raw["expected"], pg.roster, window, d.binding.calendar, pg.control)
     start = date.fromisoformat(window["start"])
@@ -189,11 +200,13 @@ def compute(bound, groups, raw):
         try:
             relevant = {}
             for name, rel in (("base", d.program.fact), ("expected", d.program.roster)):
-                relevant[name] = [r for r in raw[name] if clock["start"] <= locate(
-                    r["row"][rel.day], "business_date", d.binding.calendar)[0].isoformat() < clock["end"]]
+                domains = d.program.domains if name == "base" else d.program.control
+                relevant[name] = [r for r in raw[name] if clock["start"] <= business_day(
+                    r["row"], rel, d.binding.calendar, domains) < clock["end"]]
             rows, proof, states = qualify(d, relevant, clock, q.filters, tree(q))
             endpoints[side] = reduce(d, clock, rows, proof, groups)
-            materials[side] = {"raw": relevant, "eligibility": [[list(k), v] for k, v in states.items()],
+            materials[side] = {"raw": relevant, "raw_hash": digest(relevant),
+                               "eligibility": [[list(k), v] for k, v in states.items()],
                                "facts": {"base": rows}, "clock": clock, "groups": groups}
         except Refusal as exc:
             if side != "reference":
@@ -204,13 +217,26 @@ def compute(bound, groups, raw):
 
 def replay(d, q, original, clock, receipts):
     require(clock == original["clock"], "window_drift", "原始执行期间与绑定不同。")
+    links = d.program.links()
+    require(original["raw"].keys() == links.keys() and original.get("raw_hash") == digest(original["raw"]),
+            "receipt_mismatch", "实收来源或行内容与原始回执不一致。")
+    seen = set()
     for name, records in original["raw"].items():
-        source = d.program.links()[name]
+        source = links[name]
         for item in records:
             receipt = receipts.get(item["query_id"])
+            position = (item["query_id"], item["index"])
             require(receipt and receipt["source_id"] == source.source_id and not receipt["truncated"]
-                    and 0 <= item["index"] < receipt["row_count"] and receipt["snapshot"] == source.snapshot_id,
+                    and type(item["index"]) is int and 0 <= item["index"] < receipt["row_count"]
+                    and receipt["snapshot"] == source.snapshot_id and position not in seen,
                     "receipt_mismatch", "材料与授权回执不符。")
+            seen.add(position)
+        if source.date_kind != "business_date" or any(r.get("node") == "projection" for r in receipts.values()):
+            matches = [r for r in receipts.values() if r["source_id"] == source.source_id]
+            period = digest([clock["start"], clock["end"]])
+            require(len(matches) == 1 and matches[0].get("windows", {}).get(name, {}).get(period)
+                    == digest([[i["index"], i["row"]] for i in records]),
+                    "receipt_mismatch", "窗口行、时间戳或查询坐标与实收回执不符。")
     rows, proof, states = qualify(d, original["raw"], clock, q.filters, tree(q))
     require(original["eligibility"] == [[list(k), v] for k, v in states.items()],
             "eligibility_drift", "总体、资格或实际计入证据与原件不一致。")

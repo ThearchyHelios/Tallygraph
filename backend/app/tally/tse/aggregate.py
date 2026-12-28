@@ -6,8 +6,11 @@ from fractions import Fraction
 from typing import Any
 
 from ..contracts import Json, Refusal, digest, exact, number, require
+from ..tsm.binding import Calendar
 from ..tsm.evaluation import evaluate
 from ..tsm.model import Measure, ModelRevision
+from ..tsm.predicates import reject_float
+from .calendar import locate
 
 
 def reduce_state(rows: list[Json], key: str, spec: Measure, *, allow_float: bool) -> Json:
@@ -17,6 +20,7 @@ def reduce_state(rows: list[Json], key: str, spec: Measure, *, allow_float: bool
     values = []
     for row in rows:
         raw = row["values"][key]
+        reject_float(raw)
         if raw is None:
             require(spec.missing != "reject", "null_value", f"基础量 {spec.label} 有空值。")
             if spec.missing == "skip":
@@ -26,9 +30,6 @@ def reduce_state(rows: list[Json], key: str, spec: Measure, *, allow_float: bool
         if spec.state == "distinct":
             values.append(digest([type(raw).__name__, raw]))
             continue
-        if isinstance(raw, float):
-            require(allow_float, "binary_precision", "来源包含浮点数。请绑定精确小数或明确批准按驱动十进制表示计算。")
-            state["precision"] = "driver_decimal"
         v = number(raw)
         require(spec.domain == "signed" or (v >= 0 if spec.domain == "nonnegative" else v > 0),
                 "value_domain", f"基础量 {spec.label} 的明细值超出适用域。")
@@ -108,6 +109,18 @@ def aggregate(model: ModelRevision, rows: dict[str, list[Json]], window: Json, g
     coverage = {}
     for name, records in rows.items():
         spec = model.facts[name]
+        # Rebuild every timestamp-to-day conversion from retained material. This
+        # also runs on offline replay, without querying the source a second time.
+        if any("source_clock" in r for r in records):
+            calendar = Calendar(zone=window["zone"], cutoff=window["cutoff"], exceptions=window["exceptions"])
+            for row in records:
+                clock = row.get("source_clock")
+                require(clock and clock.get("kind") in {"instant", "local_time"}, "clock_required",
+                        "时间戳原件缺少归期方式。")
+                day, at = locate(clock["value"], clock["kind"], calendar)
+                require(day.isoformat() == row["day"] and at.isoformat() == row["at"]
+                        and window["start"] <= row["day"] < window["end"],
+                        "clock_drift", "无法按封存日历重建事实归期。")
         seen_days = sorted({r["day"] for r in records})
         coverage[name] = {"expected": window["days"], "seen": len(seen_days), "days": seen_days,
                           "rule": spec.coverage,

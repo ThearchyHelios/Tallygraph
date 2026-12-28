@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, StrictBool, StrictInt, StringConstraints, model_validator
 
 from ..contracts import Contract, Label, Member, digest
-from .binding import Column
+from .binding import Column, DateKind
 from . import predicates
 
 
@@ -75,6 +75,7 @@ class Relation(Contract):
     table: Member
     keys: list[Column] = Field(min_length=1, max_length=8)
     day: Column
+    date_kind: DateKind = Field(default="business_date", exclude_if=lambda v: v == "business_date")
 
 
 class Proposal(Contract):

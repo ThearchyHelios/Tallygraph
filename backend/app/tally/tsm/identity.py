@@ -45,7 +45,8 @@ def meaning(d):
             for group in terms})]
 
     return {"object": m.object_id, "unit": m.unit, "format": m.format, "compare": m.policy.compare,
-            "time": [refs[p.fact.day], d.binding.calendar.wire(), d.binding.valid.wire() if d.binding.valid else None],
+            "time": [refs[p.fact.day], d.binding.calendar.wire(), d.binding.valid.wire() if d.binding.valid else None,
+                     p.fact.date_kind, p.roster.date_kind if p.roster else None],
             "grain": [refs[k] for k in p.fact.keys], "control": "independent_day_keys" if p.roster else None,
             "types": {refs[k]: v.kind for k, v in p.domains.items()},
             "roles": {refs[k]: m.dimensions[r].membership for r, k in p.roles.items()},

@@ -1,32 +1,46 @@
 """Resolve civil times explicitly. A nonexistent local time is never silently shifted."""
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, time, timedelta
+import re
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..contracts import Json, Period, Refusal, require
-from ..tsm.binding import Calendar
+from ..tsm.binding import Calendar, TimeKind
 
 
 def localize(t: datetime, cal: Calendar) -> datetime:
     zone = ZoneInfo(cal.zone)
     if t.tzinfo:
         return t.astimezone(zone)
-    local = t.replace(tzinfo=zone)
+    local = t.replace(tzinfo=zone, fold=0)
     require(local.utcoffset() == local.replace(fold=1).utcoffset()
             and local.astimezone(UTC).astimezone(zone).replace(tzinfo=None) == t,
             "ambiguous_time", "本地时刻存在跳时或重复，请提供带时区偏移的发生时刻。")
     return local
 
 
-def instant(value: Any, cal: Calendar, *, offset: bool = False) -> datetime:
+# A datetime parser alone accepts a date at midnight and silently truncates sub-microseconds.
+_ISO_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}"
+                       r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?")
+
+
+def instant(value: Any, cal: Calendar, *, kind: TimeKind | None = None, offset: bool = False) -> datetime:
     try:
-        t = datetime.fromisoformat(str(value))
-    except (TypeError, ValueError):
+        if isinstance(value, datetime):
+            t = value
+        else:
+            require(isinstance(value, str) and _ISO_TIME.fullmatch(value) and not value.endswith("-00:00"),
+                    "bad_instant", "发生时刻须有完整日期和时间，精度最多为微秒。")
+            t = datetime.fromisoformat(value)
+        require(not (offset or kind == "instant") or t.utcoffset() is not None,
+                "offset_required", "实际时刻列缺少时区偏移。")
+        require(kind != "local_time" or t.tzinfo is None,
+                "unexpected_offset", "本地墙钟列不能带偏移，请声明按实际时刻换算。")
+        return localize(t, cal).astimezone(UTC)
+    except (TypeError, ValueError, OverflowError):
         raise Refusal("bad_instant", "无法还原来源时刻。请核对时区和时间映射。") from None
-    require(not offset or t.tzinfo, "offset_required", "实际时刻列缺少时区偏移。")
-    return localize(t, cal).astimezone(UTC)
 
 
 def cut(day: date, cal: Calendar) -> datetime:
@@ -37,9 +51,18 @@ def resolve(period: Period, cal: Calendar) -> Json:
     closed = None if not cal.closed_through else period.end - timedelta(days=1) <= cal.closed_through
     require(not cal.require_closed or closed, "not_closed", "该期间尚未确认闭账。")
     start, end = cut(period.start, cal), cut(period.end, cal)
+    # A gap or fold at an interior boundary is just as material as one at an endpoint.
+    previous = start.astimezone(UTC)
+    for n in range(1, period.days + 1):
+        current = cut(period.start + timedelta(days=n), cal).astimezone(UTC)
+        require(previous < current, "calendar_overlap", "业务日必须对应非空、递增的实际时间区间。")
+        previous = current
     seconds = int((end.astimezone(UTC) - start.astimezone(UTC)).total_seconds())
+    exceptions = {day.isoformat(): t.isoformat() for day, t in cal.exceptions.items()
+                  if period.start <= day <= period.end}
     return {**period.wire(), "from": start.isoformat(), "until": end.isoformat(),
-            "zone": cal.zone, "seconds": seconds, "closed": closed, "days": period.days}
+            "zone": cal.zone, "cutoff": cal.cutoff.isoformat(), "exceptions": exceptions,
+            "seconds": seconds, "closed": closed, "days": period.days}
 
 
 def locate(raw: Any, kind: str, cal: Calendar) -> tuple[date, datetime]:
@@ -47,14 +70,21 @@ def locate(raw: Any, kind: str, cal: Calendar) -> tuple[date, datetime]:
         try:
             # Date columns must be dates. Never trim a real timestamp into a date.
             day = date.fromisoformat(str(raw))
+            if day.isoformat() != str(raw):
+                raise ValueError
         except (ValueError, TypeError):
             raise Refusal("bad_business_date", "业务日期列须为日期，时间戳请声明发生时刻。") from None
         return day, cut(day, cal).astimezone(UTC)
-    t = instant(raw, cal, offset=kind == "instant")
-    day = t.astimezone(ZoneInfo(cal.zone)).date()
-    if t < cut(day, cal).astimezone(UTC):
-        day -= timedelta(days=1)
-    return day, t
+    require(kind in {"local_time", "instant"} and "zone" in cal.model_fields_set,
+            "clock_required", "请明确时间戳转换方式与业务日历时区。")
+    t = instant(raw, cal, kind=kind)
+    try:
+        day = t.astimezone(ZoneInfo(cal.zone)).date()
+        if t < cut(day, cal).astimezone(UTC):
+            day -= timedelta(days=1)
+        return day, t
+    except (ValueError, OverflowError):
+        raise Refusal("bad_instant", "发生时刻超出可核对的日历范围。") from None
 
 
 def shift(day: date, at: datetime, cal: Calendar) -> str:

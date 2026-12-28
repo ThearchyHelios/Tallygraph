@@ -29,7 +29,7 @@ def select_events(raw: dict[str, list[Json]], bindings: dict[str, EvidenceBindin
         # event time. A correction can move an event out of any of those sets.
         chain = FactBinding(source_id=link.source_id, table=link.table, date_column=link.start,
                             key=[link.event_id], revision=link.revision, cancelled=link.cancelled,
-                            known_at=link.known_at)
+                            known_at=link.known_at, known_at_kind=link.time_kind)
         fact = Fact(label="调查记录", grain="事件标识", revision="latest" if link.revision else "unique")
         for _, source in effective(records, chain, fact, calendar, cutoff):
             row = source["row"]
@@ -39,8 +39,8 @@ def select_events(raw: dict[str, list[Json]], bindings: dict[str, EvidenceBindin
                 continue
             if link.accepted and str(row[link.status]) not in link.accepted:
                 continue
-            known_at = instant(row[link.known_at], calendar)
-            a, b = instant(row[link.start], calendar), instant(row[link.end], calendar)
+            known_at = instant(row[link.known_at], calendar, kind=link.time_kind)
+            a, b = (instant(row[c], calendar, kind=link.time_kind) for c in (link.start, link.end))
             require(a < b, "event_duration", "事件结束不晚于开始，无法核算暴露时间。")
             a, b = max(a, start), min(b, end, cutoff)
             if a >= b:

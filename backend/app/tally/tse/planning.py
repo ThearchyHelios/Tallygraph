@@ -84,6 +84,27 @@ def workflow_inputs(path: Workflow, period: Period, filters: list[Constraint]) -
     return inputs
 
 
+def _select(bound, path, source, roles):
+    """Carry the exact authorized read set to dispatch and reproduce it on plan replay."""
+    from .reader import columns
+
+    if hasattr(bound.definition, "program"):
+        links = bound.definition.program.links(roles)
+    else:
+        links = {}
+        for k, link in path.facts.items():
+            required = set(roles) | bound.definition.model.facts[k].population.keys()
+            links[k] = link.model_copy(update={"roles": {r: v for r, v in link.roles.items() if r in required}})
+    vector = {}
+    for sid, meta in source["vector"].items():
+        branches = {k: link for k, link in links.items() if link.source_id == sid}
+        selection = {"periods": [period.wire() for period in bound.periods.values()],
+                     "roles": {k: sorted(v.roles) for k, v in branches.items()},
+                     "columns": {k: digest(columns(v)) for k, v in branches.items()}}
+        vector[sid] = {**meta, "selection": selection}
+    return {**source, "vector": vector}
+
+
 def candidate(bound: Bound, path: Tables | Workflow, needs: list[Json], source: Json,
               disabled: tuple[str, ...] = ()) -> Json:
     from ..contracts import Refusal
@@ -123,6 +144,9 @@ def candidate(bound: Bound, path: Tables | Workflow, needs: list[Json], source: 
     if cost > q.query_budget:
         error = "所需查询数超过本次预算。"
     offers, groups, axes = negotiate(bound, path, needs, disabled, error)
+    projection = sorted({*groups, *axes, *(f.dimension for f in q.filters)})
+    if isinstance(path, Tables) and not error and source.get("vector"):
+        source = _select(bound, path, source, projection)
     for need in needs:
         op = need["operation"]
         problem = offers[op]["issue"]
@@ -134,7 +158,7 @@ def candidate(bound: Bound, path: Tables | Workflow, needs: list[Json], source: 
     return {"key": path.key, "kind": path.kind, "can_read": all(not n["access"] or n["operation"] not in problems for n in needs),
             "missing": missing, "checks": checks, "routes": routes, "inputs": inputs,
             "offers": offers, "groups": groups, "axes": axes,
-            "projection": sorted({*groups, *axes, *(f.dimension for f in q.filters)}), "source": source, "queries": cost}
+            "projection": projection, "source": source, "queries": cost}
 
 
 def plan(bound: Bound, needs: list[Json], metadata: dict[str, Json], *, context: Json) -> Json:
