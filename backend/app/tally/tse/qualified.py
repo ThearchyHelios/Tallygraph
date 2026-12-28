@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import timedelta
+from zoneinfo import ZoneInfoNotFoundError
 
 from ..contracts import Json, Period, Refusal, digest, exact, number, require
 from ..tsm.graph import Scoped
@@ -55,17 +56,42 @@ def index_rows(items, relation, window, calendar, domains):
     return indexed, sorted(duplicates)
 
 
+def _checked_period(d: Scoped, window: Json) -> Period:
+    """A date-only caller has no clock fields. A supplied clock must match in full."""
+    message = "期间边界与已批准日历不一致。"
+    require(isinstance(window, dict) and type(window.get("days")) is int
+            and isinstance(window.get("start"), str) and isinstance(window.get("end"), str),
+            "window_drift", message)
+    try:
+        period = Period(start=window["start"], end=window["end"])
+        actual = resolve(period, d.binding.calendar)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise Refusal("window_drift", message) from None
+
+    if window.keys() == {"start", "end", "days"}:
+        pg = d.program
+        for rel, domains in ((pg.fact, pg.domains), (pg.roster, pg.control)):
+            spec = domains.get(rel.day)
+            require(spec and spec.kind == "date" and spec.date_kind == rel.date_kind == "business_date",
+                    "window_drift", message)
+            pred.check_clock(spec.physical, "business_date", None)
+        actual = {k: actual[k] for k in ("start", "end", "days")}
+    else:
+        require(type(window.get("seconds")) is int and window.get("closed") is actual["closed"],
+                "window_drift", message)
+    require(window == actual, "window_drift", message)
+    return period
+
+
 def qualify(d: Scoped, raw, window, filters=(), logic=None):
     """Obligations precede all filters. Never infer expected keys from observed keys."""
     pg, rule = d.program, d.program.rule
     require(pg.roster and "expected" in raw, "no_control", "没有独立应报清单，只能保留候选。")
     require(pg.domains and pg.control, "untyped_release", "需为旧学习定义补充字段类型后重新试算。")
-    require(window == resolve(Period(start=window["start"], end=window["end"]), d.binding.calendar),
-            "window_drift", "期间边界与已批准日历不一致。")
+    period = _checked_period(d, window)
     actual, duplicates = index_rows(raw["base"], pg.fact, window, d.binding.calendar, pg.domains)
     expected, conflicts = index_rows(raw["expected"], pg.roster, window, d.binding.calendar, pg.control)
-    start = date.fromisoformat(window["start"])
-    days = {(start + timedelta(days=i)).isoformat() for i in range(window["days"])}
+    days = {(period.start + timedelta(days=i)).isoformat() for i in range(period.days)}
     gaps = sorted(days - {key[0] for key in expected})
     missing, extra = sorted(expected.keys() - actual.keys()), sorted(actual.keys() - expected.keys())
     errors = dict(uncovered_days=gaps, missing=missing, extra=extra, duplicates=duplicates,

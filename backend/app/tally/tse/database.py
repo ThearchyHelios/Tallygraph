@@ -2,19 +2,21 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
 from sqlalchemy import inspect, text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.data import engine, introspect, tally_readonly as ro
-from app.data.guard import QueryLimits
+from app.data.guard import QueryLimits, SqlRejected
 
-from ..contracts import Refusal, digest, number, require
+from ..contracts import Period, Refusal, digest, number, require
 from ..tsm.binding import FactBinding
 from ..tsm.predicates import reject_float, storage
 from .calendar import locate
-from .projection import Relation, check_source, columns, compile_bound, policies, verify_schema
+from .projection import Link, Projection, Relation, check_source, columns, compile_bound, policies, verify_schema
 
 
 def _reflect(sync, rel):
@@ -117,45 +119,73 @@ def _sqlite_day(link):
     return day
 
 
-async def execute(source, branches, periods, principal, limits: QueryLimits, expected_hash: str):
-    # Recompile from typed inputs. No SQL string, fragment or cursor is accepted from a caller.
+@dataclass(frozen=True)
+class BoundRead:
+    """Typed source plan scoped to a single checked connection. Never accepts SQL."""
+    conn: AsyncConnection
+    branches: dict[str, Link]
+    periods: tuple[Period, ...]
+    expected_hash: str
+    started: float
+
+    async def collect(self, source, principal, limits: QueryLimits) -> engine.QueryResult:
+        conn, branches, periods = self.conn, self.branches, self.periods
+        require(ro.claim_read(conn, source, limits.timeout_seconds),
+                "readonly_unavailable", "只读连接或事务已失效。")
+        # Recompile from typed inputs on dispatch, never accept a caller's SQL.
+        plan = _checked_plan(source, branches, periods, principal, self.expected_hash)
+        collected = engine.RowCollector(limits)
+        for index, (name, link) in enumerate(branches.items()):
+            rel = plan.relations[name]
+            required = set(columns(link)) | {p.column for p in policies(source, rel, principal)}
+            await _metadata(conn, source, rel, required)
+            if source.kind in ro.LOCAL and periods and isinstance(link, FactBinding) and link.date_kind != "business_date":
+                driver = await engine._driver(conn)
+                await driver.create_function(f"tg_day_{index}", 1, _sqlite_day(link), deterministic=True)
+        cursor = await conn.stream(text(plan.sql), plan.params)
+        try:
+            names = list(cursor.keys())
+            width = sum(len(columns(link)) for link in branches.values())
+            require([n.lower() for n in names] == ["tg_branch", *(f"tg_{i}" for i in range(1, width+1))],
+                    "invalid_shape", "返回列名、顺序或宽度与编译计划不一致。")
+            async for row in cursor:
+                require(type(row[0]) is int and row[0] in plan.layout and len(row) == len(names),
+                        "invalid_shape", "数据库返回了计划之外的结果。")
+                key, positions = plan.layout[row[0]]
+                values = [row[0]] + [None] * width
+                for col, i in positions.items():
+                    values[i] = _wire(row[i], plan.relations[key].types[col], source.kind)
+                if not collected.take(values):
+                    break
+                if collected.size > limits.max_bytes:
+                    collected.truncated = True
+                    break
+        finally:
+            await cursor.close()
+        return engine.QueryResult(columns=names, rows=collected.rows, row_count=len(collected.rows),
+                                  truncated=collected.truncated, sql=plan.sql,
+                                  elapsed_ms=int((time.monotonic() - self.started) * 1000))
+
+
+def _checked_plan(source, branches, periods, principal, expected_hash) -> Projection:
     check_source(source, principal)
     for link in branches.values():
+        require(link.source_id == source.id and (not link.snapshot_id or link.snapshot_id == getattr(source, "snapshot_id", None)),
+                "source_changed", "来源与绑定投影不符。")
         verify_schema(source.schema_cache, source, link, windowed=bool(periods))
     plan = compile_bound(source, branches, periods, principal)
     require(digest([plan.sql, plan.params]) == expected_hash, "projection_changed", "派发后投影已变化。")
+    return plan
+
+
+async def execute(source, branches, periods, principal, limits: QueryLimits, expected_hash: str):
+    _checked_plan(source, branches, periods, principal, expected_hash)
     started = time.monotonic()
-    collected = engine.RowCollector(limits)
     try:
         async with ro.connection(source, limits.timeout_seconds) as conn:
-            for index, (name, link) in enumerate(branches.items()):
-                rel = plan.relations[name]
-                required = set(columns(link)) | {p.column for p in policies(source, rel, principal)}
-                await _metadata(conn, source, rel, required)
-                if source.kind in ro.LOCAL and periods and isinstance(link, FactBinding) and link.date_kind != "business_date":
-                    driver = await engine._driver(conn)
-                    await driver.create_function(f"tg_day_{index}", 1, _sqlite_day(link), deterministic=True)
-            cursor = await conn.stream(text(plan.sql), plan.params)
-            try:
-                names = list(cursor.keys())
-                width = sum(len(columns(link)) for link in branches.values())
-                require([n.lower() for n in names] == ["tg_branch", *(f"tg_{i}" for i in range(1, width+1))],
-                        "invalid_shape", "返回列名、顺序或宽度与编译计划不一致。")
-                async for row in cursor:
-                    require(type(row[0]) is int and row[0] in plan.layout and len(row) == len(names),
-                            "invalid_shape", "数据库返回了计划之外的结果。")
-                    key, positions = plan.layout[row[0]]
-                    values = [row[0]] + [None] * width
-                    for col, i in positions.items():
-                        values[i] = _wire(row[i], plan.relations[key].types[col], source.kind)
-                    if not collected.take(values):
-                        break
-                    if collected.size > limits.max_bytes:
-                        collected.truncated = True
-                        break
-            finally:
-                await cursor.close()
-    except Refusal:
+            read = BoundRead(conn, branches, periods, expected_hash, started)
+            return await engine.run_query(source, read, limits=limits, principal=principal)
+    except (Refusal, SqlRejected):
         raise
     except TimeoutError:
         raise Refusal("read_timeout", "只读查询超时，未使用部分结果。") from None
@@ -163,5 +193,3 @@ async def execute(source, branches, periods, principal, limits: QueryLimits, exp
         raise Refusal("snapshot_changed", "快照完整性核验失败。") from None
     except Exception:
         raise Refusal("read_unavailable", "无法完成严格只读事务、元数据检查或完整查询，未改用其他路径。") from None
-    return engine.QueryResult(columns=names, rows=collected.rows, row_count=len(collected.rows),
-                              truncated=collected.truncated, elapsed_ms=int((time.monotonic()-started)*1000), sql=plan.sql)

@@ -16,7 +16,7 @@ import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy import event, text
@@ -24,6 +24,9 @@ from sqlalchemy import event, text
 from app.core.crypto import decrypt
 from app.data import guard
 from app.data.guard import QueryLimits, SqlRejected, check, is_write
+
+if TYPE_CHECKING:
+    from app.tally.tse.database import BoundRead
 
 logger = logging.getLogger(__name__)
 
@@ -1724,7 +1727,7 @@ class RowCollector:
 
 
 async def run_query(
-    source: Any, sql: str, *, limits: QueryLimits | None = None, principal: Any | None = None
+    source: Any, sql: str | BoundRead, *, limits: QueryLimits | None = None, principal: Any | None = None
 ) -> QueryResult:
     """执行一条查询。守卫先过，再谈执行。
 
@@ -1733,6 +1736,15 @@ async def run_query(
 
     时限没指定时按数据源自己的配置（query_timeout），由数据库执行（_server_deadline）。
     """
+    # Bound projections share this dispatch and result boundary with existing
+    # readers. They must stay on their verified transaction, including on failure.
+    if not isinstance(sql, str):
+        from app.tally.tse.database import BoundRead
+
+        if type(sql) is not BoundRead or not isinstance(limits, QueryLimits) or source.readonly is not True:
+            raise SqlRejected("无法核验只读投影。")
+        return await sql.collect(source, principal, limits)
+
     limits = limits or QueryLimits(timeout_seconds=query_timeout(source))
     kind = (source.kind or "").lower()
     if (getattr(source, "origin", None) or "manual") == "records" and not getattr(source, "prelude", None):

@@ -97,6 +97,14 @@ async def _setup(conn: AsyncConnection, kind: str, deadline: float) -> None:
         raise ReadUnavailable
 
 
+def claim_read(conn: AsyncConnection, source: Any, seconds: float) -> bool:
+    """Allow one business query on the exact transaction checked by connection()."""
+    if conn.closed or conn.invalidated or not conn.in_transaction():
+        return False
+    expected = (id(source), seconds, asyncio.current_task(), conn.get_transaction())
+    return conn.info.pop("tally_readonly", None) == expected
+
+
 @asynccontextmanager
 async def connection(source: Any, seconds: float) -> AsyncIterator[AsyncConnection]:
     check_source(source)
@@ -118,7 +126,12 @@ async def connection(source: Any, seconds: float) -> AsyncIterator[AsyncConnecti
                     await _setup(conn, source.kind, deadline)
                     if pin and engine._fingerprint(source.database) != pin:
                         raise ReadUnavailable
-                    yield conn
+                    info = conn.info
+                    info["tally_readonly"] = (id(source), seconds, asyncio.current_task(), conn.get_transaction())
+                    try:
+                        yield conn
+                    finally:
+                        info.pop("tally_readonly", None)
                     if pin and engine._fingerprint(source.database) != pin:
                         raise ReadUnavailable
                     if time.monotonic() >= deadline:
