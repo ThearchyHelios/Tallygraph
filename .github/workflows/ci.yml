@@ -7,11 +7,15 @@ on:
       - master
       - 'feat/**'
       - 'fix/**'
+      - 'arch/d1-*'
   pull_request:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  PYTHONPATH: ${{ github.workspace }}/backend:${{ github.workspace }}/packages/harness/src:${{ github.workspace }}/packages/sdk-py/src
 
 jobs:
   backend:
@@ -41,6 +45,14 @@ jobs:
 
       - name: Check bilingual docs & links
         run: python scripts/check-docs.py
+
+      - name: Verify learning decisions with search disabled and invariant obligation plans
+        run: |
+          python -m pytest -x -q \
+            backend/tests/test_tally_phase_invariants.py \
+            backend/tests/test_tally_m1_registration.py \
+            backend/tests/test_tally_learning_events.py \
+            backend/tests/test_tally_phase_methods.py
 
       - name: Run backend test suite
         run: python -m pytest backend/tests -n auto -q

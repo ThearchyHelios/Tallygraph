@@ -561,3 +561,40 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(reopened["progress"]["can_submit"])
         with self.assertRaises(Refusal):
             await trials.decide(self.s, self.actor, checked["id"], self.send_body(checked))
+
+    async def test_search_disabled_does_not_promote_any_checkpoint(self):
+        from contextlib import nullcontext
+
+        async def verdict(item):
+            task = await learning.study(self.s, self.actor, item["id"], item["revision"])
+            current = learn_eligibility.assess(task)
+            with patch.object(active_learning, "hint_offset", return_value=-1):
+                replayed = learn_eligibility.assess(task)
+                projected = learning.view(task)["progress"]["can_submit"]
+            self.assertEqual(current, replayed)
+            self.assertEqual(current["ready"], projected)
+            self.assertEqual(projected, item["progress"]["can_submit"])
+            return projected
+
+        # Exercise both the full sequence and the same stored revision, not
+        # only the predicate helper or a pair of uniformly rejected inputs.
+        outcomes = []
+        for disabled in (False, True):
+            mask = patch.object(active_learning, "hint_offset", return_value=-1) if disabled else nullcontext()
+            with mask:
+                book = active_learning.Materials(dict(self.state, materials="x" * 500 + "ω"))
+                page = await book.retrieve(query="ω")
+                self.assertEqual(page["段落"][0][0], 0 if disabled else 400)
+                results = []
+                for member in ("b", "c"):
+                    fresh = await self.start()
+                    results.append(await verdict(fresh))
+                    signed = await self.command(fresh, "register", member)
+                    results.append(await verdict(signed))
+                    trial = await self.compute(signed)
+                    results.append(await verdict(trial))
+                    self.assertEqual(results[-1], member == "b")
+                    results.append(await verdict(await self.command(trial, "withdraw")))
+                outcomes.append(results)
+        self.assertEqual(outcomes[0], [False, False, True, False, False, False, False, False])
+        self.assertEqual(*outcomes)
