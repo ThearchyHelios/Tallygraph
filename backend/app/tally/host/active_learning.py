@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Literal
 
 from langchain_core.tools import tool
@@ -94,6 +96,19 @@ def repair_hint(error: ValidationError) -> str:
     return "请修正候选结构，保留全部业务约束。" + " | ".join(issues)[:388]
 
 
+_no_hints = ContextVar("learning_no_hints", default=False)
+
+
+@contextmanager
+def without_hints():
+    """Host-controlled, isolated per request. No request or model field can set it."""
+    token = _no_hints.set(True)
+    try:
+        yield
+    finally:
+        _no_hints.reset(token)
+
+
 def hint_offset(text, query):
     """Optional search ranking, with no caller in the admission path."""
     return text.find(query) if query else -1
@@ -106,6 +121,8 @@ class Materials:
         self.catalog = [[tag, field, kind] for tag, asset in self.tables.items()
                         for field, kind in asset["columns"].items()]
         self.calls = []
+        self.hints = not _no_hints.get()
+        self.ranked = self.tail = 0
 
     def columns(self, offset, budget):
         items = []
@@ -120,7 +137,8 @@ class Materials:
     def context(self, turn):
         end = 6600 if turn.fresh else 3600
         page = [[0, self.text[:end]]]
-        if len(self.text) > end:
+        if self.hints and len(self.text) > end:
+            self.tail += 1
             start = max(end, len(self.text) - 800)
             page.append([start, self.text[start:]])
         return {"原文[位置，内容]": page, "未展示起点": end if len(self.text) > end else None,
@@ -134,7 +152,10 @@ class Materials:
         if catalog:
             page = self.columns(offset, 1900)
         else:
-            hit = hint_offset(self.text[offset:], query)
+            hit = -1
+            if self.hints and query:
+                hit = hint_offset(self.text[offset:], query)
+                self.ranked += 1
             start = offset + max(0, hit - 100)
             page = {"段落": [[start, self.text[start:start+1900]]],
                     "未读起点": start+1900 if start+1900 < len(self.text) else None}
@@ -354,6 +375,8 @@ async def run(s, p, state, consent, turn):
         accept_named_calls.reset(protocol)
         invocation_trace.reset(token)
     state["retrievals"] = book.calls
+    state["hint_receipt"] = dict(version=1, enabled=book.hints, search_ranking=book.ranked,
+                                tail_preview=book.tail, available=["search_ranking", "tail_preview"])
     if "progress" not in state:
         asking = bool(state.get("question") and turn.interviews_left)
         state["progress"] = dict(status="interview" if asking else "material",

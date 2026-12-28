@@ -768,6 +768,48 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task["trial"]["feedback"]["results"][0]["value"], "2")
         self.assertFalse(task["inquiry"]["ask"])
 
+    async def test_difference_examples_are_json_before_persist_and_after_lookup(self):
+        source = DataSource(id=new_id(), name="gapped", kind="sqlite", readonly=True, origin="upload")
+        await table_versions.publish_upload(self.s, source, b"day,id\n2026-01-01,c\n2026-01-01,c\n", "gap.csv")
+        await self.s.refresh(source)
+        table, = source.schema_cache["tables"]
+        self.choices[1] = learning.Source(source_id=source.id, table=table)
+        with self.transport(proposed()):
+            result = await learning.begin(self.s, self.actor, self.request())
+        loaded = learning.view(await learning.study(self.s, self.actor, result["id"]))
+        self.assertFalse(loaded["progress"]["can_submit"])
+        self.assertEqual(loaded["trial"]["feedback"], result["trial"]["feedback"])
+        issue = loaded["trial"]["feedback"]["results"][0]["issue"]
+        self.assertEqual(issue["code"], "population_gap")
+        self.assertEqual(issue["examples"]["missing"], [["2026-01-01", "c"]])
+        self.assertEqual(issue["examples"]["duplicate_obligations"], [["2026-01-01", "c"]])
+        self.assertEqual(issue["examples"]["extra"], [["2026-01-01", "a"], ["2026-01-01", "b"]])
+        self.assertFalse(issue["proof"]["complete"])
+
+    async def test_sealed_heuristic_scope_and_individual_positions(self):
+        from contextlib import nullcontext
+        rows = []
+        for enabled in (True, False):
+            with nullcontext() if enabled else active_learning.without_hints():
+                book = active_learning.Materials(dict(self.state, materials="x" * 8000 + "ω"))
+                page = book.context(SimpleNamespace(fresh=True))
+                self.assertEqual(len(page["原文[位置，内容]"]), 2 if enabled else 1)
+                page = await book.retrieve(query="ω")
+                self.assertEqual(page["段落"][0][0], 7900 if enabled else 0)
+                self.assertEqual(book.ranked, int(enabled))
+                item = await self.start()
+                self.assertIs(item["hint_receipt"]["enabled"], enabled)
+                signed = await self.command(item, "register")
+                report = (await self.compute(signed))["progress"]["verification"]
+                self.assertTrue(report["ready"])
+                rows.append({report["positions"][r["control"]]: r["state"] for r in report["proofs"]})
+                self.assertEqual(len(rows[-1]), len(report["proofs"]))
+                self.assertEqual(set(rows[-1].values()), {"proven"})
+                loaded = learning.view(await learning.study(self.s, self.actor, item["id"]))
+                self.assertEqual(loaded["hint_receipt"], item["hint_receipt"])
+        self.assertEqual(*rows)
+        self.assertTrue(active_learning.Materials(self.state).hints)
+
     async def test_retained_unknowns_only_in_explicit_observation(self):
         raw = proposed()
         raw.update(roster=None, unresolved=["pending", "pending"])

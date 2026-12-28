@@ -126,7 +126,12 @@ def _result(d, raw, period, *, observed=False, batch=None):
     except Refusal as exc:
         issue = exc.wire()
         if exc.code == "population_gap" and "examples" in issue:
-            issue["examples"] = {k: [key for key in keys if _short(key)] for k, keys in issue["examples"].items()}
+            # TSE indexes a composite identity as a tuple. Preserve its ordered parts
+            # as a JSON array before hashing, metering, caching or sealing the event.
+            issue["examples"] = {
+                k: [list(key) if isinstance(key, tuple) else key for key in keys if _short(key)]
+                for k, keys in issue["examples"].items()
+            }
         return {"issue": issue}, None
 
 
