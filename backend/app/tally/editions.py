@@ -1,87 +1,54 @@
-"""Allowlisted replay packages.
-
-No code is read from a record or supplied by a client. An edition names the
-implementation, its numerical runtime and the code that enforces its contract.
-An unavailable edition still has a readable original, never a silent upgrade.
-"""
+"""Method names describe semantics. Historical manifests are never upgraded on read."""
 from __future__ import annotations
 
-import ast
 import decimal
 import platform
-from functools import lru_cache
-from importlib.resources import files
 
 import pydantic
 
-from .contracts import Json, Refusal, digest, require
+from .contracts import Json, Refusal, require
+from .tae.analysis import EDITION as _ANALYSIS
 
-_SHARED = ("contracts", "tsm/model", "tsm/evaluation", "tsm/capabilities")
+# Breaking changes require a new major. Never infer an edition from source text,
+# filenames, the local installation, a client field or a model response.
+LEARNING_METHOD = "tally.learning/2.0.0"
+AXIS_METHOD = "tae.axes/1.0.0"
+_OBSERVATION = "tse/2.0.0"
+_SCOPED_OBSERVATION = "tse.scoped/2.0.0"
+_SCOPED_ANALYSIS = "tae.scoped/2.0.0"
 _METHODS = {
-    "observation": ("tse/1.0.0", ("tsm/binding", "tse/calendar", "tse/facts", "tse/aggregate")),
-    "analysis": ("tae/1.0.0", (
-        "tse/materials", "tse/planning", "tae/requirements", "tae/analysis", "tae/contributions", "tae/formula", "tae/search", "tse/rollup",
-        "host/service:calculate,reference_of", "app/analysis/decompose:_as_fraction_or_zero,ratio_effects",
-        "app/engine/issuance:decide_tier")),
-    "investigation": ("tae.investigation/1.0.0", (
-        "tae/investigation", "tae/drivers", "tsm/binding", "tse/evidence", "tse/facts", "tse/calendar")),
-    "probe": ("tae.probe/1.0.0", (
-        "host/probing", "host/probe_replay", "tae/probes", "tae/requirements:contribution", "tae/contributions",
-        "app/analysis/decompose:_as_fraction_or_zero,ratio_effects", "tsm/binding", "tsm/graph", "tsm/knowledge",
-        "tsm/predicates", "tsm/identity:predicate,slots", "tse/qualified:test", "tse/reader", "tse/request",
-        "host/learning:Source,TrialMeter,tables,projection,read_trial", "host/agent:Consent,destination,ask",
-        "app/ledger/docdraft:_normalized,verify_quote", "app/db/base:new_id,utcnow,UTCDateTime",
-        "host/service:check_enabled",
-        "host/access:authorize,definition,audience,identity,manager,current_sources,validate_actor,signer,event",
-        "host/records:load,original,materials,ensure_usable,notices,applies,_depends_on,claim_sides,validity",
-        "host/correction:_check,_Budget,_Atom,_atom,_query,_normal,_cases,_same_truth,"
-        "_Scope,_scope,_SealedScope,_scope_pair,_check_point,disproved",
-        "app/api/deps:current_principal",
-        "app/data/rls", "app/data/guard", "app/data/names", "app/data/catalog:resolve_table_name",
-        "app/data/semantic_metrics:_quote_single_part,_quote_ident,_format_table_ref,_lookup_column_meta,_format_col_ref",
-        "app/data/table_versions:upload_options,verify_snapshot_manifest,bind_snapshot,resolve_source",
-        "app/data/engine")),
-    "version": ("tae.versions/1.0.0", ("tae/version", "tse/aggregate", "host/versions:common_domain,evaluate")),
-    "report": ("tally.report/1.0.0", ("host/reports:panel,compose", "app/engine/issuance:decide_tier",
-                                      "tae/analysis:claim")),
+    "observation": (_OBSERVATION, {}),
+    "analysis": (_ANALYSIS, {"observation": _OBSERVATION, "tae/axes": AXIS_METHOD}),
+    "investigation": ("tae.investigation/2.0.0", {"observation": _OBSERVATION}),
+    "probe": ("tae.probe/2.0.0", {
+        "host/probing": "2.0.0", "host/probe_replay": "2.0.0", "tae/probes": "1.0.0",
+        "observation": _SCOPED_OBSERVATION, "analysis": _SCOPED_ANALYSIS,
+    }),
+    "version": ("tae.versions/2.0.0", {"observation": _OBSERVATION}),
+    "report": ("tally.report/2.0.0", {"analysis": _ANALYSIS, "scoped_analysis": _SCOPED_ANALYSIS}),
+}
+_SCOPED = {
+    "observation": (_SCOPED_OBSERVATION, {"observation": _OBSERVATION}),
+    "analysis": (_SCOPED_ANALYSIS, {"observation": _SCOPED_OBSERVATION,
+                                    "analysis": _ANALYSIS, "tae/axes": AXIS_METHOD}),
 }
 
 
-@lru_cache(maxsize=None)
-def _fingerprint(spec: str) -> str:
-    path, _, symbols = spec.partition(":")
-    name = path[4:] if path.startswith("app/") else "tally/" + path
-    try:
-        tree = ast.parse(files("app").joinpath(name + ".py").read_text(encoding="utf-8"))
-    except (OSError, ValueError, SyntaxError) as exc:
-        raise Refusal("missing_code", "本机未安装可定位的复算组件。", status=409) from exc
-    if symbols:
-        wanted = set(symbols.split(","))
-        tree.body = [f for f in tree.body if getattr(f, "name", None) in wanted]
-        require(len(tree.body) == len(wanted), "registry_mismatch", "方法登记与安装内容不符。", status=409)
-    # Exclude filenames, source line offsets and formatting from the identity.
-    return digest(ast.dump(tree, include_attributes=False))
-
-
-@lru_cache(maxsize=None)
 def active(kind: str, scoped: bool = False) -> Json:
-    edition, units = _METHODS[kind]
-    if scoped and kind == "observation":
-        edition += ".scoped-3"
-        units = (*units, "tse/reader:columns,compile_projection,read", "tsm/identity", "tsm/knowledge", "tsm/graph", "tsm/predicates", "tse/qualified", "tse/request")
-    if scoped and kind == "analysis":
-        edition += ".scoped-3"
-        units = (*units, "host/service:demands", "host/intent:assemble,check_reading,title,destinations", "tae/axes", "tse/request", "tsm/predicates")
+    """Return a fresh receipt. Runtime compatibility is checked separately from identity."""
+    edition, dependencies = (_SCOPED if scoped and kind in _SCOPED else _METHODS)[kind]
     runtime = {"python": platform.python_implementation() + " " + platform.python_version(),
                "decimal": decimal.__libmpdec_version__, "pydantic": pydantic.__version__}
-    manifest = {"edition": edition, "runtime": runtime, "sources": {u: _fingerprint(u) for u in (*_SHARED, *units)}}
-    return {"fingerprint": digest(manifest), **manifest}
+    # Keep the field consumed by historical clients, with an explicit semantic ID.
+    return {"edition": edition, "fingerprint": edition, "runtime": runtime,
+            "sources": dict(dependencies)}
 
 
 def available(body: Json) -> bool:
     try:
-        return body.get("method_manifest") == active(body["kind"], body.get("scoped", False))
-    except (KeyError, Refusal):
+        scope = body.get("scoped", False)
+        return type(scope) is bool and body.get("method_manifest") == active(body["kind"], scope)
+    except (KeyError, TypeError, Refusal):
         return False
 
 

@@ -10,9 +10,7 @@ import asyncio
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import timedelta
-from functools import lru_cache, wraps
-from hashlib import sha256
-from importlib.resources import files
+from functools import wraps
 import os
 from time import monotonic
 
@@ -26,22 +24,16 @@ from app.providers.factory import MeteredInputs, model_resolver, single_dispatch
 from app.db.models_tally import TallyLearningAction as Action, TallyStudy
 
 from ..contracts import Refusal, digest, require
+from ..editions import LEARNING_METHOD
 from . import agent
 from .access import identity, manager, validate_actor
 from .learn_guard_models import Binding, account, endpoint, known_cost, token_count
 from .learn_guard_reads import ReadMeter, current_read
 
 
-@lru_cache(maxsize=1)
-def implementation():
-    """Learning is versioned independently from published computation and investigation."""
-    root = files(__package__)
-    modules = {p.name: p for p in root.iterdir()
-               if p.name.endswith(".py") and (p.name.startswith("learn") or p.name in
-               {"active_learning.py", "trials.py", "agent.py", "governance.py"})}
-    modules["structured"] = files("agentlab_harness.agent").joinpath("structured.py")
-    modules["provider"] = files("app.providers").joinpath("factory.py")
-    return digest({k: sha256(p.read_bytes()).hexdigest() for k, p in modules.items()})
+def implementation() -> str:
+    """Version of the learning protocol and its eligibility semantics."""
+    return LEARNING_METHOD
 
 
 def prior_method(state):

@@ -72,7 +72,7 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
                 require(any(n["operation"] == dest[1] and n["required"] for n in needs),
                         "unplanned_goal", "已绑定的目标没有对应的必需分析任务。")
     if any(n["rank"] for n in needs):
-        context["axis_method"] = editions._fingerprint("tae/axes")
+        context["axis_method"] = editions.AXIS_METHOD
     # A disabled reference must not be fetched or projected in the preview.
     # All other capabilities are judged separately on each candidate path.
     check_enabled(rel, {n["operation"] for n in needs if n["access"]})
@@ -390,7 +390,7 @@ async def _replay(s: AsyncSession, row: TallyRecord, graph: dict[str, TallyRecor
             materials = {side: await records.materials(s, graph[k]) for side, k in data["endpoints"].items()}
             ranking, _ = await asyncio.to_thread(select_axis, rel.d, materials, points, choice["axes"])
             expected = (data.get("plan") or {}).get("context", {}).get("axis_method")
-            require(ranking == search and (not expected or expected == editions._fingerprint("tae/axes")),
+            require(ranking == search and (not expected or expected == editions.AXIS_METHOD),
                     "axis_drift", "分析轴选择未能复现。")
         ref = points.get("reference") or reference_of(rel, points["target"], data["approval"])
         options = options_of(request)
