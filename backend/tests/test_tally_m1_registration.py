@@ -1,0 +1,432 @@
+"""Isolated learning checks. Only the proposed model message crosses a test transport."""
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import httpx2
+from pydantic import ValidationError
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.auth import current_mode
+from app.auth.sessions import principal_of
+from app.core.config import settings
+from app.data import table_versions
+from app.db.base import Base, new_id
+from app.db.models import DataSource, Provider, User
+from app.db.models_identity import AuditEvent
+from app.db.models_tally import TallyDraft
+from app.tally.contracts import Period, Refusal, digest
+from app.tally.host import (
+    active_learning, agent, governance, learn_eligibility, learn_registration as registry,
+    learn_signing, learning, learning_turn, trials,
+)
+from app.tally.tsm import graph
+
+
+def proposed(quote="αβ"):
+    return dict(name="Q", unit="u", axes={}, types={}, question="", unresolved=[],
+                fact=dict(table="T1", day="d", keys=["k"]),
+                roster=dict(table="T2", day="day", keys=["id"]),
+                variants=[dict(meaning="op", quote=quote, population=None,
+                               left=dict(op="count", field=None, where=None), right=None)])
+
+
+def material(tables):
+    text = "αβ γδ"
+    return dict(object="m_tech", zone="UTC", tables=tables, materials=text,
+                source_log=[dict(action="input", start=0, end=len(text), digest=digest(text))])
+
+
+def structural():
+    return material({tag: dict(source_id=tag, name=tag, table=tag, snapshot_id=tag,
+                               domain=tag, source=tag, columns={name: "TEXT" for name in names})
+                     for tag, names in [("T1", ("d", "k", "x")), ("T2", ("day", "id"))]})
+
+
+def offer(state, raw, uid="task", actor="owner"):
+    state.update(active_learning.candidate(state, raw))
+    registry.propose(state, uid, 1, actor)
+    return list(registry.options(state["mandate"]))[0]
+
+
+def confirmation(version, option, member="b"):
+    return dict(action="register", version=version, option_id=option["id"],
+                registration=dict(item_ids=[r["id"] for r in option["items"]],
+                                  period=dict(start="2026-01-01", end="2026-01-02"),
+                                  members=[["2026-01-01", ["a"]], ["2026-01-01", [member]]],
+                                  independent=True, complete=True))
+
+
+class Structural(unittest.TestCase):
+    def test_quote_and_hints_cannot_define_obligations(self):
+        signatures = []
+        for quote in ("αβ", "γδ"):
+            state = structural()
+            option = offer(state, proposed(quote))
+            m = state["mandate"]
+            # Inspect controls only. This object has no signature or authorization.
+            shape = dict(rule=option["execution"], agreement=confirmation(m["version"], option)["registration"])
+            snapshot, uses = registry.obligations(state, shape)
+            signatures.append(registry.core.plan(snapshot, uses))
+            self.assertFalse(registry.core.check(snapshot, uses, [])["ready"])
+            self.assertIsNone(registry.coverage(state))
+        self.assertEqual(*signatures)
+
+    def test_same_column_distinct_positions(self):
+        raw = proposed()
+        a = dict(field="x", op="eq", values=["v"])
+        b = dict(field="x", op="ne", values=["w"])
+        raw["variants"][0]["population"] = {"any": [a, b]}
+        raw["variants"][0]["left"]["where"] = a
+        option = offer(structural(), raw)
+        entries = [r for r in option["items"] if r["value"] == a]
+        self.assertEqual(2, len(entries))
+        self.assertNotEqual(entries[0]["id"], entries[1]["id"])
+
+    def test_binding_and_gaps_precede_references(self):
+        state = structural()
+        option = offer(state, proposed())
+        shape = dict(rule=option["execution"], agreement=confirmation("v", option)["registration"])
+        snapshot, uses = registry.obligations(state, shape)
+        normal = registry.core.check(snapshot, uses, [])
+        changed = registry.core.check(snapshot, uses, [dict(use=uses[0]["id"], source="foreign", start=0, end=1)])
+        self.assertEqual(normal["plan"], changed["plan"])
+        self.assertFalse(changed["ready"])
+        with_missing = registry.core.plan(snapshot, uses[1:])
+        self.assertEqual(1, len(with_missing["unbound"]))
+        self.assertEqual(len(uses), len(with_missing["instances"]))
+
+    def test_shape_never_grants(self):
+        for change in (dict(authorized=True), dict(selection={}), dict(registration={}), dict(can_submit=True)):
+            with self.assertRaises(ValidationError):
+                offer(structural(), {**proposed(), **change})
+        with self.assertRaises(agent.Repair):
+            offer(structural(), proposed("ξ"))
+        with self.assertRaises(agent.Repair):
+            offer(structural(), dict(proposed(), grounding={"version": 1, "claims": [
+                dict(slot="fact", kind="source", table="T2", quote="αβ")]}))
+
+    def test_decision_request_has_no_role_or_truth_channels(self):
+        base = dict(request_id="r", issue_id="i", revision=1, selection=dict(action="defer", version="v"))
+        self.assertIsNone(learning.Continue(**base).consent)
+        for changes in (dict(actor="owner"), dict(response="x"), dict(can_submit=True),
+                        dict(selection=dict(action="defer", version="v", authorized=True)),
+                        dict(selection=dict(action="withdraw", version="v"))):
+            with self.assertRaises(ValidationError):
+                learning.Continue(**{**base, **changes})
+
+    def test_missing_authority_and_independent_keys(self):
+        state = structural()
+        option = offer(state, proposed())
+        m = state["mandate"]
+        body = confirmation(m["version"], option)
+        with self.assertRaises(Refusal):
+            registry.apply_selection(state, m["issue_id"], registry.Selection(**body), task_id="task",
+                                     revision=2, action_id="r", actor="owner", authority=None)
+        self.assertIsNone(registry.confirmed(state))
+        for k in ("complete", "independent"):
+            with self.assertRaises(Refusal):
+                registry.validate_agreement(option, dict(body["registration"], **{k: False}))
+        with self.assertRaises(ValidationError):
+            registry.Selection(**confirmation(m["version"], option, member="a"))
+        with self.assertRaises(ValidationError):
+            registry.Selection(**confirmation(m["version"], option, member=" "))
+
+    def test_unresolved_is_not_a_choice(self):
+        state = structural()
+        offer(state, dict(proposed(), unresolved=["?"]))
+        self.assertEqual(["defer"], registry.actions(state, state["mandate"]))
+
+    def test_old_display_is_read_only(self):
+        row = SimpleNamespace(id="t", revision=1, state={"progress": {"status": "review", "can_submit": True}})
+        self.assertFalse(learning.view(row)["progress"]["can_submit"])
+        self.assertFalse(learn_eligibility.current(row))
+
+
+class Offline(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # No global application session or existing data file is used.
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.enterContext(patch.object(settings, "data_dir", Path(temp.name)))
+        self.enterContext(patch.dict("os.environ", {"AGENTLAB_AUTH_MODE": "local"}))
+        self.assertEqual("local", current_mode())
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as db:
+            await db.run_sync(Base.metadata.create_all)
+        self.s = self.enterAsyncContext(async_sessionmaker(engine, expire_on_commit=False)())
+        self.s = await self.s
+        user = User(username="local-test", role="admin", kind="person")
+        provider = Provider(name=new_id(), kind="openai_compatible", base_url="https://local.invalid/v1",
+                            default_model="offline", enabled=True)
+        self.s.add_all([user, provider])
+        await self.s.commit()
+        self.actor = await principal_of(self.s, user, current_mode())
+        self.provider = provider
+        choices = []
+        for name, text in [("a", "d,k,x\n2026-01-01,a,x\n2026-01-01,b,y\n"),
+                           ("b", "day,id\n2026-01-01,a\n2026-01-01,b\n")]:
+            source = DataSource(id=new_id(), name=name, kind="sqlite", readonly=True, origin="upload")
+            await table_versions.publish_upload(self.s, source, text.encode(), name + ".csv")
+            await self.s.refresh(source)
+            table, = source.schema_cache["tables"]
+            choices.append(learning.Source(source_id=source.id, table=table))
+        self.choices = choices
+        self.state = material(await learning.tables(self.s, choices, self.actor))
+
+    def transport(self, raw):
+        async def handle(transport, request):
+            if str(request.url) != "https://local.invalid/v1/chat/completions":
+                raise AssertionError("unexpected route")
+            return httpx2.Response(200, request=request, json={
+                "id": "offline", "object": "chat.completion", "created": 1, "model": "offline",
+                "choices": [dict(index=0, finish_reason="stop",
+                                 message={"role": "assistant", "content": json.dumps(raw, ensure_ascii=False)})],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 100, "total_tokens": 200}})
+        return patch.object(httpx2.AsyncHTTPTransport, "handle_async_request", handle)
+
+    def request(self):
+        return learning.Begin(materials=self.state["materials"], request_id=new_id(), zone="UTC",
+                              sources=self.choices, consent=agent.Consent(provider=self.provider.id,
+                                          destination=agent.destination(self.provider), approved=True))
+
+    async def signed_inputs(self):
+        actor = self.actor
+        state = self.state
+        option = offer(state, proposed(), actor=actor.user_id)
+        m = state["mandate"]
+        grant = await learn_signing.authority(self.s, actor, state)
+        self.assertIsNotNone(grant)
+        body = confirmation(m["version"], option)
+        choice = registry.Selection.model_validate(body)
+        registry.apply_selection(state, m["issue_id"], choice, task_id="task", revision=2,
+                                 action_id=new_id(), actor=actor.user_id, authority=grant)
+        return registry.confirmed(state)
+
+    async def test_issued_scope_withdrawal_and_regrant(self):
+        signed = await self.signed_inputs()
+        state = self.state
+        m = state["mandate"]
+        old_id = signed["registration_id"]
+        for kind in ("withdraw", "restore"):
+            choice = registry.Selection(version=m["version"], registration_id=old_id, action=kind)
+            registry.apply_selection(state, m["issue_id"], choice, task_id="task", revision=3 if kind == "withdraw" else 4,
+                                     action_id=new_id(), actor=self.actor.user_id,
+                                     authority=await learn_signing.authority(self.s, self.actor, state))
+            if kind == "withdraw":
+                self.assertIsNone(registry.confirmed(state))
+        self.assertNotEqual(old_id, registry.confirmed(state)["registration_id"])
+        self.assertNotIn("trial", state)
+        self.s.add(AuditEvent(action="user.update", subject_kind="user", subject_id=self.actor.user_id))
+        await self.s.commit()
+        self.assertNotEqual(signed["authority"], await learn_signing.authority(self.s, self.actor, state))
+
+    async def test_structured_trial_dependencies(self):
+        signed = await self.signed_inputs()
+        state = self.state
+        task = SimpleNamespace(state=state, revision=3, id="task")
+        definitions, links, old = await trials._plan(self.s, self.actor, task)
+        self.assertIsNone(old)
+        raw, receipts, vector = await learning.read_trial(self.s, self.actor, links)
+        period = Period.model_validate(signed["agreement"]["period"])
+        result, members = trials._result(definitions[0], raw, period)
+        result, members = registry.compare_external(registry.coverage(state), period.wire(), result, members)
+        self.assertEqual(result.get("value"), "2")
+        trial = dict(receipts=receipts, vector=vector, rule=digest(state["proposal"]),
+                     method=trials.active("observation", True)["fingerprint"],
+                     feedback=trials._feedback(definitions, old, [result], [members], period))
+        trial["binding"] = trials._binding(task, trial)
+        state["trial"] = trial
+        self.assertTrue(learn_eligibility.receipts_match(trial))
+        report = registry.prove(state, signed)
+        self.assertTrue(report["ready"], report["gaps"])
+        self.assertTrue(all(r["witness"] for r in report["proofs"]))
+        # No saved learning action/event means that even a positive local proof cannot submit.
+        self.assertFalse(learn_eligibility.current(task))
+        for change in ("keys", "membership", "external"):
+            copy = deepcopy(state)
+            copy["trial"]["feedback"]["results"][0]["proof"].pop(change)
+            self.assertFalse(registry.prove(copy, signed)["ready"])
+        copy = deepcopy(state)
+        copy["source_log"] = []
+        self.assertFalse(registry.prove(copy, signed)["ready"])
+        copy = deepcopy(state)
+        copy["locations"] = [[3, 5]]
+        self.assertIsNone(registry.confirmed(copy))
+        for item in signed["agreement"]["item_ids"]:
+            without = deepcopy(state)
+            without["mandate"]["signed"]["agreement"]["item_ids"].remove(item)
+            self.assertIsNone(registry.confirmed(without))
+
+    async def test_transport_and_diagnostic_read(self):
+        from agentlab_harness.agent.structured import invocation_meter
+        state = self.state
+        state.pop("source_log")
+        req = self.request()
+        turn = learning_turn.Turn(self.s, self.actor, state, None, req, "begin")
+        await turn.reserve()
+        token = invocation_meter.set(turn.invoke)
+        try:
+            with self.transport(proposed()), turn.model_scope():
+                await active_learning.run(self.s, self.actor, state, req.consent, turn)
+            await turn.finish(state)
+            self.assertEqual(len(turn.usage["models"]), 1)
+            self.assertEqual(turn.usage["models"][0]["status"], "received")
+            self.assertEqual(turn.usage["reads"][0]["status"], "received")
+            self.assertEqual(state["trial"]["feedback"]["results"][0]["value"], "2")
+            self.assertFalse(registry.coverage(state))
+        finally:
+            invocation_meter.reset(token)
+            await self.s.rollback()
+
+    async def test_heuristic_off_preserves_all_proofs_and_gaps(self):
+        state = self.state
+        signed = await self.signed_inputs()
+        book = active_learning.Materials(state)
+        before = await book.retrieve(query="γδ")
+        original = registry.prove(state, signed)
+        with patch.object(active_learning, "hint_offset", return_value=-1) as disabled:
+            after = await book.retrieve(query="γδ")
+            disabled.assert_called_once()
+            replay = registry.prove(state, signed)
+        self.assertTrue(before and after)
+        self.assertFalse(original["ready"])
+        self.assertEqual(original, replay)
+
+    async def test_non_admin_cannot_sign(self):
+        user = User(username="builder-test", role="builder", kind="person")
+        self.s.add(user)
+        await self.s.commit()
+        other = await principal_of(self.s, user, current_mode())
+        self.assertIsNone(await learn_signing.authority(self.s, other, self.state))
+
+    async def test_same_size_wrong_members(self):
+        state = self.state
+        option = offer(state, proposed(), actor=self.actor.user_id)
+        m = state["mandate"]
+        selection = registry.Selection(**confirmation(m["version"], option, member="c"))
+        registry.apply_selection(state, m["issue_id"], selection, task_id="task", revision=2, action_id=new_id(),
+                                 actor=self.actor.user_id, authority=await learn_signing.authority(self.s, self.actor, state))
+        task = SimpleNamespace(state=state, revision=3, id="task")
+        definitions, links, _ = await trials._plan(self.s, self.actor, task)
+        raw, _, _ = await learning.read_trial(self.s, self.actor, links)
+        period = selection.registration.period
+        result, members = trials._result(definitions[0], raw, period)
+        self.assertTrue(result["proof"]["complete"])
+        checked, _ = registry.compare_external(registry.coverage(state), period.wire(), result, members)
+        self.assertFalse(checked["proof"]["external"]["complete"])
+
+
+class Joined(unittest.IsolatedAsyncioTestCase):
+    """Run against the real event module once the two product changes are joined."""
+
+    asyncSetUp = Offline.asyncSetUp
+    transport = Offline.transport
+    request = Offline.request
+
+    async def start(self):
+        from app.tally.host import learning_events
+        self.assertTrue(callable(learning_events.project))
+        with self.transport(proposed()):
+            first = await learning.begin(self.s, self.actor, self.request())
+        self.assertFalse(first["progress"]["can_submit"])
+        self.assertEqual(first["trial"]["feedback"]["results"][0]["value"], "2")
+        return first
+
+    async def command(self, current, action, member="b"):
+        r = current["progress"]["registration"]
+        if action == "register":
+            selection = confirmation(r["version"], r["options"][0], member)
+        else:
+            selection = dict(action=action, version=r["version"], registration_id=r["receipt"]["registration_id"])
+        body = learning.Continue(revision=current["revision"], request_id=new_id(), issue_id=r["issue_id"],
+                                 selection=selection)
+        result = await learning.respond(self.s, self.actor, current["id"], body)
+        self.assertFalse(result["progress"]["can_submit"])
+        self.assertNotIn("trial", result)
+        self.assertEqual(result["revision"], current["revision"] + 1)
+        return result
+
+    async def compute(self, current):
+        return await trials.trial(self.s, self.actor, current["id"],
+                                  trials.Trial(request_id=new_id(), revision=current["revision"]))
+
+    def send_body(self, current):
+        return trials.Decision(request_id=new_id(), revision=current["revision"], basis="Q", independent=True, index=0)
+
+    async def test_registered_submission_replay_and_withdrawal(self):
+        fresh = await self.start()
+        uid = fresh["id"]
+        with self.assertRaises(Refusal):
+            await trials.decide(self.s, self.actor, uid, self.send_body(fresh))
+        self.assertEqual(await self.s.scalar(select(func.count()).select_from(TallyDraft)), 0)
+        signed = await self.command(fresh, "register")
+        checked = await self.compute(signed)
+        self.assertTrue(checked["progress"]["can_submit"])
+        self.assertEqual(checked["trial"]["feedback"]["results"][0]["value"], "2")
+        repeated = await self.compute(checked)
+        self.assertTrue(repeated["progress"]["can_submit"])
+        self.assertEqual(checked["progress"]["verification"]["plan"], repeated["progress"]["verification"]["plan"])
+        with patch.object(active_learning, "hint_offset", return_value=-1):
+            reopened = learning.view(await learning.study(self.s, self.actor, uid))
+            self.assertEqual(repeated["progress"]["verification"], reopened["progress"]["verification"])
+        body = self.send_body(repeated)
+        await trials.decide(self.s, self.actor, uid, body, preview=True)
+        draft = await trials.decide(self.s, self.actor, uid, body)
+        same = await trials.decide(self.s, self.actor, uid, body)
+        self.assertEqual(draft.id, same.id)
+        self.assertEqual(await self.s.scalar(select(func.count()).select_from(TallyDraft)), 1)
+        await governance._current_learning(self.s, graph.decode(draft.definition), pending=True)
+        withdrawn = await self.command(repeated, "withdraw")
+        with self.assertRaises(Refusal):
+            await governance._current_learning(self.s, graph.decode(draft.definition), pending=True)
+        with self.assertRaises(Refusal):
+            await trials.decide(self.s, self.actor, uid, self.send_body(withdrawn), preview=True)
+        restored = await self.command(withdrawn, "restore")
+        self.assertNotEqual(restored["progress"]["registration"]["receipt"]["registration_id"],
+                            signed["progress"]["registration"]["receipt"]["registration_id"])
+        current = await self.compute(restored)
+        self.assertTrue(current["progress"]["can_submit"])
+        with self.assertRaises(Refusal):
+            await governance._current_learning(self.s, graph.decode(draft.definition), pending=True)
+        self.assertEqual(current["resources"]["used"]["model_dispatches"], 1)
+
+    async def test_incomplete_or_wrong_external_evidence(self):
+        fresh = await self.start()
+        r = fresh["progress"]["registration"]
+        bad = confirmation(r["version"], r["options"][0])
+        bad["registration"]["item_ids"].pop()
+        request = learning.Continue(issue_id=r["issue_id"], request_id=new_id(), revision=1, selection=bad)
+        with self.assertRaises(Refusal):
+            await learning.respond(self.s, self.actor, fresh["id"], request)
+        signed = await self.command(fresh, "register", member="c")
+        checked = await self.compute(signed)
+        self.assertFalse(checked["progress"]["can_submit"])
+        with self.assertRaises(Refusal):
+            await trials.decide(self.s, self.actor, fresh["id"], self.send_body(checked))
+        self.assertEqual(await self.s.scalar(select(func.count()).select_from(TallyDraft)), 0)
+
+    async def test_auth_change_and_forged_projection(self):
+        checked = await self.compute(await self.command(await self.start(), "register"))
+        self.assertTrue(checked["progress"]["can_submit"])
+        row = await learning.study(self.s, self.actor, checked["id"])
+        mutated = deepcopy(row.state)
+        mutated["locations"] = [[3, 5]]
+        mutated["proposal"]["variants"][0]["quote"] = "γδ"
+        altered = SimpleNamespace(**{k: getattr(row, k) for k in (
+            "learning_head", "actor_id", "revision", "id", "registration_grant", "live_signature")}, state=mutated)
+        self.assertFalse(learn_eligibility.current(altered))
+        self.s.add(AuditEvent(action="user.update", subject_kind="user", subject_id=self.actor.user_id))
+        await self.s.commit()
+        reopened = learning.view(await learning.study(self.s, self.actor, checked["id"]))
+        self.assertFalse(reopened["progress"]["can_submit"])
+        with self.assertRaises(Refusal):
+            await trials.decide(self.s, self.actor, checked["id"], self.send_body(checked))

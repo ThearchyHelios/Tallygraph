@@ -21,7 +21,7 @@ from ..tse.reader import describe_sources, describe_tables
 from ..tsm.binding import Definition, Tables
 from ..tsm.importer import signature
 from ..tsm import graph
-from . import learn_eligibility, native
+from . import learn_eligibility, learn_signing, native
 from .access import Release, definition, event, identity, manager, signer, validate_actor
 
 
@@ -137,11 +137,9 @@ async def _current_learning(s, d, *, pending=False):
             and digest(state["materials"]) == evidence.get("material")
             and trial.get("method") == evidence.get("method")
             and digest(trial.get("receipts")) == evidence.get("receipts")
-            and trial.get("feedback") == evidence.get("feedback")
-            and learn_eligibility.settled(state),
+            and trial.get("feedback") == evidence.get("feedback"),
             "stale_learning", "试算、业务决定或审核条件已失效。", status=409)
-    if not pending and "review_basis" not in evidence:
-        return  # historical link inspection only, never a pending approval
+    await learn_signing.authenticate(s, task)
     require(not await learn_eligibility.in_flight(s, task.id),
             "busy_study", "学习操作尚未结束或结果不明，请先核对操作记录。", status=409)
     require(learn_eligibility.current(task) and evidence.get("review_basis") == state["review_basis"]
@@ -158,7 +156,7 @@ async def _current_learning(s, d, *, pending=False):
         previous = await s.get(TallyRelease, state["previous"])
         require(previous and digest(previous.manifest) == previous.fingerprint,
                 "stale_learning", "无法核对原发布依据。", status=409)
-        if not state.get("knowledge"):
+        if state.get("source_log") and state["source_log"][0].get("kind") == "release":
             require(state["source_log"][0].get("fingerprint") == previous.fingerprint,
                     "stale_learning", "原发布与批次更新依据不符。", status=409)
         old = graph.decode(previous.manifest["definition"])
@@ -215,6 +213,10 @@ async def submit(s: AsyncSession, d: Definition, p: Principal, *, expected: str 
 
 
 async def _submit(s, d, p, expected, operation):
+    if isinstance(d, graph.Scoped):
+        require(d.program.evidence.get("actor") == p.username
+                and await s.scalar(select(TallyStudy.actor_id).where(TallyStudy.id == d.program.study)) == identity(p),
+                "identity_changed", "只能由当前学习任务的登记人送审。", status=403)
     await _current_learning(s, d, pending=True)
     report = await impact(s, d, p)
     require(report["previous"] == expected, "stale_head", "当前生效版本已改变，请重新预览影响。", status=409)

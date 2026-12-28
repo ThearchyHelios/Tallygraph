@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Literal
 
-from pydantic import Field, StrictBool
+from pydantic import Field, StrictBool, StrictInt, model_validator
 from sqlalchemy import select, update
 
 from app.data.engine import masked_columns
@@ -18,7 +18,7 @@ from ..tse import reader
 from ..tsm.binding import Calendar, FactBinding, Table, TableRef
 from ..tsm.knowledge import Proposal
 from ..tsm import graph, predicates
-from . import agent, learn_eligibility, learn_path, learning_turn
+from . import agent, learn_eligibility, learn_registration, learn_signing, learning_turn
 from .access import current_sources, identity, manager, validate_actor
 
 
@@ -42,11 +42,24 @@ class Begin(Permission):
 
 
 class Continue(Permission):
-    revision: int
-    response: str = Field(min_length=1, max_length=6000)
+    revision: StrictInt = Field(ge=1)
+    consent: agent.Consent | None = None
+    selection: learn_registration.Selection | None = None
+    response: str = Field(default="", max_length=6000)
     answer_kind: Literal["unspecified", "decision", "fact", "need_evidence", "correction"] = "unspecified"
     issue_id: str = Field(default="", max_length=128)
     scope: str = Field(default="", max_length=500)
+
+
+    @model_validator(mode="after")
+    def one_action(self):
+        if self.selection is not None:
+            if (not self.request_id or not self.issue_id or self.model_fields_set -
+                    {"revision", "issue_id", "request_id", "selection", "acknowledge_action"}):
+                raise ValueError("登记需要原事项、修订及操作编号，且不能与模型补充混发")
+        elif not self.response or not self.consent:
+            raise ValueError("新材料需要原文和本轮授权")
+        return self
 
 
 class TrialMeter:
@@ -173,54 +186,40 @@ async def study(s, p, uid, revision=None):
     require(revision is None or row.revision == revision, "stale_study", "任务已有更新，请刷新。", status=409)
     await learning_turn.scope(s, p, row.state)
     await learn_eligibility.load_activity(s, row)
+    await learn_signing.authenticate(s, row, p)
     return row
 
 
-def _original_comparison(ledger, offer):
-    """Only the sealed trial for the offered executable order can explain that interview."""
-    order = [choice["id"] for choice in offer.get("execution", ())]
-    if len(order) < 2:
-        return
-    matches = []
-    for entry in ledger.get("events", ()):
-        if (entry["kind"] != "trial" or entry["revision"] != offer["revision"]
-                or entry["dependencies"] != order or entry["scope"] != ledger["scope"]
-                or entry["source"] != ledger["source"]):
-            continue
-        evidence = entry["value"]
-        if (evidence.get("effects") == order and evidence.get("period")
-                and evidence.get("status") == "evaluated"
-                and evidence.get("results") == ["computed"] * len(order)
-                and type(evidence.get("different")) is int
-                and entry["id"] == digest({k: v for k, v in entry.items() if k != "id"})):
-            matches.append(dict(trial=entry["id"], period=evidence["period"], different=evidence["different"]))
-    if len(matches) == 1:
-        return matches[0]
+def _visible(state):
+    return {k: deepcopy(v) for k, v in state.items()
+            if k not in ("learning_events", "mandate", "review_basis", "knowledge")}
 
 
 def view(row):
-    result = {"id": row.id, "revision": row.revision, **row.state}
+    result = {"id": row.id, "revision": row.revision, **_visible(row.state)}
     result.setdefault("resources", {"history": "unknown"})
-    if result.get("progress"):
-        submit, check = learn_eligibility.projection(row)
-        progress = dict(result["progress"], can_submit=submit)
-        if check is not None:
-            progress["verification"] = check
-        else:
-            progress["trial_readonly"] = True
-        if getattr(row, "in_flight", False):
-            progress.update(status="error", reason="另有操作进行中或结果未明。",
-                            resume="核对操作记录，待操作结束或明确恢复后继续。")
-        elif not progress["can_submit"] and progress.get("status") == "review":
-            progress.update(status="data", reason="旧稿或当前试算缺少可复核的同版送审依据。",
-                            resume="保留原记录，核实来源并重新学习后再送审。")
-        elif progress.get("issue_id"):
-            from .learn_knowledge import offered_choices
-            if offer := offered_choices(result, progress["issue_id"], include_execution=True):
-                if comparison := _original_comparison(result["knowledge"], offer):
-                    offer["comparison"] = comparison
-                progress["offer"] = offer
-        result["progress"] = progress
+    submit, check = learn_eligibility.projection(row)
+    progress = result.setdefault("progress", {})
+    for key in ("offer", "registration", "verification", "can_submit"):
+        progress.pop(key, None)
+    progress.update(can_submit=submit, verification=check)
+    if getattr(row, "learning_head", None):
+        current = learn_signing.projection(row)
+        enabled = bool(not row.in_flight and row.registration_grant)
+        registration = learn_registration.present(current["current"], current, enabled)
+        if registration:
+            progress.update(registration=registration, issue_id=registration["issue_id"])
+    else:
+        progress.update(trial_readonly=True, issue_id="", status="history",
+                        reason="缺少可复核的事件和原始派发，当前记录只读。", resume="请以当前原件另行建模。")
+    if getattr(row, "in_flight", False):
+        progress.update(status="error", reason="另有操作进行中或结果未明。",
+                        resume="核对操作记录，待操作结束或明确恢复后继续。")
+    elif submit:
+        progress.update(status="review", reason="已核对本版结构登记、来源和指定期间试算。",
+                        resume="请核对登记及试算后选择送审。", needs_window=False)
+    elif progress.get("status") == "review":
+        progress.update(status="data", reason="当前证据或授权不足。", resume="请重新核实登记和来源。")
     return result
 
 
@@ -277,8 +276,9 @@ async def replay(s, p, action):
     await learning_turn.scope(s, p, state)
     progress = dict(state.get("progress", {}), can_submit=False, status="history", issue_id="",
                     reason="这是先前操作的只读回执。", resume="请刷新当前修订后再继续。")
-    progress.pop("offer", None)
-    return {**state, "id": row.id, "revision": action.revision, "historical": True, "progress": progress}
+    for key in ("offer", "registration", "verification"):
+        progress.pop(key, None)
+    return {**_visible(state), "id": row.id, "revision": action.revision, "historical": True, "progress": progress}
 
 
 async def save(s, p, row, state, *, turn=None):
@@ -287,10 +287,13 @@ async def save(s, p, row, state, *, turn=None):
     if not row:
         if turn is None:
             state = {**state, "origin": "revision"}
-        row = TallyStudy(id=turn.uid if turn else new_id(), actor_id=identity(p), revision=1, state=state)
+        uid = turn.uid if turn else new_id()
+        await learn_signing.seal(s, p, state, uid, 1, turn)
+        row = TallyStudy(id=uid, actor_id=identity(p), revision=1, state=state)
         s.add(row)
     else:
         from .access import event
+        await learn_signing.seal(s, p, state, row.id, row.revision + 1, turn)
         s.add(event(p, row.id, "study_revision", delta=prior_delta(row.state, state), revision=row.revision))
         res = await s.execute(update(TallyStudy).where(TallyStudy.id == row.id, TallyStudy.revision == row.revision)
                               .values(state=state, revision=row.revision+1))
@@ -298,24 +301,8 @@ async def save(s, p, row, state, *, turn=None):
     await s.commit()
     await s.refresh(row)
     await learn_eligibility.load_activity(s, row)
+    await learn_signing.authenticate(s, row, p)
     return view(row)
-
-
-def _manual_progress(state):
-    """Reassess an eligible trial without deciding an outstanding business question."""
-    progress = state.get("progress")
-    if not progress or not (progress.get("can_submit") or progress.get("needs_window")
-                            or progress.get("retry_verified_basis")):
-        return
-    ok = learn_eligibility.verified(state)
-    progress.update(can_submit=ok, retry_verified_basis=not ok)
-    if ok:
-        progress.update(status="review", reason="指定期间试算核对完成，尚未审核。", needs_window=False,
-                        resume="请确认所选期间、业务规则与独立应报依据后送审。",
-                        impact="仅核对了所示期间，不能代替其他期间的完整性核验。")
-    else:
-        progress.update(status="data", reason="本次试算未完成核验，无法送审。",
-                        resume="请核对失败原因、试算期间及可固定的数据来源。")
 
 
 async def _advance(s, p, row, state, request, *, evaluate=None):
@@ -328,29 +315,39 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
         return replay
     token = invocation_meter.set(turn.invoke)
     try:
+        if row is not None:
+            require(getattr(row, "learning_head", None) and row.learning_head == row.state.get("review_basis")
+                    and not learning_turn.prior_method(row.state), "prior_method",
+                    "缺少同版原始事件，旧记录仅可复看。", status=409)
+        choice = getattr(request, "selection", None)
         if evaluate:
-            require(state.get("proposal"), "no_proposal", "请先补充业务材料。")
-            allowed = learn_eligibility.trial_permission(state)
-            state["trial"] = await evaluate(s, p, state, turn, request.period)
-            if state.get("progress"):
-                state["progress"]["manual"] = dict(
-                    action=turn.action_id, revision=turn.revision, eligible_basis=allowed,
-                    scheduled=learn_path.read_links(turn), trial=learn_path.coverage_feedback(state["trial"]))
-            if allowed:
-                _manual_progress(state)
-            elif state.get("progress"):
-                status = state["progress"]
-                status.update(can_submit=False, needs_window=False, retry_verified_basis=False)
-                if status.get("status") == "review":
-                    status.update(status="material", reason="原任务缺少可绑定的审核依据。",
-                                  resume="请从当前原文重新核对业务主张及来源。")
+            require(state.get("proposal") and state["proposal"].get("roster"),
+                    "no_proposal", "请先提供完整的候选及应报来源。")
+            signed = learn_registration.confirmed(state)
+            period = request.period
+            if signed:
+                from ..contracts import Period
+                require(signed["authority"] == await learn_signing.authority(s, p, state),
+                        "grant_changed", "原登记授权已失效，请重新登记。", status=403)
+                registered = Period.model_validate(signed["agreement"]["period"])
+                require(period is None or period == registered, "period_changed", "期间变更需要重新登记。")
+                period = registered
+            state["trial"] = await evaluate(s, p, state, turn, period)
+            state["progress"] = dict(status="data", reason="仅有诊断试算，当前资格须独立核验。",
+                                     resume="核对本次登记、逐项证据与试算回执。")
+        elif choice:
+            learn_registration.apply_selection(
+                state, request.issue_id, choice, task_id=turn.uid, revision=turn.revision,
+                action_id=turn.action_id, actor=identity(p), authority=await learn_signing.authority(s, p, state))
+            confirmed = state["mandate"]["status"] == "confirmed"
+            state["progress"] = dict(status="trial" if confirmed else "material", needs_window=confirmed,
+                                     reason="本版登记已生效，需重新试算。" if confirmed else "本次操作不授予送审资格。",
+                                     resume="按登记期间试算。" if confirmed else "请核对待决项及原登记。")
         else:
             from . import active_learning
             with turn.model_scope():
                 state = await active_learning.run(s, p, state, request.consent, turn)
         state = await turn.finish(state)
-        from types import SimpleNamespace
-        learn_eligibility.certify(state, SimpleNamespace(id=turn.uid, revision=turn.revision, state=state))
         return await save(s, p, row, state, turn=turn)
     except BaseException as exc:
         await turn.abort(exc)
@@ -373,7 +370,7 @@ async def begin(s, p, request: Begin):
 async def respond(s, p, uid, request: Continue):
     row = await study(s, p, uid)
     state = deepcopy(row.state)
-    if row.revision == request.revision:
+    if row.revision == request.revision and not request.selection:
         issue = state.get("progress", {}).get("issue_id")
         require(not request.issue_id or request.issue_id == issue, "stale_issue",
                 "答复必须对应当前待决事项。", status=409)

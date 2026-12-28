@@ -550,11 +550,12 @@ class Turn:
             await self.binding.close()
         await self.check()
         self.settled()
-        if self.kind != "trial" and state["progress"]["status"] == "interview":
+        modeling = self.kind != "trial" and not getattr(self.body, "selection", None)
+        if modeling and state["progress"]["status"] == "interview":
             require(self.interviews_left > 0 and state["question"], "interview_budget", "无法继续访谈。")
             self.usage["interview"] = True
         require(digest(state["materials"]) == self.input_hash, "lost_material", "学习时不得修改提供的材料。")
-        if self.kind != "trial":
+        if modeling:
             self.usage["retrievals"] = len(state.get("retrievals", ()))
             original = self.body.materials if self.fresh else self.body.response
             require(state["materials"].endswith(original), "lost_material", "未能核对本轮原始输入。")
