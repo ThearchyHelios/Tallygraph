@@ -192,6 +192,7 @@ def _compare(a, b, defs, results, witnesses, changed, samples):
 
 
 def _feedback(defs, old, results, witnesses, period):
+    from .learn_consequences import effects
     has_prior = defs[-1] is old
     n = len(defs) - int(has_prior)
     changed, samples, pairs = set(), set(), []
@@ -211,6 +212,7 @@ def _feedback(defs, old, results, witnesses, period):
                 for key in sorted(samples)]
     comparable = any(pair["status"] in ("different", "same_observed") for pair in pairs)
     return {"period": period.wire() if period else None, "results": results[:n],
+            "effects": effects(results[:n], witnesses[:n], period),
             "different": len(changed) if comparable else None,
             "prior": results[-1] if has_prior else None, "comparisons": pairs, "examples": examples,
             "previous_fields": {k: v.kind for k, v in old.program.domains.items()} if old else {},

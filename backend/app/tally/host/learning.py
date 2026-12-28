@@ -359,7 +359,12 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
                 require(period is None or period == registered, "period_changed", "期间变更需要重新登记。")
                 period = registered
             state["trial"] = await evaluate(s, p, state, turn, period)
+            from .learn_inquiry import inspect
+            report = await inspect(state, turn)
+            state["inquiry"] = {k: v for k, v in report.items() if k != "actions"}
         elif choice:
+            state.pop("inquiry", None)
+            state["interview_open"] = False
             learn_registration.apply_selection(
                 state, request.issue_id, choice, task_id=turn.uid, revision=turn.revision,
                 action_id=turn.action_id, actor=identity(p), authority=await learn_signing.authority(s, p, state))

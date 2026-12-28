@@ -219,10 +219,11 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         async def handle(transport, request):
             if str(request.url) != "https://local.invalid/v1/chat/completions":
                 raise AssertionError("unexpected route")
+            reply = raw(json.loads(request.content)["messages"]) if callable(raw) else raw
             return httpx2.Response(200, request=request, json={
                 "id": "offline", "object": "chat.completion", "created": 1, "model": "offline",
                 "choices": [dict(index=0, finish_reason="stop",
-                                 message={"role": "assistant", "content": json.dumps(raw, ensure_ascii=False)})],
+                                 message={"role": "assistant", "content": json.dumps(reply, ensure_ascii=False)})],
                 "usage": {"prompt_tokens": 100, "completion_tokens": 100, "total_tokens": 200}})
         return patch.object(httpx2.AsyncHTTPTransport, "handle_async_request", handle)
 
@@ -752,3 +753,42 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         mapping[a], mapping[b] = mapping[b], mapping[a]
         with self.assertRaises(Refusal):
             learn_inventory.audit(checked["id"], state, signed)
+
+    async def test_no_open_question_before_a_verifiable_contrast(self):
+        calls = []
+        def respond(messages):
+            calls.append(len(messages))
+            return {"question": "?"} if len(calls) == 1 else proposed()
+        with self.transport(respond):
+            task = await learning.begin(self.s, self.actor, self.request())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(task["question"], "")
+        self.assertFalse(task["progress"]["can_submit"])
+        self.assertEqual(task["resources"]["used"]["interviews"], 0)
+        self.assertEqual(task["trial"]["feedback"]["results"][0]["value"], "2")
+        self.assertFalse(task["inquiry"]["ask"])
+
+    async def test_one_bound_action_can_guide_revision_using_original_model_budget(self):
+        seen = []
+        def respond(messages):
+            body = json.loads(messages[-1]["content"])
+            seen.append(body)
+            if len(seen) == 1:
+                return dict(proposed(), roster=None)
+            if len(seen) == 2:
+                menu = body["menu"]
+                read = next(a for a in menu["actions"] if a["kind"] == "check_identity")
+                return dict(action_id=read["action_id"], fingerprint=menu["fingerprint"])
+            return proposed()
+        req = self.request().model_copy(update={"share_values": True, "share_trial": True})
+        with self.transport(respond):
+            task = await learning.begin(self.s, self.actor, req)
+        self.assertEqual(len(seen), 3)
+        self.assertIn("summary", seen[-1]["本次查证"])
+        self.assertEqual(task["probes"][0]["status"], "observed")
+        self.assertEqual(task["resources"]["used"]["model_dispatches"], 3)
+        self.assertEqual(task["trial"]["feedback"]["results"][0]["value"], "2")
+        self.assertFalse(task["progress"]["can_submit"])
+        step, = task["investigations"]
+        self.assertNotEqual(step["before"], step["after"])
+        self.assertFalse(task["inquiry"]["ask"])

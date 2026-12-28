@@ -155,6 +155,13 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
       {f?.period && <span>{periodText(f.period)} · {item.zone}</span>}
       <span className="tg-pill">仅供核对</span>
     </div>
+    {item.inquiry && <details className="tg-details">
+      <summary>本轮取证与判断依据</summary>
+      {(item.inquiry.decisions || []).map((d: Data) => <p key={d.id}>{d.position} · {
+        ({ necessary: '需要确认', deferrable: '本期可暂缓', eliminated: '已有依据', unknown: '缺少可比依据' } as Record<string, string>)[d.status] || '待核实'
+      }</p>)}
+      <Raw title="对照结果、有效范围与失效条件" data={item.inquiry} />
+    </details>}
     {verification?.inventory && <div className="tg-note">
       <strong>材料及列位置反查</strong>
       {verification.inventory.error

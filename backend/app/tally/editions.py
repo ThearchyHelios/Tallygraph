@@ -11,7 +11,7 @@ from .tae.analysis import EDITION as _ANALYSIS
 
 # Breaking changes require a new major. Never infer an edition from source text,
 # filenames, the local installation, a client field or a model response.
-LEARNING_METHOD = "tally.learning/2.0.0"
+LEARNING_METHOD = "tally.learning/2.1.0"
 AXIS_METHOD = "tae.axes/1.0.0"
 _OBSERVATION = "tse/2.0.0"
 _SCOPED_OBSERVATION = "tse.scoped/2.0.0"
