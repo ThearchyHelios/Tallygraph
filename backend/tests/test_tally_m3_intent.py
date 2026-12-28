@@ -202,6 +202,58 @@ class Intent(unittest.IsolatedAsyncioTestCase):
             await service.prepare(self.s, self.p, q)
         self.assertEqual(await self.count(), 0)
 
+    async def test_legacy_name_search_never_confirms_an_intent(self):
+        from app.tally.host import active_learning, questions
+        query = questions.Question(text="manual")
+        with active_learning.without_hints():
+            unranked = await questions.resolve(self.s, self.p, query)
+        ranked = await questions.resolve(self.s, self.p, query)
+        for result in (unranked, ranked):
+            self.assertEqual(result["status"], "clarify")
+            self.assertNotIn("request", result)
+            self.assertEqual({r.id for r in self.releases.values()},
+                             {r["release_id"] for r in result["choices"]})
+        self.assertEqual(await self.count(), 0)
+        self.assertEqual(await self.count("question_preview"), 0)
+
+    async def test_manual_query_executes_with_replayable_receipt(self):
+        for multi in (False, True):
+            clauses = parts()
+            if multi:
+                clauses += [dict(use="and", quote="&"),
+                            dict(parts()[2], quote="Y", op="exclude", members=["y"])]
+            self.reply["clauses"] = clauses
+            body = self.body("manual", text="".join(c["quote"] for c in clauses))
+            offer = await self.request(body)
+            q = Request.model_validate((await self.request(self.decision(body, offer)))["request"])
+            uid, _ = await self._execute_confirmed(q)
+            result = await service.verify(self.s, self.p, uid)
+            self.assertEqual(result["levels"]["intent"]["status"], "verified")
+            self.assertIsNone(q.logic)
+            graph = await service.records.load(self.s, self.p, uid)
+            sealed = graph[uid].body["plan"]["context"]["intent"]
+            self.assertEqual(sealed["preview"], offer["preview"])
+            for record in graph.values():
+                if record.kind == "observation":
+                    self.assertEqual(record.body["binding"]["intent"], sealed)
+                    self.assertTrue((await service.verify(self.s, self.p, record.id))["verified"])
+            rel = await authorize(self.s, self.p, q.release_id)
+            with self.assertRaises(Refusal):
+                verification.reading(rel, q, {"intent": sealed}, actor_id=self.other.user_id)
+            if multi:
+                bound = service.planning.bind(rel.d, q, "explore")
+                for bad in (None, {"any": [0, 1]}, {"all": [1, 0]}, {"all": [False, 1]}):
+                    with self.assertRaises(Refusal):
+                        service.planning.confirmed_conjunction(bound, bad)
+
+    async def test_manual_text_with_no_personal_confirmation_cannot_plan(self):
+        q = await self.roundtrip("manual")
+        altered = q.model_copy(update={"question": q.question + " extra"})
+        with self.assertRaises(Refusal):
+            await service.prepare(self.s, self.p, altered)
+        with self.assertRaises(Refusal):
+            await service.prepare(self.s, self.other, q)
+
     async def test_no_cross_user_input_source_or_provider_replay(self):
         body = self.body()
         offer = await self.request(body)
@@ -374,6 +426,9 @@ class Intent(unittest.IsolatedAsyncioTestCase):
             await intent.lookup(self.s, self.p, q)
 
     async def _execute_scoped(self):
+        return await self._execute_confirmed(await self.roundtrip("scoped"))
+
+    async def _execute_confirmed(self, q, *, extra=()):
         # Resolve only this suite's in-memory snapshots. Run the TSE compiled
         # projection in SQLite. Real reader, meters, sealing and replay remain.
         async def snapshot(session, source, pin):
@@ -389,6 +444,7 @@ class Intent(unittest.IsolatedAsyncioTestCase):
                 for name in ("r", "t"):
                     db.execute(f"create table {name} (d text, k text, x text, n integer)")
                     db.execute(f"insert into {name} values (?,?,?,?)", (WINDOW["start"], "k1", "x", 4))
+                    db.executemany(f"insert into {name} values (?,?,?,?)", extra)
                 db.execute("pragma query_only=on")
                 cur = db.execute(compiled.sql, compiled.params)
                 rows = [list(r) for r in cur.fetchall()]
@@ -397,8 +453,8 @@ class Intent(unittest.IsolatedAsyncioTestCase):
             finally:
                 db.close()
 
-        q = await self.roundtrip("scoped")
         planned = await service.prepare(self.s, self.p, q)
+        self.assertEqual(planned.plan["request"], q.wire())
         key = new_id()
         with patch.object(reader.table_versions, "resolve_source", snapshot), patch.object(reader.database, "execute", query):
             uid = await service.execute(self.s, self.p, q, plan_id=planned.plan["plan_id"], key=key)

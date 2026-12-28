@@ -31,7 +31,7 @@ class Catalog(Contract):
 
 COMMANDS: dict[str, tuple[type[Contract], str]] = {
     "catalog": (Catalog, "列出当前主体有权使用的语义发布。"),
-    "resolve": (questions.Question, "从问题产生待确认的指标候选与限制。不会取数。"),
+    "resolve": (questions.Question, "按授权和来源列出指标候选。原话须在问数页核对，当前操作不会绑定条件或取数。"),
     "plan": (Request, "按发布、期间和参照预览执行计划。请先核对条件与缺口。"),
     "execute": (Execute, "按确认后的完整 request 和 plan_id 取数。重试必须复用同一 key。"),
     "read": (Lookup, "按原件 id 读取有权查看的固定结果和更正。"),

@@ -1,14 +1,14 @@
 """TSE bind → host supplies TAE requirements → plan. Pure, including candidate rejection."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any
 
 from ..contracts import Constraint, Json, Period, condition, digest, require
 from .request import Request, tree
 from ..tsm.binding import Definition, Tables, Workflow
-from ..tsm.predicates import literals, member_filter
+from ..tsm.predicates import conjunction, literals, member_filter
 from .materials import negotiate
 from .calendar import resolve
 
@@ -26,6 +26,18 @@ class Bound:
     periods: dict[str, Period]
     windows: dict[str, Json]
     approval: Json | None
+    confirmed_scope: Json | None = None
+
+
+def confirmed_conjunction(bound: Bound, logic) -> Bound:
+    """Retain the confirmed connective for material coordinates only. Never change the source request."""
+    q = bound.request
+    expected = conjunction(list(range(len(q.filters))))
+    require(q.question and not hasattr(bound.definition, "program")
+            and getattr(q, "logic", None) is None and len(q.filters) >= 2
+            and digest(logic) == digest(expected), "unsupported_logic",
+            "该手工定义只能原序执行已明确的共同限定。")
+    return replace(bound, confirmed_scope=expected)
 
 
 def bind(d: Definition, q: Request, purpose: str) -> Bound:

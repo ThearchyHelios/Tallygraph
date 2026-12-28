@@ -84,7 +84,7 @@ async def restate(s, p, uid, body):
     old, new = prior.d.program, rel.d.program
     if previous.question:
         from .intent import check_reading
-        check_reading((row.body.get("plan") or {}).get("context", {}).get("intent"), previous, prior)
+        check_reading((row.body.get("plan") or {}).get("context", {}).get("intent"), previous, prior, actor_id=row.actor_id)
     observed = row.body["analysis"]["options"]["groups"]
     changes = restatement(prior.d, rel.d, [*observed, *previous.groups, *(f.dimension for f in previous.filters)])
     q = previous.model_copy(update={"release_id": rel.row.id, "question": "", "groups": observed or previous.groups})

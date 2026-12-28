@@ -8,6 +8,8 @@ from .request import scope
 
 def coordinate(bound):
     q = bound.request
+    if getattr(bound, "confirmed_scope", None) is not None:
+        q = q.model_copy(update={"logic": bound.confirmed_scope})
     return digest([q.release_id, scope(q), bound.windows, bound.approval, q.wire()["as_of"]])
 
 

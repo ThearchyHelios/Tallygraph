@@ -1,7 +1,6 @@
 """One-use server challenges for the question owner, backed by immutable Tally events."""
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import datetime, timedelta
 from secrets import token_hex
 from typing import Literal
@@ -21,7 +20,6 @@ from ..contracts import Contract, Refusal, digest, require
 from ..tse import calendar, planning, reader
 from ..tsm.binding import Tables
 from ..tsm.graph import Scoped
-from ..tsm.predicates import conjunction
 from . import governance, native
 from .access import authorize, event, identity, validate_actor
 
@@ -144,10 +142,7 @@ def execution_bound(bound, logic):
     q = bound.request
     if isinstance(bound.definition, Scoped) or not q.question or len(q.filters) < 2:
         return bound
-    expected = conjunction(list(range(len(q.filters))))
-    require(q.logic is None and digest(logic) == digest(expected), "unsupported_logic",
-            "该手工定义只能原序执行已明确的共同限定。")
-    return replace(bound, request=q.model_copy(update={"logic": expected}))
+    return planning.confirmed_conjunction(bound, logic)
 
 
 async def binding(s, p, rel, q, logic):

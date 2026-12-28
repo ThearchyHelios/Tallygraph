@@ -109,6 +109,10 @@ def without_hints():
         _no_hints.reset(token)
 
 
+def hints_enabled() -> bool:
+    return not _no_hints.get()
+
+
 def hint_offset(text, query):
     """Optional search ranking, with no caller in the admission path."""
     return text.find(query) if query else -1
@@ -121,7 +125,7 @@ class Materials:
         self.catalog = [[tag, field, kind] for tag, asset in self.tables.items()
                         for field, kind in asset["columns"].items()]
         self.calls = []
-        self.hints = not _no_hints.get()
+        self.hints = hints_enabled()
         self.ranked = self.tail = 0
 
     def columns(self, offset, budget):

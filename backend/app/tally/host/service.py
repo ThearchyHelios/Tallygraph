@@ -56,14 +56,15 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
     context = {}
     if isinstance(d, Scoped):
         require(len(q.groups) <= 1, "axis_limit", "此版本每次只核验一个互斥分析轴。")
-        if q.question:
-            from .intent import lookup
-            trace = await lookup(s, p, q)
-            require(trace["manifest"] == rel.row.fingerprint, "intent_drift", "批准版本已变更，请重新确认。")
-            context["intent"] = trace
         context["obligations"] = obligations(d, q)
+    if q.question:
+        from .intent import lookup
+        trace = await lookup(s, p, q)
+        require(trace.get("schema") == 4 and trace["manifest"] == rel.row.fingerprint,
+                "intent_drift", "请核对本版问题的条件、期间和执行范围。")
+        context["intent"] = trace
     require(not q.as_of or q.as_of <= utcnow(), "future_cutoff", "不能使用未来的知识时点。")
-    bound = planning.bind(d, q, purpose)
+    bound = _bind_context(planning.bind(d, q, purpose), context)
     needs = demands(bound)
     if trace := context.get("intent"):
         for route in trace["routes"]:
@@ -135,6 +136,15 @@ def _read_tables(planned: Planned, path: Tables, raw: dict[str, list[Json]]) -> 
                 raise
             reference_issue = exc.wire()
     return endpoints, materials, reference_issue
+
+
+def _bind_context(bound, context):
+    q = bound.request
+    if not isinstance(bound.definition, Scoped) and q.question and len(q.filters) > 1:
+        trace = context.get("intent") or {}
+        require(trace.get("schema") == 4, "missing_logic", "缺少本人确认的条件连接。")
+        return planning.confirmed_conjunction(bound, trace["preview"]["execution"]["logic"])
+    return bound
 
 
 def demands(bound):
@@ -277,6 +287,8 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
                 context = planned.plan["context"]
                 body["binding"] = {k: context[k] for k in ("intent", "obligations") if k in context}
                 body["binding"]["projection"] = choice["projection"]
+            elif q.question:
+                body["binding"] = {"intent": planned.plan["context"]["intent"]}
             if isinstance(selected, Tables):
                 body["receipts"] = receipts
             else:
@@ -323,6 +335,11 @@ async def _replay(s: AsyncSession, row: TallyRecord, graph: dict[str, TallyRecor
         require(path and point["window"] == bound.windows.get(point["side"])
                 and isinstance(path, Tables) == (not record.body.get("workflow")),
                 "coordinate_drift", "原始观测的期间或路径与发布定义不符。")
+        if not scoped and "binding" in record.body:
+            binding = record.body["binding"]
+            require(isinstance(binding, dict) and set(binding) == {"intent"},
+                    "intent_drift", "手工定义的问数回执不完整。")
+            verification.reading(rel, q, binding, actor_id=record.actor_id)
         if record.body.get("workflow"):
             receipt = record.body["workflow"]
             require(receipt["action_id"] == record.action_id and receipt["side"] == point["side"]
@@ -339,14 +356,13 @@ async def _replay(s: AsyncSession, row: TallyRecord, graph: dict[str, TallyRecor
                 require(all(set(item["row"]) == set(reader.columns(expected[name]))
                             for name, records_read in original["raw"].items() for item in records_read),
                         "projection_drift", "实收字段不符合原定投影。")
-                verification.reading(rel, q, binding)
+                verification.reading(rel, q, binding, actor_id=record.actor_id)
                 if row.kind == "analysis":
                     require(member_scope(q, rel.d.program) == member_scope(request, rel.d.program),
                             "logic_drift", "分析和实际观测的逻辑范围不一致。")
                 rebuilt = await asyncio.to_thread(qualified.replay, rel.d, q, original, bound.windows[point["side"]],
                                                   {r["query_id"]: r for r in record.body["receipts"]})
             else:
-                require("binding" not in record.body, "intent_drift", "旧格式观测含有不适用的绑定轨迹。")
                 rebuilt = await asyncio.to_thread(aggregate.aggregate, rel.d.model, original["facts"],
                                                    original["clock"], original.get("groups", point["groups"]))
             if original.get("mapping_issue"):
@@ -366,6 +382,9 @@ async def _replay(s: AsyncSession, row: TallyRecord, graph: dict[str, TallyRecor
         action = await s.get(TallyAction, row.action_id)
         points = verification.analysis_inputs(row, action, graph, bound)
         frozen = data.get("plan")
+        if frozen and not scoped and request.question and len(request.filters) > 1:
+            verification.reading(rel, request, frozen["context"], actor_id=row.actor_id)
+            bound = _bind_context(bound, frozen["context"])
         needs = demands(bound)
         choice = None
         if frozen:
@@ -414,7 +433,8 @@ async def _replay(s: AsyncSession, row: TallyRecord, graph: dict[str, TallyRecor
         require(tier == data["tier"], "tier_mismatch", "原始出具等级与当次材料不符。")
         sections.extend(["operations", "claims", "limits", "issuance"])
         details["levels"] = verification.levels(request, scoped=scoped, planned=bool(frozen), analysis=replayed,
-                                                tier=tier, missing_expected=missing_expected)
+                                                tier=tier, missing_expected=missing_expected,
+                                                confirmed=bool(frozen and frozen["context"].get("intent")))
     return {"id": row.id, "verified": True, "endpoints": verified, "edition": data["method_manifest"]["edition"],
             "method_fingerprint": data["method_manifest"]["fingerprint"], "checks": sections,
             "scope": "sealed_effective_facts", "notices": await records.notices(s, graph), **details}

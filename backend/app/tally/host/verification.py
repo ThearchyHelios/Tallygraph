@@ -13,16 +13,21 @@ from ..tsm.graph import Scoped
 from .access import Release
 
 
-def reading(rel: Release, request: Request, context: Json) -> None:
-    """Only Scoped can bind free text. A missing Scoped trace is never a legacy fallback."""
-    if not isinstance(rel.d, Scoped) or not request.question:
+def reading(rel: Release, request: Request, context: Json, *, actor_id: str | None = None) -> None:
+    """Old manual analyses may lack a trace. An invalid trace can never use this exception."""
+    if not request.question:
         require("intent" not in context, "intent_drift", "原件格式或请求与封存的原话绑定不符。")
         return
+    if not isinstance(rel.d, Scoped):
+        if "intent" not in context:
+            return
+        require(isinstance(context["intent"], dict) and context["intent"].get("schema") == 4,
+                "intent_drift", "手工定义的原话必须绑定到本人核对的执行稿。")
     from .intent import check_reading
     trace = context.get("intent")
     require(isinstance(trace, dict), "unbound_logic", "原件缺少完整的原话绑定轨迹。")
     try:
-        check_reading(trace, request, rel)
+        check_reading(trace, request, rel, actor_id=actor_id)
     except (KeyError, TypeError, IndexError) as exc:
         raise Refusal("intent_drift", "原话绑定轨迹不完整，无法复现确认的条件。") from exc
     require(trace.get("manifest") == rel.row.fingerprint, "intent_drift", "原话绑定与封存的发布清单不符。")
@@ -75,7 +80,7 @@ def plan_context(rel: Release, action: TallyAction, data: Json, request: Request
     if scoped:
         require(context.get("obligations") == obligations(rel.d, request), "obligation_drift",
                 "计划与原件求值条件或适用输入不一致。")
-    reading(rel, request, context)
+    reading(rel, request, context, actor_id=action.actor_id)
     if action.kind == "query":
         # gateway.execute sends no origin or snapshot overrides. The idempotency digest
         # binds the submitted request and plan, never the meaning of natural language.
@@ -106,6 +111,8 @@ def link(row: TallyRecord, record: TallyRecord, side: str, choice: Json, scope: 
         require(observed["binding"].get("intent") == frozen["context"].get("intent"),
                 "intent_drift", "观测与计划的原话绑定不一致。")
     else:
+        require(observed.get("binding", {}).get("intent") == frozen["context"].get("intent"),
+                "intent_drift", "手工观测与计划的原话绑定不一致。")
         require(point["groups"] == choice["groups"] or (not point["groups"] and point.get("partition_issue")),
                 "coordinate_drift", "观测分组与原计划不符。")
     require(record.action_id == row.action_id and record.run_id == row.run_id and record.purpose == row.purpose
@@ -175,12 +182,13 @@ def retained_facts(path: Tables, bound: planning.Bound, body: Json, original: Js
                     "scope_mismatch", "留存的有效事实不符合原始期间、筛选或固定总体。")
 
 
-def levels(request: Request, *, scoped: bool, planned: bool, analysis: Json, tier: str, missing_expected: list[str]) -> Json:
+def levels(request: Request, *, scoped: bool, planned: bool, analysis: Json, tier: str, missing_expected: list[str],
+           confirmed: bool = False) -> Json:
     """Called only after the entire numerical replay and issuance check succeeded."""
     if request.question:
         text = {"status": "verified", "reason": "原话可读，与封存请求、计划和观测中的文字一致。"}
         intent = ({"status": "verified", "reason": "已按原话分段和绑定轨迹重建并核对结构化请求。"}
-                  if scoped else
+                  if scoped or confirmed else
                   {"status": "limited", "reason": "旧格式未封存原话绑定轨迹，无法重建最初的自然语言意图。"})
     else:
         text = {"status": "not_applicable", "reason": "本次请求没有原话。"}

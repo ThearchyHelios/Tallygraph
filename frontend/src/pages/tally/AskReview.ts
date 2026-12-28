@@ -10,7 +10,9 @@ export type Question = {
 }
 
 export const executionFields = {
-  metric: '业务指标', goal: '查询目标', period: '查询期间', reference: '比较参照',
+  metric: '业务指标', unit: '单位', population: '总体', goal: '查询目标', period: '查询期间', reference: '比较参照',
+  windows: '实际取数窗口及偏移', clock: '业务时区和日界', comparison: '比较口径',
+  previous_scope: '变更前的范围', path: '执行路径',
   groups: '分组', filters: '筛选条件', logic: '组合与否定范围', scope: '适用范围与输入',
   operations: '计算操作', sources: '数据来源', inheritance: '继承与隐式选择',
 }
@@ -126,12 +128,32 @@ export function decisionBody(pending: Pending, choice: 'accept' | 'reject', chec
   } }
 }
 
+// JSON object order can change after storage. Array order (notably segment IDs) must not.
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (Array.isArray(a) && Array.isArray(b))
+    return a.length === b.length && a.every((value, i) => sameValue(value, b[i]))
+  return object(a) && object(b) && Object.keys(a).length === Object.keys(b).length &&
+    Object.keys(a).every(k => Object.hasOwn(b, k) && sameValue(a[k], b[k]))
+}
+
+// The second response carries the settled event. A challenge cannot stand in for that event.
+function matchesReceipt(response: Data, pending: Pending) {
+  const proof = response.confirmation
+  return object(proof) && !Object.hasOwn(proof, 'token') && proof.decision === 'accept' &&
+    present(proof.preview_id) && present(proof.event_id) && present(proof.actor) && present(proof.proposal_hash) &&
+    present(proof.issued_at) && present(proof.confirmed_at) &&
+    Date.parse(proof.issued_at) <= Date.parse(proof.confirmed_at) && Date.parse(proof.confirmed_at) < pending.expires &&
+    proof.execution_id === pending.executionId && sameValue(response.preview, pending.preview) &&
+    sameValue(proof.segment_ids, pending.preview.segments.map(s => s.id))
+}
+
 // Only the second response supplies a request. Do not patch it from the preview,
 // an editable form, a prior record or the plan, even for manual definitions.
 export function reviewedRequest(response: Data, pending: Pending): Query {
   const q = response.request
   const { original, preview } = pending
-  if (!current(pending) || response.schema !== 4 || response.rejected || response.confirmation || response.question ||
+  if (!current(pending) || response.schema !== 4 || response.rejected || !matchesReceipt(response, pending) || response.question ||
       !has(response, ['reading', 'routes', 'summary', 'audit', 'previous', 'prior', 'manifest', 'request_hash']) ||
       !present(response.request_hash) || response.previous !== preview.previous || !object(q) ||
       q.release_id !== preview.release_id || q.question !== original.text ||

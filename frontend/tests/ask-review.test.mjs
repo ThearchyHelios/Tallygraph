@@ -25,6 +25,8 @@ function fixture(release = releases[0], previous = undefined) {
     metric: '甲', goal: 'test', period: { start: '2030-01-01', end: '2030-01-02' },
     reference: null, groups: [], filters: ['乙', '乙'], logic: { not: { any: [0, 1] } },
     scope: ['left', 'right'], operations: ['C01'], sources: ['one'], inheritance: { previous: !!previous },
+    unit: 'u', population: 'all', windows: { target: {} }, clock: { zone: 'UTC' },
+    comparison: null, previous_scope: previous ? { id: previous } : null, path: 'one',
   }
   const preview = {
     schema: 4, text, release_id, learned, version, previous: previous ?? null, zone: 'UTC',
@@ -39,6 +41,12 @@ function fixture(release = releases[0], previous = undefined) {
   }
   const accepted = {
     schema: 4, request, reading: {}, routes: [], summary: preview.summary, audit: {},
+    preview: structuredClone(preview),
+    confirmation: {
+      preview_id: 'challenge', event_id: 'decision', actor: 'owner', proposal_hash: 'proposal',
+      issued_at: new Date(Date.now() - 2000).toISOString(), confirmed_at: new Date(Date.now() - 100).toISOString(),
+      decision: 'accept', segment_ids: segments.map(s => s.id), execution_id: confirmation.execution_id,
+    },
     previous: preview.previous, prior: null, manifest: 'manifest', request_hash: 'opaque',
   }
   return { original, first: { preview, confirmation }, accepted }
@@ -153,6 +161,8 @@ test('no one-step request, historical schema, missing execution, or stale defini
     f => { f.preview.release_id = 'learned' }, f => { f.preview.version++ },
     f => { f.preview.learned = true }, f => { f.preview.previous = 'other' },
     f => { f.preview.zone = 'Asia/Shanghai' }, f => { delete f.preview.execution.logic },
+    f => { delete f.preview.execution.windows }, f => { delete f.preview.execution.clock },
+    f => { delete f.preview.execution.previous_scope }, f => { delete f.preview.execution.population },
     f => { f.preview.segments = [] }, f => { f.preview.summary = 'not a list' },
     f => { f.confirmation.token = '' }, f => { delete f.confirmation.execution_id },
     f => { f.confirmation.expires_at = 'invalid' }, f => { f.confirmation.expires_at = '2030-01-02T02:00:00' },
@@ -192,6 +202,11 @@ test('a stale, rejected, incomplete, wrong-scope or differently worded acceptanc
     r => { r.request.token = 'copied' }, r => { r.request.preview = {} },
     r => { r.request.source_ids.push('third') }, r => { r.request.source_ids = [] },
     r => { delete r.request.source_ids },
+    r => { delete r.confirmation }, r => { r.confirmation = data.first.confirmation },
+    r => { r.confirmation.decision = 'reject' }, r => { r.confirmation.token = 'copied' },
+    r => { r.confirmation.execution_id = 'other' }, r => { r.confirmation.segment_ids.reverse() },
+    r => { r.confirmation.confirmed_at = data.first.confirmation.expires_at },
+    r => { r.preview.execution.logic = { all: [0, 1] } }, r => { delete r.preview },
   ]) {
     const response = structuredClone(data.accepted)
     change(response)

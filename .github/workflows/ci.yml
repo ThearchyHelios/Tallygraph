@@ -54,6 +54,15 @@ jobs:
             backend/tests/test_tally_learning_events.py \
             backend/tests/test_tally_phase_methods.py
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check owner confirmations across the client and execution boundary
+        run: |
+          node --experimental-strip-types --test frontend/tests/learning-registration.test.mjs frontend/tests/ask-review.test.mjs
+          python scripts/check-tally-question.py
+          python -m pytest -x -q backend/tests/test_tally_m3_intent.py backend/tests/test_tally_m3_predicates.py
+
       - name: Run backend test suite
         run: python -m pytest backend/tests -n auto -q
 
