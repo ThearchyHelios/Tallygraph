@@ -105,6 +105,8 @@ class Binding:
                 "consent", _CONSENT)
         self.name, self.base_url = row.default_model, endpoint(row)
         self.anthropic = row.kind == "anthropic"
+        self.force_json = bool(row.kind == "openai_compatible"
+                               and getattr(getattr(turn, "body", None), "retry_format", False))
         self.client = httpx2.AsyncClient(
             trust_env=False, follow_redirects=False,
             event_hooks={"request": [self.dispatch], "response": [self.receive]})
@@ -144,6 +146,7 @@ class Binding:
             require(request.method == "POST" and str(request.url) in [self.base_url + p for p in paths]
                     and request.headers.get("host") == request.url.netloc.decode("ascii")
                     and isinstance(payload, dict)
+                    and (not self.force_json or payload.get("response_format") == {"type": "json_object"})
                     and payload.get("model") == self.name and not payload.get("stream") and payload.get("n", 1) == 1
                     and [payload[k] for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")
                          if k in payload] == [3200], "consent", _CONSENT)
@@ -183,7 +186,12 @@ class Binding:
         self.verify(model)
         self.item, self.blocked = item, None
         try:
-            response = await model.ainvoke(messages)
+            # Constrain syntax on an explicitly authorized repair, not business semantics.
+            # A provider that declines JSON mode is never retried outside the original meter.
+            options = {"response_format": {"type": "json_object"}} if self.force_json else {}
+            if self.force_json:
+                item["format"] = "json_object"
+            response = await model.ainvoke(messages, **options)
             require(item["dispatched"] and item.get("returned") and item["model_match"], "consent", _CONSENT)
             self.verify(model)
             return response

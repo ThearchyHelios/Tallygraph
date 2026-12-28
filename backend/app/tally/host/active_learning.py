@@ -188,7 +188,7 @@ def candidate(state, obj):
     variants = answer["proposal"]["variants"]
     if notes.grounding is not None:
         grounding = Grounding.model_validate(notes.grounding)
-        for claim in grounding.claims:
+        for ordinal, claim in enumerate(grounding.claims):
             _locate(text, claim.quote, claim.start)
             indexes = [claim.variant - 1] if claim.variant else range(len(variants))
             for i in indexes:
@@ -208,7 +208,12 @@ def candidate(state, obj):
                     raise agent.Repair("引文声明与执行分量不符。")
                 if claim.kind == "source" and (slot not in ("fact", "roster")
                         or not answer["proposal"][slot] or claim.table != answer["proposal"][slot]["table"]):
-                    raise agent.Repair("引文来源与映射不符。")
+                    choices = [{"slot": role, "table": answer["proposal"][role]["table"]}
+                               for role in ("fact", "roster") if answer["proposal"].get(role)]
+                    raise agent.Repair(
+                        f"grounding.claims.{ordinal} 的来源绑定与提议不符。"
+                        f"kind=source 必须同时写 slot 和 table，当前映射仅有 {json.dumps(choices)}。"
+                        "来源不存在不构成来源证据，相关要求要保留为 requirement，不能据此声称覆盖。")
                 if claim.kind == "axis" and (field not in answer["proposal"]["axes"]
                                              or (claim.field and claim.field != field)):
                     raise agent.Repair("引文声明与分组不符。")
@@ -312,6 +317,8 @@ async def run(s, p, state, consent, turn):
         from .learn_protocol import Claim
         context["按原材料重新组织一次候选"] = {
             "说明": "检查每层必填字段。每个 variants 元素均须有 left 对象，分母另填 right。保留全部约束。",
+            "来源声明格式": {"kind": "source", "slot": "fact", "table": "对应获准表标识", "quote": "原文依据"},
+            "无来源时": "缺口保留为 requirement（slot 为 goal），不生成虚构的来源引用。",
             "必填字段": {name: [key for key, v in model.model_fields.items() if v.is_required()]
                        for name, model in (("顶层", Proposal), ("fact", Relation),
                                            ("variants[]", Interpretation), ("left 或 right", Input),

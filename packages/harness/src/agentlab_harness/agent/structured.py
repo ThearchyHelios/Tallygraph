@@ -111,6 +111,7 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
     messages = [SystemMessage(content=protocol + profile.system_prompt + catalog),
                 HumanMessage(content=encode(context))]
     seen: set[str] = set()
+    malformed: set[str] = set()
     for step in range(profile.max_steps):
         if sum(len(m.content) for m in messages) > max_chars:
             raise Repair("材料超过上下文预算，请缩小本次材料范围。")
@@ -164,8 +165,14 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
             if isinstance(exc, ValidationError):
                 message = " | ".join(str(x["loc"]) + " " + x["msg"] for x in exc.errors()[:6])
             elif isinstance(exc, json.JSONDecodeError):
-                message = (f"JSON 第 {exc.lineno} 行第 {exc.colno} 列 {exc.msg}，出错位置附近 "
-                           f"{exc.doc[max(0,exc.pos-35):exc.pos+20]!r}。请修正引号和括号，仅返回一个完整 JSON 对象。")
+                # Upstream text may contain data. Never put raw excerpts in persisted traces.
+                message = (f"JSON 第 {exc.lineno} 行第 {exc.colno} 列 {exc.msg}。"
+                           "请修正引号和括号，仅返回一个完整 JSON 对象。")
+                if accept_named_calls.get():
+                    if text in malformed:
+                        event.update(action="repair", reason=message, repeated=True)
+                        raise Repair("重复返回相同的无效 JSON，本次停止。") from None
+                    malformed.add(text)
             else:
                 message = str(exc)
             event.update(action="repair", reason=message[:480])

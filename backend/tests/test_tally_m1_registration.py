@@ -220,6 +220,8 @@ class Offline(unittest.IsolatedAsyncioTestCase):
             if str(request.url) != "https://local.invalid/v1/chat/completions":
                 raise AssertionError("unexpected route")
             reply = raw(json.loads(request.content)["messages"]) if callable(raw) else raw
+            if getattr(self, "verify_retry_format", False):
+                self.assertEqual(json.loads(request.content)["response_format"], {"type": "json_object"})
             return httpx2.Response(200, request=request, json={
                 "id": "offline", "object": "chat.completion", "created": 1, "model": "offline",
                 "choices": [dict(index=0, finish_reason="stop",
@@ -768,6 +770,34 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task["trial"]["feedback"]["results"][0]["value"], "2")
         self.assertFalse(task["inquiry"]["ask"])
 
+    async def test_unsupported_source_claim_requests_a_specific_correction(self):
+        raw = proposed()
+        raw["roster"] = None
+        raw["grounding"] = dict(version=1, claims=[
+            dict(kind="source", quote="αβ", slot="roster", table="unsupported-source")])
+        with self.assertRaises(agent.Repair) as caught:
+            active_learning.candidate(self.state, raw)
+        self.assertIn("grounding.claims.0", str(caught.exception))
+        self.assertNotIn("unsupported-source", str(caught.exception))
+        self.assertIn('"table": "T1"', str(caught.exception))
+
+    async def test_broken_json_does_not_repeat_indefinitely_or_echo_untrusted_text(self):
+        async def handle(transport, request):
+            if str(request.url) != "https://local.invalid/v1/chat/completions":
+                raise AssertionError("unexpected route")
+            return httpx2.Response(200, request=request, json={
+                "id": "offline", "object": "chat.completion", "created": 1, "model": "offline",
+                "choices": [dict(index=0, finish_reason="stop",
+                                 message={"role": "assistant", "content": '{"private-notice":,}'})],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 100, "total_tokens": 200}})
+        with patch.object(httpx2.AsyncHTTPTransport, "handle_async_request", handle):
+            item = await learning.begin(self.s, self.actor, self.request())
+        self.assertFalse(item["progress"]["can_submit"])
+        self.assertTrue(item["proposal_failed"])
+        self.assertEqual(item["resources"]["used"]["model_dispatches"], 2)
+        self.assertTrue(item["audit"]["steps"][-1]["repeated"])
+        self.assertNotIn("private-notice", json.dumps(item["audit"]))
+
     async def test_format_retry_cannot_rewrite_answers_or_reset_usage(self):
         request = self.request()
         request.observed_only = True
@@ -781,6 +811,7 @@ class Joined(unittest.IsolatedAsyncioTestCase):
                 learning.Continue(**body, **extra)
         raw = proposed()
         raw["roster"] = None
+        self.verify_retry_format = True
         with self.transport(raw):
             second = await learning.respond(self.s, self.actor, first["id"], learning.Continue(**body))
         self.assertFalse(second["progress"]["can_submit"])
