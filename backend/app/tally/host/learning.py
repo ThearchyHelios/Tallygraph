@@ -197,12 +197,23 @@ def view(row):
     result = {"id": row.id, "revision": row.revision, **_visible(row.state)}
     result.setdefault("resources", {"history": "unknown"})
     submit, check = learn_eligibility.projection(row)
-    progress = result.setdefault("progress", {})
-    for key in ("offer", "registration", "verification", "can_submit"):
-        progress.pop(key, None)
-    progress.update(can_submit=submit, verification=check)
+    progress = result["progress"] = dict(can_submit=submit, verification=check)
     if getattr(row, "learning_head", None):
         current = learn_signing.projection(row)
+        facts = current["current"]
+        progress.update(issue_id=learn_signing.issue_of(current))
+        if current["kind"] == "trial":
+            progress.update(status="data", reason="当前证据或授权不足。", resume="请核对登记、来源与试算回执。")
+        elif current["kind"] in ("register", "restore"):
+            progress.update(status="trial", needs_window=True, reason="本版登记需要重新试算。", resume="按登记期间试算。")
+        elif current["kind"] in ("withdraw", "defer"):
+            progress.update(status="material", reason="本次操作不授予送审资格。", resume="请核对待决项及原登记。")
+        elif facts.get("question") and facts.get("interview_open"):
+            progress.update(status="interview", reason="存在未决事项。", resume="请核对待决项。")
+        elif facts.get("proposal_failed"):
+            progress.update(status="error", reason="未取得完整的结构化提议。", resume="核实剩余额度和接入后补充材料。")
+        else:
+            progress.update(status="material", reason="尚未取得独立登记。", resume="请核对候选和适用范围。")
         enabled = bool(not row.in_flight and row.registration_grant)
         registration = learn_registration.present(current["current"], current, enabled)
         if registration:
@@ -216,15 +227,14 @@ def view(row):
     elif submit:
         progress.update(status="review", reason="已核对本版结构登记、来源和指定期间试算。",
                         resume="请核对登记及试算后选择送审。", needs_window=False)
-    elif progress.get("status") == "review":
-        progress.update(status="data", reason="当前证据或授权不足。", resume="请重新核实登记和来源。")
+    check["resume"] = progress["resume"]
     return result
 
 
 def prior_delta(prior, current):
     # Reconstruct backwards from the live study. Shared text remains in one copy.
     delta = {k: v for k, v in prior.items() if k != "materials" and (k not in current or v != current[k])}
-    require(current["materials"].startswith(prior["materials"]), "lost_material", "学习修订必须保留原文。")
+    require(current["materials"] == prior["materials"], "lost_material", "学习修订必须保留原文。")
     prefix = {}
     for key in list(delta):
         if isinstance(delta[key], list) and isinstance(current.get(key), list):
@@ -339,18 +349,14 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
                 require(period is None or period == registered, "period_changed", "期间变更需要重新登记。")
                 period = registered
             state["trial"] = await evaluate(s, p, state, turn, period)
-            state["progress"] = dict(status="data", reason="仅有诊断试算，当前资格须独立核验。",
-                                     resume="核对本次登记、逐项证据与试算回执。")
         elif choice:
             learn_registration.apply_selection(
                 state, request.issue_id, choice, task_id=turn.uid, revision=turn.revision,
                 action_id=turn.action_id, actor=identity(p), authority=await learn_signing.authority(s, p, state))
-            confirmed = state["mandate"]["status"] == "confirmed"
-            state["progress"] = dict(status="trial" if confirmed else "material", needs_window=confirmed,
-                                     reason="本版登记已生效，需重新试算。" if confirmed else "本次操作不授予送审资格。",
-                                     resume="按登记期间试算。" if confirmed else "请核对待决项及原登记。")
         else:
             from . import active_learning
+            if row is not None:
+                turn.attach_answer(state, learn_signing.projection(row))
             with turn.model_scope():
                 state = await active_learning.run(s, p, state, request.consent, turn)
         state = await turn.finish(state)
@@ -377,12 +383,12 @@ async def respond(s, p, uid, request: Continue):
     row = await study(s, p, uid)
     state = deepcopy(row.state)
     if row.revision == request.revision and not request.selection:
-        issue = state.get("progress", {}).get("issue_id")
+        require(getattr(row, "learning_head", None), "prior_method", "旧记录仅可复看。", status=409)
+        issue = learn_signing.issue_of(learn_signing.projection(row))
         require(not request.issue_id or request.issue_id == issue, "stale_issue",
                 "答复必须对应当前待决事项。", status=409)
-        text = state["materials"] + "\n业务方补充或纠正（最新）：" + request.response
-        require(len(text) <= 26000, "material_limit", "请拆分过长材料。")
-        state["materials"] = text
+        used = len(state["materials"]) + sum(len(a["response"]) + len(a["scope"]) for a in state.get("answers", []))
+        require(used + len(request.response) + len(request.scope) <= 26000, "material_limit", "请拆分过长材料。")
     return await _advance(s, p, row, state, request)
 
 

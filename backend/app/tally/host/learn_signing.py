@@ -42,6 +42,13 @@ def projection(task):
     return last
 
 
+def issue_of(event):
+    current = event["current"]
+    if current.get("mandate"):
+        return current["mandate"]["issue_id"]
+    return digest([event["task_id"], "question", event["head"]]) if current.get("question") else ""
+
+
 async def authority(session, p, state):
     """Existing admin + verified human session + exclusive workspace + pinned source scope.
 
@@ -124,8 +131,7 @@ async def seal(session, p, state, task_id, revision, turn):
     session.add(event(p, task_id, "learning_fact", **_receipt(last)))
     # No durable can_submit flag. The event head is an integrity pin only.
     state["review_basis"] = last["head"]
-    progress = state.setdefault("progress", {})
-    progress.update(issue_id=(state.get("mandate") or {}).get("issue_id", ""), can_submit=False)
+    state.pop("progress", None)
 
 
 async def _anchor(session, task, last):
@@ -147,6 +153,11 @@ async def _anchor(session, task, last):
     require(usage and usage["action"] == last["action_id"] == resources["action"]
             and usage["scope"] == resources["scope"] and usage["method"] == resources["method"],
             "invalid_history", "原始派发和已保存动作不一致。", status=409)
+    if last["kind"] == "propose" and kind == "answer":
+        supplement = last["current"]["answers"][-1]
+        require(usage.get("supplement") == digest(supplement) and supplement["actor"] == task.actor_id
+                and supplement["action"] == last["action_id"] and supplement["revision"] == last["revision"]
+                and supplement["kind"] == "supplement", "invalid_history", "补充答复与原派发不一致。", status=409)
     if last["kind"] in ("register", "restore", "withdraw", "defer"):
         command = last["current"]["mandate"]["command"]
         require(usage.get("registration") == command and command["kind"] == last["kind"]

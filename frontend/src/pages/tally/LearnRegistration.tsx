@@ -114,7 +114,7 @@ export function LearnRegistration({ item, view, blocked, submit }: {
   item: Data; view: Registration; blocked: boolean; submit: Submit
 }) {
   const [selected, choose] = useState('')
-  const [pending, confirm] = useState<'withdraw' | 'restore'>()
+  const [pending, setPending] = useState<'withdraw' | 'restore'>()
   const { receipt, period } = view
   const defer = selectionRequest(item, 'defer')
   return <fieldset disabled={blocked} className="tg-panel tg-stack">
@@ -135,7 +135,7 @@ export function LearnRegistration({ item, view, blocked, submit }: {
     {view.options.map(o => <div key={o.id} className="tg-path tg-stack">
       <label className="tg-pick">
         {view.actions.includes('register') && <input name="learning_option" type="radio" value={o.id}
-          checked={selected === o.id} onChange={() => { confirm(undefined); choose(o.id) }} />}
+          checked={selected === o.id} onChange={() => { setPending(undefined); choose(o.id) }} />}
         <strong>解释 {o.index + 1} · {o.label}</strong>
         {o.id === view.confirmed_option && <span className="tg-pill">
           {view.status === 'withdrawn' ? '撤回的选项' : '当前登记选项'}</span>}
@@ -156,10 +156,10 @@ export function LearnRegistration({ item, view, blocked, submit }: {
             目标登记 <code>{receipt?.registration_id}</code></p>
           <div className="tg-line">
             <button type="button" className="btn btn-primary" onClick={() => submit(request)}>确认{label}</button>
-            <button type="button" className="btn" onClick={() => confirm(undefined)}>取消</button>
+            <button type="button" className="btn" onClick={() => setPending(undefined)}>取消</button>
           </div>
         </div> : <button key={action} type="button" className="btn"
-          onClick={() => { choose(''); confirm(action) }}>{label}</button>
+          onClick={() => { choose(''); setPending(action) }}>{label}</button>
       })}
       {defer && <button type="button" className="btn" onClick={() => submit(defer)}>暂缓决定</button>}
     </div>

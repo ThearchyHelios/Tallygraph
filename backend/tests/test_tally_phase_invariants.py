@@ -36,7 +36,7 @@ def quotes(present):
             for x, flag in zip("abc", present) if flag]
 
 
-@pytest.mark.parametrize("group,independent,shared", product(range(2), (False, True), (False, True)))
+@pytest.mark.parametrize("group,independent,shared", list(product(range(2), (False, True), (False, True))))
 def test_reference_variation_preserves_each_occurrence(group, independent, shared):
     registration, uses = data(group, independent, shared)
     initial = deepcopy((registration, uses))

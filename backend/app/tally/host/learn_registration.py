@@ -114,10 +114,10 @@ def propose(state, task_id, revision, actor):
         return
     prop = Proposal.model_validate(raw).wire()
     scope = scope_of(state)
-    version = digest([task_id, revision, actor, scope, digest(state["materials"]), prop,
+    version = digest([task_id, revision, actor, scope, digest(state["materials"]), digest(state.get("answers", [])), prop,
                       state.get("grounding"), state.get("notices")])
     state["mandate"] = dict(task_id=task_id, actor=actor, revision=revision, scope=scope,
-                            material=digest(state["materials"]), original=prop,
+                            material=digest(state["materials"]), answers=digest(state.get("answers", [])), original=prop,
                             positions=deepcopy(state["locations"]), status="open",
                             issue_id=digest([task_id, "registration", version]), version=version)
 
@@ -183,6 +183,7 @@ def apply_selection(state, issue, choice, *, task_id, revision, action_id, actor
     m = state.get("mandate")
     require(m and m["task_id"] == task_id and m["actor"] == actor and m["issue_id"] == issue
             and m["version"] == choice.version and m["scope"] == scope_of(state)
+            and m["answers"] == digest(state.get("answers", []))
             and m["material"] == digest(state["materials"]) and choice.action in actions(state, m),
             "stale_issue", "登记位置、原文、选项或来源已经变更。", status=409)
     require(authority, "registration_authority", "缺少有权登记人的当前授权。", status=403)
@@ -222,6 +223,7 @@ def confirmed(state):
     if (not option or not eligible_offer(state, m) or signed["rule"] != option["execution"]
             or signed["policy"] != digest(policy(state, signed)["controls"])
             or signed["actor"] != m["actor"] or m["scope"] != scope_of(state)
+            or m.get("answers") != digest(state.get("answers", []))
             or m["material"] != digest(state["materials"]) or state.get("question")
             or selected(m, option) != (state.get("proposal"), state.get("locations"))
             or signed["registration_id"] != digest([m["task_id"], m["version"],
@@ -388,7 +390,8 @@ def prove(state, signed):
             references.append(dict(use=instance["use"], source=source, start=start, end=end))
     report = core.check(snapshot, uses, references)
     report["dependencies"] = dict(material=digest(state["materials"]), grant=signed["authority"],
-                                  registration=signature, scope=scope_of(state), trial=trial.get("binding"))
+                                  answers=digest(state.get("answers", [])), registration=signature,
+                                  scope=scope_of(state), trial=trial.get("binding"))
     report["positions"] = {k: v["purpose"] for k, v in controls.items()}
     kinds = {"@decision": "assumption", "@coverage": "fact", "@source": "fact", "@execution": "derivation"}
     report["claims"] = {k: kinds.get(v["purpose"], "norm") for k, v in controls.items()}

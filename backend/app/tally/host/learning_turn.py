@@ -193,6 +193,20 @@ class Turn:
         self.start = monotonic()
         self.source_log = deepcopy(state.get("source_log", []))
         self.input_hash = digest(state["materials"])
+        self.answers_hash = digest(state.get("answers", []))
+
+    def attach_answer(self, state, prior):
+        """Bind the operator's actual reply to this action, outside the original's coordinate space."""
+        require(self.kind == "answer" and not self.body.selection and self.action_id
+                and self.revision == prior["revision"] + 1
+                and self.actor == prior["actor_id"] and self.uid == prior["task_id"]
+                and digest(state.get("answers", [])) == self.answers_hash,
+                "stale_issue", "答复与待处理修订不符。", status=409)
+        entry = dict(kind="supplement", action=self.action_id, actor=self.actor, revision=self.revision,
+                     prior_head=prior["head"], **self.incoming)
+        state.setdefault("answers", []).append(entry)
+        self.answers_hash = digest(state["answers"])
+        self.usage["supplement"] = digest(entry)
 
     async def check(self):
         require(self.consent == getattr(self.body, "consent", None)
@@ -561,12 +575,17 @@ class Turn:
         require(digest(state["materials"]) == self.input_hash, "lost_material", "学习时不得修改提供的材料。")
         if modeling:
             self.usage["retrievals"] = len(state.get("retrievals", ()))
-            original = self.body.materials if self.fresh else self.body.response
-            require(state["materials"].endswith(original), "lost_material", "未能核对本轮原始输入。")
-            self.source_log.append(dict(action=self.action_id, revision=self.revision, actor=self.actor,
-                                        start=len(state["materials"]) - len(original), end=len(state["materials"]),
-                                        digest=digest(original), kind=self.incoming.get("answer_kind", "material"),
-                                        issue=self.incoming.get("issue_id", ""), scope=self.incoming.get("scope", "")))
+            if self.fresh:
+                original = self.body.materials
+                require(state["materials"] == original, "lost_material", "未能核对本轮原始输入。")
+                self.source_log.append(dict(action=self.action_id, revision=self.revision, actor=self.actor,
+                                            start=0, end=len(original), digest=digest(original),
+                                            kind="material", issue="", scope=""))
+            else:
+                require(state.get("answers") and self.usage.get("supplement") == digest(state["answers"][-1])
+                        and all(getattr(self.body, k) == v for k, v in self.incoming.items()),
+                        "lost_material", "未能核对本轮答复。")
+        require(digest(state.get("answers", [])) == self.answers_hash, "lost_material", "答复事件已变化。")
         state["source_log"] = self.source_log
         state["resources"] = self.resources
         await self.persist("saved", release=self.fresh, commit=False)

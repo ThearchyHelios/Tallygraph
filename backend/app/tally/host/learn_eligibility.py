@@ -109,6 +109,6 @@ def projection(task):
         share_values=bool(resources.get("share_values")), share_trial=bool(resources.get("share_trial")),
         probe_basis=bool(ready and resources.get("share_values") and remaining.get("reads")
                          and remaining.get("steps") and remaining.get("turns") and remaining.get("seconds")),
-        submit=report["ready"], resume=state.get("progress", {}).get("resume", ""),
+        submit=report["ready"],
     )
     return report["ready"], report

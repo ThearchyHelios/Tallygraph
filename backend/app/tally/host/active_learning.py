@@ -95,9 +95,9 @@ class Materials:
         if len(self.text) > end:
             start = max(end, len(self.text) - 800)
             page.append([start, self.text[start:]])
-        return {"原文[位置,内容]": page, "未展示起点": end if len(self.text) > end else None,
+        return {"原文[位置，内容]": page, "未展示起点": end if len(self.text) > end else None,
                 "获准表": [[k, t["name"][:64], t["table"]] for k, t in self.tables.items()],
-                "列[表,名称,物理类型]": self.columns(0, 3500)}
+                "列[表，名称，物理类型]": self.columns(0, 3500)}
 
     async def retrieve(self, query: str = "", offset: int = 0, catalog: bool = False) -> dict:
         """读取已授权材料。offset 为原文位置，catalog=true 时为列偏移。"""
@@ -192,6 +192,13 @@ async def run(s, p, state, consent, turn):
     book = Materials(state)
     steps = min(turn.steps_left, 6)
     context = book.context(turn)
+    if state.get("answers"):
+        # A supplement guides another proposal. It cannot independently establish
+        # a literal in the original, sign the registration, or reinstate a vote.
+        context["历次补充线索（不属于原文或签认）"] = [
+            {key: entry[key] for key in ("revision", "issue_id", "answer_kind", "scope", "response")}
+            for entry in state["answers"]
+        ]
     context.update(步数上限=steps, 剩余访谈=turn.interviews_left, 时区=state["zone"],
                    允许模型读取探查值=turn.share_values, 允许模型读取试算摘要=turn.share_trial)
     if state.get("trial") and turn.share_trial and turn.share_values:
@@ -235,4 +242,6 @@ async def run(s, p, state, consent, turn):
         state["progress"] = dict(status="interview" if asking else "material",
                                  reason="候选或比较试算尚未取得独立登记。",
                                  resume="核对候选和每项适用范围，有未决事实时先补充原件。")
+    state["interview_open"] = state["progress"]["status"] == "interview"
+    state["proposal_failed"] = state["progress"]["status"] == "error"
     return state

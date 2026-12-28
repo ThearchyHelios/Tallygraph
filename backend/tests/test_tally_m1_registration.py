@@ -598,3 +598,49 @@ class Joined(unittest.IsolatedAsyncioTestCase):
                 outcomes.append(results)
         self.assertEqual(outcomes[0], [False, False, True, False, False, False, False, False])
         self.assertEqual(*outcomes)
+
+    async def test_supplement_cannot_extend_original_or_act_as_registration(self):
+        first = await self.start()
+        old = await self.compute(await self.command(first, "register"))
+        self.assertTrue(old["progress"]["can_submit"])
+        issue = old["progress"]["issue_id"]
+        new = learning.Continue(request_id=new_id(), revision=old["revision"], issue_id=issue,
+                                response="ζ new information", scope="T1", answer_kind="decision",
+                                consent=self.request().consent)
+        with self.transport(proposed()):
+            changed = await learning.respond(self.s, self.actor, old["id"], new)
+        self.assertFalse(changed["progress"]["can_submit"])
+        self.assertEqual(changed["progress"]["registration"]["status"], "open")
+        self.assertNotEqual(changed["progress"]["issue_id"], issue)
+        self.assertEqual(changed["materials"], first["materials"])
+        self.assertEqual(changed["source_log"], first["source_log"])
+        row = await learning.study(self.s, self.actor, old["id"])
+        head = learn_signing.projection(row)
+        entry, = head["current"]["answers"]
+        self.assertEqual(entry["prior_head"], old["progress"]["registration"]["receipt"]["head"])
+        self.assertEqual(entry["action"], head["action_id"])
+        self.assertEqual(entry["response"], new.response)
+        self.assertEqual(entry["issue_id"], issue)
+        self.assertEqual(entry["actor"], self.actor.user_id)
+        self.assertEqual(entry["kind"], "supplement")
+        self.assertIsNone(registry.confirmed(row.state))
+        with self.assertRaises(agent.Repair):
+            active_learning.candidate(row.state, proposed(new.response))
+        with self.assertRaises(Refusal):
+            await learning.respond(self.s, self.actor, row.id, new.model_copy(
+                update={"request_id": new_id(), "revision": changed["revision"]}))
+        replay = await learning.respond(self.s, self.actor, row.id, new)
+        self.assertEqual(replay["revision"], changed["revision"])
+        self.assertEqual(replay["answers"], [entry])
+        self.assertFalse(replay["progress"]["can_submit"])
+
+    async def test_progress_is_a_projection_even_with_a_forged_display_cache(self):
+        item = await self.start()
+        task = await learning.study(self.s, self.actor, item["id"])
+        expected = learning.view(task)["progress"]
+        self.assertNotIn("progress", task.state)
+        task.state["progress"] = dict(status="review", resume="forged", can_submit=True,
+                                      issue_id="forged", verification={"ready": True})
+        self.assertEqual(learning.view(task)["progress"], expected)
+        self.assertFalse(expected["can_submit"])
+        self.assertNotEqual(expected["status"], "review")
