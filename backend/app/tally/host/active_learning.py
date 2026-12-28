@@ -9,7 +9,7 @@ from typing import Literal
 from langchain_core.tools import tool
 from pydantic import Field, ValidationError
 
-from ..contracts import Contract, Refusal, digest
+from ..contracts import Contract, Refusal, digest, require
 from . import agent, learning, trials
 from .learn_protocol import Grounding
 from .learning_checks import make_tools as tools_for
@@ -250,7 +250,6 @@ def candidate(state, obj):
 async def _investigate(state, turn, context, tools, finish, audit):
     """Spend only this turn's remaining allowance and use its verified model and transport."""
     from agentlab_harness.agent.structured import invocation_meter
-    from ..contracts import require
 
     async def next_step(prompt, data, validate):
         await turn.check()
@@ -297,9 +296,17 @@ async def _investigate(state, turn, context, tools, finish, audit):
 
 
 async def run(s, p, state, consent, turn):
-    from agentlab_harness.agent.structured import accept_named_calls, invocation_trace
+    from agentlab_harness.agent.structured import accept_named_calls, invocation_meter, invocation_trace
+    from .learning_turn import Turn
+
+    # Never ask the provider or attempt a diagnostic read on an unreserved caller's behalf.
+    require(isinstance(turn, Turn) and turn.record is not None and turn.binding is not None
+            and turn.s is s and turn.p is p and turn.state is state and turn.consent == consent
+            and invocation_meter.get() == turn.invoke,
+            "unreserved_turn", "未绑定本次学习的授权和用量记录，无法派发。", status=409)
+    await turn.check()
     book = Materials(state)
-    steps = min(turn.steps_left, 6)
+    steps = min(turn.steps_left, turn.resources["remaining"]["steps"], 6)
     context = book.context(turn)
     if state.get("answers"):
         # A supplement guides another proposal. It cannot independently establish

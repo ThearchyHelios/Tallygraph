@@ -770,6 +770,49 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task["trial"]["feedback"]["results"][0]["value"], "2")
         self.assertFalse(task["inquiry"]["ask"])
 
+    async def test_unreserved_or_mismatched_turn_never_invokes_proposal_or_reads_data(self):
+        from agentlab_harness.agent.structured import invocation_meter
+        req = self.request()
+        state = self.state
+        turn = learning_turn.Turn(self.s, self.actor, state, None, req, "begin")
+
+        async def denied(candidate, data):
+            with self.assertRaises(Refusal) as caught:
+                await active_learning.run(self.s, self.actor, data, req.consent, candidate)
+            self.assertEqual(caught.exception.code, "unreserved_turn")
+
+        with patch.object(agent, "ask") as model, patch.object(trials, "evaluate") as read:
+            await denied(object(), state)
+            await denied(turn, state)
+            await turn.reserve()
+            try:
+                with turn.model_scope():
+                    await denied(turn, state)
+                    token = invocation_meter.set(turn.invoke)
+                    try:
+                        await denied(turn, deepcopy(state))
+                    finally:
+                        invocation_meter.reset(token)
+            finally:
+                await self.s.rollback()
+            model.assert_not_called()
+            read.assert_not_called()
+
+    async def test_one_model_call_and_metered_diagnostic_do_not_replace_registration(self):
+        task = await self.start()
+        self.assertEqual(task["resources"]["used"]["model_dispatches"], 1)
+        self.assertEqual(task["resources"]["used"]["reads"], 1)
+        self.assertNotIn("approved", task)
+        confirmed = await self.command(task, "register")
+        self.assertEqual(confirmed["resources"]["used"]["model_dispatches"], 1)
+        renewed = await self.compute(confirmed)
+        self.assertTrue(renewed["progress"]["can_submit"])
+        self.assertEqual(renewed["resources"]["used"]["model_dispatches"], 1)
+        self.assertEqual(renewed["trial"]["feedback"]["results"][0]["value"], "2")
+        withdrawn = await self.command(renewed, "withdraw")
+        self.assertFalse(withdrawn["progress"]["can_submit"])
+        self.assertEqual(await self.s.scalar(select(func.count()).select_from(TallyDraft)), 0)
+
     async def test_unsupported_source_claim_requests_a_specific_correction(self):
         raw = proposed()
         raw["roster"] = None
