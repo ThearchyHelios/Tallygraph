@@ -484,6 +484,8 @@ class Knowledge:
             self.issue(guess(self.carry, book), "decision", self.carry, reason="旧版待核，未推断访谈历史")
         if turn.incoming:
             self.receive(turn.incoming, state.get("progress", {}).get("issue_id"))
+            if self.new["kind"] == "correction" and self.new["state"] == "unbound" and not self.new["issue_id"]:
+                self.retract_original(state)
             if (self.new["kind"] == "correction" and self.new["state"] == "partial"
                     and not self.new["issue_id"] and not self.new["scope"] and not self.pending()
                     and state.get("review_basis") and state.get("proposal")
@@ -978,6 +980,60 @@ class Knowledge:
         else:
             item.update(state="open", question="", reopened=self.rev, reason=reason)
         return answer
+
+    def retract_original(self, state):
+        """A single direct source withdrawal needs both an old binding and a new retirement.
+
+        Never infer a waiver from an absent vote or a proposed deletion.
+        Recheck the prior revision before using its execution and source links.
+        """
+        from .learn_eligibility import trial_permission
+
+        prior = state.get("knowledge")
+        if (not prior or self.base or state.get("previous") or not state.get("proposal")
+                or prior.get("source") != self.source or state.get("progress", {}).get("status") != "review"
+                or len(self.last["variants"]) != 1 or any(row["kind"] == "decision" for row in self.issues)):
+            return
+        record = self.new
+        text = self.book.read(record["ref"])
+        pieces = parse(text)
+        if len(pieces) != 1 or not (need := withdrawn_predicate(pieces[0], self.book)):
+            return
+        piece, = pieces
+        path = piece.side + "." + need.field
+        if (piece.side not in INPUTS or need.period or not slot_match(need.slot, path)
+                or not scoped(path, record["scope"], text, self.book)):
+            return
+        size = prior["material"][0]
+        if not trial_permission(dict(state, materials=self.book.text[:size])):
+            return
+        assertion = signature(replace(need, slot=path))
+        bindings = [b for b in self.ledger["bindings"].values()
+                    if b["kind"] == "test" and b["slot"] == path and b["assertion"] == assertion]
+        if len(bindings) != 1:
+            return
+        binding, = bindings
+        pointer = binding["ref"]
+        if (binding["answers"] or binding["issues"] or binding["period"] or binding["use"] != "draft"
+                or not any(e["kind"] == "material" and e["start"] <= pointer[0] < pointer[1] <= e["end"]
+                           for e in state["source_log"])):
+            return
+        status = self.book.disposition(*pointer[:2])
+        if (status["active"] or status["currency"] != "retired"
+                or status["conflicts"] or len(status["opposition"]) != 1):
+            return
+        notice, = status["opposition"]
+        start, end, _ = record["ref"]
+        if not size <= notice[0] <= start + piece.start < start + piece.end <= notice[1] <= end:
+            return
+        # Removing a whole disjunct has different semantics. Only edit a
+        # unique mandatory predicate, leaving the other terms to protected().
+        expr = dict(terms(self.last["variants"][0]))[piece.side]
+        if len(expr) != 1:
+            return
+        targets = [atom_key(t) for t in expr[0] if exact_atom(t, need)]
+        if len(targets) == 1:
+            record.update(state="withdrawal", applies=[path], edit=dict(path=path, replace=targets, remove=True))
 
     def withdrawal_target(self, piece, record, explicit, claim=None):
         """Check every provided reference against the still-active answer."""
@@ -1755,6 +1811,11 @@ class Knowledge:
                              if exact_atom(t, need)}
                     if prior:
                         changes.append((dict(path=need.slot, replace=sorted(prior), remove=True, optional=True), need))
+        # This removal applies only in the turn which proved the retirement.
+        # The negative notice cannot support a positive rule in a later draft.
+        if self.new and self.new["state"] == "withdrawal" and self.new.get("edit"):
+            piece, = parse(self.book.read(self.new["ref"]))
+            changes.append((self.new["edit"], withdrawn_predicate(piece, self.book)))
         allowed = set(repair_paths)
         for answer in self.answer_parts():
             if answer["state"] not in ("correction", "decision", "fact") or answer.get("applied"):
