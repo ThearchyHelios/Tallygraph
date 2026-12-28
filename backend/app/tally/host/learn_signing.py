@@ -117,6 +117,9 @@ async def seal(session, p, state, task_id, revision, turn):
     kind = selection.action if selection else ("trial" if turn and turn.kind == "trial" else "propose")
     actor = identity(p)
     if kind == "propose":
+        if turn is None:
+            from .learn_inventory import pin
+            pin(task_id, state)
         registry.propose(state, task_id, revision, actor)
     if kind in ("register", "restore"):
         signed = registry.confirmed(state)

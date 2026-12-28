@@ -155,6 +155,17 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
       {f?.period && <span>{periodText(f.period)} · {item.zone}</span>}
       <span className="tg-pill">仅供核对</span>
     </div>
+    {verification?.inventory && <div className="tg-note">
+      <strong>材料及列位置反查</strong>
+      {verification.inventory.error
+        ? <p className="tg-warn">无法核对本版原件清单，请重新核实。</p>
+        : <>
+          <p>授权范围内共 {verification.inventory.units} 处，未获完整引证 {verification.inventory.missing} 处，
+            登记与引证双方均未列出 {verification.inventory.common_omissions ?? '尚待核实'}。</p>
+          <p>未列出的位置可能与任务无关。自由文本是否理解完整，仍需复核。</p>
+          {!!verification.inventory.pending?.length && <Raw title="查看待复核的原文及列坐标" data={verification.inventory.pending} />}
+        </>}
+    </div>}
     {f && <>
       {f.results.map((r: Data, i: number) => <div className="tg-stack" key={i}>
         <strong>{levelNames[verification?.levels?.[i]] || '完整性未核定'}</strong>

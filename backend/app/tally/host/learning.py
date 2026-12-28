@@ -86,7 +86,7 @@ async def tables(s, choices: list[Source], p) -> Json:
         hidden = {k.split(".")[-1].casefold() for k in masked_columns(src.options)}
         columns = {c["name"]: str(c.get("type", "")) for c in meta["columns"]
                    if c["name"].casefold() not in hidden}
-        result[f"T{i+1}"] = dict(**choice.wire(), name=src.name, columns=columns,
+        result[f"T{i+1}"] = dict(**choice.wire(), name=src.name, columns=columns, column_order=list(columns),
                                  snapshot_id=src.current_snapshot_id, source=reader.source_identity(src),
                                  domain=reader.domain(src, p))
     require(len({(t.source_id, t.table) for t in choices}) == len(choices),
@@ -367,6 +367,8 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
             from . import active_learning
             if row is not None:
                 turn.attach_answer(state, learn_signing.projection(row))
+            from .learn_inventory import pin
+            pin(turn.uid, state)
             with turn.model_scope():
                 state = await active_learning.run(s, p, state, request.consent, turn)
         state = await turn.finish(state)

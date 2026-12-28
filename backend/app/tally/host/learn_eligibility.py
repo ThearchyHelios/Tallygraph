@@ -83,7 +83,11 @@ def assess(task):
         if (trial.get("rule") != digest(state["proposal"]) or not receipts_match(trial)
                 or trial.get("binding") != trials._binding(task, trial)):
             return _failure("trial_changed")
-        return registry.prove(state, signed)
+        from .learn_inventory import audit
+        coverage = audit(task.id, state, signed)
+        if coverage["rejected"] or coverage["unproved_columns"] != 0:
+            return dict(_failure("unbound_evidence"), inventory=coverage)
+        return dict(registry.prove(state, signed), inventory=coverage)
     except (KeyError, TypeError, IndexError, ValueError, AttributeError, Refusal):
         return _failure("invalid_history")
 
@@ -112,5 +116,11 @@ def projection(task):
         submit=report["ready"],
     )
     from .learn_completeness import levels
+    if getattr(task, "learning_head", None) and "inventory" not in report:
+        from .learn_inventory import audit
+        try:
+            report["inventory"] = audit(task.id, state)
+        except (KeyError, TypeError, IndexError, ValueError, Refusal):
+            report["inventory"] = dict(semantic_coverage="unknown", error="inventory_unavailable")
     report["levels"] = levels(task, report)
     return report["ready"], report

@@ -36,6 +36,7 @@ async def fork(s, p, uid, body):
             asset["snapshot_id"] = snap.id
             asset["columns"] = {c["name"]: str(c.get("type", "")) for c in snap.schema_cache["tables"][src.table]["columns"]
                                 if c["name"] in asset["columns"]}
+        asset["column_order"] = list(asset["columns"])
         tables[code] = asset
     material = f"已发布的业务定义（版本 {rel.row.version}）：{m.name}，单位 {m.unit}。{program.rule.meaning}\n依据：{program.rule.quote}"
     feedback = lead = None

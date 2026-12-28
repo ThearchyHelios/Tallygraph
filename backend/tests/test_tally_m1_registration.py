@@ -725,3 +725,30 @@ class Joined(unittest.IsolatedAsyncioTestCase):
             trial = await self.compute(await self.command(await self.start(), "register", key))
             self.assertEqual(trial["progress"]["can_submit"], expected == "L3")
             self.assertEqual(trial["progress"]["verification"]["levels"], [expected])
+
+    async def test_reverse_inventory_does_not_disappear_with_a_shorter_quote(self):
+        from app.tally.host import learn_inventory
+        base = self.request()
+        base.materials = "αβ γδ\nω"
+        with self.transport(proposed()):
+            first = await learning.begin(self.s, self.actor, base)
+        checked = await self.compute(await self.command(first, "register"))
+        scan = checked["progress"]["verification"]["inventory"]
+        self.assertEqual(scan["semantic_coverage"], "unknown")
+        self.assertEqual(scan["unproved_columns"], 0)
+        self.assertGreaterEqual(scan["common_omissions"], 1)
+        self.assertIn({"source": "original", "position": {"start": 6, "end": 7}}, scan["pending"])
+        row = await learning.study(self.s, self.actor, checked["id"])
+        state = deepcopy(row.state)
+        signed = registry.confirmed(state)
+        state["locations"] = [[0, 1]]
+        state["proposal"]["variants"][0]["quote"] = "α"
+        shorter = learn_inventory.audit(checked["id"], state, signed)
+        self.assertEqual(scan["version"], shorter["version"])
+        self.assertEqual(scan["units"], shorter["units"])
+        self.assertEqual(scan["unproved_columns"], shorter["unproved_columns"])
+        mapping = state["trial"]["receipts"][0]["layout"]["0"][1]
+        a, b = list(mapping)[:2]
+        mapping[a], mapping[b] = mapping[b], mapping[a]
+        with self.assertRaises(Refusal):
+            learn_inventory.audit(checked["id"], state, signed)

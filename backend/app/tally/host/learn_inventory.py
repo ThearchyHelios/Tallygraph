@@ -1,0 +1,129 @@
+"""Inventory from authorized input; demand from signed rules; supply from actual read receipts."""
+from __future__ import annotations
+
+from collections import Counter
+
+from ..contracts import Refusal, digest, require
+from . import learn_coverage
+
+
+def _sources(state):
+    text = state["materials"]
+    yield dict(kind="text", source_id="original", version=digest(text), complete=True,
+               shape=[len(text)], text=text)
+    for answer in state.get("answers", []):
+        text = answer["response"]
+        yield dict(kind="text", source_id="answer-" + answer["action"], version=digest(answer),
+                   complete=True, shape=[len(text)], text=text)
+    for tag, asset in state["tables"].items():
+        # This ordinal belongs to the authorized projection. Masked columns
+        # never enter this namespace. Persist the order independently of JSONB.
+        columns = [dict(name=c, type=asset["columns"][c]) for c in asset["column_order"]]
+        require(len(columns) == len(asset["columns"]), "coverage_missing", "缺少原有列位置。")
+        yield dict(kind="catalog", source_id=tag, version=digest(asset), complete=True,
+                   table=asset["table"], shape=[len(columns)], columns=columns)
+
+
+def _inputs(task_id, state):
+    scope = digest([state["object"], state["zone"], state["tables"]])
+    return dict(task_id=task_id, scope=scope, sources=list(_sources(state)))
+
+
+def pin(task_id, state):
+    try:
+        plan = learn_coverage.inventory(**_inputs(task_id, state))
+    except (KeyError, ValueError, TypeError, Refusal):
+        raise Refusal("coverage_missing", "未能逐项登记授权材料，不能使用不完整的清单。") from None
+    state["inventory"] = dict(version=plan["version"], units=len(plan["units"]))
+
+
+def _required(rule):
+    """Enumerate the registered execution fields without a proposal, query or quote."""
+    base = rule["fact"]
+    columns = {base["day"], *base["keys"], *rule["axes"]}
+    expressions = [rule["population"]]
+    for side in (rule["left"], rule["right"]):
+        if side:
+            expressions.append(side["where"])
+            if side["field"]:
+                columns.add(side["field"])
+    for expr in expressions:
+        columns.update(atom["field"] for branch in expr for atom in branch)
+    roster = rule["roster"]
+    return {"base": (base["table"], columns), "expected": (roster["table"], {roster["day"], *roster["keys"]})}
+
+
+def _references(state, units):
+    proposal = state.get("proposal") or {}
+    index = {(u["source_id"], u["position"]["name"]): u for u in units if u["kind"] == "catalog"}
+    for receipt in state.get("trial", {}).get("receipts", []):
+        layout = receipt["layout"]
+        positions = []
+        require(set(layout) == {str(i) for i in range(len(layout))},
+                "coverage_branch", "缺少应核对的投影分支。")
+        for ordinal in range(len(layout)):
+            branch, mapping = layout[str(ordinal)]
+            if branch == "batch":
+                binding = state["observation"]["decision"]["batch"]
+            else:
+                binding = proposal[{"base": "fact", "expected": "roster"}[branch]]
+            tag = binding["table"]
+            table = state["tables"][tag]
+            require(table["source_id"] == receipt["source_id"] and table["snapshot_id"] == receipt["snapshot"],
+                    "coverage_source", "读取回执和已绑定来源不一致。")
+            for name in sorted(mapping):
+                output = mapping[name]
+                u = index[tag, name]
+                require(type(output) is int and output == len(positions) + 1 and output < len(receipt["columns"])
+                        and receipt["columns"][output] == f"tg_{output}",
+                        "coverage_column", "读取回执未绑定到原投影列。")
+                positions.append(output)
+                yield dict(item_id=branch, unit_id=u["id"], source_id=tag, version=digest(table),
+                           position=dict(table=table["table"], column=table["column_order"].index(name), name=name),
+                           value=dict(name=name, type=table["columns"][name]))
+        require(sorted(positions) == list(range(1, len(receipt["columns"]))),
+                "coverage_column", "读取回执中的列位置重复或有缺失。")
+    text = state["materials"]
+    for i, (start, end) in enumerate(state.get("locations", [])):
+        if proposal["variants"][i]["quote"] != text[start:end]:
+            raise Refusal("coverage_text", "引文与原件坐标不一致。")
+        for unit in units:
+            if unit["source_id"] != "original":
+                continue
+            a, b = max(start, unit["position"]["start"]), min(end, unit["position"]["end"])
+            if a < b:
+                yield dict(item_id=f"quote-{i}", unit_id=unit["id"], source_id="original", version=digest(text),
+                           position=dict(start=a, end=b), value=text[a:b])
+
+
+def audit(task_id, state, verified=None):
+    """No escalation on a keyword or on agreement between two text extractions."""
+    inputs = _inputs(task_id, state)
+    plan = learn_coverage.inventory(**inputs)
+    units = plan["units"]
+    require(state.get("inventory") == dict(version=plan["version"], units=len(units)),
+            "coverage_drift", "登记后的原件或授权目录发生变化。")
+    required = None
+    if verified:
+        index = {(u["source_id"], u["position"]["name"]): u["id"] for u in units if u["kind"] == "catalog"}
+        required = [dict(item_id=branch, unit_ids=[index[tag, name] for name in sorted(names)])
+                    for branch, (tag, names) in _required(verified["rule"]).items()]
+
+    def lookup(task, scope, version):
+        if required is not None:
+            return dict(task_id=task, scope=scope, version=version, registration_id=verified["registration_id"],
+                        actor_id=verified["actor"], authority=verified["authority"],
+                        requirements=required, dispositions=[])
+
+    report = learn_coverage.check(**inputs, lookup=lookup, citations=list(_references(state, units)))
+    gaps = report["registry_only"]
+    reasons = Counter(r for x in report["residual"] for r in x["reasons"])
+    shared = set(report["common_omissions"] or [])
+    missing = set(report["missing"])
+    return dict(version=plan["version"], units=len(units), partial=len(report["partial"]),
+                rejected=len(report["rejected"]), missing=len(report["missing"]),
+                unproved_columns=len(gaps) if gaps is not None else None,
+                common_omissions=sum(u["id"] in shared for u in units) if verified else None,
+                residual=dict(reasons), semantic_coverage=report["semantic_coverage"],
+                pending=[dict(source=u["source_id"], position=u["position"]) for u in units
+                         if u["id"] in shared or (not verified and u["id"] in missing)])
