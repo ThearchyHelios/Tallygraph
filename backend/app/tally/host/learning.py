@@ -217,7 +217,8 @@ def view(row):
         enabled = bool(not row.in_flight and row.registration_grant)
         registration = learn_registration.present(current["current"], current, enabled)
         if registration:
-            progress.update(registration=registration, issue_id=registration["issue_id"])
+            progress.update(registration=registration, issue_id=registration["issue_id"],
+                            reusable=bool(submit and enabled and facts.get("based_on") is None))
     else:
         progress.update(trial_readonly=True, issue_id="", status="history",
                         reason="缺少可复核的事件和原始派发，当前记录只读。", resume="请以当前原件另行建模。")
@@ -289,7 +290,7 @@ async def replay(s, p, action):
     return {**_visible(state), "id": row.id, "revision": action.revision, "historical": True, "progress": progress}
 
 
-async def save(s, p, row, state, *, turn=None):
+async def save(s, p, row, state, *, turn=None, reuse_id=None):
     await validate_actor(s, p)
     await check_scope(s, p, state)
     if not row:
@@ -302,7 +303,7 @@ async def save(s, p, row, state, *, turn=None):
                                            digest=digest(state["materials"]), base=digest(state["base"]),
                                            fingerprint=original.row.fingerprint, start=0,
                                            end=len(state["materials"]), revision=1, actor=identity(p))]
-        uid = turn.uid if turn else new_id()
+        uid = turn.uid if turn else (reuse_id or new_id())
         await learn_signing.seal(s, p, state, uid, 1, turn)
         row = TallyStudy(id=uid, actor_id=identity(p), revision=1, state=state)
         s.add(row)

@@ -205,6 +205,12 @@ export function Learn({ sources, refresh, reload, review }: {
     if (!item || !registration) return
     show(await request('/learning/' + encodeURIComponent(item.id) + '/answer', body), true)
   })
+  const reuse = () => run(async () => {
+    if (!item || !registration?.receipt?.registration_id || !item.progress?.reusable || uncertain || text) return
+    show(await request('/learning/' + encodeURIComponent(item.id) + '/reuse', {
+      revision: item.revision, registration_id: registration.receipt.registration_id,
+    }))
+  })
   const submit = () => run(async () => {
     const next = item ? await request('/learning/' + item.id + '/answer', {
       ...access, revision: item.revision, response: text, issue_id: item.progress?.issue_id || '',
@@ -255,7 +261,22 @@ export function Learn({ sources, refresh, reload, review }: {
         <Raw title="原批准规则及本地映射" data={item.base} /></div>}
       {item.lead && <p className="tg-warn">调查待核问题，仅供追问　{item.lead}</p>}
       <details className="tg-details"><summary>查阅原始材料与历次回答</summary>
-        <p style={{ whiteSpace: 'pre-wrap' }}>{item.materials}</p></details>
+        <h3>原始材料</h3>
+        <p style={{ whiteSpace: 'pre-wrap' }}>{item.materials}</p>
+        {item.answers?.map((a: Data) => <div key={a.action}>
+          <h3>第 {a.revision} 版补充线索</h3>
+          {a.scope && <p>适用范围　{a.scope}</p>}
+          <p style={{ whiteSpace: 'pre-wrap' }}>{a.response}</p>
+          <p>这条补充不会改写原文或代替登记签认。</p>
+        </div>)}
+      </details>
+      {item.based_on && <p className="tg-note">复用自第 {item.based_on.signed_revision} 版登记。请重新核对期间、清单及口径。原登记撤回后，此任务须重新核实依据。</p>}
+      {item.progress?.reusable && registration?.receipt?.registration_id && <div className="tg-line">
+        <button className="btn" type="button" disabled={!!(blocked || uncertain || text)} onClick={reuse}>
+          复用登记，新建任务
+        </button>
+        <span>沿用原材料和执行定义。新任务需要单独签认并试算。</span>
+      </div>}
       {item.tables && <StudySources tables={item.tables} />}
       {item.proposal && <Proposal item={item} confirmed={registration?.status === 'confirmed'} />}
       {registration ? <LearnRegistration key={'register' + current} item={item} view={registration}

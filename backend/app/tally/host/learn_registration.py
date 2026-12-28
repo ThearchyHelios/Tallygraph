@@ -392,6 +392,8 @@ def prove(state, signed):
     report["dependencies"] = dict(material=digest(state["materials"]), grant=signed["authority"],
                                   answers=digest(state.get("answers", [])), registration=signature,
                                   scope=scope_of(state), trial=trial.get("binding"))
+    if "based_on" in state:
+        report["dependencies"]["source_registration"] = state["based_on"]["registration_id"]
     report["positions"] = {k: v["purpose"] for k, v in controls.items()}
     kinds = {"@decision": "assumption", "@coverage": "fact", "@source": "fact", "@execution": "derivation"}
     report["claims"] = {k: kinds.get(v["purpose"], "norm") for k, v in controls.items()}

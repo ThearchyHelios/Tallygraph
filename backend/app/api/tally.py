@@ -18,6 +18,7 @@ from app.db.models_tally import (
 from app.tally.contracts import (
     AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, require,
 )
+from app.tally.host import learn_library
 from app.tally.host import (
     actions, example, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
 )
@@ -462,6 +463,11 @@ async def start_learning(s: Session, p: Actor, body: learning.Begin) -> Json:
 @router.get("/learning/{uid}")
 async def get_learning(uid: str, s: Session, p: Actor) -> Json:
     return learning.view(await learning.study(s, p, uid))
+
+
+@router.post("/learning/{uid}/reuse")
+async def reuse_registration(uid: str, s: Session, p: Actor, body: learn_library.Reuse) -> Json:
+    return await learn_library.reuse(s, p, uid, body)
 
 
 @router.post("/learning/{uid}/answer")

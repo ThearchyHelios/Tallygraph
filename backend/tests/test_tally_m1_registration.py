@@ -644,3 +644,37 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(learning.view(task)["progress"], expected)
         self.assertFalse(expected["can_submit"])
         self.assertNotEqual(expected["status"], "review")
+
+    async def test_reusable_registration_never_transfers_eligibility_and_parent_remains_live(self):
+        from app.tally.host import learn_library
+
+        parent = await self.compute(await self.command(await self.start(), "register"))
+        self.assertTrue(parent["progress"]["reusable"])
+        registration = parent["progress"]["registration"]["receipt"]["registration_id"]
+        body = learn_library.Reuse(request_id=new_id(), revision=parent["revision"],
+                                   registration_id=registration)
+        with self.assertRaises(Refusal):
+            await learn_library.reuse(self.s, self.actor, parent["id"],
+                                      body.model_copy(update={"registration_id": "a" * 64}))
+        child = await learn_library.reuse(self.s, self.actor, parent["id"], body)
+        self.assertNotEqual(child["id"], parent["id"])
+        self.assertNotIn("trial", child)
+        self.assertEqual(child["progress"]["registration"]["status"], "open")
+        self.assertFalse(child["progress"]["can_submit"])
+        self.assertNotEqual(child["progress"]["issue_id"], parent["progress"]["issue_id"])
+        replay = await learn_library.reuse(self.s, self.actor, parent["id"], body)
+        self.assertEqual(replay["id"], child["id"])
+        current = await self.compute(await self.command(child, "register"))
+        self.assertTrue(current["progress"]["can_submit"])
+        self.assertFalse(current["progress"]["reusable"])
+        self.assertEqual(current["progress"]["verification"]["dependencies"]["source_registration"], registration)
+
+        withdrawn = await self.command(parent, "withdraw")
+        after = learning.view(await learning.study(self.s, self.actor, current["id"]))
+        self.assertFalse(after["progress"]["can_submit"])
+        with self.assertRaises(Refusal):
+            await trials.decide(self.s, self.actor, current["id"], self.send_body(current), preview=True)
+        replacement = await self.compute(await self.command(withdrawn, "restore"))
+        self.assertTrue(replacement["progress"]["can_submit"])
+        after_restore = learning.view(await learning.study(self.s, self.actor, current["id"]))
+        self.assertFalse(after_restore["progress"]["can_submit"])

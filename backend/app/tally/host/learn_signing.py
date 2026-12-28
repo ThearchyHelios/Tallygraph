@@ -56,6 +56,9 @@ async def authority(session, p, state):
     reinstate an old signature even if today's effective permissions match.
     """
     await validate_actor(session, p)
+    if state.get("based_on") is not None:
+        from .learn_library import validate_parent
+        await validate_parent(session, p, state)
     if p.mode == "off" or not p.verified or p.via != "session" or not p.at_least("admin"):
         return None
     manager(p, admin=True)
