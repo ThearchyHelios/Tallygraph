@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { ApiError } from '../../api/http'
-import { actionKey, periodText, read, send, useJob, useRemote, type Data } from './api'
+import { actionKey, read, send, useJob, useRemote, type Data } from './api'
 import { ErrorLine, Field, Raw } from './common'
 import { BeginRecovery, Progress, RecentActions, Recovery } from './LearnProgress'
+import { LearnRegistration } from './LearnRegistration'
+import { historical, registrationView } from './LearnSelection'
 import { LearnTrial, Types } from './LearnTrial'
 import type { Sources } from './Sources'
 
@@ -33,11 +35,6 @@ export function scopeText(expr: Data[][] = []) {
 }
 function term(t: Data) {
   return (t.op === 'sum' ? '求和 ' + t.field : '计数') + ' · ' + scopeText(t.where)
-}
-
-const answerKinds = {
-  unspecified: '自由补充', fact: '说明事实', decision: '确认本任务的业务含义',
-  need_evidence: '需要进一步查证', correction: '纠正已有说法',
 }
 
 type Attempt = { signature: string; id: string; seen: Set<string> }
@@ -70,17 +67,30 @@ function nextAttempt(path: string, body: Data, actions: Data[], recovery: Return
     ...(recovery.uncertain ? { acknowledge_action: recovery.uncertain.action } : {}) } }
 }
 
-function Explanation({ value, index }: { value: Data; index: number }) {
+function Explanation({ value, title }: { value: Data; title: string }) {
   return <>
-    <strong>解释 {index + 1}　{value.meaning}</strong>
-    <p>依据　「{value.quote}」</p>
+    <strong>{title}　{value.meaning}</strong>
+    <p>候选引文　「{value.quote}」</p>
     <p>总体　{scopeText(value.population)}</p>
     <p>{value.right ? '分子' : '计算'}　{term(value.left)}</p>
     {value.right && <p>分母　{term(value.right)}</p>}
   </>
 }
 
-function Proposal({ item }: { item: Data }) {
+function StudySources({ tables }: { tables: Record<string, Data> }) {
+  return <details className="tg-details">
+    <summary>核对授权资料表、来源与批次</summary>
+    <dl className="tg-grid-list">
+      {Object.entries(tables).map(([key, table]) => <div key={key} style={{ display: 'contents' }}>
+        <dt>{key}</dt>
+        <dd>{table.name} · {table.table}<br />来源 <code>{table.source_id}</code>
+          <br />批次 <code>{table.snapshot_id || '未固定'}</code></dd>
+      </div>)}
+    </dl>
+  </details>
+}
+
+function Proposal({ item, confirmed }: { item: Data; confirmed: boolean }) {
   const prop = item.proposal
   const name = (id: string) => item.tables[id].name + ' · ' + item.tables[id].table
   return <section className="tg-stack">
@@ -90,7 +100,7 @@ function Proposal({ item }: { item: Data }) {
       <p>应报依据　{prop.roster ? name(prop.roster.table) + ' · ' + [prop.roster.day, ...prop.roster.keys].join('、') : '尚缺'}</p>
     </div>
     {prop.variants.map((v: Data, i: number) => <div className="tg-note" key={i}>
-      <Explanation value={v} index={i} />
+      <Explanation value={v} title={confirmed ? '登记执行稿' : '候选解释 ' + (i + 1)} />
     </div>)}
     {prop.unresolved.map((v: string, i: number) => <p className="tg-warn" key={i}>{v}</p>)}
   </section>
@@ -106,8 +116,6 @@ export function Learn({ sources, refresh, reload, review }: {
   const [consent, choose] = useState<Data>({})
   const [shareTrial, shareResults] = useState(false)
   const [shareValues, shareData] = useState(false)
-  const [answerKind, answer] = useState('unspecified')
-  const [scope, applyTo] = useState('')
   const [picked, select] = useState<string[]>([])
   const [params, setParams] = useSearchParams()
   const initial = params.get('study') || ''
@@ -143,7 +151,7 @@ export function Learn({ sources, refresh, reload, review }: {
     pickBegin('')
     confirm('')
     if (!preserveText) edit('')
-    answer('unspecified'); applyTo(''); remember(undefined)
+    remember(undefined)
     changeConsent(next?.id === item?.id ? { ...consent, approved: false } : {})
     if (next?.id !== item?.id) select([])
     if ((next?.id || '') !== initial) {
@@ -190,10 +198,16 @@ export function Learn({ sources, refresh, reload, review }: {
       reload()
     }
   }
+  const registration = item && registrationView(item)
+  const current = item && JSON.stringify([item.id, item.revision, registration?.issue_id,
+    registration?.version, registration?.receipt?.head, registration?.receipt?.registration_id])
+  const register = (body: Data) => run(async () => {
+    if (!item || !registration) return
+    show(await request('/learning/' + encodeURIComponent(item.id) + '/answer', body), true)
+  })
   const submit = () => run(async () => {
     const next = item ? await request('/learning/' + item.id + '/answer', {
-      ...access, revision: item.revision, response: text, answer_kind: answerKind,
-      issue_id: item.progress?.issue_id || '', scope,
+      ...access, revision: item.revision, response: text, issue_id: item.progress?.issue_id || '',
     }) : await request('/learning', begin)
     show(next)
   })
@@ -242,69 +256,50 @@ export function Learn({ sources, refresh, reload, review }: {
       {item.lead && <p className="tg-warn">调查待核问题，仅供追问　{item.lead}</p>}
       <details className="tg-details"><summary>查阅原始材料与历次回答</summary>
         <p style={{ whiteSpace: 'pre-wrap' }}>{item.materials}</p></details>
-      {item.proposal && <>
-        <Proposal item={item} />
-        <LearnTrial key={item.id + '/' + item.revision} item={item} review={review} run={run}
-          blocked={blocked} uncertain={uncertain}
-          manual={async (path, body) => show(await request(path, body), true)} />
-      </>}
+      {item.tables && <StudySources tables={item.tables} />}
+      {item.proposal && <Proposal item={item} confirmed={registration?.status === 'confirmed'} />}
+      {registration ? <LearnRegistration key={'register' + current} item={item} view={registration}
+        blocked={blocked} submit={register} /> :
+        <p className="tg-warn">缺少当前版本的登记信息。原记录仅供查阅，不能据此签认或送审。</p>}
+      {item.proposal && <LearnTrial key={'trial' + current} item={item} review={review} run={run}
+        blocked={blocked} uncertain={uncertain}
+        manual={async (path, body) => show(await request(path, body), true)} />}
       <Raw title="模型、工具调用与证据位置" data={{ audit: item.audit, probes: item.probes, locations: item.locations }} />
-      <div className="tg-line">
-        <Field label="本次回答的类型"><select className="field" value={answerKind} onChange={e => answer(e.target.value)}>
-          {Object.entries(answerKinds).map(([k, v]) => <option value={k} key={k}>{v}</option>)}
-        </select></Field>
-        <Field label="适用范围（可选）"><input className="field" value={scope} onChange={e => applyTo(e.target.value)} /></Field>
-      </div>
-      {answerKind === 'decision' && <p>本次确认只用于学习任务。正式定义和本地绑定需另行审核。</p>}
-      {answerKind === 'decision' && item.progress?.offer && <fieldset className="tg-stack">
-        <legend>第 {item.progress.offer.revision} 版提问时的选项</legend>
-        <p>{item.progress.offer.question}</p>
-        {item.progress.offer.comparison && <p>
-          提问时的试算期为{periodText(item.progress.offer.comparison.period)}，
-          {item.progress.offer.comparison.different
-            ? `有 ${item.progress.offer.comparison.different} 个对象日的计算结果或计入范围不同。`
-            : '这批数据未见成员差异，仍须区分候选规则的含义。'}
-        </p>}
-        {item.progress.offer.variants.map((v: Data, i: number) => <div className="tg-note" key={i}>
-          <Explanation value={v} index={i} />
-          {item.progress.offer.execution?.[i] && <p>原版执行条件　{item.progress.offer.execution[i].summary}</p>}
-          <button type="button" className="btn" disabled={blocked || !!text.trim()}
-            onClick={() => edit(`选择第${i + 1}个`)}>填入解释 {i + 1}</button>
-        </div>)}
-        <p>选项只填入空白答复。请核对适用范围后再提交。也可直接填写需要补证或修改的内容。</p>
-      </fieldset>}
+      {!historical(item) && <p>以下自由补充仅用于提出新候选。文字不能代替签认、撤回或恢复登记。提交新材料后须按新版本重新核对。</p>}
     </>}
-    <Field label={item ? '用业务语言回答、补充依据或纠正' : '业务资料与希望建立的概念'}>
-      <textarea className="field" maxLength={item ? 6000 : 24000} value={text} rows={6}
-        onChange={e => { if (!item) confirm(''); edit(e.target.value) }} />
-    </Field>
-    {!stale && <ModelChoice providers={providers} value={consent} change={changeConsent} learning />}
-    {approved && <fieldset className="tg-stack" onChange={() => { if (!item) confirm('') }}>
-      <legend>另行授权本轮模型使用数据（可选）</legend>
-      <label className="tg-pick"><input type="checkbox" checked={shareTrial} onChange={e => shareResults(e.target.checked)} />
-        允许读取试算比较结论、失败类别与缺口数量，不含明细样件</label>
-      <label className="tg-pick"><input type="checkbox" checked={shareValues} onChange={e => shareData(e.target.checked)} />
-        允许只读探查所选表，读取有限实际取值、统计摘要与反例样件</label>
-    </fieldset>}
-    {!item && !active && !checking && uncertain && (changed ?
-      <p className="tg-warn">输入已改变。请恢复本页上次提交的材料、时区、表和授权设置，再核对操作编号。</p> :
-      <Recovery action={uncertain} begin checked={acknowledged === uncertain.action} confirm={confirm} />)}
-    {needsSelection && !active && !checking && <p className="tg-warn">恢复相同输入时，请先选择具体的未明操作。</p>}
-    <div className="tg-line">
-      <button className="btn btn-primary" disabled={stale || blocked || !approved || !text.trim() || (!item &&
-        (text.trim().length < 5 || !selected.length || selected.length > 12 || !zone.trim()))}
-        onClick={submit}>{item ? '提交回答并继续学习' : uncertain ? '以新编号重新发起首次学习' : '开始学习'}</button>
-      {!item && selected.length > 12 && <p className="tg-warn">一次最多选择 12 张表。</p>}
-      {!item && text && text.trim().length < 5 && <p className="tg-warn">请至少填写 5 个字。</p>}
-      {job.busy && <span role="status">正在处理本次请求…</span>}
-    </div>
+    {(!item || !historical(item)) && <>
+      <Field label={item ? '补充新材料（单独提交给模型）' : '业务资料与希望建立的概念'}>
+        <textarea className="field" maxLength={item ? 6000 : 24000} value={text} rows={6}
+          onChange={e => { if (!item) confirm(''); edit(e.target.value) }} />
+      </Field>
+      {!stale && <ModelChoice providers={providers} value={consent} change={changeConsent} learning />}
+      {approved && <fieldset className="tg-stack" onChange={() => { if (!item) confirm('') }}>
+        <legend>另行授权本轮模型使用数据（可选）</legend>
+        <label className="tg-pick"><input type="checkbox" checked={shareTrial} onChange={e => shareResults(e.target.checked)} />
+          允许读取试算比较结论、失败类别与缺口数量，不含明细样件</label>
+        <label className="tg-pick"><input type="checkbox" checked={shareValues} onChange={e => shareData(e.target.checked)} />
+          允许只读探查所选表，读取有限实际取值、统计摘要与反例样件</label>
+      </fieldset>}
+      {!item && !active && !checking && uncertain && (changed ?
+        <p className="tg-warn">输入已改变。请恢复本页上次提交的材料、时区、表和授权设置，再核对操作编号。</p> :
+        <Recovery action={uncertain} begin checked={acknowledged === uncertain.action} confirm={confirm} />)}
+      {needsSelection && !active && !checking && <p className="tg-warn">恢复相同输入时，请先选择具体的未明操作。</p>}
+      <div className="tg-line">
+        <button className="btn btn-primary" disabled={stale || blocked || !approved || !text.trim() || (!item &&
+          (text.trim().length < 5 || !selected.length || selected.length > 12 || !zone.trim()))}
+          onClick={submit}>{item ? '提交新材料并继续学习' : uncertain ? '以新编号重新发起首次学习' : '开始学习'}</button>
+        {!item && selected.length > 12 && <p className="tg-warn">一次最多选择 12 张表。</p>}
+        {!item && text && text.trim().length < 5 && <p className="tg-warn">请至少填写 5 个字。</p>}
+        {job.busy && <span role="status">正在处理本次请求…</span>}
+      </div>
+    </>}
   </fieldset>
 }
 
 export function Compiled({ program }: {program: Data}) {
   const { rule, evidence } = program
   return <div className="tg-note"><strong>{rule.meaning}</strong>
-    <p>原文　{rule.quote}</p><p>业务裁决　{evidence.basis}</p>
+    <p>原文　{rule.quote}</p><p>送审说明　{evidence.basis}</p>
     <p>统计总体　{scopeText(rule.population)}</p><Types domains={program.domains} />
     <p>{rule.right ? '分子' : '计算'}　{term(rule.left)}</p>
     {rule.right && <p>分母　{term(rule.right)}</p>}

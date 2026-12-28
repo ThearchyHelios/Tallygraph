@@ -1,5 +1,6 @@
 import { short, type Data } from './api'
 import { Raw, Table } from './common'
+import { registrationView } from './LearnSelection'
 
 const counters: Record<string, string> = {
   turns: '学习轮次', steps: '模型步骤', interviews: '访谈', reads: '读取', queries: '查询', rows: '读取行数',
@@ -16,7 +17,10 @@ const uncertainty: Record<string, string> = {
 const statuses: Record<string, string> = {
   unknown: '结果未知', failed: '已失败', active: '处理中', saved: '已保存', abandoned: '已放弃',
 }
-const kinds: Record<string, string> = { begin: '首次学习', answer: '提交回答', trial: '手动试算' }
+const kinds: Record<string, string> = {
+  begin: '首次学习', answer: '提交答复', trial: '手动试算', propose: '提议',
+  register: '签认登记', withdraw: '撤回登记', restore: '恢复登记', defer: '暂缓',
+}
 
 function measurement(counts: Data, key: string) {
   const n = counts[key]
@@ -129,36 +133,66 @@ export function Recovery({ action, checked, confirm, begin = false }: {
 const stages: Record<string, string> = {
   interview: '等待回答', material: '待补材料', permission: '待核对权限', data: '待核对数据',
   tool: '检查未完成', semantic: '待确认含义', error: '本轮未完成', stalled: '需要新依据',
-  budget: '已达使用上限', trial: '待核对试算', review: '待人工复核',
+  budget: '已达使用上限', trial: '待核对试算', review: '待人工复核', history: '历史回执', registration: '待登记',
+}
+
+const gapReasons: Record<string, string> = {
+  busy_study: '请先核对正在处理或结果未明的操作。',
+  registration_missing: '缺少当前有效的签认登记。',
+  registration_authority: '当前身份或来源不满足签认权限要求。',
+  grant_changed: '原授权已变化，请重新核对登记。',
+  invalid_registration: '无法核实原登记及其操作记录。',
+  trial_missing: '登记或恢复后需要按登记期间重新试算。',
+  invalid_history: '无法核对事件与原始回执。',
+  invalid_trial: '缺少本版已完成的试算回执。',
+  trial_changed: '试算与当前规则或来源不一致。',
+  trial_method: '试算方法已变化。',
+  missing_evidence: '缺少该项所需的证据。',
+  independence: '尚未证明来源独立。',
+  unbound_control: '登记项目没有对应的执行位置。',
+  unauthorized_use: '执行位置缺少对应登记。',
+  unresolved_quote: '无法核对引文位置。',
 }
 
 function Verification({ check }: { check: Data }) {
   const range = (ref: Data) => [ref[0], ref[1]].join('–')
-  return <details className="tg-details">
-    <summary>本版核验依据 · {check.support.length} 处引用 · {check.decisions.length} 项决定</summary>
-    <dl className="tg-grid-list">
-      <dt>取值探查</dt><dd>{check.probe_basis ? '已有分享授权和剩余额度，执行前复核' : '当前缺少探查授权、额度或有操作在途'}</dd>
-      <dt>本地试算</dt><dd>{check.trial_basis ? '具备核对对象，读取前复核权限' : check.trial_after ? '等待当前操作结束。结果未知时，可核对并确认后重新试算。' : '当前无可用的试算依据'}</dd>
-      <dt>模型反馈</dt><dd>取值{check.share_values ? '已授权' : '关闭'} · 试算摘要{check.share_trial ? '已授权' : '关闭'}</dd>
-      <dt>送审</dt><dd>{check.submit ? '可提交待审副本，正式使用仍需审核' : '尚未满足本版送审条件'}</dd>
-    </dl>
-    {check.gaps.map((g: Data, i: number) => <p className="tg-warn" key={i}>{g.slot} · {g.reason}</p>)}
-    {check.revoked.map((r: Data, i: number) => <p className="tg-warn" key={i}>{r.table} · {r.reason}</p>)}
-    {check.support.length > 0 && <p>位置按原文从零开始计数，截止位置不含在内。引文只标明依据，效力取决于本版核验。</p>}
-    {check.support.map((v: Data, i: number) => <p key={i}>{v.slot} · {range(v.ref)}
-      {v.opposition.length > 0 && <> · 相反依据 {v.opposition.map(range).join('、')}</>}
-      {v.conflicts.length > 0 && <> · 有分歧的原文 {v.conflicts.map(range).join('、')}</>}</p>)}
-  </details>
+  const support: Data[] = Array.isArray(check.support) ? check.support : []
+  return <>
+    {check.gaps?.map((g: Data, i: number) => <p className="tg-warn" key={i}>
+      {(g.slot || check.positions?.[g.control]) && <>{g.slot || check.positions[g.control]} · </>}
+      {g.role && <>{g.role} · </>}
+      {Object.hasOwn(gapReasons, g.reason) ? <>{gapReasons[g.reason]} <code>{g.reason}</code></> :
+        g.reason || '核验缺口待核对'}</p>)}
+    {check.revoked?.map((r: Data, i: number) => <p className="tg-warn" key={i}>
+      {r.table && <>{r.table} · </>}{r.reason}</p>)}
+    <details className="tg-details">
+      <summary>本版核验依据{support.length > 0 && <> · {support.length} 处引用</>}</summary>
+      <dl className="tg-grid-list">
+        {typeof check.probe_basis === 'boolean' && <><dt>取值探查</dt><dd>{check.probe_basis ? '执行前复核授权与额度' : '暂不可用'}</dd></>}
+        {typeof check.trial_basis === 'boolean' && <><dt>本地试算</dt><dd>{check.trial_basis ? '读取前复核权限' :
+          check.trial_after ? '请核对未完成的操作后再试算' : '当前无可用的试算依据'}</dd></>}
+        {typeof check.share_values === 'boolean' && typeof check.share_trial === 'boolean' &&
+          <><dt>模型反馈</dt><dd>取值{check.share_values ? '已授权' : '关闭'} · 试算摘要{check.share_trial ? '已授权' : '关闭'}</dd></>}
+      </dl>
+      {support.length > 0 && <p>位置按原文从零开始计数，截止位置不含在内。引文只标明依据，效力取决于本版核验。</p>}
+      {support.map((v, i) => <p key={i}>{v.slot}{v.ref && <> · {range(v.ref)}</>}
+        {v.opposition?.length > 0 && <> · 相反依据 {v.opposition.map(range).join('、')}</>}
+        {v.conflicts?.length > 0 && <> · 有分歧的原文 {v.conflicts.map(range).join('、')}</>}</p>)}
+      <Raw title="服务端核验明细" data={check} />
+    </details>
+  </>
 }
 
 export function Progress({ item }: { item: Data }) {
   const p = item.progress
+  const submit = !!registrationView(item) && p.can_submit === true
   return <section className="tg-note tg-stack" aria-label="学习进度">
     <div className="tg-line" role="status">
       <h3>第 {item.revision} 版</h3>
-      {p && <span className={p.can_submit ? 'tg-pill' : 'tg-pill caution'}>{stages[p.status] || '学习进度'}</span>}
+      {p && <span className={submit ? 'tg-pill' : 'tg-pill caution'}>{stages[p.status] || '学习进度'}</span>}
     </div>
     {p && <dl className="tg-grid-list">
+      <dt>送审</dt><dd>{submit ? '可提交待审副本，正式使用仍需审核' : '本版暂不可送审'}</dd>
       {p.reason && <><dt>当前情况</dt><dd>{p.reason}</dd></>}
       {p.impact && <><dt>业务影响</dt><dd>{p.impact}</dd></>}
       {p.resume && <><dt>如何继续</dt><dd>{p.resume}</dd></>}
