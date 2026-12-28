@@ -1019,10 +1019,14 @@ class Knowledge:
                            for e in state["source_log"])):
             return
         status = self.book.disposition(*pointer[:2])
-        if (status["active"] or status["currency"] != "retired"
-                or status["conflicts"] or len(status["opposition"]) != 1):
+        if status["active"] or status["currency"] != "retired" or status["conflicts"]:
             return
-        notice, = status["opposition"]
+        # A reinstatement keeps its earlier objections for history. The
+        # original authority identifies which notices retired this binding.
+        notices = [p for p in status["opposition"] if p in status["basis"]]
+        if len(notices) != 1 or any(p[1] > pointer[0] for p in status["opposition"] if p not in notices):
+            return
+        notice, = notices
         start, end, _ = record["ref"]
         if not size <= notice[0] <= start + piece.start < start + piece.end <= notice[1] <= end:
             return
