@@ -1,5 +1,8 @@
 """Synthetic, in-memory Tally records. Exercise the real planner, sealing and replay paths."""
 import asyncio
+import json
+from datetime import datetime
+from pathlib import Path
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
@@ -87,6 +90,32 @@ class Store:
         return asyncio.run(gateway.invoke(self, ACTOR, "verify", {"id": uid}))
 
 
+def archived_request(store, params, q, monkeypatch):
+    """Read immutable, synthetic pre-confirmation inputs. Never issue an old-style text query."""
+    path = Path(__file__).parent / "fixtures" / "tally-seals-63632e66.json"
+    archive = json.loads(path.read_text(encoding="utf-8"))
+    assert archive["producer"] == "63632e662cfb0090bcaa542f3650648459ac9382"
+    assert digest(archive["cases"]) == archive["proof"] == "7bb0798fdb87e68f730acc9ff62952501e5ffa491cb442b161c37f0b25b13f87"
+    case = archive["cases"][digest({**params, "legacy": params["legacy"].wire() if "legacy" in params else None})]
+    assert store.reads == 0 and case["reads"] == 1
+    store.reads = case["reads"]  # cumulative, including the original recorded dispatch
+    classes = {c.__name__: c for c in (TallyAction, TallyMaterial, TallyRecord)}
+    for name, fields in case["content"]:
+        for key in ("created_at", "expires_at"):
+            if key in fields:
+                fields[key] = datetime.fromisoformat(fields[key]["@iso"])
+        store.add(classes[name](**fields))
+    row = store.rows[TallyRecord, case["anchor"]]
+    obs = store.rows[TallyRecord, case["point"]]
+    assert row.body["request"] == row.body["plan"]["request"] == obs.body["request"] == q.wire()
+    assert row.body["endpoints"]["target"] == obs.id
+    # Replay at capture time. Do not change expiration timestamps or resign envelopes.
+    captured = max(row.created_at, obs.created_at)
+    assert captured < min(row.expires_at, obs.expires_at)
+    monkeypatch.setattr(records, "utcnow", lambda: captured)
+    return store, row, obs
+
+
 @pytest.fixture
 def seal(monkeypatch):
     # Substitute in-memory source and dispatch boundaries only. No model or external reads.
@@ -130,7 +159,7 @@ def seal(monkeypatch):
     monkeypatch.setattr(reader, "describe_sources", describe)
     monkeypatch.setattr(reader, "read", read)
 
-    async def create(*, filtered=True, text=True, scoped=False, allow_partial=False, legacy=None, **options):
+    async def create(params, *, filtered=True, text=True, scoped=False, allow_partial=False, legacy=None, **options):
         d = scoped_definition() if scoped else legacy or definition()
         s = Store(d)
         wording = "D=a" if filtered and not scoped else ""
@@ -145,6 +174,12 @@ def seal(monkeypatch):
                      "routes": intent.destinations(reading, q, d.model), "summary": intent.title(q, d.model),
                      "request_hash": digest(q.wire())}
             s.event = SimpleNamespace(details=trace)
+        if text:
+            # A current unverified session may neither regenerate a legacy text request nor use a v3 receipt.
+            with pytest.raises(Refusal) as denied:
+                await service.prepare(s, ACTOR, q)
+            assert denied.value.code == "question_owner"
+            return archived_request(s, params, q, monkeypatch)
         planned = await service.prepare(s, ACTOR, q)
         uid = await service.execute(s, ACTOR, q, plan_id=planned.plan["plan_id"], key=new_id(), allow_partial=allow_partial)
         analysis = await s.get(TallyRecord, uid)
@@ -152,7 +187,7 @@ def seal(monkeypatch):
         assert analysis.body["plan"] == planned.plan
         return s, analysis, observation
 
-    return lambda **kwargs: asyncio.run(create(**kwargs))
+    return lambda **kwargs: asyncio.run(create(kwargs, **kwargs))
 
 
 @pytest.mark.parametrize("filtered", [True, False])
@@ -216,6 +251,14 @@ def test_unkeyed_fact_must_match_its_own_receipt_coordinate(seal, target, change
     with pytest.raises(Refusal) as exc:
         s.verify(uid)
     assert exc.value.code == "invalid_coordinate"
+    assert s.reads == 1
+
+def test_captured_record_expiry_is_still_enforced(seal, monkeypatch):
+    s, row, _ = seal()
+    monkeypatch.setattr(records, "utcnow", lambda: row.expires_at)
+    with pytest.raises(Refusal) as expired:
+        s.verify(row.id)
+    assert expired.value.code == "expired"
     assert s.reads == 1
 
 
