@@ -106,8 +106,8 @@ def qualify(d: Scoped, raw, window, filters=(), logic=None):
 
 def _control_total(batch, records, members, window):
     """A control total covers only its dates and counts. It cannot establish member identity."""
-    start = date.fromisoformat(window["start"])
-    dates = {(start + timedelta(days=i)).isoformat() for i in range(window["days"])}
+    period = Period(start=window["start"], end=window["end"])
+    dates = {(period.start + timedelta(days=i)).isoformat() for i in range(period.days)}
     observed = Counter(k[0] for k in members)
     counts = {}
     day, total = batch.date_column, batch.fields["total"]
