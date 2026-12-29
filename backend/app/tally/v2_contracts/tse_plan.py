@@ -1,26 +1,27 @@
-"""Contract 2: TSE 2.0 Logical/Physical Query Plan, Verified SQL Pushdown & Tiered Assurance (R1-hardened).
+"""Contract 2: TSE 2.0 Logical/Physical Query Plan, Verified SQL Pushdown & Tiered Assurance (R1 Phase 0.2 hardened).
 
-Fixes every R1 P0 finding:
-- Strict DAG validation (matching IDs, acyclic, reachable from root, stage ordering).
-- Enforces `DisplayProjectNode` (`D`) ONLY runs AFTER aggregation, multi-fact alignment,
-  formula evaluation, assurance checking, AND C06 parent/partition preservation (recording
-  `hidden_net` without breaking parent conservation or membership proofs!).
-- Explicit `AlignNode` aggregates per fact BEFORE keyed alignment (prevents join fan-out).
-- Requires parameterized `CompiledStatement` per source whenever `sql_pushdown` is chosen.
-- Distinguishes `verified_empty_days` (holidays/zero-activity) from unexplained `missing_days`.
+All R1 P0 invariants enforced:
+- Strict stage transitions: `Scan -> Join? -> Filter(population)? -> Aggregate(retain_parent_total=True)
+  -> Align? -> FormulaEval -> AssuranceCheck(check_before_population_filter=True) -> DisplayProject(D)?`.
+- Operand-local predicates `U/Q` live ONLY on `AggregateAccumulator.filter_expr` (NEVER a shared FilterNode).
+- `DisplayProjectNode` cannot consume `Scan`/`Filter` directly; parent totals & full partitions MUST be preserved.
+- `TypedParam` validates exact JSON-safe wire values (rejects `NaN`, `Inf`, raw `float`, unserializable `Fraction`).
+- `PhysicalPlan` validates every SQL statement's `source_id` & `node_ids` against `source_pins`, `logical.nodes`, and `pushed_node_ids`.
+- `AssuranceReceipt` requires non-empty `control_digest` for L2/L3 and enforces derived `trust_label` prefix.
 """
 from __future__ import annotations
 
 from datetime import date, datetime
 from typing import Any, Literal, Protocol, Self, Union, runtime_checkable
 
-from pydantic import Field, StrictBool, model_validator
+from pydantic import Field, StrictBool, StrictInt, model_validator
 
-from ..contracts import Contract, Json, Key, Member, Period, Purpose
+from ..contracts import Contract, Json, Key, Member, Period, Purpose, Refusal, number
 from .tsm_ir import (
     AssuranceLevel,
     DefinitionGraph,
     DisplaySpec,
+    LiteralStr,
     NumericPolicy,
     PredicateExpr,
 )
@@ -47,15 +48,17 @@ class JoinNode(Contract):
 
 
 class FilterNode(Contract):
+    """Shared population filter `P` ONLY. Operand-local `U/Q` lives on AggregateAccumulator."""
+
     kind: Literal["filter"] = "filter"
     node_id: Key
     input_id: Key
-    stage: Literal["population", "operand"]
+    stage: Literal["population"] = "population"
     predicate: PredicateExpr
 
 
 class AggregateAccumulator(Contract):
-    """One operand computed inside a shared scan/GROUP BY (e.g. `sum(X, U∧Q)` and `sum(X)`)."""
+    """One operand computed inside a shared scan/GROUP BY (isolates `U∧Q` per accumulator)."""
 
     operand_id: Key
     op: Literal["sum", "count", "distinct", "min", "max", "latest", "avg"]
@@ -69,8 +72,8 @@ class AggregateNode(Contract):
     input_id: Key
     group_terms: list[Key] = Field(default_factory=list, max_length=16)
     accumulators: list[AggregateAccumulator] = Field(min_length=1, max_length=64)
-    # Must also compute ungrouped parent totals so C06 conservation holds even under DisplaySpec D.
-    retain_parent_total: StrictBool = True
+    # Non-disableable: ungrouped parent totals are always computed for C05/C06 conservation.
+    retain_parent_total: Literal[True] = True
 
 
 class AlignNode(Contract):
@@ -98,22 +101,20 @@ class AssuranceCheckNode(Contract):
     input_id: Key
     target_level: AssuranceLevel
     allow_empty_days: StrictBool = True
-    check_before_population_filter: StrictBool = True
+    # Non-disableable: L3 anti-join & duplicate checks run on raw period rows before `P`.
+    check_before_population_filter: Literal[True] = True
 
 
 class DisplayProjectNode(Contract):
-    """Applies `DisplaySpec` (`D`) strictly AFTER aggregation, formula eval & assurance proofs.
-
-    Parent totals and full partition proofs remain intact for C05/C06/TAE conservation;
-    hidden members are summarized into `hidden_net` when permitted by access policy.
-    """
+    """Applies `DisplaySpec` (`D`) strictly AFTER aggregation, formula eval & assurance proofs."""
 
     kind: Literal["display_project"] = "display_project"
     node_id: Key
     input_id: Key
     display: DisplaySpec
-    preserve_parent_totals: StrictBool = True
-    preserve_full_partition_for_attribution: StrictBool = True
+    # Non-disableable: parent totals and full partitions stay intact for C06/TAE before masking D.
+    preserve_parent_totals: Literal[True] = True
+    preserve_full_partition_for_attribution: Literal[True] = True
 
 
 LogicalNode = Union[
@@ -127,15 +128,15 @@ LogicalNode = Union[
     DisplayProjectNode,
 ]
 
-_STAGE_ORDER = {
-    "scan": 1,
-    "join": 2,
-    "filter": 3,
-    "aggregate": 4,
-    "align": 5,
-    "formula_eval": 6,
-    "assurance_check": 7,
-    "display_project": 8,
+_ALLOWED_PARENTS: dict[str, set[str]] = {
+    "scan": set(),
+    "join": {"scan", "join"},
+    "filter": {"scan", "join"},
+    "aggregate": {"scan", "join", "filter"},
+    "align": {"aggregate", "align"},
+    "formula_eval": {"aggregate", "align"},
+    "assurance_check": {"aggregate", "align", "formula_eval"},
+    "display_project": {"assurance_check"},
 }
 
 
@@ -150,11 +151,11 @@ def _node_inputs(node: LogicalNode) -> list[str]:
 
 
 class LogicalPlan(Contract):
-    """Compositional, validated relational + semantic DAG."""
+    """Compositional, strictly stage-validated relational + semantic DAG."""
 
     plan_version: Literal["tse.logical/2.0"] = "tse.logical/2.0"
     release_id: Member
-    release_fingerprint: str = Field(default="", max_length=128)
+    release_fingerprint: str = Field(min_length=16, max_length=128)
     side: Literal["target", "reference", "trial"] = "target"
     nodes: dict[Key, LogicalNode] = Field(min_length=1, max_length=128)
     root_id: Key
@@ -167,6 +168,9 @@ class LogicalPlan(Contract):
                 raise ValueError(f"逻辑节点键 {key} 与 node_id {node.node_id} 不一致。")
         if self.root_id not in self.nodes:
             raise ValueError(f"逻辑计划根节点 {self.root_id} 不存在。")
+        root = self.nodes[self.root_id]
+        if root.kind not in ("assurance_check", "display_project"):
+            raise ValueError("逻辑计划根节点必须完成完整性校验（assurance_check 或 display_project）。")
 
         visited: set[str] = set()
         visiting: set[str] = set()
@@ -178,19 +182,16 @@ class LogicalPlan(Contract):
                 return
             visiting.add(nid)
             node = self.nodes[nid]
+            allowed = _ALLOWED_PARENTS[node.kind]
             for child_id in _node_inputs(node):
                 if child_id not in self.nodes:
                     raise ValueError(f"节点 {nid} 引用了不存在的上游节点 {child_id}。")
                 child = self.nodes[child_id]
-                # DisplayProjectNode must strictly be terminal (never upstream of aggregate/formula/assurance).
-                if isinstance(child, DisplayProjectNode):
-                    raise ValueError("展示过滤节点 DisplayProjectNode 只能位于聚合、公式与完整性校验之后。")
-                # FilterNode cannot run after AggregateNode (display filters must use DisplayProjectNode).
-                if isinstance(node, FilterNode) and _STAGE_ORDER[child.kind] >= _STAGE_ORDER["aggregate"]:
-                    raise ValueError("聚合后禁止再插入 FilterNode，请使用 DisplayProjectNode 保持父量守恒。")
-                # AlignNode inputs must be pre-aggregated to prevent join fan-out.
-                if isinstance(node, AlignNode) and child.kind not in ("aggregate", "align"):
-                    raise ValueError("AlignNode 只能对齐已完成聚合的分支，禁止先连明细扩行。")
+                if child.kind not in allowed:
+                    raise ValueError(
+                        f"非法算子顺序：{node.kind}（{nid}）不能直接承接 {child.kind}（{child_id}），"
+                        f"仅允许 {sorted(allowed)}。"
+                    )
                 walk(child_id)
             visiting.remove(nid)
             visited.add(nid)
@@ -203,15 +204,43 @@ class LogicalPlan(Contract):
 
 
 class TypedParam(Contract):
-    """Bound SQL parameter with explicit SQL/logical type — never string-interpolated."""
+    """Bound SQL parameter with exact JSON-safe wire validation (rejects NaN, Inf, raw float, Fraction)."""
 
     name: Key
     kind: Literal["text", "int", "decimal", "date", "timestamp", "boolean"]
-    value: Any
+    value: LiteralStr | StrictInt | StrictBool
+
+    @model_validator(mode="after")
+    def match_kind(self) -> Self:
+        if self.kind == "boolean":
+            if not isinstance(self.value, bool):
+                raise ValueError("boolean 参数必须为布尔值。")
+        elif self.kind == "int":
+            if isinstance(self.value, bool) or not isinstance(self.value, int):
+                raise ValueError("int 参数必须为严格整数。")
+        elif self.kind == "decimal":
+            if not isinstance(self.value, str):
+                raise ValueError("decimal 参数必须为有限规范十进制/分数字符串，禁止二进制 float 或 Fraction。")
+            try:
+                number(self.value)
+            except Refusal as exc:
+                raise ValueError(exc.message) from None
+        elif self.kind == "date":
+            if not isinstance(self.value, str):
+                raise ValueError("date 参数必须为 ISO 日期字符串。")
+            date.fromisoformat(self.value)
+        elif self.kind == "timestamp":
+            if not isinstance(self.value, str):
+                raise ValueError("timestamp 参数必须为 ISO 时间字符串。")
+            datetime.fromisoformat(self.value.replace("Z", "+00:00"))
+        else:
+            if not isinstance(self.value, str):
+                raise ValueError("text 参数必须为字符串。")
+        return self
 
 
 class CompiledStatement(Contract):
-    """One verified parameterized SQL statement bound to a specific source."""
+    """One verified parameterized SQL statement bound to a specific source and logical nodes."""
 
     source_id: Member
     dialect: Literal["sqlite", "postgres", "mysql", "oracle"]
@@ -230,24 +259,46 @@ class PushdownDecision(Contract):
     local_node_ids: list[Key] = Field(default_factory=list)
     fallback_reason: str | None = None
     row_limit_mode: Literal["unbounded_pushdown", "streaming_batched", "exact_bounded"] = "unbounded_pushdown"
-    sql_three_valued_guard: StrictBool = True
+    sql_three_valued_guard: Literal[True] = True
 
 
 class PhysicalPlan(Contract):
-    """Executable SQLGlot-compiled plan bound to exact parameters, actor domain & pins."""
+    """Executable SQLGlot-compiled plan bound to exact parameters, actor domain & source pins."""
 
     plan_id: str = Field(min_length=8, max_length=128)
     logical: LogicalPlan
     decision: PushdownDecision
     numeric_policy: NumericPolicy
-    actor_domain: str = Field(default="", max_length=128)
-    source_pins: dict[Member, str] = Field(default_factory=dict)
+    actor_domain: str = Field(min_length=1, max_length=128)
+    source_pins: dict[Member, str] = Field(min_length=1)
     statements: list[CompiledStatement] = Field(default_factory=list, max_length=24)
 
     @model_validator(mode="after")
-    def require_sql_for_pushdown(self) -> Self:
-        if self.decision.engine == "sql_pushdown" and not self.statements:
-            raise ValueError("sql_pushdown 物理计划必须包含至少一条已编译参数化 SQL 语句。")
+    def validate_bindings_and_statements(self) -> Self:
+        logical_ids = set(self.logical.nodes)
+        pushed_set = set(self.decision.pushed_node_ids)
+        local_set = set(self.decision.local_node_ids)
+        if not (pushed_set <= logical_ids and local_set <= logical_ids):
+            raise ValueError("pushed_node_ids / local_node_ids 引用了不在逻辑计划中的节点。")
+        if pushed_set & local_set:
+            raise ValueError("同一节点不能同时列为下推与本地执行。")
+
+        scan_sources = {n.source_id for n in self.logical.nodes.values() if isinstance(n, ScanNode)}
+        if not scan_sources <= set(self.source_pins):
+            raise ValueError("source_pins 必须覆盖逻辑计划中全部 ScanNode 的数据源。")
+
+        if self.decision.engine == "sql_pushdown":
+            if not self.statements or not pushed_set:
+                raise ValueError("sql_pushdown 物理计划必须包含已编译参数化 SQL 语句与下推节点。")
+            covered: set[str] = set()
+            for stmt in self.statements:
+                if stmt.source_id not in self.source_pins:
+                    raise ValueError(f"SQL 语句引用了未固定的数据源 {stmt.source_id}。")
+                if not set(stmt.node_ids) <= pushed_set:
+                    raise ValueError(f"SQL 语句包含未声明下推的节点：{stmt.node_ids}。")
+                covered.update(stmt.node_ids)
+            if covered != pushed_set:
+                raise ValueError("SQL 语句覆盖的节点集合必须与 pushed_node_ids 完全一致。")
         return self
 
 
@@ -258,7 +309,6 @@ class AssuranceReceipt(Contract):
     requested_level: AssuranceLevel
     trust_label: str = Field(min_length=2, max_length=120)
     allow_empty_days: StrictBool = True
-    # Explicitly separates confirmed holiday/zero-activity days from unexplained missing days.
     verified_empty_days: list[date] = Field(default_factory=list)
     missing_days: list[date] = Field(default_factory=list)
     missing_keys_count: int = Field(default=0, ge=0)
@@ -269,7 +319,11 @@ class AssuranceReceipt(Contract):
     claim_limits: list[str] = Field(default_factory=list, max_length=32)
 
     @model_validator(mode="after")
-    def enforce_l3_exactness(self) -> Self:
+    def enforce_level_proofs(self) -> Self:
+        if not self.trust_label.startswith(self.achieved_level):
+            raise ValueError(f"trust_label 必须以实际达成等级 {self.achieved_level} 开头。")
+        if self.achieved_level in ("L2", "L3") and not (self.control_digest and self.control_digest.strip()):
+            raise ValueError(f"{self.achieved_level} 完整度回执必须附带非空 control_digest 证明摘要。")
         if self.achieved_level == "L3":
             if (
                 self.missing_keys_count > 0
@@ -303,13 +357,17 @@ class ExecutionResultV2(Contract):
     plan_id: str = Field(min_length=8, max_length=128)
     parent_total: str | None = None
     parent_operands: dict[Key, str] = Field(default_factory=dict)
-    # Full unmasked group states kept for exact C05/C06/C07 attribution conservation.
     full_partitions: list[Json] = Field(default_factory=list)
-    # Post-attribution display rows masked by DisplaySpec `D` + optional hidden_net summary.
     displayed_rows: list[Json] = Field(default_factory=list)
     hidden_net: Json | None = None
     assurance: AssuranceReceipt
     replay_material: Json = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def preserve_parents_with_partitions(self) -> Self:
+        if self.full_partitions and not self.parent_operands:
+            raise ValueError("返回全量分区时必须同步保留独立父量 parent_operands 以支撑 C05/C06 守恒校验。")
+        return self
 
 
 @runtime_checkable
@@ -321,6 +379,7 @@ class PlanExecutor(Protocol):
         graph: DefinitionGraph,
         request: ExecutionRequestV2,
         *,
+        release_fingerprint: str,
         side: Literal["target", "reference", "trial"] = "target",
     ) -> LogicalPlan:
         ...
@@ -332,7 +391,7 @@ class PlanExecutor(Protocol):
         *,
         dialect: Literal["sqlite", "postgres", "mysql", "oracle"],
         source_pins: dict[Member, str],
-        actor_domain: str = "",
+        actor_domain: str,
         force_reference_engine: bool = False,
     ) -> PhysicalPlan:
         ...

@@ -79,6 +79,7 @@ from .tsm_ir import (
     RosterSourceRef,
     RuleLayer,
     UnequalMonthPolicy,
+    WorkflowBindingV2,
 )
 
 __all__ = [
@@ -109,6 +110,7 @@ __all__ = [
     "RosterSourceRef",
     "RuleLayer",
     "UnequalMonthPolicy",
+    "WorkflowBindingV2",
     "AggregateAccumulator",
     "AggregateNode",
     "AlignNode",

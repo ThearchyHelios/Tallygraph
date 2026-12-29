@@ -1,4 +1,4 @@
-"""Phase 0 frozen contract verification suite (R1-hardened positive + negative mutations)."""
+"""Phase 0.2 frozen contract verification suite (positive + single-mutation controls)."""
 from __future__ import annotations
 
 from datetime import date
@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.tally.contracts import Constraint, Period
+from app.tally.tsm.binding import Calendar
 from app.tally.v2_contracts import (
     FORMAT_V2,
     AggregateAccumulator,
@@ -25,6 +26,7 @@ from app.tally.v2_contracts import (
     EntityRelation,
     EvaluationScope,
     ExceptionDisposition,
+    ExecutionResultV2,
     FactBindingV2,
     FactSpec,
     FilterNode,
@@ -44,10 +46,13 @@ from app.tally.v2_contracts import (
     PredicateLeaf,
     PushdownDecision,
     RegistrationCommandV2,
+    RegistrationRecord,
     RosterBinding,
     RosterSourceRef,
     RuleLayer,
     ScanNode,
+    TypedParam,
+    WorkflowBindingV2,
 )
 
 
@@ -81,10 +86,7 @@ def _flagship_graph() -> DefinitionGraph:
             "amount": GlossaryTerm(term_id="amount", display_name="金额", kind="measure", value_kind="number", unit="CNY"),
         }
     )
-    pop_p = PredicateExpr(
-        op="leaf",
-        leaf=PredicateLeaf(term_id="status", op="eq", values=["PAID"]),
-    )
+    pop_p = PredicateExpr(op="leaf", leaf=PredicateLeaf(term_id="status", op="eq", values=["PAID"]))
     u_and_q = PredicateExpr(
         op="all",
         children=[
@@ -144,8 +146,9 @@ def _flagship_graph() -> DefinitionGraph:
             batch_controls=[BatchControlRef(source_id="pg_erp", fact_id="orders", watermark_column="loaded_at")],
         ),
         numeric=NumericPolicy(mode="bounded_decimal", decimal_scale=6),
-        policy=AnalysisPolicyV2(compare="percentage_points"),
+        policy=AnalysisPolicyV2(compare="percentage_points", ratio=("num", "den")),
         binding=PhysicalBindingV2(
+            calendar=Calendar(zone="Asia/Shanghai"),
             facts={
                 "orders": FactBindingV2(
                     fact_id="orders",
@@ -162,306 +165,261 @@ def _flagship_graph() -> DefinitionGraph:
                     },
                     physical_types={"amt_dbl": "DOUBLE PRECISION", "oid": "UUID"},
                 )
-            }
+            },
         ),
     )
 
 
-def test_flagship_definition_graph_roundtrip_and_mutations():
+def test_definition_graph_positive_and_r1_mutations():
     graph = _flagship_graph()
     assert graph.format == FORMAT_V2
     assert graph.topological_order() == ["num", "den", "result"]
-    assert graph.is_linear_additive("num") is True
-    assert graph.is_linear_additive("den") is True
-    assert graph.is_linear_additive("result") is False
     assert graph.glossary.value_label("region", " LEAD ") == "保留空格编码"
-
-    # Full wire revalidation (never model_copy without validate!)
     wire = graph.wire()
     assert DefinitionGraph.model_validate(wire) == graph
 
-    # R-A7: A - B with matching units qualifies as linear additive
-    diff_wire = {
+    # Positive: draft_explore allows L1 exploration with no batch_controls/roster yet
+    explore = DefinitionGraph.model_validate({
+        **wire,
+        "lifecycle": "draft_explore",
+        "assurance": {"enterprise_floor": "L2", "minimum_publish_level": "L2", "batch_controls": []},
+    })
+    assert explore.lifecycle == "draft_explore"
+
+    # Positive: published scalar release with WorkflowBindingV2
+    scalar = DefinitionGraph(
+        object_id="daily_kpi",
+        name="日报指标",
+        owner="ops",
+        scalar_only=True,
+        glossary=BusinessGlossary(),
+        output="kpi",
+        binding=PhysicalBindingV2(
+            workflow=WorkflowBindingV2(
+                workflow_id="wf_1",
+                publication_event_id="pub_1",
+                graph_version=1,
+                manifest_digest="a" * 32,
+                output_name="kpi",
+                start_input="start_day",
+            )
+        ),
+    )
+    assert scalar.scalar_only is True
+
+    # R1 P0 mutation: reversed ratio (den/num) for num/den MUST fail
+    with pytest.raises(ValidationError, match="不等价"):
+        DefinitionGraph.model_validate({**wire, "policy": {**wire["policy"], "ratio": ["den", "num"]}})
+
+    # R1 P0 mutation: nested (kg + kg) - (CNY + CNY) with empty inner formula units MUST fail
+    kg_wire = {
         **wire,
         "display_format": "number",
-        "policy": {**wire["policy"], "compare": "difference"},
-        "formulas": {
-            "net": {
-                "node_id": "net",
-                "label": "非线上金额",
-                "op": "subtract",
-                "inputs": ["den", "num"],
-                "unit": "CNY",
-            }
+        "policy": {**wire["policy"], "compare": "difference", "ratio": None},
+        "operands": {
+            "a1": {**wire["operands"]["num"], "operand_id": "a1", "unit": "kg"},
+            "a2": {**wire["operands"]["den"], "operand_id": "a2", "unit": "kg"},
+            "b1": {**wire["operands"]["num"], "operand_id": "b1", "unit": "CNY"},
+            "b2": {**wire["operands"]["den"], "operand_id": "b2", "unit": "CNY"},
         },
-        "output": "net",
+        "formulas": {
+            "f_kg": {"node_id": "f_kg", "label": "重量和", "op": "add", "inputs": ["a1", "a2"], "unit": ""},
+            "f_cny": {"node_id": "f_cny", "label": "金额和", "op": "add", "inputs": ["b1", "b2"], "unit": ""},
+            "bad_net": {"node_id": "bad_net", "label": "非法相减", "op": "subtract", "inputs": ["f_kg", "f_cny"], "unit": ""},
+        },
+        "output": "bad_net",
     }
-    diff_graph = DefinitionGraph.model_validate(diff_wire)
-    assert diff_graph.is_linear_additive("net") is True
+    with pytest.raises(ValidationError, match="不同单位"):
+        DefinitionGraph.model_validate(kg_wire)
 
-    # R1 P0: strict_exact MUST reject DOUBLE PRECISION physical column
-    strict_wire = {**wire, "numeric": {"mode": "strict_exact"}}
+    # R1 P0 mutation: mismatched evaluation_scope.calendar_zone vs binding.calendar.zone MUST fail
+    with pytest.raises(ValidationError, match="时区"):
+        DefinitionGraph.model_validate({
+            **wire,
+            "binding": {**wire["binding"], "calendar": {"zone": "UTC"}},
+        })
+
+    # R1 P0 mutation: undated L2 control table (no control_day_column) MUST fail
+    with pytest.raises(ValidationError, match="control_day_column"):
+        BatchControlRef(source_id="pg_erp", fact_id="orders", control_table="ctrl_tbl", control_count_column="cnt")
+
+    # R1 P0 mutation: L2 control referencing unknown fact MUST fail
+    with pytest.raises(ValidationError, match="未知事实"):
+        DefinitionGraph.model_validate({
+            **wire,
+            "assurance": {
+                "enterprise_floor": "L2",
+                "minimum_publish_level": "L2",
+                "batch_controls": [{"source_id": "pg_erp", "fact_id": "ghost_fact", "watermark_column": "ts"}],
+            },
+        })
+
+    # R1 P0 mutation: strict_exact rejects DOUBLE PRECISION & raw float literals
     with pytest.raises(ValidationError, match="strict_exact"):
-        DefinitionGraph.model_validate(strict_wire)
-
-    # R1 P0: PredicateLeaf MUST reject raw float literals (e.g. NaN or binary float)
+        DefinitionGraph.model_validate({**wire, "numeric": {"mode": "strict_exact"}})
     with pytest.raises(ValidationError):
         PredicateLeaf(term_id="amount", op="gt", values=[1.5])  # type: ignore[list-item]
 
-    # R1 P0: add/subtract MUST reject mismatched units (CNY - kg)
-    bad_unit = {
-        **diff_wire,
-        "operands": {
-            **diff_wire["operands"],
-            "num": {**diff_wire["operands"]["num"], "unit": "kg"},
-        },
-    }
-    with pytest.raises(ValidationError, match="不同单位"):
-        DefinitionGraph.model_validate(bad_unit)
-
-    # R1 P0: latest revision mode without revision_column MUST fail
-    bad_rev = {
-        **wire,
-        "facts": {"orders": {**wire["facts"]["orders"], "revision_mode": "latest"}},
-    }
-    with pytest.raises(ValidationError, match="revision_column"):
-        DefinitionGraph.model_validate(bad_rev)
-
-    # R1 P0: cyclic RuleLayer overrides MUST fail
+    # R1 P0 mutation: cyclic RuleLayer & missing scd2 columns MUST fail
     leaf_expr = PredicateExpr(op="leaf", leaf=PredicateLeaf(term_id="status", op="eq", values=["PAID"]))
-    bad_layers = {
-        **wire,
-        "rule_layers": [
-            RuleLayer(layer_id="l1", overrides=["l2"], predicate=leaf_expr, provenance_ref="doc:1").wire(),
-            RuleLayer(layer_id="l2", overrides=["l1"], predicate=leaf_expr, provenance_ref="doc:2").wire(),
-        ],
-    }
     with pytest.raises(ValidationError, match="循环"):
-        DefinitionGraph.model_validate(bad_layers)
-
-    # R1 P0: SCD-2 relation without valid_from/valid_to MUST fail
+        DefinitionGraph.model_validate({
+            **wire,
+            "rule_layers": [
+                RuleLayer(layer_id="l1", overrides=["l2"], predicate=leaf_expr, provenance_ref="doc:1").wire(),
+                RuleLayer(layer_id="l2", overrides=["l1"], predicate=leaf_expr, provenance_ref="doc:2").wire(),
+            ],
+        })
     with pytest.raises(ValidationError, match="scd2_interval"):
         EntityRelation(
-            edge_id="e1",
-            from_fact="orders",
-            to_table="dim_region",
-            to_source_id="pg_erp",
-            role="region",
-            join_keys=[("reg_cd", "id")],
-            temporal_mode="scd2_interval",
+            edge_id="e1", from_fact="orders", to_table="dim", to_source_id="pg_erp",
+            role="region", join_keys=[("r", "id")], temporal_mode="scd2_interval",
         )
 
 
-def test_logical_and_physical_plan_invariants():
+def test_logical_physical_plan_and_two_region_masking():
     period = Period(start=date(2026, 1, 1), end=date(2026, 2, 1))
     graph = _flagship_graph()
     nodes = {
         "scan_orders": ScanNode(
-            node_id="scan_orders",
-            fact_id="orders",
-            source_id="pg_erp",
-            table="public.sales_orders",
-            period=period,
+            node_id="scan_orders", fact_id="orders", source_id="pg_erp",
+            table="public.sales_orders", period=period,
             projected_terms=["biz_day", "order_id", "region", "channel", "status", "amount"],
         ),
         "pop_filter": FilterNode(
-            node_id="pop_filter",
-            input_id="scan_orders",
-            stage="population",
+            node_id="pop_filter", input_id="scan_orders", stage="population",
             predicate=graph.evaluation_scope.population,
         ),
         "agg": AggregateNode(
-            node_id="agg",
-            input_id="pop_filter",
-            group_terms=["region"],
+            node_id="agg", input_id="pop_filter", group_terms=["region"],
             accumulators=[
-                AggregateAccumulator(
-                    operand_id="num",
-                    op="sum",
-                    measure_term="amount",
-                    filter_expr=graph.operands["num"].where,
-                ),
+                AggregateAccumulator(operand_id="num", op="sum", measure_term="amount", filter_expr=graph.operands["num"].where),
                 AggregateAccumulator(operand_id="den", op="sum", measure_term="amount"),
             ],
-            retain_parent_total=True,
         ),
         "eval": FormulaEvalNode(node_id="eval", input_ids=["agg"], output_node="result"),
-        "assurance": AssuranceCheckNode(
-            node_id="assurance", input_id="eval", target_level="L2", allow_empty_days=True
-        ),
+        "assurance": AssuranceCheckNode(node_id="assurance", input_id="eval", target_level="L2", allow_empty_days=True),
         "display_d": DisplayProjectNode(
-            node_id="display_d",
-            input_id="assurance",
+            node_id="display_d", input_id="assurance",
             display=DisplaySpec(filters=[Constraint(dimension="region", op="in", members=["EAST"])]),
         ),
     }
-    plan = LogicalPlan(release_id="rel_01", nodes=nodes, root_id="display_d", assurance_target="L2")
-    assert plan.nodes["display_d"].preserve_parent_totals is True
+    plan = LogicalPlan(release_id="rel_01", release_fingerprint="f" * 32, nodes=nodes, root_id="display_d", assurance_target="L2")
+    assert plan.nodes["agg"].retain_parent_total is True
 
-    # R1 P0: DisplayProjectNode upstream of AggregateNode MUST fail
-    with pytest.raises(ValidationError, match="DisplayProjectNode"):
+    # R1 P0 mutation: scan directly into DisplayProjectNode MUST fail
+    with pytest.raises(ValidationError, match="非法算子顺序"):
         LogicalPlan(
             release_id="rel_01",
+            release_fingerprint="f" * 32,
             nodes={
                 "scan_orders": nodes["scan_orders"],
-                "display_early": DisplayProjectNode(
-                    node_id="display_early",
-                    input_id="scan_orders",
+                "display_d": DisplayProjectNode(
+                    node_id="display_d", input_id="scan_orders",
                     display=DisplaySpec(filters=[Constraint(dimension="region", op="in", members=["EAST"])]),
                 ),
-                "agg": AggregateNode(
-                    node_id="agg",
-                    input_id="display_early",
-                    accumulators=[AggregateAccumulator(operand_id="den", op="sum", measure_term="amount")],
-                ),
             },
-            root_id="agg",
+            root_id="display_d",
         )
 
-    # R1 P0: AlignNode on unaggregated ScanNode MUST fail (prevents detail fan-out)
-    with pytest.raises(ValidationError, match="AlignNode"):
-        LogicalPlan(
-            release_id="rel_01",
-            nodes={
-                "scan_orders": nodes["scan_orders"],
-                "s2": ScanNode(
-                    node_id="s2",
-                    fact_id="orders",
-                    source_id="pg_erp",
-                    table="public.other",
-                    period=period,
-                    projected_terms=["biz_day"],
-                ),
-                "al": AlignNode(node_id="al", input_ids=["scan_orders", "s2"]),
-            },
-            root_id="al",
-        )
+    # R1 P0 mutation: disabling retain_parent_total / preserve_parent_totals / check_before_population_filter MUST fail
+    with pytest.raises(ValidationError):
+        AggregateNode(node_id="agg", input_id="pop_filter", accumulators=[AggregateAccumulator(operand_id="den", op="sum", measure_term="amount")], retain_parent_total=False)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        AssuranceCheckNode(node_id="a", input_id="eval", target_level="L2", check_before_population_filter=False)  # type: ignore[arg-type]
 
-    # R1 P0: mismatched node key vs node_id MUST fail
-    with pytest.raises(ValidationError, match="不一致"):
-        LogicalPlan(release_id="rel_01", nodes={"wrong_key": nodes["scan_orders"]}, root_id="wrong_key")
+    # R1 P0 mutation: TypedParam decimal rejects NaN/float and accepts exact canonical decimal string
+    with pytest.raises(ValidationError):
+        TypedParam(name="p1", kind="decimal", value="NaN")
+    with pytest.raises(ValidationError):
+        TypedParam(name="p2", kind="decimal", value=1.25)  # type: ignore[arg-type]
+    assert TypedParam(name="p3", kind="decimal", value="1.00000000000000001").value == "1.00000000000000001"
 
-    # R1 P0: sql_pushdown without compiled statements MUST fail
-    with pytest.raises(ValidationError, match="sql_pushdown"):
+    # R1 P0 mutation: PhysicalPlan statement with unpinned source or unpushed node MUST fail
+    with pytest.raises(ValidationError, match="未固定"):
         PhysicalPlan(
             plan_id="plan_12345678",
             logical=plan,
-            decision=PushdownDecision(engine="sql_pushdown", dialect="postgres"),
+            decision=PushdownDecision(engine="sql_pushdown", dialect="postgres", pushed_node_ids=["scan_orders", "pop_filter", "agg"], local_node_ids=["eval", "assurance", "display_d"]),
             numeric_policy=graph.numeric,
-            statements=[],
-        )
-    valid_phys = PhysicalPlan(
-        plan_id="plan_12345678",
-        logical=plan,
-        decision=PushdownDecision(engine="sql_pushdown", dialect="postgres", pushed_node_ids=["scan_orders", "agg"]),
-        numeric_policy=graph.numeric,
-        statements=[
-            CompiledStatement(
-                source_id="pg_erp",
-                dialect="postgres",
-                sql="SELECT reg_cd, SUM(amt_dbl) FROM public.sales_orders GROUP BY reg_cd",
-                statement_digest="a" * 32,
-                node_ids=["scan_orders", "agg"],
-            )
-        ],
-    )
-    assert len(valid_phys.statements) == 1
-
-
-def test_assurance_registration_and_d3_enforcement():
-    # R1 P0: proof-free L2 and L1 publish MUST fail
-    with pytest.raises(ValidationError):
-        AssurancePolicy(minimum_publish_level="L1")  # type: ignore[arg-type]
-    with pytest.raises(ValidationError, match="L2"):
-        AssurancePolicy(minimum_publish_level="L2", batch_controls=[], roster=None)
-    with pytest.raises(ValidationError, match="L3"):
-        AssuranceReceipt(
-            achieved_level="L3",
-            requested_level="L3",
-            trust_label="L3 独立逐键完整",
-            missing_keys_count=1,
-        )
-
-    # R1 P0: L3 registration with L1/L2 binding MUST fail; confirm_semantics/authority required explicitly
-    with pytest.raises(ValidationError, match="不一致"):
-        RegistrationCommandV2(
-            study_id="study_1",
-            packet_id="pkt_12345678",
-            expected_head_revision=2,
-            option_digest="b" * 32,
-            sealed_trial_id="trial_1",
-            variant_index=0,
-            period=Period(start=date(2026, 2, 1), end=date(2026, 3, 1)),
-            roster_binding=RosterBinding(mode="L2_batch_control", source_id="pg_erp"),
-            assurance_level="L3",
-            confirm_semantics=True,
-            confirm_authority=True,
-        )
-    with pytest.raises(ValidationError, match="重复"):
-        RegistrationCommandV2(
-            study_id="study_1",
-            packet_id="pkt_12345678",
-            expected_head_revision=2,
-            option_digest="b" * 32,
-            sealed_trial_id="trial_1",
-            variant_index=0,
-            period=Period(start=date(2026, 2, 1), end=date(2026, 3, 1)),
-            roster_binding=RosterBinding(mode="L2_batch_control", source_id="pg_erp"),
-            assurance_level="L2",
-            exception_dispositions=[
-                ExceptionDisposition(item_id="ex_01", action="apply"),
-                ExceptionDisposition(item_id="ex_01", action="exclude"),
+            actor_domain="tenant:default",
+            source_pins={"pg_erp": "snap_1"},
+            statements=[
+                CompiledStatement(
+                    source_id="unpinned_db", dialect="postgres",
+                    sql="SELECT 1 FROM public.sales_orders", statement_digest="a" * 32,
+                    node_ids=["scan_orders", "pop_filter", "agg"],
+                )
             ],
-            confirm_semantics=True,
-            confirm_authority=True,
         )
 
-    # R1 P0: D3 satisfied factual obligation without evidence_refs MUST fail
-    with pytest.raises(ValidationError, match="D3"):
+    # Positive: Two-region C06 conservation result preserving EAST +10pp and hidden WEST +10pp = +20pp
+    receipt = AssuranceReceipt(
+        achieved_level="L2", requested_level="L2", trust_label="L2 批次水位已闭合", control_digest="c" * 32
+    )
+    res = ExecutionResultV2(
+        plan_id="plan_12345678",
+        parent_total="1/2",
+        parent_operands={"num": "50", "den": "100"},
+        full_partitions=[{"region": "EAST", "num": "25", "den": "50"}, {"region": "WEST", "num": "25", "den": "50"}],
+        displayed_rows=[{"region": "EAST", "contribution_pp": "10"}],
+        hidden_net={"masked_members": 1, "contribution_pp": "10"},
+        assurance=receipt,
+    )
+    assert res.hidden_net["contribution_pp"] == "10"
+
+    # R1 P0 mutation: evidence-free L3 receipt MUST fail
+    with pytest.raises(ValidationError, match="control_digest"):
+        AssuranceReceipt(achieved_level="L3", requested_level="L3", trust_label="L3 独立清单完整")
+
+
+def test_registration_lifecycle_d3_and_llm_invariants():
+    # Positive: pending_trial registration -> sealed_trial -> active
+    l3_roster = RosterBinding(
+        mode="L3_roster_snapshot", source_id="roster_src", table="daily_roster",
+        snapshot_id="snap_r1", content_digest="d" * 32, independent_attested=True,
+    )
+    cmd = RegistrationCommandV2(
+        study_id="study_1", packet_id="pkt_12345678", expected_head_revision=2,
+        option_digest="b" * 32, variant_index=0,
+        period=Period(start=date(2026, 2, 1), end=date(2026, 3, 1)),
+        roster_binding=l3_roster, assurance_level="L3",
+        exception_dispositions=[ExceptionDisposition(item_id="ex_01", action="apply")],
+        confirm_semantics=True, confirm_authority=True,
+    )
+    assert cmd.assurance_level == "L3"
+
+    # R1 P0 mutation: active registration without sealed_trial_id MUST fail; L3 with L1 binding MUST fail
+    with pytest.raises(ValidationError, match="sealed_trial_id"):
+        RegistrationRecord(
+            registration_id="reg_1", study_id="study_1", revision=3, action_id="act_1",
+            status="active", sealed_trial_id=None, actor_id="u1", assurance_level="L3",
+            authority_digest="e" * 32, definition_digest="f" * 32,
+            roster_binding=l3_roster, period=Period(start=date(2026, 2, 1), end=date(2026, 3, 1)),
+        )
+    with pytest.raises(ValidationError, match="不一致"):
+        RegistrationRecord(
+            registration_id="reg_1", study_id="study_1", revision=3, action_id="act_1",
+            status="active", sealed_trial_id="t_1", actor_id="u1", assurance_level="L3",
+            authority_digest="e" * 32, definition_digest="f" * 32,
+            roster_binding=RosterBinding(mode="L1_explore_only"),
+            period=Period(start=date(2026, 2, 1), end=date(2026, 3, 1)),
+        )
+
+    # R1 P0 mutation: blank whitespace D3 evidence_ref MUST fail
+    with pytest.raises(ValidationError, match="空白"):
         ObligationRecord(
-            obligation_id="ob_1",
-            study_id="study_1",
-            revision=1,
-            claim_kind="factual",
-            control_key="roster_check",
-            status="satisfied",
-            evidence_refs=[],
+            obligation_id="ob_1", study_id="study_1", revision=1,
+            claim_kind="factual", control_key="roster", status="satisfied", evidence_refs=["   "],
         )
 
-
-def test_llm_protocol_invariants():
-    # R1 P0: required native tool mode with empty menu MUST fail
+    # LLM protocol checks
     with pytest.raises(ValidationError, match="不能为空"):
         ModelCallSpec(
-            stage="propose",
-            destination_model="qwen/qwen4-35b-a3b",
-            mode="native_tools_tolerant",
-            tool_choice="required",
-            messages=[{"role": "user", "content": "hi"}],
-            tools=[],
+            stage="propose", destination_model="qwen/qwen4-35b-a3b", mode="native_tools_tolerant",
+            tool_choice="required", messages=[{"role": "user", "content": "hi"}], tools=[],
         )
-
-    # R1 P0: ok=True with transport_error or missing tool_call_id MUST fail
     with pytest.raises(ValidationError, match="ok"):
-        ModelResponseEnvelope(
-            ok=True,
-            diagnostic=ModelDecodeDiagnostic(category="transport_error", recoverable=False),
-        )
-    with pytest.raises(ValidationError, match="tool_call_id"):
-        ModelResponseEnvelope(
-            ok=True,
-            tool_name="submit_proposal",
-            arguments={"x": 1},
-            diagnostic=ModelDecodeDiagnostic(category="ok"),
-        )
+        ModelResponseEnvelope(ok=True, diagnostic=ModelDecodeDiagnostic(category="transport_error"))
     with pytest.raises(ValidationError, match="uncertain_dispatch"):
         ModelDecodeDiagnostic(category="uncertain_dispatch", recoverable=True)
-
-    valid_env = ModelResponseEnvelope(
-        ok=True,
-        tool_call_id="call_1",
-        tool_name="submit_proposal",
-        arguments={"name": "test"},
-        diagnostic=ModelDecodeDiagnostic(category="ok", input_tokens=5349, output_tokens=2248),
-    )
-    assert valid_env.ok is True

@@ -1,12 +1,12 @@
-"""Contract 1: Unified TSM 2.0 DefinitionGraph IR & Business Glossary (R1-hardened).
+"""Contract 1: Unified TSM 2.0 DefinitionGraph IR & Business Glossary (R1 Phase 0.2 hardened).
 
-Eliminates the Manual (`tallygraph/1`) vs Learned (`tallygraph/scoped-2`) split:
-- Every metric (authored, learned, or scalar) compiles to a single `DefinitionGraph`.
-- Strictly enforces exact typed literals (no raw binary floats in predicates),
-  explicit single rounding point for `bounded_decimal`, unit consistency on
-  additive formulas, acyclic rule overrides, and complete physical term bindings.
-- Separates population scope `P`, operand-local scope `U/Q`, and post-attribution
-  display mask `D` (`implementation.md` §1.1).
+All R1 P0 invariants enforced:
+- Draft/explore (`lifecycle="draft_explore"`) cleanly separated from `published` (L2/L3 floor).
+- Scalar releases carry pinned `WorkflowBindingV2` (or legacy manifest via `ReleaseWrapperV2`).
+- Ordered multiplicative ratio equivalence (`powers[output] == {n: 1, d: -1}` rejects reversed `den/num`).
+- Recursive unit propagation catches nested `(kg+kg) - (CNY+CNY)` mismatches.
+- Single explicit calendar enforced (`evaluation_scope.calendar_zone == binding.calendar.zone`).
+- Per-fact dated L2 controls & pinned independent L3 roster snapshots (`source_id` & `snapshot_id` disjoint).
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from typing import Annotated, Any, Literal, Protocol, Self, runtime_checkable
 
 from pydantic import Field, StrictBool, StrictInt, StringConstraints, model_validator
 
-from ..contracts import Constraint, Contract, Json, Key, Label, Member, Operation, Period, Purpose, number
+from ..contracts import Constraint, Contract, Json, Key, Label, Member, Operation, Period, Purpose, Refusal, number
 from ..tsm.binding import Calendar, Column, DateKind
 
 FORMAT_V2 = "tallygraph/2"
@@ -36,7 +36,6 @@ class NumericPolicy(Contract):
     mode: Literal["strict_exact", "bounded_decimal"] = "strict_exact"
     decimal_scale: int | None = Field(default=None, ge=0, le=18)
     rounding: Literal["HALF_UP", "HALF_EVEN"] = "HALF_EVEN"
-    # Single deterministic quantization boundary before predicate filtering and aggregation.
     rounding_stage: Literal["ingest_before_filter"] = "ingest_before_filter"
 
     @model_validator(mode="after")
@@ -49,11 +48,11 @@ class NumericPolicy(Contract):
 
 
 class RosterSourceRef(Contract):
-    """L3 independent roster reference bound by snapshot/digest — never inline 50k rows."""
+    """L3 independent pinned roster reference bound by snapshot & digest — never inline 50k rows."""
 
     source_id: Member
     table: Member
-    snapshot_id: Member | None = None
+    snapshot_id: Member
     day_column: Column
     day_kind: DateKind = "business_date"
     key_columns: list[Column] = Field(min_length=1, max_length=8)
@@ -68,10 +67,10 @@ class RosterSourceRef(Contract):
 
 
 class BatchControlRef(Contract):
-    """L2 batch watermark or dated control-total proof (never proof-free L2)."""
+    """Per-fact L2 closed watermark or dated control-total proof (never proof-free or undated)."""
 
     source_id: Member
-    fact_id: Key | None = None
+    fact_id: Key
     table: Member | None = None
     watermark_column: Column | None = None
     watermark_closed_at_col: Column | None = None
@@ -83,9 +82,9 @@ class BatchControlRef(Contract):
     @model_validator(mode="after")
     def requires_concrete_proof(self) -> Self:
         has_watermark = bool(self.watermark_column)
-        has_control = bool(self.control_table and self.control_count_column)
-        if not (has_watermark or has_control):
-            raise ValueError("L2 批次控制必须至少绑定闭合水位列或控制总数表。")
+        has_dated_control = bool(self.control_table and self.control_day_column and self.control_count_column)
+        if not (has_watermark or has_dated_control):
+            raise ValueError("L2 批次控制必须绑定闭合水位列或按日分区的控制总数表（含 control_day_column）。")
         return self
 
 
@@ -99,13 +98,9 @@ class AssurancePolicy(Contract):
     batch_controls: list[BatchControlRef] = Field(default_factory=list, max_length=24)
 
     @model_validator(mode="after")
-    def check_level_requirements(self) -> Self:
+    def check_floor(self) -> Self:
         if _ASSURANCE_RANK[self.minimum_publish_level] < _ASSURANCE_RANK[self.enterprise_floor]:
             raise ValueError("指标发布门槛不得低于企业安全底线。")
-        if self.minimum_publish_level == "L3" and self.roster is None:
-            raise ValueError("锁定 L3 发布门槛时必须绑定独立应报清单来源。")
-        if self.minimum_publish_level == "L2" and not (self.batch_controls or self.roster):
-            raise ValueError("L2 发布门槛必须声明批次水位/控制总数或独立清单依据。")
         return self
 
 
@@ -118,7 +113,6 @@ class GlossaryTerm(Contract):
     value_kind: Literal["text", "code", "number", "date", "boolean", "identity"] = "text"
     unit: str = Field(default="", max_length=40)
     business_meaning: str = Field(default="", max_length=500)
-    # Raw storage codes preserve exact whitespace (P1 R1 fix).
     codebook: dict[LiteralStr, Label] = Field(default_factory=dict, max_length=500)
 
 
@@ -153,7 +147,6 @@ class PredicateLeaf(Contract):
 
     term_id: Key
     op: Literal["eq", "ne", "gt", "ge", "lt", "le", "in", "not_in", "is_null", "present"]
-    # Numbers are represented as StrictInt or canonical exact decimal/fraction text (never IEEE binary float).
     values: list[LiteralStr | StrictInt | StrictBool] = Field(default_factory=list, max_length=500)
 
     @model_validator(mode="after")
@@ -325,7 +318,10 @@ class FormulaNode(Contract):
         if self.op == "constant":
             if self.inputs or self.constant_value is None or self.metric_ref is not None:
                 raise ValueError("constant 节点只接受 constant_value。")
-            number(self.constant_value)
+            try:
+                number(self.constant_value)
+            except Refusal as exc:
+                raise ValueError(exc.message) from None
         elif self.op == "metric_ref":
             if self.inputs or self.metric_ref is None or self.constant_value is not None:
                 raise ValueError("metric_ref 节点只接受 metric_ref。")
@@ -341,7 +337,7 @@ class EvaluationScope(Contract):
     """Shared evaluation context `P` propagated to operands unless overridden."""
 
     population: PredicateExpr | None = None
-    calendar_zone: str = Field(default="UTC", max_length=64)
+    calendar_zone: str = Field(default_factory=lambda: Calendar().zone, max_length=64)
 
 
 class DisplaySpec(Contract):
@@ -366,10 +362,24 @@ class FactBindingV2(Contract):
     revision_column: Column | None = None
     cancelled_column: Column | None = None
     effective_view_proof: str = Field(default="", max_length=300)
-    # Maps logical `term_id` -> physical column name.
     term_columns: dict[Key, Column] = Field(min_length=1, max_length=256)
     physical_types: dict[Column, str] = Field(default_factory=dict, max_length=256)
     allow_views: StrictBool = True
+
+
+class WorkflowBindingV2(Contract):
+    """Pinned native workflow binding for scalar-only releases (R1 P0)."""
+
+    workflow_id: Member
+    publication_event_id: Member
+    graph_version: int = Field(ge=1)
+    manifest_digest: str = Field(min_length=16, max_length=128)
+    output_name: Key
+    start_input: Key
+    end_input: Key | None = None
+    end_inclusive: StrictBool = False
+    fixed_inputs: dict[Key, Any] = Field(default_factory=dict)
+    filter_inputs: dict[Key, Key] = Field(default_factory=dict)
 
 
 class PhysicalBindingV2(Contract):
@@ -379,6 +389,7 @@ class PhysicalBindingV2(Contract):
     calendar: Calendar = Field(default_factory=Calendar)
     facts: dict[Key, FactBindingV2] = Field(default_factory=dict, max_length=24)
     relations: dict[Key, EntityRelation] = Field(default_factory=dict, max_length=32)
+    workflow: WorkflowBindingV2 | None = None
     readers: list[str] = Field(default_factory=list, max_length=200)
     reader_groups: list[str] = Field(default_factory=list, max_length=100)
     uses: list[Purpose] = Field(
@@ -422,7 +433,10 @@ def _validate_literal_domain(leaf: PredicateLeaf, term: GlossaryTerm) -> None:
         elif term.value_kind == "number":
             if isinstance(raw, bool):
                 raise ValueError(f"数值字段 {term.term_id} 不接受布尔字面量。")
-            number(raw)
+            try:
+                number(raw)
+            except Refusal as exc:
+                raise ValueError(exc.message) from None
         elif term.value_kind == "date":
             if not isinstance(raw, str):
                 raise ValueError(f"日期字段 {term.term_id} 须使用 ISO 日期字符串。")
@@ -439,6 +453,7 @@ class DefinitionGraph(Contract):
     """Single-track TSM 2.0 semantic + physical IR replacing Manual, Scoped & Scalar."""
 
     format: Literal["tallygraph/2"] = FORMAT_V2
+    lifecycle: Literal["draft_explore", "published"] = "published"
     object_id: Key
     name: Label
     aliases: list[Label] = Field(default_factory=list, max_length=50)
@@ -484,8 +499,32 @@ class DefinitionGraph(Contract):
         visit(self.output)
         return ordered
 
+    def inferred_units(self) -> dict[str, str]:
+        """Propagate and verify exact units across all operands and nested formulas (R1 P0)."""
+        units: dict[str, str] = {}
+        for nid in self.topological_order():
+            if nid in self.operands:
+                op = self.operands[nid]
+                units[nid] = op.unit or (self.glossary.terms[op.measure_term].unit if op.measure_term else "")
+                continue
+            fnode = self.formulas[nid]
+            if fnode.op in ("add", "subtract"):
+                child_units = {units[c] for c in fnode.inputs}
+                if len(child_units) > 1:
+                    raise ValueError(f"公式 {nid} 不能直接加减不同单位（{sorted(child_units)}）。")
+                inferred = next(iter(child_units))
+                if fnode.unit and inferred and fnode.unit != inferred:
+                    raise ValueError(f"公式 {nid} 声明单位 {fnode.unit} 与输入推导单位 {inferred} 不一致。")
+                units[nid] = fnode.unit or inferred
+            else:
+                units[nid] = fnode.unit
+        return units
+
     def is_linear_additive(self, node_id: str) -> bool:
-        """Memoized check: sum/count operands and add/subtract linear combinations (R-A7)."""
+        """Memoized check: sum/count operands and unit-compatible add/subtract combinations."""
+        if self.scalar_only:
+            return False
+        units = self.inferred_units()
         memo: dict[str, bool] = {}
 
         def check(nid: str) -> bool:
@@ -496,17 +535,14 @@ class DefinitionGraph(Contract):
                 res = op.op in ("sum", "count") and op.merge_axes == "all"
             else:
                 node = self.formulas.get(nid)
-                res = bool(node and node.op in ("add", "subtract") and all(check(c) for c in node.inputs))
+                if node and node.op in ("add", "subtract"):
+                    res = all(check(c) for c in node.inputs) and len({units[c] for c in node.inputs}) <= 1
+                else:
+                    res = False
             memo[nid] = res
             return res
 
         return check(node_id)
-
-    def node_unit(self, node_id: str) -> str:
-        if node_id in self.operands:
-            op = self.operands[node_id]
-            return op.unit or (self.glossary.terms[op.measure_term].unit if op.measure_term else "")
-        return self.formulas[node_id].unit
 
     @model_validator(mode="after")
     def validate_graph(self) -> Self:
@@ -514,10 +550,19 @@ class DefinitionGraph(Contract):
             raise ValueError("可执行发布至少须允许 C01 读取。")
         if self.policy.compare == "percentage_points" and self.display_format != "percent":
             raise ValueError("percentage_points 比较要求 percent 显示口径。")
+        # Single explicit calendar across scope and physical binding (R1 P0)
+        if self.evaluation_scope.calendar_zone != self.binding.calendar.zone:
+            raise ValueError(
+                f"评估时区 {self.evaluation_scope.calendar_zone} 与物理日历时区 {self.binding.calendar.zone} 不一致。"
+            )
+
         if self.scalar_only:
-            if self.facts or self.operands or self.formulas:
-                raise ValueError("纯标量定义不得声明 facts/operands/formulas。")
+            if self.facts or self.operands or self.formulas or self.policy.ratio:
+                raise ValueError("纯标量定义不得声明 facts/operands/formulas/ratio。")
+            if self.lifecycle == "published" and self.binding.workflow is None:
+                raise ValueError("已发布的纯标量定义必须绑定固定工作流 WorkflowBindingV2。")
             return self
+
         if not self.facts or not self.operands:
             raise ValueError("非标量定义必须至少包含 1 个 fact 与 1 个 operand。")
 
@@ -534,30 +579,11 @@ class DefinitionGraph(Contract):
 
         if set(self.operands) & set(self.formulas):
             raise ValueError("operands 与 formulas 节点标识不能重复。")
-        reachable = set(self.topological_order())
-        if reachable != set(self.operands) | set(self.formulas):
+        order = self.topological_order()
+        if set(order) != set(self.operands) | set(self.formulas):
             raise ValueError("存在未连接至 output 的游离计算节点。")
 
-        # 2. Validate units on add/subtract and ratio declarations
-        for nid, fnode in self.formulas.items():
-            if fnode.op in ("add", "subtract"):
-                child_units = {self.node_unit(c) for c in fnode.inputs}
-                if len(child_units) > 1 or (fnode.unit and child_units != {fnode.unit}):
-                    raise ValueError(f"公式 {nid} 不能直接加减不同单位（{sorted(child_units)}）。")
-            if fnode.op == "metric_ref" and fnode.metric_ref and fnode.metric_ref.object_id == self.object_id:
-                raise ValueError("跨指标引用禁止自循环引用自身 object_id。")
-        if self.policy.ratio:
-            n, d = self.policy.ratio
-            if n == d or not (self.is_linear_additive(n) and self.is_linear_additive(d)):
-                raise ValueError("比率策略的分子、分母必须为不同且可加的节点。")
-
-        # 3. Validate all predicate expressions against glossary terms & domains
-        all_exprs: list[PredicateExpr] = []
-        if self.evaluation_scope.population:
-            all_exprs.append(self.evaluation_scope.population)
-        for fact in self.facts.values():
-            if fact.population:
-                all_exprs.append(fact.population)
+        # 2. Validate operands & recursive units & ordered ratio equivalence
         for op in self.operands.values():
             if op.fact_id not in self.facts:
                 raise ValueError(f"操作数 {op.operand_id} 引用了未知事实 {op.fact_id}。")
@@ -566,10 +592,46 @@ class DefinitionGraph(Contract):
                     raise ValueError(f"操作数 {op.operand_id} 的 measure_term 未在词汇表登记。")
                 if self.glossary.terms[op.measure_term].value_kind != "number" and op.op in ("sum", "avg"):
                     raise ValueError(f"操作数 {op.operand_id} 的 {op.op} 要求数值类型字段。")
+
+        self.inferred_units()
+
+        for nid, fnode in self.formulas.items():
+            if fnode.op == "metric_ref" and fnode.metric_ref and fnode.metric_ref.object_id == self.object_id:
+                raise ValueError("跨指标引用禁止自循环引用自身 object_id。")
+
+        if self.policy.ratio:
+            n, d = self.policy.ratio
+            if n == d or not (self.is_linear_additive(n) and self.is_linear_additive(d)):
+                raise ValueError("比率策略的分子、分母必须为不同且可加的节点。")
+            # Prove ordered multiplicative identity (rejects reversed den/num for num/den!)
+            powers: dict[str, dict[str, int]] = {}
+            for key in order:
+                if key in (n, d) or key in self.operands:
+                    powers[key] = {key: 1}
+                    continue
+                fnode = self.formulas[key]
+                if fnode.op not in ("multiply", "divide"):
+                    raise ValueError("不能证明该公式等价于指定有序比率。")
+                row: dict[str, int] = {}
+                for idx, child in enumerate(fnode.inputs):
+                    sign = -1 if idx and fnode.op == "divide" else 1
+                    for k, p in powers[child].items():
+                        row[k] = row.get(k, 0) + sign * p
+                powers[key] = {k: v for k, v in row.items() if v}
+            if powers[self.output] != {n: 1, d: -1}:
+                raise ValueError(f"指定有序比率 ({n}/{d}) 与公式输出 {self.output} 不等价。")
+
+        # 3. Validate all predicate expressions & acyclic rule layers
+        all_exprs: list[PredicateExpr] = []
+        if self.evaluation_scope.population:
+            all_exprs.append(self.evaluation_scope.population)
+        for fact in self.facts.values():
+            if fact.population:
+                all_exprs.append(fact.population)
+        for op in self.operands.values():
             if op.where:
                 all_exprs.append(op.where)
 
-        # 4. Validate rule layers: unique IDs, valid override targets, acyclic overrides
         layer_map: dict[str, RuleLayer] = {}
         for layer in self.rule_layers:
             if layer.layer_id in layer_map:
@@ -601,7 +663,7 @@ class DefinitionGraph(Contract):
                     raise ValueError(f"谓词引用了未在词汇表登记的逻辑字段 {leaf.term_id}。")
                 _validate_literal_domain(leaf, self.glossary.terms[leaf.term_id])
 
-        # 5. Validate physical fact bindings, term coverage, revision columns, clocks, and strict_exact floats
+        # 4. Validate physical bindings, term coverage, revision columns, and strict_exact floats
         relation_terms_by_fact: dict[str, set[str]] = {fid: set() for fid in self.facts}
         for rel in self.binding.relations.values():
             if rel.from_fact not in self.facts:
@@ -620,10 +682,7 @@ class DefinitionGraph(Contract):
                 raise ValueError(f"事实 {fid} 的修订模式 {fact.revision_mode} 必须声明 revision_column。")
             if fact.revision_mode == "effective_view" and not fb.effective_view_proof:
                 raise ValueError(f"事实 {fid} 的 effective_view 模式必须提供 effective_view_proof。")
-            if fb.day_kind != "business_date" and not self.evaluation_scope.calendar_zone:
-                raise ValueError(f"事实 {fid} 的时间戳列需要明确 calendar_zone。")
 
-            # Term coverage check across fact grain, day, fact population, global population & operands on this fact
             needed_terms: set[str] = {fact.day_term, *fact.grain_terms}
             if fact.population:
                 needed_terms.update(fact.population.referenced_terms())
@@ -640,7 +699,6 @@ class DefinitionGraph(Contract):
             if missing_terms:
                 raise ValueError(f"事实 {fid} 的物理绑定缺少逻辑字段映射：{missing_terms}。")
 
-            # Enforce strict_exact rejects binary float columns in physical_types
             if self.numeric.mode == "strict_exact":
                 for col, sql_type in fb.physical_types.items():
                     if _BINARY_FLOAT_RE.search(sql_type):
@@ -649,11 +707,26 @@ class DefinitionGraph(Contract):
                             "请切换为 bounded_decimal 并声明 decimal_scale。"
                         )
 
-        # 6. L3 roster independence check against fact sources
+        # 5. Validate per-fact assurance coverage (mandatory for `published`, optional for `draft_explore`)
+        for ctrl in self.assurance.batch_controls:
+            if ctrl.fact_id not in self.facts:
+                raise ValueError(f"L2 批次控制引用了未知事实 {ctrl.fact_id}。")
+
         if self.assurance.roster:
-            fact_sources = {(fb.source_id, fb.table) for fb in self.binding.facts.values()}
-            if (self.assurance.roster.source_id, self.assurance.roster.table) in fact_sources:
-                raise ValueError("L3 独立应报清单不能指向同一事实表。")
+            for fb in self.binding.facts.values():
+                if self.assurance.roster.source_id == fb.source_id:
+                    raise ValueError("L3 独立应报清单必须使用独立于事实表的 source_id。")
+                if fb.snapshot_id and self.assurance.roster.snapshot_id == fb.snapshot_id:
+                    raise ValueError("L3 独立应报清单必须使用独立于事实表的 snapshot_id。")
+
+        if self.lifecycle == "published":
+            if self.assurance.minimum_publish_level == "L3" and self.assurance.roster is None:
+                raise ValueError("已发布 L3 指标必须绑定独立应报清单来源。")
+            if self.assurance.minimum_publish_level == "L2" and self.assurance.roster is None:
+                covered_facts = {ctrl.fact_id for ctrl in self.assurance.batch_controls}
+                uncovered = sorted(set(self.facts) - covered_facts)
+                if uncovered:
+                    raise ValueError(f"已发布 L2 指标缺少事实级批次控制覆盖：{uncovered}。")
         return self
 
 
@@ -667,6 +740,7 @@ class ReleaseWrapperV2(Contract):
     fingerprint: str = Field(min_length=16, max_length=128)
     legacy_format: Literal["tallygraph/1", "tallygraph/scoped-2"] | None = None
     legacy_fingerprint: str | None = None
+    legacy_manifest: Json | None = None
 
 
 @runtime_checkable

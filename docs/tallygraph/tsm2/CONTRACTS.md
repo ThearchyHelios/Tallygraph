@@ -26,7 +26,7 @@ PYTHONPATH="$PWD/packages/harness/src:$PWD/backend" /Users/yilunjiang/llmplaygro
 - **Codex-W1 (Cleanup, Harness & LLM Protocol)**:
   - Delete 16 H3 legacy files: `backend/app/tally/host/learn_{assessment,authority_coverage,claim_evidence,claim_guard,claims,decision,effectivity,evidence,grounding,knowledge,logic_text,obligations,path,review,sources,verification}.py` (**LEAVE `learn_logic.py` untouched for W2 to move!**).
   - Own: `backend/app/providers/factory.py`, `backend/app/api/settings.py` (if modes change), `packages/harness/src/agentlab_harness/{dispatch.py,agent/structured.py}`, `backend/app/tally/host/{agent,learn_protocol,learn_native,learn_output,learn_guard_models,learn_guard_reads,learn_tasks,active_learning,learn_inquiry,learn_reextract,learn_step_metrics,learning_turn,learning_checks}.py`, `frontend/src/pages/SettingsPage.tsx` (if modes change).
-  - Tests: `backend/tests/test_tally_{imports,learning_runtime,m2_inquiry,p4_reextract,p3_*}.py` + new W1 tests.
+  - Tests: `backend/tests/test_tally_{imports,learning_runtime,m2_inquiry,p4_reextract,p3_*,active_learning,r4_guard_models,r4_guard_reads}.py` + new W1 tests.
 - **Codex-W2 (TSM Unified IR + Business Glossary + MDD + TAE)**:
   - Move `backend/app/tally/host/learn_logic.py` -> `backend/app/tally/tsm/logic.py` (with `term_id` tree bridge to MDD!).
   - Own: `backend/app/tally/contracts.py`, `backend/app/tally/tsm/*`, `backend/app/tally/tae/*`, `backend/app/tally/editions.py`.

@@ -1,12 +1,13 @@
-"""Contract 3: Slim Host, Normalized Relational Storage & Low-Friction Human Review (R1-hardened).
+"""Contract 3: Slim Host, Normalized Relational Storage & Low-Friction Human Review (R1 Phase 0.2 hardened).
 
-Fixes every R1 P0 finding:
-- Server-issued `ReviewPacket` bound to actor, head revision, rule digest, snapshots, policy & exceptions.
-- Explicit non-default `StrictBool` confirmations; `assurance_level` strictly matches `roster_binding.mode`.
-- Exact exception disposition coverage (no duplicates, no contradictions); glossary overrides trigger re-review.
-- Normalized relational records with CAS `expected_head_revision`, `action_id`, `sealed_trial_id`,
-  and D3 enforcement (satisfied factual/derived obligations MUST carry `evidence_refs`).
-- Lock-free GET reads (`grant_generation` + bound source snapshots only — zero `User FOR UPDATE`, zero ambient `AuditEvent`).
+Fixes remaining R1 P0 findings:
+- Resolves register/trial chicken-and-egg cycle cleanly:
+  `ReviewPacket` -> `RegistrationCommandV2` (saves `RegistrationRecord(status="pending_trial")`)
+  -> server executes & seals fresh post-registration trial (`sealed_trial_id`, `status="active"`)
+  -> `can_submit=True` -> governance `model` & `binding` reviews -> `publish()`.
+- `RegistrationRecord` strictly enforces consistency between `assurance_level`, `roster_binding`,
+  `status`, and `sealed_trial_id` (active L3 row with L1 binding or missing sealed_trial_id is rejected!).
+- `ObligationRecord` rejects blank/whitespace-only strings in `evidence_refs` for satisfied factual/derived claims.
 """
 from __future__ import annotations
 
@@ -53,7 +54,7 @@ class ExceptionDisposition(Contract):
 
 
 class RosterBinding(Contract):
-    """References an authorized roster table/snapshot or L2 batch control — ZERO 50k paste."""
+    """References an authorized pinned roster snapshot or L2 batch control — ZERO 50k paste."""
 
     mode: Literal["L3_roster_snapshot", "L2_batch_control", "L1_explore_only"]
     source_id: Member | None = None
@@ -67,8 +68,8 @@ class RosterBinding(Contract):
     @model_validator(mode="after")
     def valid_mode(self) -> Self:
         if self.mode == "L3_roster_snapshot":
-            if not (self.source_id and self.table and self.content_digest):
-                raise ValueError("L3 模式必须绑定独立清单数据源、表名及服务端计算的内容摘要。")
+            if not (self.source_id and self.table and self.snapshot_id and len(self.content_digest.strip()) >= 16):
+                raise ValueError("L3 模式必须绑定独立清单数据源、表名、固定 snapshot_id 及服务端内容摘要。")
         elif self.mode == "L2_batch_control":
             if not self.source_id:
                 raise ValueError("L2 批次控制模式必须绑定受管数据源。")
@@ -96,20 +97,27 @@ class ReviewPacket(Contract):
 
 
 class RegistrationCommandV2(Contract):
-    """Concise, consequence- & exception-driven owner registration command bound to ReviewPacket."""
+    """Submits a pending owner registration decision bound to `ReviewPacket`.
+
+    Lifecycle (resolves R1 P0 trial cycle):
+    1. `register_v2(cmd)` validates exact `packet_id` & `exception_dispositions` coverage and
+       persists `RegistrationRecord(status="pending_trial", sealed_trial_id=None)`.
+    2. Server executes & seals a fresh post-registration trial on the exact registered period
+       and transitions `RegistrationRecord` to `status="active"` with `sealed_trial_id`.
+    3. Only `status="active"` with a matching `sealed_trial_id` grants `can_submit=True`.
+    """
 
     study_id: Member
     packet_id: str = Field(min_length=8, max_length=128)
     expected_head_revision: int = Field(ge=0)
     option_digest: str = Field(min_length=16, max_length=128)
-    sealed_trial_id: Member
+    preview_trial_id: Member | None = None
     variant_index: int = Field(ge=0)
     period: Period
     roster_binding: RosterBinding
     assurance_level: PublishAssuranceLevel = "L2"
     exception_dispositions: list[ExceptionDisposition] = Field(default_factory=list, max_length=64)
     glossary_overrides: dict[Key, Label] = Field(default_factory=dict, max_length=128)
-    # Explicit required StrictBool — never defaults to True!
     confirm_semantics: StrictBool
     confirm_authority: StrictBool
 
@@ -153,20 +161,19 @@ class LearningEventRecord(Contract):
     actor_id: Member
     parent_digest: str = Field(default="", max_length=128)
     payload_digest: str = Field(min_length=16, max_length=128)
-    # Bounded delta only — never embeds full O(R^2) state snapshot or 50k roster rows!
     delta: Json = Field(default_factory=dict)
     created_at: datetime | None = None
 
 
 class RegistrationRecord(Contract):
-    """Relational row contract for `tally_registrations` bound to action & sealed trial."""
+    """Relational row contract for `tally_registrations` enforcing lifecycle & binding consistency."""
 
     registration_id: Member
     study_id: Member
     revision: int = Field(ge=0)
     action_id: Member
-    sealed_trial_id: Member
-    status: Literal["active", "withdrawn", "deferred", "superseded"] = "active"
+    sealed_trial_id: Member | None = None
+    status: Literal["pending_trial", "active", "withdrawn", "deferred", "superseded"] = "pending_trial"
     actor_id: Member
     assurance_level: PublishAssuranceLevel
     authority_digest: str = Field(min_length=16, max_length=128)
@@ -175,6 +182,17 @@ class RegistrationRecord(Contract):
     period: Period
     re_review_required: StrictBool = False
     created_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_record_consistency(self) -> Self:
+        bound_level = _ROSTER_MODE_TO_LEVEL[self.roster_binding.mode]
+        if bound_level != self.assurance_level:
+            raise ValueError("登记记录的 assurance_level 与 roster_binding.mode 不一致。")
+        if self.assurance_level == "L3" and not self.roster_binding.independent_attested:
+            raise ValueError("L3 登记记录必须保留 independent_attested=True。")
+        if self.status == "active" and not self.sealed_trial_id:
+            raise ValueError("active 状态的登记记录必须绑定登记后封存试算 sealed_trial_id。")
+        return self
 
 
 class ObligationRecord(Contract):
@@ -192,8 +210,10 @@ class ObligationRecord(Contract):
 
     @model_validator(mode="after")
     def enforce_d3_evidence(self) -> Self:
+        if any(not ref.strip() for ref in self.evidence_refs):
+            raise ValueError("evidence_refs 不允许包含空白字符串。")
         if self.status == "satisfied" and self.claim_kind in ("factual", "derived") and not self.evidence_refs:
-            raise ValueError(f"D3 约束：{self.claim_kind} 类主张标为 satisfied 时必须附带可核验证据引用。")
+            raise ValueError(f"D3 约束：{self.claim_kind} 类主张标为 satisfied 时必须附带非空证据引用。")
         return self
 
 
