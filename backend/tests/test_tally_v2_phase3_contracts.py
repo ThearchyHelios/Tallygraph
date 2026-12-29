@@ -3469,3 +3469,91 @@ async def test_phase3_hybrid_root_closure_and_complex_grouped_reconciliation(tmp
     )
     with pytest.raises(ValidationError, match="关联证明可行范围"):
         CompositeExecutionResultV3(dag=dag_dp, parent_result=pr_dp, child_results={rel_dp.release_id: res_dp.model_copy(update={"parent_total": "8", "parent_operands": {"od": "3", "oc": "5"}})}, watermark_closure=cl_dp)
+
+    # 15. R1b Phase 3.0.36 regressions: parent Q=SUM/AVG=30/5=6 box-tightening & reverse case!
+    # (a) Forward: day1 HQ 30 (Q=1), day2 matched NULL 20,-20 + filtered unmatched (sup=3, U=1), day3 matched NULL 30,-30,0 (sup=3)
+    #     -> parent Q=6 tightens day2 & day3 lo=2 > U=1 so DISTINCT 2->3 (37->38) MUST FAIL!
+    # (b) Reverse: day2 qualifying 20,-20 are unmatched (U=2) + filtered matched row -> matched cap=4 < q_u_req=5 so 38->37 MUST FAIL!
+    con12 = sqlite3.connect(db)
+    con12.execute("CREATE TABLE f_box_fwd (d DATE, sid TEXT, reg TEXT, amt NUMERIC, wm TEXT)")
+    con12.executemany(
+        "INSERT INTO f_box_fwd VALUES (?,?,?,?,?)",
+        [
+            ("2026-01-01", "s11", "east", 30, "2026-01-04 09:00:00"),
+            ("2026-01-02", "s12", "east", 20, "2026-01-04 09:00:00"),
+            ("2026-01-02", "s15", "east", -20, "2026-01-04 09:00:00"),
+            ("2026-01-02", "s13", None, 99, "2026-01-04 09:00:00"),
+            ("2026-01-03", "s12", "east", 30, "2026-01-04 09:00:00"),
+            ("2026-01-03", "s15", "east", -30, "2026-01-04 09:00:00"),
+            ("2026-01-03", "s17", "east", 0, "2026-01-04 09:00:00"),
+        ],
+    )
+    con12.execute("CREATE TABLE f_box_rev (d DATE, sid TEXT, reg TEXT, amt NUMERIC, wm TEXT)")
+    con12.executemany(
+        "INSERT INTO f_box_rev VALUES (?,?,?,?,?)",
+        [
+            ("2026-01-01", "s11", "east", 30, "2026-01-04 09:00:00"),
+            ("2026-01-02", "s13", "east", 20, "2026-01-04 09:00:00"),
+            ("2026-01-02", "s16", "east", -20, "2026-01-04 09:00:00"),
+            ("2026-01-02", "s12", None, 99, "2026-01-04 09:00:00"),
+            ("2026-01-03", "s12", "east", 30, "2026-01-04 09:00:00"),
+            ("2026-01-03", "s15", "east", -30, "2026-01-04 09:00:00"),
+            ("2026-01-03", "s17", "east", 0, "2026-01-04 09:00:00"),
+        ],
+    )
+    con12.execute("INSERT INTO dim_dept_null VALUES ('s17', NULL)")
+    con12.commit()
+    con12.close()
+    for tag_b, tbl_b, ok_tot, bad_tot, bad_od in (
+        ("fwd", "f_box_fwd", "37", "38", "3"),
+        ("rev", "f_box_rev", "38", "37", "2"),
+    ):
+        g_b = g_c3.model_copy(update={
+            "object_id": f"c_box_{tag_b}",
+            "operands": {
+                "od": g_c3.operands["od"],
+                "os": g_c3.operands["os"].model_copy(update={"domain": "signed"}),
+                "oa": g_c3.operands["oa"].model_copy(update={"domain": "signed"}),
+            },
+            "assurance": AssurancePolicy(batch_controls=[BatchControlRef(source_id="src1", fact_id="fc", table=tbl_b, watermark_column="wm")]),
+            "binding": g_c3.binding.model_copy(update={
+                "facts": {"fc": FactBindingV2(fact_id="fc", source_id="src1", table=tbl_b, day_column="d", term_columns={"day": "d", "sid": "sid", "reg": "reg", "amt": "amt"})}
+            }),
+        })
+        rel_b = ReleaseWrapperV2(release_id=f"rel_box_{tag_b}", space_id="workspace", version=1, definition=g_b, fingerprint=digest(g_b.wire()))
+        pg_b = pg_c3.model_copy(update={
+            "object_id": f"p_box_{tag_b}",
+            "formulas": {"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_b.release_id, object_id=g_b.object_id, version=1, fingerprint=rel_b.fingerprint))},
+        })
+        rel_p_b = ReleaseWrapperV2(release_id=f"rel_p_box_{tag_b}", space_id="workspace", version=1, definition=pg_b, fingerprint=digest(pg_b.wire()))
+        dag_b = MetricDagBundle(parent_release=rel_p_b, resolved_releases={rel_b.release_id: rel_b}, topological_releases=[rel_b.release_id], dependency_digest=_metric_dag_digest(rel_p_b, {rel_b.release_id: rel_b}, [rel_b.release_id]))
+        res_b = await exe.run(g_b, ExecutionRequestV2(release_id=rel_b.release_id, purpose="explore", period=period_m3, groups=["day", "dept"], requested_assurance="L2"), release_fingerprint=rel_b.fingerprint)
+        assert res_b.parent_total == ok_tot
+        dep_b_ok = MetricDependencyPin(
+            release_id=rel_b.release_id, object_id=g_b.object_id, version=1,
+            release_fingerprint=rel_b.fingerprint, graph_fingerprint=digest(g_b.wire()),
+            referenced_nodes=[f"{rel_p_b.release_id}:c"], unit="", achieved_level="L2",
+            source_pins=res_b.replay_material["source_pins"], latest_closed_watermark=wm_m3, parent_total=ok_tot,
+        )
+        cl_b_ok = CommonWatermarkClosure(parent_release_id=rel_p_b.release_id, parent_fingerprint=rel_p_b.fingerprint, period=period_m3, calendar=cal, dependencies=[dep_b_ok], common_watermark=wm_m3, minimum_achieved_level="L2")
+        pr_b_ok = ExecutionResultV2(
+            plan_id="p" * 32, parent_total=ok_tot,
+            full_partitions=[{"groups": r["groups"], "members": r["members"], "value": r["value"]} for r in res_b.full_partitions],
+            assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+            replay_material={
+                "release_id": rel_p_b.release_id, "release_fingerprint": rel_p_b.fingerprint,
+                "graph_fingerprint": digest(pg_b.wire()), "period": period_m3.wire(),
+                "actor_domain": res_b.replay_material["actor_domain"], "groups": ["day", "dept"],
+                "side": "target", "purpose": "explore", "scope_filters": None,
+                "source_pins": res_b.replay_material["source_pins"], "metric_ref_values": {"c": ok_tot},
+            },
+        )
+        assert CompositeExecutionResultV3(dag=dag_b, parent_result=pr_b_ok, child_results={rel_b.release_id: res_b}, watermark_closure=cl_b_ok).parent_result.parent_total == ok_tot
+        pr_b_bad = pr_b_ok.model_copy(update={"parent_total": bad_tot, "replay_material": {**pr_b_ok.replay_material, "metric_ref_values": {"c": bad_tot}}})
+        cl_b_bad = cl_b_ok.model_copy(update={"dependencies": [dep_b_ok.model_copy(update={"parent_total": bad_tot})]})
+        with pytest.raises(ValidationError, match="关联证明可行范围"):
+            CompositeExecutionResultV3(
+                dag=dag_b, parent_result=pr_b_bad,
+                child_results={rel_b.release_id: res_b.model_copy(update={"parent_total": bad_tot, "parent_operands": {"od": bad_od, "os": "30", "oa": "5"}})},
+                watermark_closure=cl_b_bad,
+            )
