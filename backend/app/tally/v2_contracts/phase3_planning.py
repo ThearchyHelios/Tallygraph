@@ -792,22 +792,38 @@ class CompositeExecutionResultV3(Contract):
                 ):
                     raise ValueError(f"{label} 的分区行 members 与 groups 类型或值不一致。")
 
-        def _op_allows_zero_aggregate(target_g: DefinitionGraph, oid: str, support: int | None) -> bool:
+        def _op_allows_zero_aggregate(
+            target_g: DefinitionGraph, oid: str, support: int | None, rule_scheds: Any = None
+        ) -> bool:
             op = target_g.operands[oid]
             if op.op not in {"sum", "count", "distinct"}:
                 return False
             if support == 0 or op.where is not None:
                 return True
-            return any(layer.target_scope == oid for layer in target_g.rule_layers)
+            if isinstance(rule_scheds, dict):
+                f_scheds = rule_scheds.get(op.fact_id)
+                if isinstance(f_scheds, dict):
+                    sc = f_scheds.get(oid)
+                    if isinstance(sc, dict):
+                        return any(
+                            isinstance(sl, dict) and sl.get("effective_predicate") is not None
+                            for sl in (sc.get("slices") or [])
+                        )
+            return False
 
         def _validate_operand_val(
-            target_g: DefinitionGraph, oid: str, val: Fraction, support: int | None, label: str
+            target_g: DefinitionGraph,
+            oid: str,
+            val: Fraction,
+            support: int | None,
+            label: str,
+            rule_scheds: Any = None,
         ) -> Fraction:
             op = target_g.operands[oid]
             if op.domain == "nonnegative" and val < 0:
                 raise ValueError(f"{label} 的非负操作数 {oid} 违反适用域（{val}）。")
             if op.domain == "positive":
-                if val < 0 or (val == 0 and not _op_allows_zero_aggregate(target_g, oid, support)):
+                if val < 0 or (val == 0 and not _op_allows_zero_aggregate(target_g, oid, support, rule_scheds)):
                     raise ValueError(f"{label} 的正值操作数 {oid} 违反适用域（{val}）。")
             return val
 
@@ -817,11 +833,12 @@ class CompositeExecutionResultV3(Contract):
             local_supports: dict[str, int] | None,
             gsig: tuple[tuple[str, Any], ...],
             label: str,
+            rule_scheds: Any = None,
         ) -> Fraction | None:
             row_vals: dict[str, Fraction | None] = {}
             for oid, op in target_g.operands.items():
                 sup = None if local_supports is None else local_supports.get(op.fact_id)
-                row_vals[oid] = _validate_operand_val(target_g, oid, local_ops[oid], sup, label)
+                row_vals[oid] = _validate_operand_val(target_g, oid, local_ops[oid], sup, label, rule_scheds)
             for nid in target_g.topological_order():
                 if nid in row_vals:
                     continue
@@ -1090,6 +1107,7 @@ class CompositeExecutionResultV3(Contract):
                                     raise ValueError(f"发布 {rid} 的分组 {oid} 汇总与父操作数不守恒。")
 
             # Bottom-up bounded domain-checked arithmetic for EVERY non-scalar release!
+            rule_scheds_map = proof_mat.get("rule_schedules") if isinstance(proof_mat.get("rule_schedules"), dict) else None
             if not g.scalar_only:
                 parent_sup = proof_mat.get("parent_support") if isinstance(proof_mat.get("parent_support"), dict) else None
                 vals: dict[str, Fraction] = {}
@@ -1098,7 +1116,7 @@ class CompositeExecutionResultV3(Contract):
                         raise ValueError(f"发布 {rid} 缺少局部操作数 {oid} 的父值。")
                     val = _safe_number(res.parent_operands[oid], f"{rid}.{oid}")
                     sup = parent_sup.get(op.fact_id) if parent_sup is not None else None
-                    vals[oid] = _validate_operand_val(g, oid, val, sup, f"发布 {rid}")
+                    vals[oid] = _validate_operand_val(g, oid, val, sup, f"发布 {rid}", rule_scheds_map)
                 for nid in g.topological_order():
                     if nid in vals:
                         continue
@@ -1160,7 +1178,7 @@ class CompositeExecutionResultV3(Contract):
                             raise ValueError(f"发布 {rid} 的分区行操作数键集与定义图不一致。")
                         leaf_ops = {oid: _safe_number(pops[oid], f"{rid}.part.{oid}") for oid in sorted(g.operands)}
                         leaf_sup = prow.get("support") if isinstance(prow.get("support"), dict) else None
-                        exp_leaf_val = _eval_group_formula(g, leaf_ops, leaf_sup, gsig, f"{rid}.part")
+                        exp_leaf_val = _eval_group_formula(g, leaf_ops, leaf_sup, gsig, f"{rid}.part", rule_scheds_map)
                         if "value" not in prow:
                             raise ValueError(f"发布 {rid} 的分区行缺少显式 value 键（零分母亦须显式置为 null）。")
                         got_leaf_val = prow["value"]
@@ -1216,6 +1234,7 @@ class CompositeExecutionResultV3(Contract):
                             local_part_sups[gsig] if g.facts else None,
                             gsig,
                             f"{rid}.part",
+                            rule_scheds_map,
                         )
                         if "value" not in prow:
                             raise ValueError(f"复合发布 {rid} 的分区行缺少显式 value 键（零分母亦须显式置为 null）。")

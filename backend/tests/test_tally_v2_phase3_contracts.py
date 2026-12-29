@@ -1506,6 +1506,41 @@ async def test_phase3_0_17_authoritative_tse_parity_conflicts_budget_sametable_a
     with pytest.raises(ValidationError, match="显式 value 键"):
         CompositeExecutionResultV3(dag=dag_r0, parent_result=pr_r0, child_results={rel_r0.release_id: bad_leaf_no_val}, watermark_closure=cl_r0)
 
+    # 15. R1 05dc43c9: expired operand rule MUST NOT permit zero on positive-domain unfiltered sum with positive support!
+    g_exp = g_same.model_copy(update={
+        "object_id": "exp_rule_pos",
+        "operands": {
+            "oa": g_same.operands["oa"].model_copy(update={"domain": "positive"}),
+            "ob": g_same.operands["ob"].model_copy(update={"domain": "positive"}),
+        },
+        "rule_layers": [RuleLayer(
+            layer_id="r_old", target_scope="oa", provenance_ref="doc_old",
+            effective=Period(start="2025-01-01", end="2025-01-02"),
+            predicate=PredicateExpr(op="leaf", leaf=PredicateLeaf(term_id="amt", op="gt", values=["30"])),
+        )],
+    })
+    rel_exp = ReleaseWrapperV2(release_id="rel_exp", space_id="workspace", version=1, definition=g_exp, fingerprint=digest(g_exp.wire()))
+    pg_exp = pg_same.model_copy(update={
+        "object_id": "exp_p",
+        "formulas": {"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_exp.release_id, object_id="exp_rule_pos", version=1, fingerprint=rel_exp.fingerprint))},
+    })
+    p_exp = ReleaseWrapperV2(release_id="rel_exp_p", space_id="workspace", version=1, definition=pg_exp, fingerprint=digest(pg_exp.wire()))
+    dag_exp = MetricDagBundle(parent_release=p_exp, resolved_releases={rel_exp.release_id: rel_exp}, topological_releases=[rel_exp.release_id], dependency_digest=_metric_dag_digest(p_exp, {rel_exp.release_id: rel_exp}, [rel_exp.release_id]))
+    res_exp = await exe.run(g_exp, ExecutionRequestV2(release_id=rel_exp.release_id, purpose="explore", period=period, requested_assurance="L2"), release_fingerprint=rel_exp.fingerprint)
+    dep_exp = dep_same.model_copy(update={
+        "release_id": rel_exp.release_id, "object_id": "exp_rule_pos",
+        "release_fingerprint": rel_exp.fingerprint, "graph_fingerprint": digest(g_exp.wire()),
+        "referenced_nodes": [f"{p_exp.release_id}:c"], "parent_total": "60",
+    })
+    cl_exp = cl_same.model_copy(update={"parent_release_id": p_exp.release_id, "parent_fingerprint": p_exp.fingerprint, "dependencies": [dep_exp]})
+    bad_exp_child = res_exp.model_copy(update={"parent_total": "60", "parent_operands": {"oa": "0", "ob": "60"}})
+    bad_exp_parent = pr_same.model_copy(update={
+        "parent_total": "60",
+        "replay_material": {**pr_same.replay_material, "release_id": p_exp.release_id, "release_fingerprint": p_exp.fingerprint, "graph_fingerprint": digest(pg_exp.wire())},
+    })
+    with pytest.raises(ValidationError, match="正值操作数 oa 违反适用域"):
+        CompositeExecutionResultV3(dag=dag_exp, parent_result=bad_exp_parent, child_results={rel_exp.release_id: bad_exp_child}, watermark_closure=cl_exp)
+
 
 def test_multidim_whitespace_truncation_duplicates_and_coverage():
     cells = [
