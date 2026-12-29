@@ -293,27 +293,34 @@ async def test_revalidation_for_new_snapshot_digest(task):
         await learning.study(task.s, task.p, task.uid)
 
 
-async def test_approval_requires_current_basis(task):
+async def test_approval_requires_current_basis(task, trial_reads):
     from app.tally.contracts import digest
-    from app.tally.host import governance
-    from app.tally.tsm.graph import Program, Scoped
-    body = {"material": digest(task.state["materials"]), "receipts": digest([]),
-            "feedback": {"ready": True}, "method": "same"}
-    definition = Scoped.model_construct(program=Program.model_construct(
-        study=task.uid, revision=1, evidence=body))
-    trial = {"rule": digest(task.state["proposal"]), "receipts": [], "feedback": body["feedback"],
-             "method": body["method"]}
-    task.row.state = {**task.state, "trial": trial, "progress": {"can_submit": True}}
-    await task.s.commit()
-    await governance._current_learning(task.s, definition)
-    task.row.state = {**task.row.state, "materials": "依据发生变化"}
-    await task.s.commit()
-    with pytest.raises(Refusal, match="试算"):
+    from app.tally.host import governance, learn_eligibility
+    from app.tally.tsm.graph import compile_rule
+
+    period = dict(start="2025-01-01", end="2025-01-03")
+    view = await trials.trial(task.s, task.p, task.uid, Trial(revision=task.row.revision, period=period))
+    row = await learning.study(task.s, task.p, task.uid, view["revision"])
+    trial = row.state["trial"]
+    assert [w.wire() for w in trial_reads] == [period] and learn_eligibility.receipts_match(trial)
+    assert trial["feedback"]["results"][0]["value"] == "3"
+    current = learn_signing.projection(row)
+    evidence = dict(material=digest(row.state["materials"]), receipts=digest(trial["receipts"]),
+                    feedback=trial["feedback"], method=trial["method"], review_basis=current["head"])
+    definition = compile_rule(row, 0, "synthetic", review=evidence)
+    # An exact evidence copy is necessary, yet it cannot confer the missing registration.
+    with pytest.raises(Refusal, match="审批副本") as missing:
         await governance._current_learning(task.s, definition)
-    task.row.revision += 1
-    await task.s.commit()
-    with pytest.raises(Refusal, match="学习依据"):
+    assert missing.value.code == "stale_learning" and not learning.view(row)["progress"]["can_submit"]
+    other = compile_rule(row, 0, "synthetic", review=dict(evidence, material=digest("依据发生变化")))
+    with pytest.raises(Refusal, match="试算") as changed:
+        await governance._current_learning(task.s, other)
+    assert changed.value.code == "stale_learning"
+    newer = await trials.trial(task.s, task.p, task.uid, Trial(revision=view["revision"], period=period))
+    assert newer["revision"] == view["revision"] + 1 and not newer["progress"]["can_submit"]
+    with pytest.raises(Refusal, match="学习依据") as stale:
         await governance._current_learning(task.s, definition)
+    assert stale.value.code == "stale_learning"
 
 
 async def test_reasoning_hint_failure_cannot_double_send(task, monkeypatch):
@@ -493,28 +500,49 @@ async def test_probe_limit_does_not_charge_same_proof_twice(task):
 
 
 def test_types_and_document_purpose_are_not_row_filters():
-    from app.tally.host.learn_review import anchors
-    from app.tally.host.learn_sources import Sources
+    from app.tally.host import learn_registration
+    from tests.tally_logic_samples import atom, both, claim, compare, plan, unsigned
 
-    data = {"materials": '仅用于教学演示。a 是数字。b 为文本。仅限辖区内对象。仅统计 b 为“文本”。a>=3。',
-            "tables": {"T1": {"name": "a", "table": "records", "columns": {"a": "INT", "b": "TEXT"}}}}
-    book = Sources(data)
-    restriction = [n for n in anchors(book) if n.kind in ("test", "restriction")]
-    assert [n.text(book) for n in restriction] == ["仅限辖区内对象", "仅统计 b 为“文本”", "a>=3"]
-    assert [n.value for n in restriction] == ["", "文本", "3"]
+    text = "仅用于教学演示。a 是数字。b 为文本。仅限辖区内对象。仅统计 b 为“文本”。a>=3。"
+    columns = dict(serial="TEXT", stamp="DATE", a="INTEGER", b="TEXT")
+    case = SimpleNamespace(tables={"facts": dict(name="a", table="records", columns=columns)})
+    left, right = atom("b", "eq", "文本"), atom("a", "ge", "3")
+    # Document purpose is not a data value. The unresolved scope stays in the source.
+    references = [claim(text, left, "仅统计 b 为“文本”"), claim(text, right, "a>=3"),
+                  dict(kind="requirement", slot="goal", quote="仅限辖区内对象", start=text.index("仅限辖区内对象"))]
+    data = plan(text, both(left, right), case=case, claims=references)
+    executable = learn_registration.execution(data["proposal"], 0)
+    assert not executable["population"] and executable["right"] is None
+    assert executable["left"]["where"] == [[left, right]]
+    assert [x["quote"] for x in data["grounding"]["claims"]] == ["仅统计 b 为“文本”", "a>=3", "仅限辖区内对象"]
+    assert compare(columns, both(left, right), left, right) == ["wider", "wider"]
+    unsigned(data)
 
 
 def test_unquoted_role_is_not_a_code_and_value_labels_are_not_literals():
-    from app.tally.host.learn_review import anchors
-    from app.tally.host.learn_sources import Sources
+    from app.tally.host import active_learning, agent, learn_registration
+    from tests.tally_logic_samples import atom, claim, plan
 
-    data = {"materials": 'k 和 stamp 为联合主键。k 与 stamp 是独立应报依据。'
-            'kind 是“联合主键”。排除 kind 等于代码 Q2 的记录。kind=编码。flag 为编码“不适用”。',
-            "tables": {"T1": {"columns": {"k": "TEXT", "stamp": "DATE", "kind": "TEXT", "flag": "TEXT"}}}}
-    items = list(anchors(Sources(data)))
-    assert {i.value for i in items if i.kind == "key"} >= {"k", "stamp"}
-    assert [(i.value, i.op) for i in items if i.kind == "test"] == [
-        ("联合主键", "eq"), ("Q2", "ne"), ("编码", "eq"), ("不适用", "eq")]
+    text = ("k 和 stamp 为联合主键。k 与 stamp 是独立应报依据。"
+            "kind 是“联合主键”。排除 kind 等于代码 Q2 的记录。kind=编码。flag 为编码“不适用”。")
+    columns = dict(serial="TEXT", k="TEXT", stamp="DATE", kind="TEXT", flag="TEXT")
+    case = SimpleNamespace(tables={"facts": dict(name="records", table="records", columns=columns)})
+    for item, clause in [(atom("kind", "eq", "联合主键"), "kind 是“联合主键”"),
+                         (atom("kind", "ne", "Q2"), "排除 kind 等于代码 Q2 的记录"),
+                         (atom("kind", "eq", "编码"), "kind=编码"),
+                         (atom("flag", "eq", "不适用"), "flag 为编码“不适用”")]:
+        location = claim(text, item, clause)
+        ctx = plan(text, item, case=case, claims=[location])
+        proposal = ctx["proposal"]
+        assert learn_registration.execution(proposal, 0)["left"]["where"] == [[item]]
+        assert len(ctx["grounding"]["claims"]) == 1
+        assert ctx["grounding"]["claims"][0]["start"] == text.index(clause)
+        # A declaration about a key has its own coordinate. It cannot be silently
+        # substituted for a different literal, or for a code attached to another field.
+        for change in (dict(start=0), dict(slot="left.k"), dict(values=["独立应报依据"])):
+            bad = dict(proposal, grounding=dict(version=1, claims=[dict(location, **change)]))
+            with pytest.raises(agent.Repair):
+                active_learning.candidate(ctx, bad)
 
 
 @pytest.mark.parametrize("eligible", [True, False])
