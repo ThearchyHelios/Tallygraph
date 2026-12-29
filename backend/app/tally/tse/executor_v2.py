@@ -86,7 +86,7 @@ def _native_key(graph, fid, terms, raw):
     return _group_key(graph, fid, terms, values)
 
 
-async def _pushed(graph, branch, cursor, dialect):
+async def _pushed(graph, branch, cursor, dialect, reductions):
     node, cells = branch.aggregate, {}
     groups = node.group_terms
     width = 1 + len(groups) if groups else 0
@@ -105,10 +105,15 @@ async def _pushed(graph, branch, cursor, dialect):
                 value = number(value) / scale
             op = graph.operands[spec.operand_id]
             values[spec.operand_id] = aggregate.finish_operand(op, value, int(qualified), int(valid), int(invalid))
+            if spec.operand_id in reductions:
+                reductions[spec.operand_id][key] = {"qualified": int(qualified), "valid": int(valid)}
         cells[key] = int(row[width]), values
         require(len(cells) <= graph.policy.max_groups + 1, "too_many_groups", "超过分组上限。")
     if not cells:
         cells[None] = _empty(branch)
+        for oid in cells[None][1]:
+            if oid in reductions:
+                reductions[oid][None] = {"qualified": 0, "valid": 0}
     require(None in cells, "partition_gap", "缺少独立父量。")
     return cells
 
@@ -131,7 +136,7 @@ def _filter(predicate, schedule, glossary):
     return matches
 
 
-async def _reference(graph, builder, cursor, lookups):
+async def _reference(graph, builder, cursor, lookups, reductions):
     branch = builder.branch
     groups = branch.aggregate.group_terms
     terms = [(t, graph.glossary.terms[t].value_kind) for t in builder.scan_terms()]
@@ -184,8 +189,19 @@ async def _reference(graph, builder, cursor, lookups):
                 states[None][op.operand_id].add(value, day)
                 if groups:
                     states[key][op.operand_id].add(value, day)
-    return {key: (counts[key], {oid: state.finish() for oid, state in part.items()})
-            for key, part in states.items()}
+    cells = {}
+    for key, part in states.items():
+        values = {}
+        for oid, state in part.items():
+            values[oid] = state.finish()
+            if oid in reductions:
+                detail = {"qualified": state.qualified, "valid": state.valid}
+                if state.last is not None:
+                    # The scan normalizes the business day to a canonical ISO date.
+                    detail["at"] = state.last
+                reductions[oid][key] = detail
+        cells[key] = counts[key], values
+    return cells
 
 
 @dataclass(frozen=True)
@@ -354,6 +370,7 @@ class PlanExecutor:
                     plan = lower_verified_plan(graph, plan.logical, builders, self.source_pins, self.actor_domain,
                                                False, source_dialects=self._source_dialects())
             reduced, local = {}, {}
+            reductions = {oid: {} for oid, op in graph.operands.items() if op.op not in {"sum", "count"}}
             statements = {nid: stmt for stmt in plan.statements for nid in stmt.node_ids}
             for builder in builders:
                 scan, fid = builder.branch.scan, builder.fact.fact_id
@@ -368,9 +385,9 @@ class PlanExecutor:
                     lookups.append(lookup)
                 async with dispatch.stream(statement) as cursor:
                     if plan.decision.engine == "sql_pushdown":
-                        result = await _pushed(graph, builder.branch, cursor, plan.decision.dialect)
+                        result = await _pushed(graph, builder.branch, cursor, plan.decision.dialect, reductions)
                     else:
-                        result = await _reference(graph, builder, cursor, lookups)
+                        result = await _reference(graph, builder, cursor, lookups, reductions)
                 reduced[fid] = result
                 if lookups:
                     local[fid] = [join_proof(
@@ -379,7 +396,9 @@ class PlanExecutor:
                         dispatch.raw_counts[fid], lookup.rows, lookup.unmatched) for lookup in lookups]
             assurance = with_lookup_proofs(assurance, local)
         groups = builders[0].branch.aggregate.group_terms
-        total, operands, rows, supports = rollup.align_v2(graph, reduced, groups, dispatch.raw_counts)
+        states = rollup.reduction_states(graph, reduced, reductions)
+        total, operands, rows, supports = rollup.align_v2(graph, reduced, groups, dispatch.raw_counts,
+                                                         reduction_states=states)
         root = plan.logical.nodes[plan.logical.root_id]
         shown, hidden = rollup.display_v2(graph, rows, root.display if isinstance(root, DisplayProjectNode) else None)
         replay = {**coordinates, "source_pins": plan.source_pins, "actor_domain": plan.actor_domain,
@@ -387,8 +406,11 @@ class PlanExecutor:
                   "parent_support": supports, "raw_counts": dispatch.raw_counts,
                   "proof_inputs": dispatch.proof_inputs, "source_dialects": self._source_dialects(),
                   "queries": dispatch.reads, "partition_digest": digest(rows),
+                  "parent_digest": digest([total, operands, shown, hidden]),
                   **proof_material(assurance, schedules, dispatch.reads),
                   "aggregate_rows": sum(len(cells) for cells in reduced.values())}
+        if states:
+            replay["reduction_states"] = states
         replay["proof_digest"] = digest([plan.plan_id, replay, assurance.wire()])
         return ExecutionResultV2(plan_id=plan.plan_id, parent_total=total, parent_operands=operands,
                                  full_partitions=rows, displayed_rows=shown, hidden_net=hidden,

@@ -6,13 +6,15 @@ import hashlib
 import sqlite3
 from datetime import UTC, datetime
 from fractions import Fraction
+from types import SimpleNamespace
 
 import pytest
 from app.data import engine, table_versions
 from app.data import tally_readonly as ro
 from app.tally.contracts import Refusal, digest
-from app.tally.tse.assurance import verify_replay_proofs
+from app.tally.tse.assurance import proof_material, verify_replay_proofs
 from app.tally.tse.composite import (
+    _assemble,
     execute_composite,
     execute_composite_request,
     preview_composite,
@@ -22,12 +24,15 @@ from app.tally.tse.executor_v2 import PlanExecutor
 from app.tally.tse.planning import composite_source_requirements, v2_source_requirements
 from app.tally.tse.rollup import rollup_composite
 from app.tally.v2_contracts import (
+    AssuranceReceipt,
     CompositeExecutionResultV3,
     DefinitionGraph,
+    ExecutionResultV2,
     MetricDagBundle,
     ReleaseWrapperV2,
 )
 from app.tally.v2_contracts.phase3_planning import _metric_dag_digest
+from pydantic import ValidationError
 from test_tally_p2_tse_temporal_multifact import (
     ACTOR,
     FACT_COLUMNS,
@@ -205,6 +210,9 @@ async def test_shared_release_two_controls_exact_formula_display_and_offline_rep
     assert parent.displayed_rows == [parent.full_partitions[1]]
     assert parent.hidden_net == {"masked_members": 1, "operands": {}}
     assert closure.minimum_achieved_level == "L2" and not closure.incomplete_watermarks
+    assert (
+        not {"parent_has_local_facts", "parent_local_watermark", "parent_local_achieved_level"} & closure.wire().keys()
+    )
     assert closure.common_watermark == datetime(2026, 1, 3, 22, 30, tzinfo=UTC)
     assert closure.dependencies[1].latest_closed_watermark == datetime(2026, 1, 4, 1, tzinfo=UTC)
     with pytest.raises(Refusal) as exc:
@@ -213,6 +221,28 @@ async def test_shared_release_two_controls_exact_formula_display_and_offline_rep
     _offline(monkeypatch)
     wire = CompositeExecutionResultV3.model_validate_json(result.model_dump_json())
     verify_composite_replay(wire, q, side=side)
+
+
+@pytest.mark.parametrize("local_mode", ["dated", "earlier", "draft"])
+async def test_hybrid_root_local_evidence_participates_in_closure(db, local_mode):
+    await _settlements(db)
+    base = _definition(db, _op("sum"))
+    child = _release("child", _closed(db, base, later=True))
+    local = base if local_mode == "dated" else _closed(db, base)
+    if local_mode == "draft":
+        local.lifecycle = "draft_explore"
+    root = _parent("root", {"c": child}, _formula("out", "add", "c", "sum"), local=local)
+    q = request(release_id="root", as_of=AS_OF, requested_assurance="L1")
+    result = await execute_composite(_bundle(root, child), q, executor=await db.executor())
+    closure = result.watermark_closure
+    assert closure.parent_has_local_facts and closure.dependencies[0].achieved_level == "L2"
+    assert closure.dependencies[0].latest_closed_watermark == datetime(2026, 1, 4, 1, tzinfo=UTC)
+    level = "L1" if local_mode == "draft" else "L2"
+    assert closure.minimum_achieved_level == closure.parent_local_achieved_level == level
+    expected = datetime(2026, 1, 3, 22, 30, tzinfo=UTC) if local_mode == "earlier" else None
+    assert closure.common_watermark == closure.parent_local_watermark == expected
+    assert closure.incomplete_watermarks == ([] if expected else ["root"])
+    verify_composite_replay(result, q)
 
 
 async def test_nested_hybrids_shared_leaf_aliases_incomplete_marks_and_conservation(db, monkeypatch):
@@ -305,10 +335,271 @@ async def _parity(db, definition, q=None, *, decision="sql_pushdown", error=None
         results.append(result)
     if results:
         left, right = results
+        assert left.replay_material["parent_digest"] == right.replay_material["parent_digest"] == _parent_digest(left)
+        assert left.replay_material.get("reduction_states") == right.replay_material.get("reduction_states")
         assert left.model_dump(exclude={"plan_id", "replay_material"}) == right.model_dump(
             exclude={"plan_id", "replay_material"}
         )
         return left
+
+
+def _parent_digest(result):
+    return digest([result.parent_total, result.parent_operands, result.displayed_rows, result.hidden_net])
+
+
+def _reseal(result):
+    replay = result.replay_material
+    replay.pop("proof_digest")
+    replay["proof_digest"] = digest([result.plan_id, replay, result.assurance.wire()])
+
+
+@pytest.mark.parametrize("operation", ["min", "max", "avg", "latest", "distinct", "sum", "count"])
+@pytest.mark.parametrize("reference", [False, True])
+async def test_grouped_parent_forgery_fails_even_after_resealing(db, operation, reference, monkeypatch):
+    await db.execute("UPDATE {orders} SET amount=40 WHERE k=3")
+    child = _release("child", _definition(db, _op(operation)))
+    dag = _bundle(_parent("root", {"c": child}), child)
+    ex = await db.executor()
+    q = request(release_id="root", display={"order_by": "value_desc", "limit": 1})
+    composite = await execute_composite(dag, q, executor=ex, force_reference_engine=reference)
+    original = composite.child_results["child"]
+    engine_name = "hybrid_streaming" if operation == "latest" else "sql_pushdown"
+    assert original.replay_material["decision"]["engine"] == ("python_exact_ref" if reference else engine_name)
+    assert len(original.full_partitions) == 2 and len(original.displayed_rows) == 1
+    assert original.replay_material["parent_digest"] == _parent_digest(original)
+    if operation in {"sum", "count"}:
+        assert "reduction_states" not in original.replay_material
+    else:
+
+        def state(n, day):
+            value = {"qualified": n, "valid": n}
+            if operation == "latest":
+                value["at"] = day
+            return value
+
+        assert original.replay_material["reduction_states"] == {
+            operation: {
+                "parent": state(3, "2026-01-03"),
+                "groups": [state(2, "2026-01-03"), state(1, "2026-01-02")],
+            }
+        }
+    _offline(monkeypatch)
+    verify_composite_replay(composite, q)
+    # 22 is inside [20, 25] but the weighted average is 70/3.
+    # 20 is a real terminal value, on the day before the winning day.
+    for forged in ["999", *{"avg": ["22"], "latest": ["20"], "distinct": ["3/2"]}.get(operation, [])]:
+        for reseal in (False, True):
+            bad = composite.model_copy(deep=True)
+            leaf_result = bad.child_results["child"]
+            leaf_result.parent_total = leaf_result.parent_operands[operation] = forged
+            if reseal:
+                leaf_result.replay_material["parent_digest"] = _parent_digest(leaf_result)
+                _reseal(leaf_result)
+            with pytest.raises(Refusal, match=None if reseal else "parent_digest") as failure:
+                verify_replay_proofs(
+                    child.definition,
+                    q.model_copy(update={"release_id": "child"}),
+                    leaf_result,
+                    release_fingerprint=child.fingerprint,
+                )
+            assert failure.value.code == "replay_proof"
+            with pytest.raises(Refusal if operation in {"sum", "count"} else ValidationError):
+                _assemble(dag, q, "target", {"child": leaf_result}, ex.actor_domain)
+            with pytest.raises(Refusal):
+                verify_composite_replay(bad, q)
+
+
+@pytest.mark.parametrize("groups", [[], ["region"]])
+async def test_reduction_counts_dates_and_display_are_bound_to_the_receipt(db, groups, monkeypatch):
+    await db.execute("UPDATE {orders} SET amount=NULL WHERE k=1")
+    definition = _definition(
+        db, _op("avg", missing="skip"), _op("latest", missing="zero"), _op("distinct", missing="zero")
+    )
+    q = request(groups=groups)
+    original = await _parity(db, definition, q, decision="hybrid_streaming")
+    states = original.replay_material["reduction_states"]
+    assert states["avg"]["parent"] == {"qualified": 3, "valid": 2}
+    assert states["avg"]["groups"] == ([{"qualified": 2, "valid": 1}, {"qualified": 1, "valid": 1}] if groups else [])
+    _offline(monkeypatch)
+    for mutate in (
+        lambda s: s.pop("avg"),
+        lambda s: s.update(extra=s["latest"]),
+        lambda s: s["avg"]["parent"].update(valid=True),
+        lambda s: s["avg"]["parent"].update(qualified=4),
+        lambda s: s["avg"]["groups"].append({"qualified": 0, "valid": 0}),
+        lambda s: s["distinct"]["parent"].update(valid=-1),
+        lambda s: s["latest"]["parent"].update(at="bad-date"),
+        lambda s: s["latest"]["parent"].update(at="2099-01-01"),
+        lambda s: s["latest"]["parent"].update(at="2026-01-02"),
+        *(
+            [
+                lambda s: s["latest"]["groups"][1].update(at="2026-01-03"),
+                lambda s: s["avg"]["groups"][0].update(valid=2),
+                lambda s: s["avg"]["groups"].reverse(),
+            ]
+            if groups
+            else []
+        ),
+    ):
+        bad = original.model_copy(deep=True)
+        mutate(bad.replay_material["reduction_states"])
+        _reseal(bad)
+        with pytest.raises(Refusal) as failure:
+            verify_replay_proofs(definition, q, bad)
+        assert failure.value.code == "replay_proof"
+    for mutate in (
+        lambda r: r.replay_material.pop("reduction_states"),
+        lambda r: r.replay_material.pop("parent_digest"),
+        lambda r: r.replay_material.update(reduction_states=None),
+        lambda r: r.replay_material.update(parent_digest=None),
+        lambda r: r.displayed_rows.append({"value": "999"}),
+        lambda r: setattr(r, "hidden_net", {"value": "999"}),
+    ):
+        bad = original.model_copy(deep=True)
+        mutate(bad)
+        _reseal(bad)
+        with pytest.raises(Refusal):
+            verify_replay_proofs(definition, q, bad)
+
+
+@pytest.mark.parametrize("operation", ["count", "distinct"])
+async def test_live_text_zero_keeps_numeric_missing_sentinel_separate(db, operation):
+    await db.execute("UPDATE {orders} SET channel=CASE WHEN k=3 THEN NULL WHEN k=1 THEN '0' ELSE channel END")
+    definition = _definition(db, _op(operation, "channel", missing="zero"))
+    result = await _parity(db, definition, request(groups=[]))
+    assert result.parent_total == "3"
+    if operation == "distinct":
+        assert result.replay_material["reduction_states"]["distinct"] == {
+            "parent": {"qualified": 3, "valid": 2},
+            "groups": [],
+        }
+
+
+@pytest.mark.parametrize(
+    "operation, total, plan_id, statement_digest, proof_digest",
+    [
+        (
+            "count",
+            "3",
+            "49dd534c8a7483a7f2f717a3b5d3b30d6075309e00db14aeadbb8a1f07d20569",
+            "7afb18e74d9e181a06962a86f4f52f9e691f4cd9d3d8f42a8ae3b87bc2760d09",
+            "b45ddb8a8b2f42fef674b261d30fc4c970a9d158c8c6028a9b41a61d53427f06",
+        ),
+        (
+            "distinct",
+            "2",
+            "0ed56d98894cfe35340ad66afd1519cbae5d80b4eefbbefe46e3063203f2ae4f",
+            "3fb0ccbf50af37c8abb010fd0ebba9533a726a3d846bfb051951a15383e25c4e",
+            "fb2d88924813c9d521a1e33a9d319c9f5a65dba8c27ffbecd0834cf740b7d745",
+        ),
+    ],
+    ids=["count", "distinct"],
+)
+def test_mysql_3951213c_text_zero_receipt_replays_offline(
+    operation, total, plan_id, statement_digest, proof_digest, monkeypatch
+):
+    # Captured with the original 3951213c executor on MySQL 8.0.46 using the
+    # exact three inputs above. Its COALESCE conflated '0' with NULL. Preserve
+    # the historical observation and its original seals without running SQL.
+    _offline(monkeypatch)
+    tables = {"orders": "tg_c48b3c981562_orders", "orders_n": "tg_c48b3c981562_orders_n"}
+    definition = _definition(SimpleNamespace(tables=tables), _op(operation, "channel", missing="zero"))
+    q = request(groups=[])
+    pin = "007f7739336dfdf6b2957dd82280b8c5ff7b29b7c227d69bd88542176c23bfde"
+    checks = [
+        "d4fa56ec9c63aa0a8c9b547f35a981124e0ef98107fca37db8aa5793da9d9954",
+        "03f7a1ab1f8fa3a9a1fe9c1254184aba739041a2088106c0e8b216ad5f964ee8",
+    ]
+    receipt = AssuranceReceipt(
+        requested_level="L2",
+        achieved_level="L2",
+        trust_label="L2 · 已核对批次，未验证逐键完整性",
+        claim_limits=["批次或控制总量不能证明逐键应报身份。"],
+        control_digest="102bd7a4bce9b9dd1147ba04732d99ba0016a053b87dffb118e02ef1ded18a77",
+        fact_proofs={
+            "orders": {
+                "fact_id": "orders",
+                "achieved_level": "L2",
+                "raw_row_count": 3,
+                "source_pin": pin,
+                "statement_digests": checks,
+                "control_digest": "88dcc080c947ae9874cc44d89fb8be16374e92dedc26b248618e413da2ade78e",
+            }
+        },
+    )
+    scans = ["scan_0", "aggregate_0"]
+    reads = [
+        {"source_id": "sales", "fact_id": "orders", "statement_digest": stmt, "nodes": nodes, "rows": rows}
+        for stmt, nodes, rows in [
+            (checks[0], ["assurance"], 3),
+            (checks[1], ["assurance"], 3),
+            (statement_digest, scans, 1),
+        ]
+    ]
+    daily = {"2026-01-01": 1, "2026-01-02": 1, "2026-01-03": 1}
+    replay = {
+        "release_id": "r2",
+        "purpose": "explore",
+        "scope_filters": None,
+        "as_of": None,
+        "groups": [],
+        "side": "target",
+        "period": q.period.wire(),
+        "source_pins": {"sales": pin},
+        "source_dialects": {"sales": "mysql"},
+        "graph_fingerprint": digest(definition.wire()),
+        "release_fingerprint": digest(definition.wire()),
+        "actor_domain": "b5809ae2bf765018b8d2df6518206eb815c3625ec3e136779a1c46a8856fd687",
+        "decision": {
+            "engine": "sql_pushdown",
+            "dialect": "mysql",
+            "pushed_node_ids": scans,
+            "local_node_ids": ["assurance", "formula"],
+            "fallback_reason": None,
+            "row_limit_mode": "unbounded_pushdown",
+            "sql_three_valued_guard": True,
+        },
+        "parent_support": {"orders": 3},
+        "raw_counts": {"orders": 3},
+        "aggregate_rows": 1,
+        "proof_inputs": {
+            "orders": {
+                "daily_counts": daily,
+                "controls": [[definition.assurance.batch_controls[0].wire(), [list(pair) for pair in daily.items()]]],
+                "fact_types": {"channel": "VARCHAR(16)", "d": "DATE", "k": "INTEGER", "known": "TIMESTAMP(6)"},
+                "lookup_types": {},
+                "watermark_types": [],
+                "knowledge_cutoff": None,
+            }
+        },
+        "queries": reads,
+        "partition_digest": digest([]),
+        "proof_digest": proof_digest,
+        **proof_material(receipt, {"orders": {}}, reads),
+    }
+    result = ExecutionResultV2(
+        plan_id=plan_id,
+        parent_operands={operation: total},
+        parent_total=total,
+        assurance=receipt,
+        replay_material=replay,
+    )
+    assert verify_replay_proofs(definition, q, result) == receipt
+    for mutate in (
+        lambda r: setattr(r, "plan_id", "0" * 64),
+        lambda r: r.replay_material["statement_digests"].pop(),
+        lambda r: r.replay_material["queries"][-1].update(rows=2),
+        lambda r: r.replay_material["queries"][-1].update(extra="unexpected"),
+        lambda r: r.replay_material.update(parent_digest=_parent_digest(r)),
+    ):
+        bad = result.model_copy(deep=True)
+        mutate(bad)
+        _reseal(bad)
+        with pytest.raises(Refusal):
+            verify_replay_proofs(definition, q, bad)
+    result.replay_material["proof_digest"] = "0" * 64
+    with pytest.raises(Refusal):
+        verify_replay_proofs(definition, q, result)
 
 
 async def _measures(db):
@@ -487,7 +778,7 @@ async def test_l3_roster_mixed_levels_and_unified_pins_across_hybrid(db, tmp_pat
     assert result.parent_result.parent_total == "123"
     assert result.child_results["rostered"].assurance.achieved_level == "L3"
     assert result.watermark_closure.minimum_achieved_level == result.parent_result.assurance.achieved_level == "L2"
-    assert result.watermark_closure.incomplete_watermarks == ["dated", "rostered"]
+    assert result.watermark_closure.incomplete_watermarks == ["dated", "root", "rostered"]
     assert result.parent_result.replay_material["source_pins"] == ex.source_pins
     assert result.hybrid_local_results["root"].replay_material["source_pins"] == {"sales": ex.source_pins["sales"]}
     verify_composite_replay(result, q)

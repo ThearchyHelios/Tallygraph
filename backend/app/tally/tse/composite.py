@@ -280,6 +280,7 @@ def _assemble(bundle, request, side, facts, domain):
     root = bundle.parent_release
     dag_digest = digest(bundle.wire())
     results, hybrids, provenance, additive, watermarks = {}, {}, {}, {}, {}
+    parent_local_wm = parent_local_level = None
     references = {rid: [] for rid in bundle.topological_releases}
     for release in _releases(bundle):
         rid, graph = release.release_id, release.definition
@@ -292,10 +293,14 @@ def _assemble(bundle, request, side, facts, domain):
         marks = [watermarks[child] for child in children]
         if local:
             owners.add(rid)
+            require("parent_digest" in local.replay_material, "replay_proof", "复合发布的局部回执缺少父值摘要。")
             require(
                 local.assurance.requested_level == _target(graph, request), "replay_proof", "局部执行完整度请求不符。"
             )
-            marks.append(assurance.latest_closed_watermark(graph, local))
+            local_wm = assurance.latest_closed_watermark(graph, local)
+            marks.append(local_wm)
+            if rid == root.release_id:
+                parent_local_wm, parent_local_level = local_wm, local.assurance.achieved_level
         provenance[rid] = owners
         watermarks[rid] = _minimum(marks)
         additive[rid] = rollup.composite_additive(graph, additive)
@@ -328,6 +333,13 @@ def _assemble(bundle, request, side, facts, domain):
                 parent_total=child.parent_total,
             )
         )
+    # Dependency pins describe subtrees. A hybrid root's own observation has
+    # no dependency pin and must participate separately in both minima.
+    closure_marks = {p.release_id: p.latest_closed_watermark for p in pins}
+    levels = [p.achieved_level for p in pins]
+    if root.definition.facts:
+        closure_marks[root.release_id] = parent_local_wm
+        levels.append(parent_local_level)
     closure = CommonWatermarkClosure(
         parent_release_id=root.release_id,
         parent_fingerprint=root.fingerprint,
@@ -335,9 +347,12 @@ def _assemble(bundle, request, side, facts, domain):
         as_of=request.as_of,
         calendar=root.definition.binding.calendar,
         dependencies=pins,
-        common_watermark=_minimum([p.latest_closed_watermark for p in pins]),
-        minimum_achieved_level=min(p.achieved_level for p in pins),
-        incomplete_watermarks=sorted(p.release_id for p in pins if p.latest_closed_watermark is None),
+        parent_has_local_facts=bool(root.definition.facts),
+        parent_local_watermark=parent_local_wm,
+        parent_local_achieved_level=parent_local_level,
+        common_watermark=_minimum(list(closure_marks.values())),
+        minimum_achieved_level=min(levels),
+        incomplete_watermarks=sorted(rid for rid, mark in closure_marks.items() if mark is None),
     )
     parent = results.pop(root.release_id)
     require(
@@ -377,7 +392,9 @@ def _verify_cells(graph, request, result):
                 require(key not in cells, "replay_proof", "封存分区成员重复。")
                 cells[key] = size, values(row["operands"], operands)
         reduced[fid] = cells
-    total, operands, rows, _ = rollup.align_v2(graph, reduced, request.groups, material["raw_counts"])
+    total, operands, rows, _ = rollup.align_v2(
+        graph, reduced, request.groups, material["raw_counts"], reduction_states=material.get("reduction_states", {})
+    )
     shown, hidden = rollup.display_v2(graph, rows, request.display)
     require(
         digest([total, operands, rows, shown, hidden])

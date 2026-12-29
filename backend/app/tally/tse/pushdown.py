@@ -504,6 +504,9 @@ class FactSQL(SQL):
                             case.else_(self.bind(False), copy=False))
         return sql.and_(gate, selected) if gate is not None else selected
 
+    def _typed_zero(self, op):
+        return op.missing == "zero" and self.dialect != "sqlite"
+
     def accumulator(self, spec):
         """Return value, qualified support, non-null support and invalid-domain count."""
         op = self.graph.operands[spec.operand_id]
@@ -516,7 +519,7 @@ class FactSQL(SQL):
         # Keep the original column for NULL checks. No conversion is needed here.
         valid = sql.Count(this=choose(gate, self.fields[spec.measure_term]))
         missing_value = zero
-        if op.missing == "zero" and self.dialect != "sqlite":
+        if self._typed_zero(op):
             kind = self.graph.glossary.terms[spec.measure_term].value_kind
             if kind == "boolean":
                 missing_value = self.boolean_param(self.binding.term_columns.get(spec.measure_term), False)
