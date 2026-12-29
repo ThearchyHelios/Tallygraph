@@ -154,6 +154,23 @@ async def test_begin_rejects_sibling_revisions_in_one_variant(catalog, wire):
     assert len(active_learning.candidate(state, raw)["proposal"]["variants"]) == 2
 
 
+async def test_nested_metric_covers_host_generated_object_id(catalog, wire):
+    t = catalog
+    leaf = t.releases[0].row
+    assert len(leaf.object_id) >= 34
+    rate = derived_release(t, t.releases[1], "rate", "kg", divisor=leaf)
+    await t.s.commit()
+    t.body.published_metrics = [rate.id, leaf.id]
+    raw = dict(binary_candidate("multiply"), unit="kg")
+    wire.responses.extend(response("prompt", "unused", raw) for _ in range(2))
+    state, event, usage = await begin(t)
+    check_study(state, event, usage)
+    assert state["published_metrics"]["M1"]["dependencies"] == {leaf.object_id: leaf.id}
+    audit = learn_inventory.audit(event["task_id"], state)
+    assert audit["missing"] == audit["rejected"] == 0
+    assert len(wire.requests) == 2 and all(leaf.object_id not in req.content.decode() for req in wire.requests)
+
+
 async def test_nested_units_and_transitive_revisions_are_pinned_but_never_prompted(catalog, wire):
     t = catalog
     sales, other = [derived_release(t, release, "sales", "CNY", version=i)
@@ -501,6 +518,37 @@ def test_inventory_checks_the_whole_pin_and_never_credits_a_wrong_coordinate():
         learn_inventory.audit("study", state)
     with pytest.raises(ValidationError):
         active_learning.candidate(state, state["proposal"])
+
+
+@pytest.mark.parametrize(("field", "limit", "value"), [("dependencies", 96, "rel_leaf"), ("unit_map", 40, 1)])
+def test_only_metric_pin_maps_allow_long_keys_in_sources_and_citations(field, limit, value):
+    state = inputs()
+    key = "x" * limit
+    state["published_metrics"]["M1"].update(unit="", unit_map={})
+    state["published_metrics"]["M1"][field] = {key: value}
+    state.update(active_learning.candidate(state, binary_candidate("multiply")))
+    args = learn_inventory._inputs("study", state)
+    plan = learn_coverage.inventory(**args)
+    refs = list(learn_inventory._references(state, plan["units"]))
+    report = learn_coverage.check(**args, citations=refs)
+    assert not report["missing"] and not report["rejected"]
+    source = next(s for s in args["sources"] if s["source_id"] == "M1")
+    citation = next(c for c in refs if c["source_id"] == "M1")
+    for pin in (source["metric_ref"], citation["value"]):
+        pin[field] = {key + "x": value}
+        with pytest.raises(ValueError, match="coverage_field"):
+            learn_coverage.check(**args, citations=refs)
+        pin[field] = {key: value}
+    changed = deepcopy(citation)
+    changed["value"][field] = {key[:-1] + "y": value}
+    assert learn_coverage.check(**args, citations=[changed])["rejected"] == [dict(index=0, reason="wrong_value")]
+    with pytest.raises(ValueError, match="coverage_field"):
+        learn_coverage.inventory(**dict(args, sources=[dict(source, metric_ref={"other": {"x" * 33: value}})]))
+    text = next(c for c in refs if c["source_id"] == "original")
+    for invalid in (dict(text, value={field: {key: value}}), dict(citation, position={field: {key: value}}),
+                    dict(citation, value={"other": {"x" * 33: value}})):
+        with pytest.raises(ValueError, match="coverage_field"):
+            learn_coverage.check(**args, citations=[invalid])
 
 
 async def test_live_catalog_scope_rechecked_before_replay_or_dispatch(catalog, wire):
