@@ -12,6 +12,7 @@ from app.tally.contracts import Period, Refusal, digest
 from app.tally.host import learn_completeness
 from app.tally.tse import calendar, database, qualified
 from app.tally.tse.projection import compile_bound
+from app.tally.tsm import predicates
 from app.tally.tsm.binding import Calendar, FactBinding
 from app.tally.tsm.graph import compile_rule
 
@@ -233,18 +234,27 @@ def read_inputs(tmp_path):
     return source, branches, periods, principal, limits, digest([plan.sql, plan.params])
 
 
-@pytest.mark.parametrize("physical,mode", [
-    ("TIMESTAMP(8)", "local_time"), ("TIMESTAMP(8) WITH TIME ZONE", "instant"),
-    ("TIMESTAMP(8) WITHOUT TIME ZONE", "local_time"),
+@pytest.mark.parametrize("precision", [6, 7, 8, 9])
+@pytest.mark.parametrize("zone,mode", [
+    ("", "local_time"), (" WITH TIME ZONE", "instant"), (" WITHOUT TIME ZONE", "local_time"),
 ])
-def test_eight_digit_timestamp_survives_projection_clock_checks(read_inputs, physical, mode):
+def test_native_timestamp_precision_matches_semantic_storage(read_inputs, precision, zone, mode):
+    physical = f"TIMESTAMP({precision}){zone}"
     source, branches, *_ = read_inputs
     source.schema_cache["tables"]["t"]["columns"][0]["type"] = physical
     link = branches["a"]
     link.date_kind = mode
     link._calendar = Calendar(zone="UTC")
+    if precision > 6:
+        for lookup in (predicates.storage, database.storage):
+            with pytest.raises(Refusal) as error:
+                lookup(physical)
+            assert error.value.code == "physical_type"
+        with pytest.raises(Refusal, match="类型"):
+            database.verify_schema(source.schema_cache, source, link)
+        return
+    assert database.storage(physical) == predicates.storage(physical) == "timestamp"
     assert database.verify_schema(source.schema_cache, source, link)
-    assert calendar.instant_key("2026-01-02T23:59:59.99999998Z", link._calendar) == "2026-01-02T23:59:59.999999980Z"
     link.date_kind = "business_date"
     with pytest.raises(Refusal):
         database.verify_schema(source.schema_cache, source, link)

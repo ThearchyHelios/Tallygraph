@@ -1,13 +1,14 @@
 """Execute a bound projection only after checking live metadata on its read transaction."""
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import time
-from uuid import UUID
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time as clock_time, timedelta
 from decimal import Decimal
+from uuid import UUID
 
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -298,39 +299,64 @@ async def verify_table(batch, table, required, *, declared=None, numeric=None, a
     return types
 
 
+@dataclass(frozen=True)
+class _PostgresRelation:
+    started: datetime
+    port: int
+    database_oid: int
+    relation_oid: int
+    # Different interfaces and sockets can reach the very same postmaster.
+    host: str = field(compare=False, repr=False)
+
+
+async def _relation_identity(batch, dialect, schema, name):
+    conn = batch.checked_connection(batch.source.id, dialect)
+    if dialect == "postgres":
+        row = await conn.execute(text("""
+            SELECT pg_postmaster_start_time(),
+                   COALESCE(inet_server_port(), CAST(current_setting('port') AS integer)),
+                   d.oid, c.oid, host(inet_server_addr())
+            FROM pg_catalog.pg_database AS d
+            JOIN pg_catalog.pg_namespace AS n ON n.nspname = COALESCE(CAST(:schema AS text), current_schema())
+            JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relname = :name
+            WHERE d.datname = current_database()
+              AND (CAST(:schema AS text) IS NOT NULL OR pg_catalog.pg_table_is_visible(c.oid))
+        """), {"schema": schema, "name": name})
+        started, port, db_oid, rel_oid, address = row.one()
+        require(isinstance(started, datetime) and all(type(n) is int and n > 0 for n in (port, db_oid, rel_oid)),
+                "invalid_control", "无法确认 PostgreSQL 控制表身份。")
+        ip = ipaddress.ip_address(address) if address is not None else None
+        host = "localhost" if ip is None or ip.is_loopback else str(ip)
+        return _PostgresRelation(started, port, db_oid, rel_oid, host)
+    if dialect == "mysql":
+        server, port, default = (await conn.exec_driver_sql("SELECT @@server_uuid, @@port, DATABASE()")).one()
+        require(server and port is not None and (schema or default), "invalid_control", "无法确认 MySQL 控制表身份。")
+        return server.casefold(), port, (schema or default).casefold(), name.casefold()
+    database, default = (await conn.exec_driver_sql(
+        "SELECT SYS_CONTEXT('USERENV', 'DB_UNIQUE_NAME'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL"
+    )).one()
+    require(database and (schema or default), "invalid_control", "无法确认 Oracle 控制表身份。")
+    return database, (schema or default).casefold(), name.casefold()
+
+
 async def same_relation(left, left_table, right, right_table):
-    """Resolve aliases on the checked sessions. An ID, login or DNS name is not a relation."""
+    """Resolve both relations on the checked sessions. Unresolved identity cannot prove independence."""
     from .pushdown import split_table
 
-    dialect = ro.dialect(left.source)
-    left_schema, left_name = split_table(left_table)
-    right_schema, right_name = split_table(right_table)
-    if dialect != ro.dialect(right.source) or left_name.casefold() != right_name.casefold():
-        return False
-    if dialect == "sqlite":
-        return os.path.samefile(left.source.database, right.source.database)
-
-    async def identity(batch, schema):
-        source = batch.source
-        conn = batch.checked_connection(source.id, dialect)
-        if dialect == "postgres":
-            database, default, address, port = (await conn.exec_driver_sql(
-                "SELECT current_database(), current_schema(), CAST(inet_server_addr() AS text), "
-                "COALESCE(inet_server_port(), CAST(current_setting('port') AS integer))"
-            )).one()
-            # Unix sockets have no inet_server_addr. Treat local TCP aliases
-            # and socket connections to the same cluster as one endpoint.
-            host = "localhost" if address in (None, "127.0.0.1", "::1") else address
-            return host, port, database, (schema or default).casefold()
-        if dialect == "mysql":
-            host, port, default = (await conn.exec_driver_sql("SELECT @@hostname, @@port, DATABASE()")).one()
-            return host.casefold(), port, (schema or default).casefold()
-        database, default = (await conn.exec_driver_sql(
-            "SELECT SYS_CONTEXT('USERENV', 'DB_UNIQUE_NAME'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL"
-        )).one()
-        return database, (schema or default).casefold()
-
-    return await identity(left, left_schema) == await identity(right, right_schema)
+    try:
+        dialect = ro.dialect(left.source)
+        if dialect != ro.dialect(right.source):
+            return False
+        left_schema, left_name = split_table(left_table)
+        right_schema, right_name = split_table(right_table)
+        if dialect == "sqlite":
+            return (left_name.casefold() == right_name.casefold()
+                    and os.path.samefile(left.source.database, right.source.database))
+        a = await _relation_identity(left, dialect, left_schema, left_name)
+        b = await _relation_identity(right, dialect, right_schema, right_name)
+        return a == b
+    except Exception:
+        raise Refusal("invalid_control", "无法确认控制表与事实表的物理身份。") from None
 
 
 def _normalized(t):

@@ -124,7 +124,10 @@ def build_logical_plan(graph: DefinitionGraph, request: ExecutionRequestV2, *,
             accumulators.append(AggregateAccumulator(operand_id=oid, op=op.op, measure_term=op.measure_term,
                                                      filter_expr=op.where))
         require(accumulators, "unused_fact", "事实未参与任何计算。")
-        current = add(ScanNode(node_id=f"scan_{index}", fact_id=fid, source_id=binding.source_id,
+        # LogicalPlan has no purpose field. Qualify the scan ID so a serialized
+        # plan keeps its authorized purpose through compile -> execute, too.
+        scan_id = f"scan_{index}" if request.purpose == "explore" else f"scan_{index}.{request.purpose}"
+        current = add(ScanNode(node_id=scan_id, fact_id=fid, source_id=binding.source_id,
                                table=binding.table, snapshot_id=binding.snapshot_id, period=period,
                                as_of=request.as_of, projected_terms=sorted(terms & binding.term_columns.keys())))
         bound = set(binding.term_columns)
@@ -155,7 +158,7 @@ def build_logical_plan(graph: DefinitionGraph, request: ExecutionRequestV2, *,
                        side=side, nodes=nodes, root_id=current, assurance_target=target)
 
 
-def verify_logical_plan(graph: DefinitionGraph, logical: LogicalPlan) -> None:
+def verify_logical_plan(graph: DefinitionGraph, logical: LogicalPlan) -> ExecutionRequestV2:
     """Re-lower the dispatch. A valid DAG alone does not prove that P, U/Q or bindings survived."""
     paths = branches(logical)
     require(paths, "invalid_plan", "缺少可执行的事实分支。")
@@ -170,12 +173,15 @@ def verify_logical_plan(graph: DefinitionGraph, logical: LogicalPlan) -> None:
     elif predicate and predicate.op == "all" and predicate.children[:-1] == fixed:
         scope = predicate.children[-1]
     root = logical.nodes[logical.root_id]
+    purpose = first.scan.node_id.partition(".")[2] or "explore"
+    require(purpose in graph.binding.uses, "use_denied", "计划用途未获批准。")
     request = ExecutionRequestV2(release_id=logical.release_id, period=first.scan.period,
                                  reference_period=first.scan.period, as_of=first.scan.as_of,
                                  groups=first.aggregate.group_terms, scope_filters=scope,
                                  display=root.display if isinstance(root, DisplayProjectNode) else None,
-                                 purpose="explore" if "explore" in graph.binding.uses else graph.binding.uses[0],
+                                 purpose=purpose,
                                  requested_assurance=logical.assurance_target)
     require(logical == build_logical_plan(graph, request, side=logical.side,
                                           release_fingerprint=logical.release_fingerprint),
             "invalid_plan", "逻辑计划与当前发布定义不一致。")
+    return request

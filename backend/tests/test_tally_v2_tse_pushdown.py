@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import time
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
@@ -172,6 +172,64 @@ async def test_real_ratio_full_partition_hidden_net_and_null_under_not(tmp_path,
     assert result.assurance.achieved_level == "L2" and result.assurance.control_digest
     assert result.assurance.trust_label.startswith("L2") and result.assurance.claim_limits
     assert result.replay_material["aggregate_rows"] == 3
+
+
+@pytest.mark.parametrize("force_reference", [False, True])
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_both_endpoints_seal_w2_coordinates_before_display(tmp_path, force_reference, scoped):
+    sales = source(tmp_path, rows=[])
+    with sqlite3.connect(sales.database) as db:
+        db.execute("ALTER TABLE orders ADD COLUMN known TEXT DEFAULT '2026-01-03T20:30:00Z'")
+        for day, online in [(FRIDAY, 15), ("2026-01-03", 25)]:
+            for i, region in enumerate(("EAST", "WEST")):
+                db.executemany("INSERT INTO orders(day,id,region,channel,status,amount,tenant) "
+                               "VALUES (?,?,?,?,'PAID',?,1)",
+                               [(day, 2*i, region, "ONLINE", online), (day, 2*i+1, region, "STORE", 50-online)])
+            db.execute("UPDATE totals SET n=4 WHERE d=?", (day,))
+    definition, ex = graph(), executor(sales)
+    definition.binding.facts["orders"].known_at_column = "known"
+    req = request(period=dict(start="2026-01-03", end="2026-01-04"), reference_period=PERIOD,
+                  purpose="report" if scoped else "explore",
+                  as_of="2026-01-04T06:00:00+08:00" if scoped else None,
+                  scope_filters=leaf("tenant", "eq", 1) if scoped else None)
+    wire = req.wire()
+    endpoints = []
+    for side, key, amount in [("reference", "reference_period", "30"), ("target", "period", "50")]:
+        result = await ex.run(definition, req, side=side, force_reference_engine=force_reference)
+        endpoints.append(result)
+        assert result.parent_operands == {"num": amount, "den": "100"}
+        expected = {k: wire[k] for k in ("release_id", "purpose", "scope_filters", "as_of", "groups")}
+        expected.update(side=side, period=wire[key], graph_fingerprint=digest(definition.wire()))
+        material = result.replay_material
+        assert digest({k: material[k] for k in expected}) == digest(expected)
+        assert material["release_fingerprint"] == expected["graph_fingerprint"]
+        assert material["actor_domain"] == ex.actor_domain and material["source_pins"] == ex.source_pins
+        assert material["parent_support"] == {"orders": 4}
+        assert material["partition_digest"] == digest(result.full_partitions)
+        assert [r["region"] for r in result.displayed_rows] == ["EAST"]
+    base, target = endpoints
+    assert 100 * (Fraction(target.parent_total) - Fraction(base.parent_total)) == 20
+    assert {b["region"]: 100 * (Fraction(b["contribution"]) - Fraction(a["contribution"]))
+            for a, b in zip(base.full_partitions, target.full_partitions, strict=True)} == {"EAST": 10, "WEST": 10}
+    assert int(target.hidden_net["contribution_pp"]) - int(base.hidden_net["contribution_pp"]) == 10
+
+
+@pytest.mark.parametrize("side", ["reference", "target", "trial"])
+async def test_serialized_physical_plan_preserves_authorized_purpose_and_release(tmp_path, side):
+    definition, ex = graph(), executor(source(tmp_path))
+    req = request(reference_period=PERIOD, purpose="investigation")
+    release = "f" * 64
+    logical = ex.build_logical_plan(definition, req, side=side, release_fingerprint=release)
+    plan = ex.compile_physical_plan(definition, logical, dialect="sqlite", source_pins=ex.source_pins,
+                                    actor_domain=ex.actor_domain)
+    restored = type(plan).model_validate(plan.wire())
+    actual = await ex.execute(definition, restored)
+    direct = await ex.run(definition, req, side=side, release_fingerprint=release)
+    assert actual.replay_material == direct.replay_material
+    assert actual.replay_material["release_fingerprint"] == release
+    assert actual.replay_material["graph_fingerprint"] == digest(definition.wire())
+    assert actual.replay_material["purpose"] == req.purpose
+    assert actual.replay_material["scope_filters"] == req.wire()["scope_filters"]
 
 
 async def test_500k_real_rows_are_aggregated_in_sql_and_match_exact_reference(tmp_path):
@@ -827,25 +885,32 @@ async def test_fact_day_cannot_certify_its_own_closure(tmp_path, table):
 
 
 @pytest.mark.parametrize("table", [None, "orders", "public.orders"])
-async def test_postgres_source_alias_cannot_certify_the_same_physical_day(table, monkeypatch):
+@pytest.mark.parametrize("address", ["::1", "127.0.0.2", None, "10.0.0.7"])
+async def test_postgres_source_alias_cannot_certify_the_same_physical_day(table, address, monkeypatch):
     control = dict(fact_id="orders", source_id="alias", table=table, watermark_column="day")
     definition = graph(controls=[control])
     branch, = branches(build_logical_plan(definition, request()))
     builder = FactSQL(definition, branch, "postgres")
 
-    class Connection:
-        async def exec_driver_sql(self, sql):
-            assert "current_database()" in sql
-            return SimpleNamespace(one=lambda: ("sales", "public", "127.0.0.1", 5432))
-
     def batch(source_id, driver, host):
+        async def execute(query, params):
+            sql = str(query)
+            assert "host(inet_server_addr())" in sql and "pg_postmaster_start_time()" in sql
+            assert "current_database()" in sql and "current_schema()" in sql
+            assert "pg_catalog.pg_class" in sql and "pg_catalog.pg_database" in sql
+            assert params["name"] == "orders"
+            oid = 202 if params["schema"] == "audit" else 101
+            return SimpleNamespace(one=lambda: (datetime(2026, 1, 1, tzinfo=UTC), 5432, 42, oid, host))
+
         source = table_versions.SourceView(id=source_id, name=source_id, kind=driver, host=host, origin="manual",
                                           database="sales", username=source_id)
-        return SimpleNamespace(source=source, checked_connection=lambda *_: Connection())
+        return SimpleNamespace(source=source, checked_connection=lambda *_: SimpleNamespace(execute=execute))
 
-    batches = {"sales": batch("sales", "postgres", "localhost"),
-               "alias": batch("alias", "postgresql", "127.0.0.1")}
+    batches = {"sales": batch("sales", "postgres", "127.0.0.1"),
+               "alias": batch("alias", "postgresql", address)}
     dispatch = SimpleNamespace(batches=batches)
+    resolved = await database._relation_identity(batches["alias"], "postgres", None, "orders")
+    assert resolved.host == ("10.0.0.7" if address == "10.0.0.7" else "localhost")
 
     async def should_not_read(*args, **kwargs):
         pytest.fail("a second data source ID cannot establish independence")
@@ -855,6 +920,35 @@ async def test_postgres_source_alias_cannot_certify_the_same_physical_day(table,
         await assurance._watermark(dispatch, builder, definition.assurance.batch_controls[0], assurance.Evidence())
     assert error.value.code == "invalid_control"
     assert not await database.same_relation(batches["sales"], "orders", batches["alias"], "audit.orders")
+
+
+async def test_mysql_watermark_identity_uses_server_uuid_and_resolved_database():
+    def batch(server):
+        async def execute(sql):
+            assert "@@server_uuid" in sql and "@@hostname" not in sql
+            return SimpleNamespace(one=lambda: (server, 3306, "sales"))
+
+        return SimpleNamespace(source=SimpleNamespace(id=server, kind="mysql"),
+                               checked_connection=lambda *_: SimpleNamespace(exec_driver_sql=execute))
+
+    server, other = str(uuid4()), str(uuid4())
+    assert await database.same_relation(batch(server), "orders", batch(server), "sales.orders")
+    assert not await database.same_relation(batch(server), "orders", batch(other), "orders")
+    assert not await database.same_relation(batch(server), "orders", batch(server), "batches")
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "missing_oid"])
+async def test_unresolved_watermark_identity_fails_closed(failure):
+    async def execute(query, params):
+        if failure == "unavailable":
+            raise RuntimeError("catalog unavailable")
+        return SimpleNamespace(one=lambda: (datetime.now(UTC), 5432, 42, None, "::1"))
+
+    batch = SimpleNamespace(source=SimpleNamespace(id="sales", kind="postgres"),
+                            checked_connection=lambda *_: SimpleNamespace(execute=execute))
+    with pytest.raises(Refusal) as error:
+        await database.same_relation(batch, "orders", batch, "orders")
+    assert error.value.code == "invalid_control"
 
 
 async def test_fractional_postgres_grain_and_sqlite_roster_share_numeric_order(tmp_path):

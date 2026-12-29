@@ -13,16 +13,28 @@ from app.data.guard import SqlRejected
 from app.db.models import DataSource
 
 from ..contracts import Refusal, digest, number, require
+from ..tsm import identity
 from ..v2_contracts import (
     DefinitionGraph, DisplayProjectNode, ExecutionRequestV2, ExecutionResultV2, PhysicalPlan,
 )
 from . import aggregate, database, facts, reader, rollup
 from .assurance import check_assurance
-from .planner_v2 import Side, branches, build_logical_plan
+from .planner_v2 import Side, branches, build_logical_plan, verify_logical_plan
 from .planning import v2_source_requirements
 from .projection import check_source
 from .pushdown import FactSQL, compile_physical_plan, lower_verified_plan
 from .request import predicate_v2
+
+
+def _execution_coordinates(graph, request, side):
+    """Use the shared TSM seal when available, with the same wire on pre-integration branches."""
+    if hasattr(identity, "execution_coordinates"):
+        return identity.execution_coordinates(graph, request, side)
+    wire = request.wire()
+    period = wire["reference_period"] if side == "reference" else wire["period"]
+    require(period and side in ("target", "reference", "trial"), "missing_period", "缺少获准的执行期间。")
+    return {**{k: wire[k] for k in ("release_id", "purpose", "scope_filters", "as_of", "groups")},
+            "side": side, "period": period, "graph_fingerprint": digest(graph.wire())}
 
 
 async def _prepare(builder, dispatch):
@@ -194,19 +206,21 @@ class PlanExecutor:
         logical = build_logical_plan(graph, request, release_fingerprint=release_fingerprint, side=side)
         plan = compile_physical_plan(graph, logical, dialect=self._dialect(graph), source_pins=self.source_pins,
                                      actor_domain=self.actor_domain, force_reference_engine=force_reference_engine)
-        return await self._execute(graph, plan, min(self.timeout_s, request.timeout_s),
+        return await self._execute(graph, plan, request, min(self.timeout_s, request.timeout_s),
                                    min(self.query_budget, request.query_budget))
 
     async def execute(self, graph: DefinitionGraph, physical: PhysicalPlan) -> ExecutionResultV2:
-        return await self._execute(graph, physical, self.timeout_s, self.query_budget)
+        request = verify_logical_plan(graph, physical.logical)
+        return await self._execute(graph, physical, request, self.timeout_s, self.query_budget)
 
-    async def _execute(self, graph, physical, timeout_s, query_budget):
+    async def _execute(self, graph, physical, request, timeout_s, query_budget):
         require(self._resolve() == (self.source_pins, self._identity), "source_changed", "读取主体或数据源已变化。")
         # Never run a statement supplied by a caller, even with a self-consistent digest.
         plan = compile_physical_plan(graph, physical.logical, dialect=self._dialect(graph),
                                      source_pins=self.source_pins, actor_domain=self.actor_domain,
                                      force_reference_engine=physical.decision.engine == "python_exact_ref")
         require(plan == physical, "projection_changed", "派发计划或参数已发生变化。")
+        coordinates = _execution_coordinates(graph, request, plan.logical.side)
         failures = {}
         try:
             async with asyncio.timeout(timeout_s), AsyncExitStack() as stack:
@@ -244,10 +258,9 @@ class PlanExecutor:
         total, operands, rows, supports = rollup.align_v2(graph, reduced, groups, dispatch.raw_counts)
         root = plan.logical.nodes[plan.logical.root_id]
         shown, hidden = rollup.display_v2(graph, rows, root.display if isinstance(root, DisplayProjectNode) else None)
-        replay = {"source_pins": plan.source_pins, "actor_domain": plan.actor_domain, "decision": plan.decision.wire(),
-                  "release_fingerprint": plan.logical.release_fingerprint, "side": plan.logical.side,
-                  "groups": groups, "period": builders[0].branch.scan.period.wire(), "parent_support": supports,
-                  "raw_counts": dispatch.raw_counts,
+        replay = {**coordinates, "source_pins": plan.source_pins, "actor_domain": plan.actor_domain,
+                  "decision": plan.decision.wire(), "release_fingerprint": plan.logical.release_fingerprint,
+                  "parent_support": supports, "raw_counts": dispatch.raw_counts,
                   "queries": dispatch.reads, "partition_digest": digest(rows),
                   "aggregate_rows": sum(len(cells) for cells in reduced.values())}
         return ExecutionResultV2(plan_id=plan.plan_id, parent_total=total, parent_operands=operands,
