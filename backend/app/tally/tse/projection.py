@@ -36,6 +36,11 @@ def storage(physical):
     return semantic_storage(physical)
 
 
+def fixed_width_text(physical: str | None) -> bool:
+    """Only fixed-width character declarations carry right-hand space padding."""
+    return (physical or "").partition("(")[0].strip().upper() in {"CHAR", "CHARACTER", "BPCHAR", "NCHAR"}
+
+
 def integer_type(physical: str | None) -> bool:
     spec = " ".join((physical or "").upper().split())
     return bool(re.fullmatch(r"(?:INT[248]?|INTEGER|SMALLINT|BIGINT|TINYINT|MEDIUMINT)"

@@ -1267,3 +1267,109 @@ async def test_wall_clock_visibility_and_role_winners_use_the_same_cutoff(db):
     assert (await parity(ex, definition, request(as_of=AT_CUT))).parent_total == "30"
     result = await parity(ex, definition, request(groups=["dept"], as_of=AT_CUT), engine="hybrid_streaming")
     assert [(r["dept"], r["value"]) for r in result.full_partitions] == [("new", "30")]
+
+
+def assert_replay_rejects_match_counts(definition, req, result, *, unmatched, maximum):
+    changed = result.model_copy(deep=True)
+    (join,) = changed.assurance.fact_proofs["orders"].join_proofs
+    join.unmatched_rows = unmatched
+    join.max_matches_per_fact = maximum
+    join.proof_digest = digest({k: v for k, v in join.wire().items() if k != "proof_digest"})
+    reseal(changed)
+    assert changed.replay_material["queries"] == result.replay_material["queries"]
+    assert changed.full_partitions == result.full_partitions
+    with pytest.raises(Refusal) as err:
+        verify_replay_proofs(definition, req, changed)
+    assert err.value.code == "replay_proof"
+
+
+async def test_replay_empty_lookup_receipt_cannot_prove_a_match(db):
+    await db.execute("DELETE FROM {departments}")
+    ex = await db.executor(cross=True)
+    definition = graph(db, roles=ROLES[:1], cross=True)
+    req = request(groups=["order_dept"], as_of=AT_CUT)
+    for ref in (False, True):
+        result = await ex.run(definition, req, force_reference_engine=ref)
+        assert verify_replay_proofs(definition, req, result) == result.assurance
+        (jp,) = result.assurance.fact_proofs["orders"].join_proofs
+        (lookup,) = [r for r in result.replay_material["queries"] if r["statement_digest"] == jp.statement_digests[1]]
+        assert lookup["rows"] == 0 and (jp.unmatched_rows, jp.max_matches_per_fact) == (3, 0)
+        assert result.full_partitions[0]["order_dept"] == "__unknown__"
+        assert_replay_rejects_match_counts(definition, req, result, unmatched=0, maximum=1)
+        assert_replay_rejects_match_counts(definition, req, result, unmatched=2, maximum=1)
+
+
+@pytest.mark.parametrize("cross", [False, True])
+async def test_replay_nonnull_role_support_requires_enough_matched_facts(db, cross):
+    await db.execute("DELETE FROM {departments} WHERE dept <> 'new'")
+    wire = graph(db, roles=[("dept", "static")], cross=cross).wire()
+    # Two exposed terms on one role describe the same three matches.
+    wire["glossary"]["terms"]["label"] = dict(wire["glossary"]["terms"]["dept"], term_id="label")
+    wire["binding"]["relations"]["dept_edge"]["exposed_terms"]["label"] = "dept"
+    definition = DefinitionGraph.model_validate(wire)
+    ex = await db.executor(cross=cross)
+    req = request(groups=["region", "dept", "label"])
+    for ref in (False, True):
+        result = await ex.run(definition, req, force_reference_engine=ref)
+        assert verify_replay_proofs(definition, req, result) == result.assurance
+        assert [r["support"]["orders"] for r in result.full_partitions] == [2, 1]
+        assert all(r["dept"] == r["label"] == "new" for r in result.full_partitions)
+        assert_replay_rejects_match_counts(definition, req, result, unmatched=3, maximum=0)
+        assert_replay_rejects_match_counts(definition, req, result, unmatched=1, maximum=1)
+        assert_replay_rejects_match_counts(definition, req, result, unmatched=0, maximum=0)
+
+
+@pytest.mark.parametrize("fixed_side", ["fact", "dimension"])
+async def test_fixed_width_char_padding_agrees_across_native_and_local_joins(db, fixed_side):
+    left, right = ("CHAR(3)", "VARCHAR(3)") if fixed_side == "fact" else ("VARCHAR(3)", "CHAR(3)")
+    # PostgreSQL pads B to three characters in the stored CHAR column. SQLite
+    # needs explicit padding to exercise the same input at the driver boundary.
+    padded = "B  " if db.dialect == "sqlite" else "B"
+    fact_b, dim_b = (padded, "B") if fixed_side == "fact" else ("B", padded)
+    await db.execute(
+        f"ALTER TABLE {{orders}} ADD COLUMN code {left}",
+        f"ALTER TABLE {{departments}} ADD COLUMN code {right}",
+        f"UPDATE {{orders}} SET code=CASE WHEN k=2 THEN '{fact_b}' ELSE 'ABC' END",
+        "UPDATE {departments} SET code='ABC' WHERE dept='old'",
+        f"UPDATE {{departments}} SET code='{dim_b}' WHERE dept='new'",
+    )
+    for cross, temporal in ((False, False), (False, True), (True, False)):
+        ex = await db.executor(cross=cross)
+        definition = graph(db, roles=[("dept", "static"), *ROLES[:1]], cross=cross)
+        definition.binding.facts["orders"].term_columns["region"] = "code"
+        edge = definition.binding.relations["dept_edge"]
+        edge.join_keys = [("code", "code")]
+        edge.exposed_terms["dept"] = "code"
+        definition.operands["orders"].where = PredicateExpr.model_validate(leaf("dept", "present"))
+        groups = ["region", "dept"] + (["order_dept"] if temporal else [])
+        req = request(groups=groups, as_of=AT_CUT)
+        engine = "hybrid_streaming" if cross or temporal else "sql_pushdown"
+        result = await parity(ex, definition, req, engine=engine)
+        assert result.parent_total == "60"
+        assert {(r["region"], r["dept"]) for r in result.full_partitions} == {("ABC", "ABC"), ("B", "B")}
+        proof = next(jp for jp in result.assurance.fact_proofs["orders"].join_proofs if jp.role == "dept")
+        assert (proof.unmatched_rows, proof.max_matches_per_fact) == (0, 1)
+        # A space explicitly stored in the VARCHAR key is significant.
+        table, condition = ("{departments}", "dept='new'") if fixed_side == "fact" else ("{orders}", "k=2")
+        await db.execute(f"UPDATE {table} SET code='B ' WHERE {condition}")
+        result = await parity(ex, definition, req, engine=engine)
+        assert result.parent_total == "40"
+        proof = next(jp for jp in result.assurance.fact_proofs["orders"].join_proofs if jp.role == "dept")
+        assert proof.unmatched_rows == 1
+        await db.execute(f"UPDATE {table} SET code='B' WHERE {condition}")
+
+
+async def test_fixed_width_group_and_predicate_use_live_type_without_a_join(db):
+    declaration = "BPCHAR(3)" if db.dialect == "postgres" else "CHARACTER(3)"
+    await db.execute(
+        f"ALTER TABLE {{orders}} ADD COLUMN code {declaration}",
+        "UPDATE {orders} SET code=CASE WHEN k=2 THEN 'B  ' ELSE ' A ' END",
+    )
+    definition = graph(db)
+    binding = definition.binding.facts["orders"]
+    binding.term_columns["region"] = "code"
+    binding.cancelled_column = None
+    definition.operands["orders"].where = PredicateExpr.model_validate(leaf("region", "eq", "B"))
+    result = await parity(await db.executor(), definition, request())
+    assert result.parent_total == "20"
+    assert {r["region"]: r["value"] for r in result.full_partitions} == {" A": "0", "B": "20"}

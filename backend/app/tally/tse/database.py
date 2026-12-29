@@ -22,7 +22,9 @@ from ..contracts import Period, Refusal, digest, number, require
 from ..tsm.binding import FactBinding
 from ..tsm.predicates import reject_float
 from .calendar import locate, native_instant
-from .projection import Link, Projection, Relation, check_source, columns, compile_bound, policies, storage, verify_schema
+from .projection import (
+    Link, Projection, Relation, check_source, columns, compile_bound, fixed_width_text, policies, storage, verify_schema,
+)
 
 
 def _reflect(sync, rel):
@@ -161,6 +163,8 @@ def validate_term_types(builder, types, columns):
             require(family in {"number", "text"}, "physical_type", "数值字段须为数值或精确数值文本。")
             if not builder.physical(term) and (family == "text" or types[col].upper() == "MONEY"):
                 builder.verified_types[term] = types[col]
+        elif fixed_width_text(types[col]):
+            builder.verified_types[term] = types[col]
 
 
 def _wire(value, physical, kind):

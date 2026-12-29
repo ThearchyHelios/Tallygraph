@@ -737,11 +737,40 @@ def _verify_support(builder, result, fp):
 
 
 def _verify_reads(reads, expected):
+    counts = {}
     for read, (fid, stmt, count) in zip(reads, expected, strict=True):
         require(read["fact_id"] == fid and read["source_id"] == stmt.source_id and read["nodes"] == stmt.node_ids
                 and read["statement_digest"] == stmt.statement_digest and type(read["rows"]) is int
                 and read["rows"] >= 0 and (count is None or read["rows"] == count),
                 "replay_proof", "执行读取顺序、摘要、来源或行数不符。")
+        counts[stmt.statement_digest] = read["rows"]
+    return counts
+
+
+def _verify_join_counts(graph, proofs, group_terms, partitions, read_counts):
+    """Cross-check pre-filter match claims against independent evidence."""
+    for fid, fp in proofs.items():
+        for jp in fp.join_proofs:
+            edge = graph.binding.relations[jp.edge_id]
+            matched = jp.input_fact_rows - jp.unmatched_rows
+            require(jp.max_matches_per_fact == int(matched > 0)
+                    and (edge.unmatched_policy != "reject" or jp.unmatched_rows == 0),
+                    "replay_proof", "关联命中数与基数或未匹配策略不符。")
+            # The statement sequence was reconstructed for this exact role:
+            # a dedicated lookup follows the scan, SQL joins have one proof read.
+            if len(jp.statement_digests) == 2:
+                require(not matched or read_counts[jp.statement_digests[1]] > 0,
+                        "replay_proof", "空关联查询无法证明事实命中。")
+            terms = edge.exposed_terms.keys() & set(group_terms)
+            if not terms:
+                continue
+            # A partition with several exposed terms witnesses the same facts
+            # only once. NULL attributes and population filters can hide hits.
+            support = 0
+            for row in partitions:
+                if any(row["groups"][t] not in (None, facts.UNKNOWN_MEMBER) for t in terms):
+                    support += row["support"][fid]
+                    require(0 < matched and support <= matched, "replay_proof", "关联分区支持度超过已命中事实数。")
 
 
 def _verify_fact_replay(builder, plan, result, statements, expected_schedules):
@@ -805,7 +834,8 @@ def verify_replay_proofs(graph, request, result, *, side="target", release_finge
             checks.extend(proof_reads)
             data.extend(inputs)
             aggregate_rows += rows
-        _verify_reads(reads, checks + data)
+        read_counts = _verify_reads(reads, checks + data)
+        _verify_join_counts(graph, proofs, request.groups, result.full_partitions, read_counts)
         controls = {fid: proof.control_digest for fid, proof in proofs.items()}
         minimum = min(p.achieved_level for p in proofs.values())
         empty = set.intersection(*(set(p.verified_empty_days) for p in proofs.values()))

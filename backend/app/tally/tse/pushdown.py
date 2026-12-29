@@ -19,7 +19,7 @@ from .calendar import cut, instant_key, native_boundary
 from .facts import UNKNOWN_MEMBER
 from .planner_v2 import Branch, branches, validate_grain, verified_dispatch
 from .planning import v2_source_requirements
-from .projection import boolean_encoding, integer_type, storage
+from .projection import boolean_encoding, fixed_width_text, integer_type, storage
 
 Dialect = Literal["sqlite", "postgres", "mysql", "oracle"]
 _TABLE = TypeAdapter(Table)
@@ -37,6 +37,12 @@ def split_table(table: str) -> tuple[str | None, str]:
 
 def func(name, *arguments):
     return sql.Anonymous(this=name, expressions=list(arguments))
+
+
+def _unpad(expr, physical):
+    # Apply the same conversion before SQL comparisons and before either
+    # driver cursor reaches Python. VARCHAR/TEXT trailing spaces are data.
+    return func("RTRIM", expr) if fixed_width_text(physical) else expr
 
 
 def negate(expr):
@@ -194,12 +200,12 @@ class FactSQL(SQL):
         return value
 
     def source_value(self, term):
-        """PostgreSQL MONEY has locale-formatted driver output. Decode it losslessly in SQL."""
+        """Normalize padded strings and decode PostgreSQL MONEY before driver conversion."""
         value = self.fields[term].copy()
         if (self.dialect == "postgres" and self.graph.glossary.terms[term].value_kind == "number"
                 and self.physical(term).upper() == "MONEY"):
             return sql.cast(value, "DECIMAL")
-        return value
+        return _unpad(value, self.physical(term))
 
     def physical(self, term):
         if term in self.verified_types:
@@ -271,7 +277,7 @@ class FactSQL(SQL):
     def group_key(self, term):
         kind = self.graph.glossary.terms[term].value_kind
         if self.dialect == "sqlite" or kind in {"identity", "code", "text"}:
-            return self.key(self.fields[term], kind)
+            return self.key(self.source_value(term), kind)
         return self.term(term)
 
     def grain_keys(self):
@@ -344,7 +350,7 @@ class FactSQL(SQL):
     def reserved_count(self):
         """Only the grouping layer can introduce the missing-member token."""
         terms = set(self.detail_terms()) | set(self.fact.grain_terms)
-        tests = [self.text(self.fields[t]).eq(self.bind(UNKNOWN_MEMBER)) for t in sorted(terms & self.fields.keys())
+        tests = [self.text(self.source_value(t)).eq(self.bind(UNKNOWN_MEMBER)) for t in sorted(terms & self.fields.keys())
                  if self.graph.glossary.terms[t].value_kind in {"identity", "code", "text"}]
         return sql.Count(this=choose(sql.or_(*tests), self.bind(1))) if tests else self.bind(0)
 
@@ -448,11 +454,13 @@ class FactSQL(SQL):
         if joins:
             for alias, edge in self.edges:
                 tests = []
+                right_types = self.lookup_types.get(edge.edge_id, edge.physical_types)
                 for a, b in edge.join_keys:
-                    left, right = self.col(a), self.col(b, alias)
+                    kind = self.control_types.get(a)
+                    left = _unpad(self.col(a), kind)
+                    right = _unpad(self.col(b, alias), right_types.get(b))
                     # Live metadata verifies both sides have the same family.
                     # Text equality must not inherit NOCASE or accent folding.
-                    kind = self.control_types.get(a)
                     if self.dialect == "sqlite":
                         # SQLite affinity permits text even in numeric columns.
                         left = sql.Collate(this=left, expression=sql.to_identifier("BINARY", quoted=True))
@@ -542,7 +550,7 @@ class FactSQL(SQL):
         b = SQL(dialect)
         types = self.lookup_types.get(edge.edge_id, edge.physical_types)
         fields = [sql.cast(b.col(col), "DECIMAL") if dialect == "postgres" and types.get(col, "").upper() == "MONEY"
-                  else b.col(col) for col in lookup.projected_columns]
+                  else _unpad(b.col(col), types.get(col)) for col in lookup.projected_columns]
         query = sql.select(*fields).from_(b.table(lookup.table))
         if lookup.as_of and edge.known_at_col:
             query = query.where(b.visible(edge.known_at_col, lookup.as_of, self.graph.binding.calendar,
@@ -555,7 +563,7 @@ class FactSQL(SQL):
                     "修订键必须能在来源端无损分组，请绑定已规范化的业务键或生效视图。")
         if reference:
             fields = [self.source_value(t) for t in self.scan_terms()]
-            fields.extend(self.col(c) for c in self.lookup_keys)
+            fields.extend(_unpad(self.col(c), self.control_types.get(c)) for c in self.lookup_keys)
             fields = fields or [self.bind(1)]
             query = self.source(joins=True).select(*fields)
             nodes = [self.branch.scan.node_id, *(j.node_id for j in self.branch.joins if not j.right_id)]
