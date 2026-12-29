@@ -144,6 +144,25 @@ class Intent(unittest.IsolatedAsyncioTestCase):
         q = await self.roundtrip("manual")
         self.assertIsNone(q.logic)
 
+    async def test_both_definition_types_retain_all_conditions_before_any_confirmation(self):
+        clauses = parts() + [dict(use="and", quote="&"),
+                             dict(parts()[2], quote="Y", op="exclude", members=["y"])]
+        self.reply["clauses"] = clauses
+        text = "".join(c["quote"] for c in clauses)
+        for kind in ("manual", "scoped"):
+            body = self.body(kind, text=text)
+            offer = await self.request(body)
+            self.assertEqual(set(offer), {"preview", "confirmation"})
+            view = offer["preview"]
+            self.assertEqual(view["learned"], kind == "scoped")
+            self.assertEqual([s["quote"] for s in view["segments"]], [c["quote"] for c in clauses])
+            self.assertEqual([f["members"] for f in view["execution"]["filters"]], [["x"], ["y"]])
+            for s in view["segments"]:
+                self.assertEqual(s["quote"], text[s["start"]:s["end"]])
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(await self.count("question_preview"), 2)
+        self.assertEqual(await self.count(), 0)
+
     async def test_scoped_plan(self):
         q = await self.roundtrip("scoped")
         planned = await service.prepare(self.s, self.p, q)
