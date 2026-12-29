@@ -26,7 +26,7 @@ def _tag(turn, kind, key):
 
 async def _record(turn, source):
     current = source == turn.action_id
-    result = await turn.s.execute(query(Action.usage, Action.evidence).where(
+    result = await turn.s.execute(query(Action.usage, Action.evidence, Action.revision).where(
         Action.id == source, Action.study_id == turn.uid, Action.actor_id == turn.actor,
         Action.status == ("active" if current else "saved"),
         Action.revision == turn.revision if current else Action.revision < turn.revision))
@@ -37,10 +37,39 @@ async def _record(turn, source):
     return None
 
 
-async def _observed(turn, trial, tag):
+def _same_destination(turn, receipt):
+    """Permission to read or reuse locally is independent of permission to send a summary."""
+    return (receipt.get("share_trial") is True and turn.share_trial is True
+            and turn.share_values is True and turn.consent is not None
+            and receipt.get("destination") == turn.consent.destination
+            and all(receipt.get(k) and receipt[k] == turn.usage.get(k)
+                    for k in ("destination", "provider", "base", "model", "learning_output")))
+
+
+def _shareable(turn, row):
+    if not _same_destination(turn, row.usage):
+        return False
+    if row.usage["action"] == turn.action_id:
+        return row.revision == turn.revision
+    if not 1 <= row.revision < turn.revision:
+        return False
+    # Logged reuse cannot expand the permission on the read that populated the cache.
+    event = turn.state["learning_events"][row.revision - 1]
+    resources = event["payload"]["resources"]
+    return (event["revision"] == row.revision and event["task_id"] == turn.uid and event["kind"] == "propose"
+            and event["actor_id"] == turn.actor and event["action_id"] == row.usage["action"]
+            and resources["share_trial"] is True
+            and all(resources[k] == row.usage[k] for k in
+                    ("action", "method", "scope", "destination", "learning_output")))
+
+
+async def _observed(turn, trial, tag, *, previous=None, sharing=False):
     """Follow reuse to the original reservation and every actual TSE return."""
-    current = await _record(turn, turn.action_id)
-    if not current:
+    action = turn.action_id if previous is None else previous["action_id"]
+    current = await _record(turn, action)
+    if not current or (sharing and not _shareable(turn, current)):
+        return False
+    if previous is not None and current.revision != previous["revision"]:
         return False
     value = {key: trial[key] for key in ("feedback", "receipts", "vector")}
     seal = digest(value)
@@ -51,9 +80,9 @@ async def _observed(turn, trial, tag):
     if (last["key"] != tag or last["status"] not in ("received", "reused")
             or last["complete"] is not True or last["adopted"] is not True or last["digest"] != seal):
         return False
-    source = last["source"] if last["status"] == "reused" else turn.action_id
-    origin = current if source == turn.action_id else await _record(turn, source)
-    if not origin:
+    source = last["source"] if last["status"] == "reused" else action
+    origin = current if source == action else await _record(turn, source)
+    if not origin or origin.revision > current.revision or (sharing and not _shareable(turn, origin)):
         return False
     for read in origin.usage["reads"]:
         if (read["kind"] != "trial" or read["status"] != "received"
@@ -71,6 +100,42 @@ async def _observed(turn, trial, tag):
                         for q, r in zip(queries, trial["receipts"]))):
             return True
     return False
+
+
+async def trial_summary(state, turn, *, prior):
+    """Only a pinned, consented original may inform an amendment or the next proposal."""
+    if (not turn.pinned or not state.get("trial") or not _same_destination(turn, turn.usage)
+            or (prior and (turn.fresh or turn.kind != "answer"))):
+        return None
+    try:
+        previous = None
+        revision = turn.revision
+        if prior:
+            # The owner and original head were authenticated before attaching this supplement.
+            previous = learn_signing.event_store().project(state["learning_events"])
+            facts = previous["current"]
+            revision -= 1
+            if (previous["kind"] != "propose" or previous["head"] != state["review_basis"]
+                    or previous["actor_id"] != turn.actor or previous["task_id"] != turn.uid
+                    or previous["revision"] != revision
+                    or any(digest(facts[k]) != digest(state[k]) for k in (
+                        "materials", "locations", "proposal", "tables", "zone", "trial"))):
+                return None
+            state = facts
+        task = SimpleNamespace(id=turn.uid, revision=revision, state=state)
+        trial = state["trial"]
+        method = active("observation", True)["fingerprint"]
+        if (trial["method"] != method or trial["rule"] != digest(state["proposal"])
+                or trial["binding"] != trials._binding(task, trial) or not learn_eligibility.receipts_match(trial)):
+            return None
+        _, links, _ = await trials._plan(turn.s, turn.p, task)
+        tag = _tag(turn, "trial", trials._trial_key(state, None, method, links))
+        if (trial["vector"] != (await reader.describe_sources(turn.s, links, turn.p))["vector"]
+                or not await _observed(turn, trial, tag, previous=previous, sharing=True)):
+            return None
+        return trials.model_feedback(trial, share=True)
+    except (KeyError, IndexError, ValueError, TypeError, AttributeError):
+        return None
 
 
 async def _registration(state, turn):

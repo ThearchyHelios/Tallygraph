@@ -199,14 +199,16 @@ def test_claim_join_is_keyed_and_directional(claim, ok):
 
 async def test_member_delta_feedback_needs_two_grants_and_the_same_subject(interview):
     # Actual SDK request bodies in a disposable synthetic fixture. No remote call.
-    first = await conflict(interview, "stage", "slot", "A", "B")
+    first = await conflict(interview, "stage", "slot", "A", "B", share_trial=True)
     prior = first.state["trial"]
     summary = trials.model_feedback(prior, share=True)
     delta, = summary["counts"]
     assert (delta["added"], delta["removed"], delta["population_changed"]) == (2, 2, 4)
     assert trials.model_feedback(prior, share=False) == {"status": "local_only"}
     assert not any(key in str(summary) for key in ("source_id", "snapshot", "membership"))
-    for values, trial in ((False, True), (True, False), (True, True)):
+    # The last answer can authorize this turn but cannot reauthorize the preceding refusal.
+    for values, trial, visible in ((True, True, True), (False, True, False), (True, False, False),
+                                   (True, True, False)):
         request = interview.request(first, "按以上两种解释对照").model_copy(
             update=dict(share_values=values, share_trial=trial))
         size = len(interview.transport.requests)
@@ -220,7 +222,9 @@ async def test_member_delta_feedback_needs_two_grants_and_the_same_subject(inter
         calls = interview.transport.requests[size:]
         incoming = [json.loads(q.content)["messages"] for q in calls]
         assert len(incoming) >= 2
-        assert ("原候选试算差异" in str(incoming[0])) is (values and trial)
+        assert ("原候选试算差异" in str(incoming[0])) is visible
+        if visible:
+            assert "population_changed" in str(incoming[0])
         assert "原候选试算差异" not in str(incoming[-1])
         assert view["resources"]["share_trial"] is trial and view["resources"]["share_values"] is values
         first = await reload_study(interview, view)

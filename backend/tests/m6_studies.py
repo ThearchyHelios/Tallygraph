@@ -127,7 +127,7 @@ async def manual(flow, before, *, period=None, request_id=None):
     return after
 
 
-async def conflict(flow, x, y, p, q):
+async def conflict(flow, x, y, p, q, *, share_trial=False):
     day = "2033-07-09"
     rows = [(day, str(i), a, b) for i, (a, b) in enumerate(((p, q), (p, "other"), ("other", q),
                                                            ("other", "other")))]
@@ -142,7 +142,7 @@ async def conflict(flow, x, y, p, q):
                     dict(quote=quote, meaning=f"只纳入 {x}={code} 的记录", left=dict(op="count"),
                          population=dict(field=x, op="eq", values=[code]))
                     for quote, code in zip(parts, (p, "other"), strict=True)])
-    before = await start(flow, text, plan, tables)
+    before = await start(flow, text, plan, tables, share_trial=share_trial)
     assert before.view["progress"]["status"] == "interview"
     before.charge(1)
     assert [r["value"] for r in before.results] == ["2", "2"]

@@ -246,7 +246,7 @@ async def _investigate(state, turn, context, tools, finish, audit, flow=None):
                                  {"menu": visible, "proposal": state.get("proposal")}, choose)
         if action["kind"] == "trial":
             state["trial"] = await trials.evaluate(turn.s, turn.p, state, turn)
-            response = trials.model_feedback(state["trial"], share=turn.share_values)
+            response = await learn_inquiry.trial_summary(state, turn, prior=False) or {"status": "local_only"}
         else:
             selected = next(t for t in tools if t.name == action["kind"])
             response = await selected.ainvoke(action["args"])
@@ -322,8 +322,8 @@ async def run(s, p, state, consent, turn):
             "限制": "本次仅描述可见数据。系统始终标记缺少完整性证明，不要求推断应报范围。",
             "unresolved": "只列仍影响本次可见数据计算的未决问题，没有则写 []。"
         }
-    if state.get("trial") and turn.share_trial and turn.share_values:
-        context["原候选试算差异"] = trials.model_feedback(state["trial"], share=True)
+    if previous := await learn_inquiry.trial_summary(state, turn, prior=True):
+        context["原候选试算差异"] = previous
     if state.get("base") and len(json.dumps(state["base"], ensure_ascii=False)) <= 5200:
         context["已批准版本"] = state["base"]
     # Preserve event history. New information never silently reinstates an earlier vote.

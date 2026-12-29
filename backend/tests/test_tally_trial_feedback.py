@@ -184,7 +184,7 @@ async def test_missing_obligations_do_not_make_zero_or_counterexamples(study):
 
 
 async def test_cross_revision_key_and_prior_mapping(study):
-    # Synthetic read-only historical definition in the disposable fixture. No patched authorizer.
+    # Seed an unverified historical definition in the disposable test DB. No patched authorizer.
     from tests.test_tally_correction import publish as historical_fixture
 
     s, p, state, turn = study
