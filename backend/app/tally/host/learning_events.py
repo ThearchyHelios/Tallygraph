@@ -7,6 +7,9 @@ A digest alone cannot authenticate a writer or detect a truncated suffix.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from copy import deepcopy
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..contracts import Json, digest
@@ -109,6 +112,42 @@ class Journal(list):
     def __init__(self, entries, current):
         super().__init__(entries)
         self.current = current
+
+
+@dataclass(frozen=True)
+class RevisionView(Mapping):
+    """Identity includes the verified payload digest, independent of hydration."""
+    entry: Json
+    payload: Json = field(compare=False)
+
+    def __getitem__(self, key):
+        return self.payload if key == "payload" else self.entry[key]
+
+    def __iter__(self):
+        return iter(self.entry)
+
+    def __len__(self):
+        return len(self.entry)
+
+
+class StudyState(dict):
+    """Read-only event lookup for historical metering clients.
+
+    Only the current payload is hydrated. Earlier revisions expose the bounded
+    event projection. Neither serialization nor a write-side copy includes it.
+    """
+    def __init__(self, state, journal):
+        super().__init__(state)
+        self.journal = journal
+
+    def __missing__(self, key):
+        if key != "learning_events":
+            raise KeyError(key)
+        return [RevisionView(entry, self.journal.current["current"] if entry is self.journal[-1]
+                             else entry["payload"]) for entry in self.journal]
+
+    def __deepcopy__(self, memo):
+        return deepcopy(dict(self), memo)
 
 
 def compact(payload, action):

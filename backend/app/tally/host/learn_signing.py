@@ -8,8 +8,7 @@ from sqlalchemy import select
 from app.db.base import new_id
 from app.data.rls import has_rls_policies
 from app.db.models import DataSource, SourceSnapshot, TableImport
-from app.db.models_identity import GroupMember
-from app.db.models_tally import TallyEvent, TallyLearningAction as Action, TallyLearningEvent
+from app.db.models_tally import TallyEvent, TallyLearningAction as Action, TallyLearningEvent, TallyGrantGeneration
 from ..v2_contracts.host_storage import ScopedAuthorityDigest
 
 from ..contracts import Refusal, digest, require
@@ -68,11 +67,11 @@ async def scoped_authority(session, p, state, control=None):
     if not p.at_least(role):
         return None
     uid = identity(p)
-    # Membership IDs change on removal/regrant. The workspace may additionally
-    # rotate the explicit grant epoch without making unrelated profile edits relevant.
-    memberships = await session.scalars(select(GroupMember.id).where(GroupMember.user_id == uid))
-    generation = int(digest([sorted(memberships), sorted(p.groups), role, floor(),
-                             os.getenv("AGENTLAB_TALLY_GRANT_GENERATION", "0")])[:15], 16)
+    # Role and membership mutations advance a durable epoch, even when reverted
+    # before the next access. Reading a grant never creates a row or takes a lock.
+    generation = await session.scalar(select(TallyGrantGeneration.generation).where(
+        TallyGrantGeneration.actor_id == uid)) or 0
+    policy = [role, floor(), os.getenv("AGENTLAB_TALLY_GRANT_GENERATION", "0")]
     prop = state.get("proposal") or {}
     control = control or state.get("control")
     tags = []
@@ -118,7 +117,7 @@ async def scoped_authority(session, p, state, control=None):
     if len(objects) == 2 and objects[0] & objects[1]:
         return None
     fields = dict(actor_id=uid, role=p.role, grant_generation=generation, bound_sources=bound)
-    return ScopedAuthorityDigest(**fields, digest=digest(fields))
+    return ScopedAuthorityDigest(**fields, digest=digest([fields, policy]))
 
 
 async def authority(session, p, state, control=None):
@@ -147,6 +146,9 @@ async def seal(session, p, state, task_id, revision, turn):
         require(signed and signed["authority"] == await authority(session, p, state),
                 "grant_changed", "登记授权或适用范围已经变化。", status=409)
     action_id = turn.action_id if turn else new_id()
+    if turn is None and state.get("authorship") == "manual":
+        state["source_log"] = [dict(kind="manual", actor=actor, action=action_id, revision=revision,
+                                   start=0, end=len(state["materials"]), digest=digest(state["materials"]))]
     payload = facts(state)
     row = TallyLearningEvent(id=new_id(), study_id=task_id, revision=revision, action_id=action_id,
                              actor_id=actor, kind=kind, parent_digest=state.get("review_basis", ""),
@@ -238,7 +240,7 @@ async def _independent_receipt(session, task, state):
 async def _decision(session, task, signed):
     """Recheck the actual operator dispatch. A copied JSON signature grants nothing."""
     row = await session.get(registry.TallyRegistration, signed["registration_id"], populate_existing=True)
-    require(row and registry.matches(row, task, signed), "invalid_registration", "原登记已被替代或撤回。")
+    require(row and registry.matches(row, task, signed, allow_pending_review=True), "invalid_registration", "原登记已被替代或撤回。")
     event = task.journal[row.revision - 1]
     usage = await _prior_usage(session, task, event, "answer")
     require(event["action_id"] == row.action_id and event["kind"] == signed["kind"] and usage
@@ -247,6 +249,7 @@ async def _decision(session, task, signed):
     if (task.state.get("independent_extraction") or {}).get("status") == "compared":
         await _independent_receipt(session, task, task.state)
     task.registration = row
+    require(not row.re_review_required, "exception_coverage", "试算出现新的差异，请重新生成审核包。")
 
 
 async def check_original(session, task, source_id, expected, dispatch):

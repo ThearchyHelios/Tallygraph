@@ -144,3 +144,21 @@ test('historical, ambiguous, unbound or unknown controls remain read-only', () =
     assert.equal(selectionRequest(item, 'defer'), undefined)
   }
 })
+
+test('a new trial discrepancy requires a fresh packet and explicit decisions', () => {
+  const item = study()
+  assert.ok(packetCommand(item, packet, signature))
+  item.revision++
+  const r = item.progress.registration
+  Object.assign(r, { lifecycle: 'pending_trial', re_review_required: true, status: 'confirmed', actions: ['register'] })
+  Object.assign(r.receipt, { revision: item.revision, kind: 'trial', registration_id: 'pending' })
+  assert.equal(registrationView(item).re_review_required, true)
+  assert.equal(packetCommand(item, packet, signature), undefined)
+  const current = { ...packet, head_revision: item.revision, packet_id: 'renewed',
+    exceptions: [...packet.exceptions, { item_id: 'difference' }] }
+  assert.equal(packetCommand(item, current, signature), undefined)
+  const input = { ...signature, dispositions: { ...signature.dispositions, difference: 'apply' } }
+  assert.equal(packetCommand(item, current, input).packet_id, 'renewed')
+  r.lifecycle = 'active'
+  assert.equal(registrationView(item), undefined)
+})

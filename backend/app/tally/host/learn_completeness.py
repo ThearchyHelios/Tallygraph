@@ -167,6 +167,14 @@ def query_obligations(d, request):
     return result
 
 
+def roster_range(d, rows):
+    """Derive the calendar envelope from the full authorized snapshot, before windowing."""
+    relation = d.program.roster
+    raw_dates = {item["row"][relation.day] for item in rows}
+    dates = {calendar.locate(value, relation.date_kind, d.binding.calendar)[0].isoformat() for value in raw_dates}
+    return [min(dates), max(dates)] if dates else []
+
+
 def prove_window(d, raw, window, filters=(), logic=None):
     """Compare the unfiltered day/identity projection first. Only then evaluate P and U/Q."""
     pg = d.program
@@ -179,8 +187,11 @@ def prove_window(d, raw, window, filters=(), logic=None):
     require(not duplicates, "duplicate_fact", "未筛选的事实中存在重复业务日键。")
     counts = Counter(k[0] for k in actual)
     empty = sorted(days - counts.keys())
-    require(not empty or ctl["allow_empty_days"], "missing_days", "当前登记不允许无业务记录日。")
     if level == "L3":
+        bounds = ctl.get("roster_range")
+        missing = sorted(day for day in days if not bounds or not bounds[0] <= day <= bounds[1])
+        require(not missing, "missing_days", "所选日期超出了独立清单可核对的期间。",
+                missing_days=missing, verified_empty_days=[])
         expected, conflicts = qualified.index_rows(raw["expected"], pg.roster, window, d.binding.calendar, pg.control)
         require(not conflicts and actual.keys() == expected.keys(), "population_gap",
                 "过滤前实收与独立应报清单不一致。", missing=len(expected.keys() - actual.keys()),
@@ -209,6 +220,8 @@ def prove_window(d, raw, window, filters=(), logic=None):
                 missing_days=sorted(days - totals.keys()))
         proof_digest = digest(totals)
         expected_count = sum(totals.values())
+    require(not empty or ctl["allow_empty_days"], "missing_days", "当前登记不允许无业务记录日。",
+            missing_days=empty, verified_empty_days=[])
     assurance = AssuranceReceipt(achieved_level=level, requested_level=level, trust_label=label(level),
                                  control_digest=proof_digest, verified_empty_days=empty,
                                  allow_empty_days=ctl["allow_empty_days"])

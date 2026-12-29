@@ -85,6 +85,7 @@ def assess(task):
             return _failure("trial_changed")
         from .learn_inventory import audit
         try:
+            registry.check_trial_exceptions(state, signed)
             coverage = audit(task.id, state, signed)
         except Refusal as exc:
             return _failure(exc.code)

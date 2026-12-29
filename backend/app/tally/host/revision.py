@@ -97,7 +97,8 @@ async def restate(s, p, uid, body):
               "original_hash": row.fingerprint, "prior_request": previous.wire(), "semantic_changes": changes,
               "fixed_groups": q.groups, "same_batch": old.sources == new.sources}
     if not body.plan_id:
-        return {"plan": records.public_plan(planned.plan, builder=p.at_least("builder")), "origin": origin,
+        return {"plan": records.public_plan(planned.plan, builder=p.at_least("builder"), definition=rel.d),
+                "origin": origin,
                 "before": access.describe(prior.d)[0], "after": access.describe(rel.d)[0]}
     require(body.key, "no_key", "重述需要唯一的操作编号。")
     result = await service.execute(s, p, q, plan_id=body.plan_id, key=body.key, purpose="restate", origin=origin)

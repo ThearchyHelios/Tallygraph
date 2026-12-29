@@ -158,8 +158,16 @@ def exceptions(state, option, census):
         add("reextract_diff", quote, reason, diff["id"])
     if not census.get("complete"):
         add("domain_anomaly", quote, "分类字段取值未能完全核对。", digest(census))
-    if (state.get("reconciliation") or {}).get("status") == "different":
-        add("domain_anomaly", quote, "本期试算与对账数不符，请复核。", state["reconciliation"]["basis"])
+    reconciliation = state.get("reconciliation")
+    if reconciliation and reconciliation["status"] != "matched":
+        reason = "试算与对账数的期间、单位或数值无法核对。"
+        if reconciliation["status"] == "different":
+            supplied = state["reported"]["value"]
+            observed = reconciliation["observed"]
+            reason = f"对账数 {supplied} 与本期试算 {observed} 不符，请复核。"
+            if len(reason) > 180:
+                reason = "本期试算与对账数不符，请复核。"
+        add("domain_anomaly", quote, reason, reconciliation["basis"])
     return result
 
 

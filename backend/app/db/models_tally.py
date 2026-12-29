@@ -309,3 +309,71 @@ class TallyDependencyEdge(Base):
     downstream_kind: Mapped[str] = mapped_column(String(24))
     downstream_id: Mapped[str] = mapped_column(String(256))
     relation: Mapped[str] = mapped_column(String(24), default="derives_from")
+
+
+class TallyGrantGeneration(Base):
+    """Revocation epoch. Keep the counter even if an identity is deleted and recreated."""
+    __tablename__ = "tally_grant_generations"
+
+    actor_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    generation: Mapped[int]
+
+
+@event.listens_for(Base.metadata, "after_create")
+def _grant_and_proof_guards(metadata, connection, tables, **kw):
+    """Guard Core/bulk writes too. Install after the identity and Tally tables exist."""
+    dialect = connection.dialect.name
+    if dialect not in {"postgresql", "sqlite"}:
+        return
+    created = {t.name for t in tables}
+    sql = connection.exec_driver_sql
+    sqlite = dialect == "sqlite"
+
+    def install(name, table, timing, action, condition, body):
+        if sqlite:
+            sql(f"CREATE TRIGGER IF NOT EXISTS {name} {timing} {action} ON {table} "
+                f"FOR EACH ROW WHEN {condition} BEGIN {body} END")
+        else:
+            sql(f"CREATE OR REPLACE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                f"BEGIN {body} RETURN {'OLD' if action == 'DELETE' else 'NEW'}; END; $$")
+            sql(f"DROP TRIGGER IF EXISTS {name} ON {table}")
+            sql(f"CREATE TRIGGER {name} {timing} {action} ON {table} FOR EACH ROW "
+                f"WHEN ({condition}) EXECUTE FUNCTION {name}()")
+
+    if "tally_grant_generations" in created:
+        def bump(actor):
+            return (f"INSERT INTO tally_grant_generations (actor_id, generation) VALUES ({actor}, 1) "
+                    "ON CONFLICT (actor_id) DO UPDATE SET generation = tally_grant_generations.generation + 1;")
+
+        install("tally_user_grant", "users", "AFTER", "UPDATE",
+                "OLD.role <> NEW.role OR OLD.disabled <> NEW.disabled OR OLD.kind <> NEW.kind",
+                bump("NEW.id"))
+        install("tally_user_removed", "users", "AFTER", "DELETE", "TRUE", bump("OLD.id"))
+        install("tally_group_join", "group_members", "AFTER", "INSERT", "TRUE", bump("NEW.user_id"))
+        install("tally_group_leave", "group_members", "AFTER", "DELETE", "TRUE", bump("OLD.user_id"))
+        install("tally_group_move", "group_members", "AFTER", "UPDATE",
+                "OLD.user_id <> NEW.user_id OR OLD.group_id <> NEW.group_id", bump("OLD.user_id"))
+        install("tally_group_transfer", "group_members", "AFTER", "UPDATE",
+                "OLD.user_id <> NEW.user_id", bump("NEW.user_id"))
+
+    # An upgrade from the first normalized schema creates only the epoch
+    # table. Install the proof guard on its pre-existing obligations too.
+    if "tally_obligations" in created or "tally_grant_generations" in created:
+        # JSON array length alone cannot reject ["   "], mixed blanks or JSON nulls.
+        # Use the same Unicode whitespace set as str.strip() on both backends.
+        spaces = [*range(9, 14), *range(28, 33), 133, 160, 5760, *range(8192, 8203), 8232, 8233,
+                  8239, 8287, 12288]
+        if sqlite:
+            trim = "char(" + ",".join(map(str, spaces)) + ")"
+            guard = ("SELECT RAISE(ABORT, 'invalid tally evidence') WHERE json_type(NEW.evidence_refs) <> 'array' "
+                     "OR EXISTS (SELECT 1 FROM json_each(NEW.evidence_refs) "
+                     f"WHERE type <> 'text' OR length(trim(value, {trim})) = 0);")
+        else:
+            trim = " || ".join(f"chr({code})" for code in spaces)
+            guard = ("IF json_typeof(NEW.evidence_refs) <> 'array' OR EXISTS ("
+                     "SELECT 1 FROM json_array_elements(NEW.evidence_refs) AS refs(val) "
+                     f"WHERE json_typeof(val) <> 'string' OR btrim(val #>> '{{}}', {trim}) = '') THEN "
+                     "RAISE EXCEPTION 'invalid tally evidence' USING ERRCODE = '23514'; END IF;")
+        for action in ("INSERT", "UPDATE"):
+            install("tally_proof_" + action.lower(), "tally_obligations", "BEFORE", action,
+                    "NEW.status = 'satisfied' AND NEW.claim_kind IN ('factual', 'derived')", guard)

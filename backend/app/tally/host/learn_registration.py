@@ -152,7 +152,7 @@ def eligible_offer(state, m):
 
 def actions(state, m):
     if m["status"] == "withdrawn":
-        return ["restore"]
+        return ["register"] if m.get("re_review_required") else ["restore"]
     available = ["register"] if eligible_offer(state, m) else []
     if m["status"] == "confirmed":
         return [*available, "withdraw"]
@@ -247,6 +247,27 @@ def _selected_digest(result):
                    proof.get("membership"), proof.get("assurance")])
 
 
+def _exceptions(state, option, period, result, census):
+    from .learn_omissions import discrepancy
+    # The same comparison must survive a fresh read. Query IDs and action IDs
+    # change on every trial, while the reference, period and consequence must not.
+    trial = dict(feedback=dict(period=period, results=[result]), binding=digest([period, result.get("value")]))
+    comparison = discrepancy(state.get("reported"), trial, state["proposal"]["unit"])
+    if comparison:
+        comparison["observed"] = result.get("value")
+    original = state["mandate"]["original"]
+    return learn_dispositions.exceptions(dict(state, reconciliation=comparison, proposal=original), option, census)
+
+
+def check_trial_exceptions(state, signed):
+    agreement = RegistrationCommandV2.model_validate(signed["agreement"])
+    option = list(options(state["mandate"]))[agreement.variant_index]
+    feedback = state["trial"]["feedback"]
+    result, = feedback["results"]
+    current = _exceptions(state, option, feedback["period"], result, result.get("census", {}))
+    learn_dispositions.check_dispositions(current, agreement.exception_dispositions)
+
+
 async def _packet(s, p, task, request, packet_id):
     from . import access, learn_omissions, learn_signing, learning, trials
     state = task.state
@@ -263,12 +284,19 @@ async def _packet(s, p, task, request, packet_id):
     proposal = {**m["original"], "roster": control.get("roster")}
     preview = dict(state, proposal=proposal, control=control, observation=None)
     definitions, links, _ = await trials._plan(s, p, SimpleNamespace(id=task.id, revision=task.revision, state=preview))
+    if control["level"] == "L3":
+        from .learn_completeness import roster_range
+        dates = links["expected"].model_copy(update={"key": [], "fields": {}})
+        roster, _, _ = await learning.read_trial(s, p, {"expected": dates})
+        control["roster_range"] = roster_range(definitions[0], roster["expected"])
+        for d in definitions:
+            d.program.evidence["control"] = control
     raw, receipts, vector = await learning.read_trial(s, p, links, period=request.period)
     runs = [trials._result(d, raw, request.period) for d in definitions]
     for result, _ in runs:
         if "issue" in result:
             issue = result["issue"]
-            raise Refusal(issue["code"], issue["message"])
+            raise Refusal(**issue)
     results, witnesses = zip(*runs)
     index = request.variant_index
     definition, proof = definitions[index], results[index]["proof"]
@@ -285,7 +313,7 @@ async def _packet(s, p, task, request, packet_id):
     rendered, population = access.describe(access.business_graph(definition, glossary=glossary))
     census = learn_omissions.census(definition, raw["base"], request.period, witnesses[index],
                                    learn_omissions.fields(state))
-    exceptions = learn_dispositions.exceptions(state, option, census)
+    exceptions = _exceptions(state, option, request.period.wire(), results[index], census)
     evidence = digest([task.learning_head, vector, [r["content"] for r in receipts], results, census,
                        [ex.wire() for ex in exceptions]])
     packet = ReviewPacket(packet_id=packet_id, study_id=task.id, actor_id=task.actor_id, head_revision=task.revision,
@@ -365,6 +393,7 @@ def apply_selection(state, issue, choice, *, task_id, revision, action_id, actor
                       rule=execution(state["proposal"], 0))
         signed["policy"] = digest(policy(state, signed)["controls"])
         signed["registration_id"] = digest([task_id, m["version"], signed])
+        m.pop("re_review_required", None)
         m.update(signed=signed, status="confirmed")
         state["question"] = ""
     else:
@@ -591,11 +620,11 @@ def _record(uid, signed):
                               period=cmd["period"]).wire()
 
 
-def matches(row, task, signed):
+def matches(row, task, signed, *, allow_pending_review=False):
     fields = _record(task.id, signed)
-    return (row.status in ("pending_trial", "active") and not row.re_review_required
+    return (row.status in ("pending_trial", "active") and (allow_pending_review or not row.re_review_required)
             and all(getattr(row, k) == v for k, v in fields.items()
-                    if k not in ("created_at", "status", "sealed_trial_id")))
+                    if k not in ("created_at", "status", "sealed_trial_id", "re_review_required")))
 
 
 def _proofs(state, signed):
@@ -610,6 +639,7 @@ async def _obligations(s, key):
 
 
 async def verify_obligations(s, task, signed):
+    check_trial_exceptions(task.state, signed)
     rows = await _obligations(s, signed["registration_id"])
     expected = _proofs(task.state, signed)
     require(rows.keys() == expected.keys() and all(
@@ -624,7 +654,7 @@ async def persist(s, task, state, last):
     old = confirmed(task.state)
     if old and kind != "trial":
         row = await s.get(TallyRegistration, old["registration_id"], populate_existing=True)
-        require(row and matches(row, task, old), "registration_missing", "原登记已不可用。")
+        require(row and matches(row, task, old, allow_pending_review=True), "registration_missing", "原登记已不可用。")
         row.status = "withdrawn" if kind == "withdraw" else "superseded"
     signed = confirmed(state)
     if not signed:
@@ -660,6 +690,17 @@ async def persist(s, task, state, last):
     results = trial["feedback"]["results"]
     require(len(results) == 1 and signed["consequence"] == _selected_digest(results[0]),
             "consequence_changed", "审核后所选解释的实收对象或计算结果已变动，请重新核对。", status=409)
+    try:
+        check_trial_exceptions(state, signed)
+    except Refusal as exc:
+        if exc.code not in ("exception_coverage", "exception_limit"):
+            raise
+        # Retain the fresh observation and discrepancy. A retry or restoring
+        # the old agreement cannot silently erase a newly reported difference.
+        row.status, row.sealed_trial_id, row.re_review_required = "pending_trial", None, True
+        for obligation in (await _obligations(s, key)).values():
+            obligation.status, obligation.evidence_refs, obligation.revision = "pending", [], last["revision"]
+        return
     from .learn_inventory import audit
     inventory = audit(task.id, state, signed)
     require(not inventory["rejected"] and not inventory["unproved_columns"]

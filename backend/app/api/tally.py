@@ -18,7 +18,7 @@ from app.db.models_tally import (
 from app.tally.contracts import (
     AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, require,
 )
-from app.tally.host import learn_library, learn_preflight, learn_registration
+from app.tally.host import learn_completeness, learn_library, learn_preflight, learn_registration
 from app.tally.v2_contracts.host_storage import RegistrationCommandV2, ReviewPacket
 from app.tally.host import (
     actions, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
@@ -170,7 +170,8 @@ async def draft_view(s: AsyncSession, draft: TallyDraft, *, full: bool = True) -
         definition, population = describe(DefinitionGraph.model_validate(draft.definition))
         rendered.update(rendered_definition=definition, rendered_population=population)
     return {**rendered, "id": draft.id, "author": draft.actor, "created_at": draft.created_at.isoformat(),
-            "trust_label": draft.definition.get("provenance", {}).get("evidence", {}).get("trust_label"),
+            "trust_label": (draft.definition.get("provenance", {}).get("evidence", {}).get("trust_label")
+                            or learn_completeness.label("L1")),
             "name": draft.definition.get("model", draft.definition)["name"], "impact": draft.impact, "fingerprint": draft.fingerprint,
             "reviews": await governance.reviews(s, draft.id), "model_revision": draft.model_revision,
             "binding_revision": draft.binding_revision, **({"definition": draft.definition} if full else {})}
@@ -241,7 +242,8 @@ async def resolve_question(body: questions.Question, s: Session, p: Actor) -> Js
 
 @router.post("/plan")
 async def plan(body: Request, s: Session, p: Actor) -> Json:
-    return records.public_plan((await service.prepare(s, p, body)).plan, builder=p.at_least("builder"))
+    planned = await service.prepare(s, p, body)
+    return records.public_plan(planned.plan, builder=p.at_least("builder"), definition=planned.release.d)
 
 
 @router.post("/execute")
@@ -310,7 +312,7 @@ async def reanalyze(body: Reanalyze, s: Session, p: Actor) -> Json:
 @router.post("/records/{uid}/supplement/plan")
 async def plan_supplement(uid: str, body: AnalysisOptions, s: Session, p: Actor) -> Json:
     planned, _, _ = await followup.supplement_plan(s, p, uid, body)
-    return records.public_plan(planned.plan, builder=p.at_least("builder"))
+    return records.public_plan(planned.plan, builder=p.at_least("builder"), definition=planned.release.d)
 
 
 @router.post("/records/{uid}/supplement")
@@ -474,6 +476,11 @@ async def preflight_learning(body: learn_preflight.Request, p: Actor) -> Json:
 @router.post("/learning")
 async def start_learning(s: Session, p: Actor, body: learning.Begin) -> Json:
     return await learning.begin(s, p, body)
+
+
+@router.post("/learning/manual")
+async def start_manual_study(s: Session, p: Actor, body: learning.ManualStudy) -> Json:
+    return await learning.begin_manual(s, p, body)
 
 
 @router.get("/learning/{uid}")

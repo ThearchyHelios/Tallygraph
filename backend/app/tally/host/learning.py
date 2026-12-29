@@ -42,6 +42,14 @@ class Begin(Permission):
     sources: list[Source] = Field(min_length=1, max_length=12)
 
 
+class ManualStudy(Contract):
+    """Author an executable proposal without sending materials to a model."""
+    materials: Annotated[str, StringConstraints(strip_whitespace=False, min_length=5, max_length=24000)]
+    zone: str = Field(min_length=1, max_length=80)
+    sources: list[Source] = Field(min_length=1, max_length=12)
+    proposal: Proposal
+
+
 class Continue(Permission):
     retry_format: StrictBool = False
     revision: StrictInt = Field(ge=1)
@@ -176,7 +184,10 @@ def validate_proposal(obj, tables, text):
             # Day is always in the composite identity. Idempotently factor it out.
             link["keys"] = [col for col in link["keys"] if col != link["day"]]
             normalized.append(kind)
-    prop = Proposal.model_validate(obj)
+    return _validate_rules(Proposal.model_validate(obj), catalog, text, normalized)
+
+
+def _validate_rules(prop, catalog, text, normalized):
     locations = []
     for link in (prop.fact, prop.roster):
         if link:
@@ -233,6 +244,10 @@ async def study(s, p, uid, revision=None):
     require(revision is None or row.revision == revision, "stale_study", "任务已有更新，请刷新。", status=409)
     await learning_turn.scope(s, p, row.state)
     await _refresh(s, row, p)
+    if row.journal:
+        from sqlalchemy.orm.attributes import set_committed_value
+        from .learning_events import StudyState
+        set_committed_value(row, "state", StudyState(row.state, row.journal))
     return row
 
 
@@ -291,8 +306,11 @@ def view(row):
         if registration:
             if active := getattr(row, "registration", None):
                 registration.update(lifecycle=active.status, assurance_level=active.assurance_level,
-                                    sealed_trial_id=active.sealed_trial_id)
+                                    sealed_trial_id=active.sealed_trial_id, re_review_required=active.re_review_required)
                 result["trust_label"] = learn_completeness.label(active.assurance_level if submit else "L1")
+                if active.re_review_required:
+                    progress.update(reason="本次试算出现了新的差异。", resume="请重新生成审核包，核对差异后再登记。",
+                                    trial_readonly=True)
             pending = learn_completeness.observation_scope(facts)
             progress.update(registration=registration, issue_id=registration["issue_id"],
                             observation_allowed=bool(enabled and pending is not None and not facts.get("question")),
@@ -455,6 +473,8 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
                 from ..contracts import Period
                 require(signed["authority"] == await learn_signing.authority(s, p, state),
                         "grant_changed", "原登记授权已失效，请重新登记。", status=403)
+                require(not getattr(row.registration, "re_review_required", False), "exception_coverage",
+                        "试算发现新的差异，请重新生成审核包并处理。")
                 registered = Period.model_validate(signed["agreement"]["period"])
                 require(period is None or period == registered, "period_changed", "期间变更需要重新登记。")
                 period = registered
@@ -477,6 +497,8 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
                         if choice.action == "register" else None)
             state.pop("inquiry", None)
             state["interview_open"] = False
+            if choice.action == "withdraw" and getattr(row.registration, "re_review_required", False):
+                state["mandate"]["re_review_required"] = True
             learn_registration.apply_selection(
                 state, request.issue_id, choice, task_id=turn.uid, revision=turn.revision,
                 action_id=turn.action_id, actor=identity(p), verified=verified,
@@ -511,6 +533,21 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
         raise
     finally:
         invocation_meter.reset(token)
+
+
+async def begin_manual(s, p, request: ManualStudy):
+    """Manual authors use the same packet, sealed trial and two reviews as other studies."""
+    from . import learn_preflight
+    manager(p)
+    calendar = learn_preflight.start(request)
+    catalog = await tables(s, request.sources, p)
+    try:
+        rules = _validate_rules(request.proposal, catalog, request.materials, [])
+    except agent.Repair as exc:
+        raise Refusal("invalid_mapping", str(exc)) from None
+    state = dict(object="m_" + new_id(), tables=catalog, zone=calendar.zone, materials=request.materials,
+                 authorship="manual", **rules)
+    return await save(s, p, None, state)
 
 
 async def begin(s, p, request: Begin):

@@ -7,8 +7,9 @@ import unittest
 from contextlib import closing
 from unittest.mock import patch
 
+import pytest
 from pydantic import ValidationError
-from sqlalchemy import event, select, update
+from sqlalchemy import delete, event, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.api import tally as api
@@ -17,18 +18,19 @@ from app.core.config import settings
 from app.data import table_versions
 from app.db.base import new_id
 from app.db.models import DataSource, SourceSnapshot, User
-from app.db.models_identity import AuditEvent
+from app.db.models_identity import AuditEvent, Group, GroupMember
 from app.db.models_tally import (
     TallyDependencyEdge, TallyLearningEvent, TallyObligation, TallyRegistration, TallyRelease, TallyStudy,
 )
 from app.tally.contracts import Period, Refusal, digest
 from app.tally.host import (
-    access, governance, learn_library, learn_registration as registry, learning, probing, records,
+    access, governance, learn_library, learn_registration as registry, learn_signing, learning, probing, records,
     revision, service, trials,
 )
 from app.tally.tsm import graph
 from app.tally.v2_contracts.tsm_ir import DefinitionGraph
 from tests import test_tally_m1_registration as fixtures
+from tests.test_tally_learning_runtime import task as runtime_task  # pytest fixture
 
 
 command = fixtures.packet_command
@@ -63,7 +65,7 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
         self.choices.append(learning.Source(source_id=spare.id, table=next(iter(spare.schema_cache["tables"]))))
         with self.transport(fixtures.proposed()):
             study = await learning.begin(self.s, self.actor, self.request())
-        rel, _, _ = await self.publish(study, "L3", check_drift=True)
+        rel, _, _ = await self.publish(study, "L3")
         # Re-encode the actual publication in the historical learned format.
         legacy = rel.d.wire()
         legacy["program"]["rule"]["meaning"] = "MISLEADING V1"
@@ -71,6 +73,10 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
         rel.row.manifest = dict(rel.row.manifest, definition=legacy, format=graph.FORMAT)
         rel.row.fingerprint = digest(rel.row.manifest)
         await self.s.commit()
+        self.assertIsNotNone(await access.authorize(self.s, self.actor, rel.row.id, historical=True))
+        with self.assertRaises(Refusal) as archived:
+            await access.authorize(self.s, self.actor, rel.row.id, purpose="explore")
+        self.assertEqual(archived.exception.code, "assurance_required")
         for refresh in (False, True):
             fork = await revision.fork(self.s, self.actor, rel.row.id, revision.Revise(refresh=refresh))
             self.assertNotIn("MISLEADING", fork["materials"])
@@ -93,9 +99,9 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
             study = await learning.begin(self.s, self.actor, self.request())
         await self.publish(study, "L3", reviewer=reviewer)
 
-    async def publish(self, study, level, batch=None, continuity=None, *, check_drift=False, reviewer=None):
+    async def approved(self, study, level, batch=None, continuity=None, *, reviewer=None, readers=None):
         uid = study["id"]
-        period = Period(start="2026-01-01", end="2026-01-03")
+        period = Period(start="2026-01-01", end="2026-01-03" if level == "L2" else "2026-01-02")
         packet = await registry.build_review_packet(self.s, self.actor, uid,
                          registry.PacketRequest(variant_index=0, revision=study["revision"], period=period, batch=batch))
         self.assertEqual(packet.achieved_assurance, level)
@@ -117,7 +123,7 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({r["execution_id"] for r in trial["receipts"]}, {reg.sealed_trial_id})
         self.assertEqual(trial["feedback"]["period"], period.wire())
         receipt = trial["feedback"]["results"][0]["proof"]["assurance"]
-        self.assertEqual(receipt["verified_empty_days"], ["2026-01-02"])
+        self.assertEqual(receipt["verified_empty_days"], ["2026-01-02"] if level == "L2" else [])
         self.assertEqual(receipt["missing_days"], [])
         study_row = await self.s.get(TallyStudy, uid)
         self.assertNotIn("learning_events", study_row.state)
@@ -129,7 +135,8 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({o.claim_kind for o in proofs}, {"normative", "derived", "factual", "hypothetical"})
         self.assertTrue(all(o.status == "satisfied" and o.evidence_refs for o in proofs))
         draft = await trials.decide(self.s, self.actor, uid, trials.Decision(
-            revision=3, request_id=new_id(), basis="Q", independent=level == "L3", index=0, continuity=continuity))
+            revision=3, request_id=new_id(), basis="Q", independent=level == "L3", index=0, continuity=continuity,
+            readers=readers or []))
         approved = await api.draft_view(self.s, draft)
         self.assertTrue(approved["trust_label"].startswith(level))
         self.assertEqual(approved["rendered_definition"], packet.rendered_definition)
@@ -137,19 +144,17 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
             await governance.review(self.s, reviewer or self.actor, draft.id, step=step, reason="Confirmed",
                                     fingerprint=draft.fingerprint)
         await self.unrelated_upload()
-        if check_drift:
-            async with self.s.begin_nested() as savepoint:
-                await self.s.execute(update(SourceSnapshot).where(
-                    SourceSnapshot.id == study["tables"]["T1"]["snapshot_id"]).values(db_sha256="0" * 64))
-                with self.assertRaises(Refusal) as stale:
-                    await governance.publish(self.s, self.actor, draft.id)
-                self.assertIn(stale.exception.code, ("stale_learning", "approval_drift", "snapshot_expired"))
-                await savepoint.rollback()
+        return draft, checked, period
+
+    async def publish(self, study, level, batch=None, continuity=None, *, reviewer=None, readers=None):
+        draft, checked, period = await self.approved(
+            study, level, batch, continuity, reviewer=reviewer, readers=readers)
         rel = await governance.publish(self.s, reviewer or self.actor, draft.id)
         self.assertIsNotNone(await self.s.get(TallyRelease, rel.row.id))
         v2 = DefinitionGraph.model_validate(rel.row.manifest["definition"])
         self.assertEqual(v2.assurance.minimum_publish_level, level)
         self.assertTrue(rel.row.manifest["trust_label"].startswith(level))
+        self.assertEqual(rel.row.manifest["trust_label"], access.publication_label(draft.definition))
         q = service.Request(release_id=rel.row.id, period=period, operations=["C01"])
         plan = await service.prepare(self.s, self.actor, q)
         rid = await service.execute(self.s, self.actor, q, plan_id=plan.plan["plan_id"], key=new_id())
@@ -168,7 +173,7 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
             id=new_id(), name=new_id(), kind="sqlite", readonly=True, origin="upload")
         await table_versions.publish_upload(self.s, src, f"other\n{new_id()}\n".encode(), "other.csv")
 
-    async def live(self):
+    async def live(self, *, quote="αβ"):
         path = settings.data_dir / "events.sqlite"
         with closing(sqlite3.connect(path)) as conn, conn:
             conn.executescript("""
@@ -189,10 +194,11 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
         self.choices = [learning.Source(source_id=src.id, table=k) for k in schema]
         proposal = fixtures.proposed()
         proposal.update(roster=None, axes={"x": "区域"}, question="选择收入还是成本？")
-        proposal["variants"] = [dict(meaning="MISLEADING", quote="αβ", population=None,
+        proposal["variants"] = [dict(meaning="MISLEADING", quote=quote, population=None,
                                     left=dict(op="sum", field=measure, where=dict(field="status", op="eq",
                                                                                 values=[value])), right=None)
                                 for measure, value in [("revenue", "paid"), ("cost", "refunded")]]
+        self.live_proposal = proposal
         with self.transport(proposal):
             study = await learning.begin(self.s, self.actor, self.request())
         return study, dict(table="T2", day="d", count="n")
@@ -320,7 +326,10 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reg.status, "active")
 
     async def test_live_change_requires_a_new_review(self):
-        study, batch = await self.live()
+        first, batch = await self.live()
+        await self.publish(first, "L2", batch)
+        with self.transport(self.live_proposal):
+            study = await learning.begin(self.s, self.actor, self.request())
         request = registry.PacketRequest(revision=1, variant_index=0, batch=batch,
                                          period=Period(start="2026-01-01", end="2026-01-03"))
         packet = await registry.build_review_packet(self.s, self.actor, study["id"], request)
@@ -332,7 +341,8 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(changed.exception.code, "consequence_changed")
         row = await self.s.get(TallyStudy, study["id"], populate_existing=True)
         self.assertEqual(row.revision, 2)
-        self.assertEqual((await self.s.scalar(select(TallyRegistration))).status, "pending_trial")
+        self.assertEqual((await self.s.scalar(select(TallyRegistration).where(
+            TallyRegistration.study_id == study["id"]))).status, "pending_trial")
 
     async def test_scoped_approval_and_d3(self):
         with self.transport(fixtures.proposed()):
@@ -355,3 +365,236 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
                 await registry.build_review_packet(self.s, self.actor, live["id"], registry.PacketRequest(
                     revision=1, variant_index=0, period=Period(start="2026-01-01", end="2026-01-03"), batch=batch))
             self.assertEqual(denied.exception.code, "assurance_floor")
+
+    async def start(self):
+        with self.transport(fixtures.proposed()):
+            return await learning.begin(self.s, self.actor, self.request())
+
+    async def test_approval_bound_to_source_snapshot(self):
+        await self.publish(await self.start(), "L3")
+        study = await self.start()
+        draft, _, _ = await self.approved(study, "L3")
+        await self.s.execute(update(SourceSnapshot).where(
+            SourceSnapshot.id == study["tables"]["T1"]["snapshot_id"]).values(db_sha256="0" * 64))
+        with self.assertRaises(Refusal) as stale:
+            await governance.publish(self.s, self.actor, draft.id)
+        self.assertIn(stale.exception.code, ("stale_learning", "approval_drift", "snapshot_expired"))
+        self.assertIsNone(await self.s.scalar(select(TallyRelease).where(TallyRelease.draft_id == draft.id)))
+
+    async def test_no_manual_bypass_or_unlabelled_publication(self):
+        from copy import deepcopy
+        from app.tally.tsm.binding import Definition
+        with patch.dict("os.environ", {"AGENTLAB_TALLY_ENTERPRISE_FLOOR": "L3"}):
+            typed = learning.validate_proposal(fixtures.proposed(), self.state["tables"], self.state["materials"])
+            authored = await api.start_manual_study(self.s, self.actor, learning.ManualStudy(
+                sources=self.choices, zone="UTC", materials=self.state["materials"], proposal=typed["proposal"]))
+            self.assertEqual(authored["authorship"], "manual")
+            rel, _, _ = await self.publish(authored, "L3")
+            study = await self.start()
+            d = graph.compile_rule(await learning.study(self.s, self.actor, study["id"]), 0, "owner")
+            manual = Definition.model_validate(dict(model=d.model.wire(), binding=d.binding.wire()))
+            draft = await governance.submit(self.s, manual, self.actor, expected=None)
+            for step in ("model", "binding"):
+                await governance.review(self.s, self.actor, draft.id, step=step, reason="核对通过",
+                                        fingerprint=draft.fingerprint)
+            with self.assertRaises(Refusal) as blocked:
+                await governance.publish(self.s, self.actor, draft.id)
+            self.assertEqual(blocked.exception.code, "assurance_required")
+            self.assertIsNone(await self.s.scalar(select(TallyRelease).where(TallyRelease.draft_id == draft.id)))
+            for label in ("", "  ", "L2"):
+                data = deepcopy(rel.row.manifest["definition"])
+                data["provenance"]["evidence"]["trust_label"] = label
+                with self.assertRaises(Refusal) as missing:
+                    access.publication_label(data)
+                self.assertEqual(missing.exception.code, "trust_label")
+
+    async def test_floor_raised_after_l2_approval(self):
+        first, batch = await self.live()
+        await self.publish(first, "L2", batch)
+        with self.transport(self.live_proposal):
+            study = await learning.begin(self.s, self.actor, self.request())
+        draft, _, _ = await self.approved(study, "L2", batch)
+        with patch.dict("os.environ", {"AGENTLAB_TALLY_ENTERPRISE_FLOOR": "L3"}):
+            with self.assertRaises(Refusal) as blocked:
+                await governance.publish(self.s, self.actor, draft.id)
+        self.assertEqual(blocked.exception.code, "assurance_floor")
+        self.assertIsNone(await self.s.scalar(select(TallyRelease).where(TallyRelease.draft_id == draft.id)))
+
+    async def test_only_inside_pinned_roster_range_can_be_verified_empty(self):
+        self.choices = []
+        for name, header in (("facts", "d,k"), ("roster", "day,id")):
+            src = DataSource(id=new_id(), name=name, kind="sqlite", readonly=True, origin="upload")
+            content = (header + "\n2026-01-01,a\n2026-01-03,b\n").encode()
+            await table_versions.publish_upload(self.s, src, content, name + ".csv")
+            await self.s.refresh(src)
+            self.choices.append(learning.Source(source_id=src.id, table=next(iter(src.schema_cache["tables"]))))
+        rel, _, _ = await self.publish(await self.start(), "L3")
+
+        async def read(period):
+            request = service.Request(release_id=rel.row.id, operations=["C01"], period=period)
+            plan = await service.prepare(self.s, self.actor, request)
+            rid = await service.execute(self.s, self.actor, request, plan_id=plan.plan["plan_id"], key=new_id())
+            return await records.present(self.s, self.actor, rid)
+
+        holiday = await read(Period(start="2026-01-02", end="2026-01-03"))
+        point, = holiday["observations"].values()
+        self.assertEqual(point["assurance"]["verified_empty_days"], ["2026-01-02"])
+        self.assertEqual(point["parent"]["value"], "0")
+        outside = Period(start="2035-01-17", end="2035-01-18")
+        with self.assertRaises(Refusal) as denied:
+            await read(outside)
+        self.assertEqual(denied.exception.code, "missing_days")
+        self.assertEqual(denied.exception.details["missing_days"], ["2035-01-17"])
+        self.assertEqual(denied.exception.details["verified_empty_days"], [])
+        fresh = await self.start()
+        with self.assertRaises(Refusal) as blocked:
+            await registry.build_review_packet(self.s, self.actor, fresh["id"],
+                registry.PacketRequest(revision=1, variant_index=0, period=outside))
+        self.assertEqual(blocked.exception.code, "missing_days")
+        self.assertEqual(blocked.exception.details, dict(missing_days=["2035-01-17"], verified_empty_days=[]))
+
+    async def test_new_discrepancy_requires_new_review_before_activation(self):
+        await self.publish(await self.start(), "L3")
+        fresh = await self.start()
+        uid = fresh["id"]
+        agreement = await fixtures.review_command(self.s, self.actor, fresh)
+        await registry.register_v2(self.s, self.actor, agreement)
+        reported = dict(source="ledger", version="v1", position="A1", period=agreement.period, unit="u", value="999")
+        observed = await trials.trial(self.s, self.actor, uid,
+                                      trials.Trial(revision=2, request_id=new_id(), reported=reported))
+        self.assertEqual(observed["trial"]["feedback"]["results"][0]["value"], "2")
+        self.assertEqual(observed["reconciliation"]["status"], "different")
+        self.assertFalse(observed["progress"]["can_submit"])
+        self.assertTrue(observed["progress"]["registration"]["re_review_required"])
+        row = await self.s.scalar(select(TallyRegistration).where(TallyRegistration.study_id == uid))
+        self.assertEqual((row.status, row.sealed_trial_id, row.re_review_required), ("pending_trial", None, True))
+        with self.assertRaises(Refusal):
+            await trials.decide(self.s, self.actor, uid, trials.Decision(
+                revision=3, request_id=new_id(), basis="Q", independent=True, index=0))
+        with self.assertRaises(Refusal) as blocked:
+            await trials.trial(self.s, self.actor, uid, trials.Trial(
+                revision=3, request_id=new_id(), reported=dict(reported, value="2")))
+        self.assertEqual(blocked.exception.code, "exception_coverage")
+        packet = await registry.build_review_packet(self.s, self.actor, uid, registry.PacketRequest(
+            revision=3, variant_index=0, period=agreement.period))
+        self.assertTrue(any(e.kind == "domain_anomaly" and "999" in e.summary and "2" in e.summary
+                            for e in packet.exceptions))
+        self.assertEqual(len(packet.exceptions), len(agreement.exception_dispositions) + 1)
+        renewed = await registry.register_v2(self.s, self.actor, command(packet))
+        self.assertFalse(renewed["progress"]["can_submit"])
+        checked = await trials.trial(self.s, self.actor, uid, trials.Trial(revision=4, request_id=new_id()))
+        self.assertTrue(checked["progress"]["can_submit"])
+        await self.s.refresh(row)
+        self.assertEqual(row.status, "superseded")
+        # A different value requires a new decision even after a successful seal.
+        changed = await trials.trial(self.s, self.actor, uid, trials.Trial(
+            revision=5, request_id=new_id(), reported=dict(reported, value="998")))
+        self.assertFalse(changed["progress"]["can_submit"])
+        self.assertTrue(changed["progress"]["registration"]["re_review_required"])
+        decision = changed["progress"]["registration"]
+        withdrawn = await learning.respond(self.s, self.actor, uid, learning.Continue(
+            revision=changed["revision"], request_id=new_id(), issue_id=decision["issue_id"],
+            selection=dict(action="withdraw", version=decision["version"],
+                           registration_id=decision["receipt"]["registration_id"])))
+        self.assertEqual(withdrawn["progress"]["registration"]["actions"], ["register"])
+
+    async def test_grant_revocation_is_permanent_and_scoped(self):
+        await self.publish(await self.start(), "L3")
+        item = await self.start()
+        uid = self.actor.user_id
+        state = (await learning.study(self.s, self.actor, item["id"])).state
+        old = await fixtures.review_command(self.s, self.actor, item)
+
+        async def current():
+            return await learn_signing.scoped_authority(self.s, self.actor, state)
+
+        first = await current()
+        await self.s.execute(update(User).where(User.id == uid).values(display_name="new label"))
+        self.s.add(AuditEvent(action="user.update", subject_kind="user", subject_id=uid))
+        await self.s.commit()
+        self.assertEqual(first, await current())
+        for role in ("user", "admin"):
+            await self.s.execute(update(User).where(User.id == uid).values(role=role))
+            await self.s.commit()
+        second = await current()
+        self.assertEqual(second.grant_generation, first.grant_generation + 2)
+        self.assertNotEqual(first.digest, second.digest)
+        with self.assertRaises(Refusal) as revoked:
+            await registry.register_v2(self.s, self.actor, old)
+        self.assertEqual(revoked.exception.code, "packet_changed")
+        group = Group(name="test-grant")
+        self.s.add(group)
+        await self.s.flush()
+        self.s.add(GroupMember(group_id=group.id, user_id=uid))
+        await self.s.commit()
+        await self.s.execute(delete(GroupMember).where(GroupMember.user_id == uid))
+        await self.s.commit()
+        third = await current()
+        self.assertEqual(third.grant_generation, second.grant_generation + 2)
+        self.assertNotEqual(second.digest, third.digest)
+
+    async def test_reader_gets_only_logical_plan_and_obligations(self):
+        reader = User(username="reader", kind="person", role="user")
+        self.s.add(reader)
+        await self.s.commit()
+        person = await access.resolve_person(self.s, uid=reader.id)
+        self.state["materials"] = "revenue status paid"
+        study, batch = await self.live(quote=self.state["materials"])
+        rel, _, _ = await self.publish(study, "L2", batch, readers=[reader.username])
+        request = service.Request(release_id=rel.row.id, operations=["C01"],
+                                  period=Period(start="2026-01-01", end="2026-01-02"))
+        full = await api.plan(request, self.s, self.actor)
+        self.assertIn("revenue", full["context"]["obligations"]["types"])
+        self.assertEqual(access.descriptor(rel, self.actor)["basis"], self.state["materials"])
+        plan = await api.plan(request, self.s, person)
+        rid = await service.execute(self.s, person, request, plan_id=plan["plan_id"], key=new_id())
+        result = await records.present(self.s, person, rid)
+        self.assertTrue((await service.verify(self.s, person, rid))["verified"])
+        self.assertNotIn(self.state["materials"], json.dumps(result, ensure_ascii=False))
+        for data in (plan, result):
+            public = (data.get("plan") or data)["context"]["obligations"]
+            self.assertIn("收入", public["rendered_definition"])
+            self.assertIn("已支付", public["rendered_definition"])
+            for raw in ("revenue", "status", "paid"):
+                self.assertNotIn(raw, json.dumps(public, ensure_ascii=False))
+                self.assertNotIn('"' + raw + '"', json.dumps(data, ensure_ascii=False).replace('"status":', ''))
+
+    async def test_bulk_obligations_reject_blank_or_nontext_evidence(self):
+        await self.publish(await self.start(), "L3")
+        for kind in ("factual", "derived"):
+            row = await self.s.scalar(select(TallyObligation).where(TallyObligation.claim_kind == kind))
+            valid = dict(study_id=row.study_id, revision=row.revision, control_key=new_id(), claim_kind=kind,
+                         status="satisfied", evidence_refs=["known"])
+            await self.s.execute(insert(TallyObligation).values(**valid))
+            for refs in ([], [""], [" "], ["\t\n"], ["\u3000"], ["known", " "], [None], [0], {}):
+                with self.subTest(kind=kind, refs=refs):
+                    with self.assertRaises(IntegrityError):
+                        async with self.s.begin_nested():
+                            await self.s.execute(insert(TallyObligation).values(**dict(valid, evidence_refs=refs)))
+                    with self.assertRaises(IntegrityError):
+                        async with self.s.begin_nested():
+                            await self.s.execute(update(TallyObligation).where(
+                                TallyObligation.id == row.id).values(evidence_refs=refs))
+
+
+@pytest.mark.asyncio
+async def test_metering_reopens_normalized_events_without_inline_history(runtime_task, monkeypatch):
+    from tests.m6_metering import manual_pair, reopen, runtime_pair, watch
+    plan = dict(name="备选", unit="项", axes={}, fact=dict(table="T1", keys=["seq"], day="day"),
+                roster=dict(table="T2", keys=["seq"], day="day"), question="是否仅计编号 9？", variants=[
+                    dict(meaning="部分", quote="编号 9", left=dict(op="count"),
+                         population=dict(field="seq", op="eq", values=[9])),
+                    dict(meaning="全部", quote="所有记录", left=dict(op="count"))])
+    calls = watch(monkeypatch)
+    flow, view = await runtime_pair(runtime_task, plan, monkeypatch)
+    initial = await reopen(flow, view, calls, reads=1, hits=0, queries=1, rows=6)
+    days = initial.state["trial"]["feedback"]["period"]
+    _, measured, pair = await manual_pair(flow, initial, calls, period=days, reads=2, hits=0,
+                                          queries=2, rows=12)
+    assert pair.results == measured.results
+    async with flow.sessions() as s:
+        row = await learning.study(s, flow.actor, view["id"])
+        assert "learning_events" not in row.state
+        assert "learning_events" not in json.loads(json.dumps(row.state))
+        assert row.state["learning_events"] == pair.events
+        assert not s.dirty

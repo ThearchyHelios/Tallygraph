@@ -10,6 +10,7 @@ export type Option = {
 }
 export type Registration = {
   lifecycle?: 'pending_trial' | 'active'
+  re_review_required?: boolean
   enterprise_floor?: 'L2' | 'L3'
   assurance_level?: 'L2' | 'L3'
   issue_id: string
@@ -60,6 +61,8 @@ export function registrationView(item: Data): Registration | undefined {
   if (historical(item) || !id(item.id) || !Number.isSafeInteger(item.revision) || item.revision < 1 ||
     !r || !id(r.issue_id) || (item.progress.issue_id && r.issue_id !== item.progress.issue_id) ||
     !id(r.version) || !['open', 'confirmed', 'withdrawn', 'deferred'].includes(r.status) ||
+    (r.re_review_required != null && (typeof r.re_review_required !== 'boolean' ||
+      (r.re_review_required && r.lifecycle !== 'pending_trial'))) ||
     !Array.isArray(r.actions) || !Array.isArray(r.options) || (r.period != null && !interval(r.period))) return
   const receipt = r.receipt
   if (receipt != null && (receipt.revision !== item.revision || !id(receipt.action_id) ||

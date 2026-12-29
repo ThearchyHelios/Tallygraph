@@ -284,7 +284,7 @@ def _meaning(c, model):
             "replace": "替换前次整组条件", "connective": "无执行作用，须核对这里是否遗漏限定、否定或目标"}[c.use]
 
 
-def _preview(text, reading, q, rel, previous, prior, day, plan, *, legacy=False):
+def _preview(text, reading, q, rel, previous, prior, day, plan, *, legacy=False, archived=False):
     model = rel.d.model
     routes = destinations(reading, q, model)
     segments, offset = [], 0
@@ -314,7 +314,9 @@ def _preview(text, reading, q, rel, previous, prior, day, plan, *, legacy=False)
     goal = "explain" if contribution(model) in q.operations else "compare" if q.reference else "value"
     scope = "所列筛选共同作用于每个实际期间及全部计算输入，不单独改写任一分量。"
     visible = isinstance(rel.d, Scoped) and not legacy
-    description, population = (access.describe(rel.d) if visible
+    render = access.archived_description if archived else access.describe
+    marker = {"execution_view": access.ARCHIVED_VIEW} if archived else {"glossary_version": access.GLOSSARY_VERSION}
+    description, population = (render(rel.d) if visible
                                else (model.description, model.population))
     summary = title(q, model, description=description)
     summary.extend(["总体　" + population, scope])
@@ -347,7 +349,7 @@ def _preview(text, reading, q, rel, previous, prior, day, plan, *, legacy=False)
                      logic=_logic(q), scope=scope, operations=plan["required"], sources=plan["sources"],
                      path=plan["path"], inheritance=inheritance)
     return dict(schema=4, text=text, release_id=q.release_id, version=rel.row.version,
-                **({"glossary_version": access.GLOSSARY_VERSION} if visible else {}),
+                **(marker if visible else {}),
                 learned=isinstance(rel.d, Scoped), zone=rel.d.binding.calendar.zone, today=day,
                 previous=previous, segments=segments, summary=summary, execution=execution)
 
@@ -370,7 +372,8 @@ def _restore(trace, rel, sources):
     body = SimpleNamespace(text=preview["text"], source_ids=sources)
     q = assemble(reading, body, rel, old)
     expected = _preview(body.text, reading, q, rel, trace["previous"], old, preview["today"], trace["binding"],
-                        legacy="glossary_version" not in preview)
+                        legacy="glossary_version" not in preview and "execution_view" not in preview,
+                        archived=preview.get("execution_view") == access.ARCHIVED_VIEW)
     require(expected == preview and trace["manifest"] == rel.row.fingerprint
             and trace["request_hash"] == digest(q.wire()) and trace["summary"] == expected["summary"]
             and trace["routes"] == destinations(reading, q, rel.d.model),

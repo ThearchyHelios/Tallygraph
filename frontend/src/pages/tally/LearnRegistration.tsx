@@ -123,7 +123,7 @@ function Preview({ item, view, option, submit }: { item: Data; view: Registratio
         {level === 'L2' ? column('当日应报总数', 'count', count) :
           keys.map((_, i) => column('第 ' + (i + 1) + ' 个业务键', String(i), joinKeys[i]))}
       </div> : <p role="status">当前任务没有符合条件的表。请在新任务中同时选择明细和核对依据。</p>}
-      <p>{level === 'L2' ? '每天都须有控制记录，休息日请提供零值。' : '按日期和业务键核对。清单和明细均无记录的日期可为空。'}</p>
+      <p>{level === 'L2' ? '每天都须有控制记录，休息日请提供零值。' : '按日期和业务键核对。仅清单覆盖期内、清单和明细均无记录的日期可为空。'}</p>
       <div className="tg-line"><button type="button" className="btn" disabled={!ready}
         onClick={preview}>{job.busy ? '正在核对…' : '查看影响与例外'}</button><ErrorLine message={job.error} /></div>
     </fieldset>
@@ -142,8 +142,9 @@ export function LearnRegistration({ item, view, blocked, submit }: {
   return <fieldset disabled={blocked} className="tg-panel tg-stack">
     <legend>本任务登记 · {status[view.status]}</legend>
     {view.period && <p>{view.period.start} 至 {view.period.end}（不含截止日） · {item.trust_label}</p>}
-    {view.lifecycle === 'pending_trial' && <p role="status">等待按登记期间重新试算，暂不能送审。</p>}
-    {view.actions.includes('register') && <details className="tg-details" open={view.status !== 'confirmed'}>
+    {view.re_review_required ? <p role="alert">试算发现新的差异。请重新查看影响与例外并登记，再按登记期间试算。</p> :
+      view.lifecycle === 'pending_trial' && <p role="status">等待按登记期间重新试算，暂不能送审。</p>}
+    {view.actions.includes('register') && <details className="tg-details" open={view.re_review_required || view.status !== 'confirmed'}>
       <summary>{view.status === 'confirmed' ? '改选并替代当前登记' : '核对业务定义'}</summary>
       <div className="tg-stack">
         <Field label="选择候选解释"><select className="field" value={id} onChange={e => choose(e.target.value)}>

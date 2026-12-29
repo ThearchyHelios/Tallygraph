@@ -100,8 +100,8 @@ def vocabulary(d, labels=None):
         name = metadata.get("display_name") or roles.get(field) or names.get(field.casefold())
         codes = dict(metadata.get("codebook", {}))
         for v in literals.get(field, []):
-            if isinstance(v, str) and spec.kind in ("identity", "text", "code") and v not in codes:
-                codes[v] = "编码 " + digest(v)[:8]
+            if not codes.get(str(v)) or codes.get(str(v)) == str(v):
+                codes[str(v)] = "编码 " + digest(v)[:8]
         terms[key] = GlossaryTerm(term_id=key, display_name=name if name and name != field else fallback,
                                   kind=kind, value_kind=spec.kind, codebook=codes)
     return BusinessGlossary(terms=terms)
@@ -173,10 +173,63 @@ def describe(d):
     return GlossaryRenderer().render_definition(business_graph(d))
 
 
+ARCHIVED_VIEW = "tally.execution-view/1.0.0"
+
+
+def archived_description(d):
+    """Reconstruct only the bytes previously signed in a v1 intent or probe."""
+    if not isinstance(d, graph.Scoped):
+        return d.model.description, d.model.population
+
+    def scope(branches):
+        if not branches:
+            return "无附加限制"
+        if len(branches) == 1:
+            return f"须同时满足 {len(branches[0])} 项条件"
+        return f"{len(branches)} 组条件中至少满足一组，组内全部满足"
+
+    def term(item):
+        return {"sum": "求和", "count": "计数"}[item.op] + "（" + scope(item.where) + "）"
+
+    rule = d.program.rule
+    terms = "分子" + term(rule.left) + "，分母" + term(rule.right) if rule.right else term(rule.left)
+    population = scope(rule.population)
+    text = "按发布版本执行。总体" + population + "。" + terms + "。"
+    if rule.population or any(t.where or t.field for t in rule.inputs().values()):
+        text += "这里只列计算结构，具体字段和取值需在有权查看的执行稿中核对。"
+    return text, population
+
+
 def encode(d):
     if isinstance(d, graph.Scoped) and d.program.evidence.get("control"):
         return business_graph(d, published=True).wire()
     return d.wire()
+
+
+def publication_label(data):
+    """Every newly activated definition must carry approved, controlled V2 evidence."""
+    from . import learn_completeness, learn_signing
+    require(data.get("format") == "tallygraph/2" and data.get("lifecycle") == "published",
+            "assurance_required", "旧版草案只能回看，请先登记并核对 L2 或 L3 依据。", status=409)
+    try:
+        policy = DefinitionGraph.model_validate(data).assurance
+    except ValueError as exc:
+        raise Refusal("assurance_required", "发布缺少可验证的保障依据。", status=409) from exc
+    level = policy.minimum_publish_level
+    floor = learn_signing.floor()
+    require(level == "L3" or (policy.enterprise_floor == floor == "L2" and level == "L2"),
+            "assurance_floor", "当前发布未达到工作区要求的保障级别。", status=409)
+    evidence = data["provenance"].get("evidence", {})
+    label = learn_completeness.label(level)
+    require(evidence.get("trust_label") == label and evidence.get("control", {}).get("level") == level,
+            "trust_label", "需要与已核对保障级别一致的信任标识。", status=409)
+    return label
+
+
+def require_publishable(row):
+    label = publication_label(row.manifest["definition"])
+    require(row.manifest.get("format") == "tallygraph/2" and row.manifest.get("trust_label") == label,
+            "trust_label", "发布缺少有效的保障标识。", status=409)
 
 
 def decode(data):
@@ -314,6 +367,8 @@ async def authorize(s: AsyncSession, p: Principal, release_id: str, *, purpose: 
     if not historical:
         require(not head.paused, "paused", "此绑定已暂停新执行。", status=409)
     if purpose:
+        if not historical:
+            require_publishable(row)
         require(purpose in d.binding.uses, "use_denied", "此发布未批准指定用途。", status=403)
     return Release(row, head, d)
 
@@ -353,6 +408,9 @@ def descriptor(release: Release, p: Principal) -> Json:
         item.update(trust_label=row.manifest["trust_label"])
     if p.at_least("builder"):
         item.update(approved_by=row.actor, verified=row.verified, binding_basis=b.basis)
+    elif isinstance(d, graph.Scoped):
+        # Source excerpts may quote private columns or literals verbatim.
+        item["basis"] = description
     return item
 
 

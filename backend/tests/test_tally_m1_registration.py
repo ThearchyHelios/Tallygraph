@@ -714,6 +714,14 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current["resources"]["used"]["model_dispatches"], 2)
 
     async def test_incomplete_or_wrong_external_evidence(self):
+        checked = await self.compute(await self.command(await self.start(), "register"))
+        self.assertTrue(checked["progress"]["can_submit"])
+        draft = await trials.decide(self.s, self.actor, checked["id"], self.send_body(checked))
+        for step in ("model", "binding"):
+            await governance.review(self.s, self.actor, draft.id, step=step, reason="核对通过",
+                                    fingerprint=draft.fingerprint)
+        published = await governance.publish(self.s, self.actor, draft.id)
+        self.assertTrue(published.row.manifest["trust_label"].startswith("L3"))
         fresh = await self.start()
         bad = await review_command(self.s, self.actor, fresh)
         self.assertTrue(bad.exception_dispositions)
@@ -724,7 +732,7 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Refusal) as err:
             await self.command(fresh, "register", member="c")
         self.assertEqual(err.exception.code, "packet_changed")
-        self.assertEqual(await self.s.scalar(select(func.count()).select_from(TallyDraft)), 0)
+        self.assertEqual(await self.s.scalar(select(func.count()).select_from(TallyDraft)), 1)
 
     async def test_auth_change_and_forged_projection(self):
         checked = await self.compute(await self.command(await self.start(), "register"))

@@ -16,13 +16,16 @@ from app.db.base import new_id
 from app.db.models import SemanticMetric
 from app.db.models_tally import TallyDraft, TallyEvent, TallyHead, TallyRecord, TallyRelease, TallyStudy, TallyWatch
 
-from ..contracts import FORMAT, Json, digest, require
+from ..contracts import Json, digest, require
 from ..tse.reader import describe_sources, describe_tables
 from ..tsm.binding import Definition, Tables
 from ..tsm.importer import signature
 from ..tsm import graph
 from . import learn_eligibility, learn_registration, learn_signing, native
-from .access import Release, decode, definition, encode, event, identity, manager, signer, validate_actor
+from .access import (
+    Release, decode, definition, encode, event, identity, manager, publication_label,
+    require_publishable, signer, validate_actor,
+)
 from . import learn_completeness
 
 
@@ -316,6 +319,7 @@ async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
         history = await reviews(s, draft_id)
         require({"model", "binding"} <= history.keys() and not {"reject", "published"} & history.keys(),
                 "unapproved", "请先分别确认业务定义与本地绑定。", status=409)
+        trust_label = publication_label(draft.definition)
         d = decode(draft.definition)
         await _current_learning(s, d, pending=True)
         head = await s.get(TallyHead, draft.family, populate_existing=True)
@@ -330,7 +334,8 @@ async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
         version = (await s.scalar(select(func.max(TallyRelease.version)).where(
             TallyRelease.family == draft.family)) or 0) + 1
         uid = new_id()
-        manifest = {"format": draft.definition.get("format", FORMAT), "release_id": uid, "family": draft.family, "version": version,
+        manifest = {"format": "tallygraph/2", "trust_label": trust_label, "release_id": uid,
+                    "family": draft.family, "version": version,
                     "model_revision": draft.model_revision, "binding_revision": draft.binding_revision,
                     "definition": draft.definition, "contracts": checked, "approvals": history,
                     "previous": draft.previous_id, "published_by": signer(p)}
@@ -338,8 +343,7 @@ async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
             from ..tsm.identity import projections
             ids = {k: digest(v) for k, v in projections(d, checked).items()}
             require(ids == draft.impact.get("identities"), "identity_drift", "语义或映射已变更，请重新预览。")
-            manifest.update(identities=ids, evidence_revision=digest([ids["evidence"], history]),
-                            trust_label=d.program.evidence["trust_label"])
+            manifest.update(identities=ids, evidence_revision=digest([ids["evidence"], history]))
             registration = d.program.evidence["registration"]["id"]
             learn_registration.edge(s, "registration", registration, "release", uid)
             for obligation in (await learn_registration._obligations(s, registration)).values():
@@ -379,6 +383,7 @@ async def activate(s: AsyncSession, p: Principal, release_id: str, *, generation
         head = await s.get(TallyHead, row.family, populate_existing=True)
         require(head and head.generation == generation, "stale_head", "启用配置已变化，请刷新。", status=409)
         if not paused:
+            require_publishable(row)
             require(await validate_bindings(s, d, p, publishing=False) == row.manifest["contracts"],
                     "binding_changed", "原始来源已改变，不能直接恢复该发布。", status=409)
         s.add(event(p, row.id, "paused" if paused else "activated", reason, previous=head.release_id,

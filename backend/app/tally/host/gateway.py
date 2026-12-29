@@ -89,7 +89,8 @@ async def invoke(s: AsyncSession, p: Principal, command: str, data: Json) -> Jso
         case questions.Question():
             return await questions.resolve(s, p, body)
         case Request():
-            return records.public_plan((await service.prepare(s, p, body)).plan, builder=p.at_least("builder"))
+            planned = await service.prepare(s, p, body)
+            return records.public_plan(planned.plan, builder=p.at_least("builder"), definition=planned.release.d)
         case Execute():
             return await execute(s, p, body)
         case Lookup() if command == "verify":
