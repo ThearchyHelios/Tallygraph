@@ -1150,22 +1150,62 @@ class CompositeExecutionResultV3(Contract):
                 }
                 for row in parts
             ]
-            # Precompute exact per-filter-signature qualified counts AND per-group sibling valid lower bounds.
+            # Precompute exact per-filter qualified counts, exact same-measure valid counts, and per-group lower bounds
+            # from ALL sibling operands (COUNT, DISTINCT, SUM+AVG, MIN/MAX/LATEST, reduction_states).
             exact_q_by_fsig: dict[tuple[str, str, tuple[tuple[str, str, str], ...]], tuple[int, list[int]]] = {}
+            exact_pq_by_fsig: dict[tuple[str, str, tuple[tuple[str, str, str], ...]], int] = {}
+            exact_gv_by_msig: dict[tuple[str, str, tuple[tuple[str, str, str], ...], str], tuple[int | None, list[int | None]]] = {}
             valid_lb_by_fsig: dict[tuple[str, str, tuple[tuple[str, str, str], ...]], list[int]] = {}
+            parent_lb_by_fsig: dict[tuple[str, str, tuple[tuple[str, str, str], ...]], int] = {}
+
+            def _record_lb(fsig_key: Any, p_lb: int | None, g_lbs: list[int | None] | None) -> None:
+                if p_lb is not None:
+                    parent_lb_by_fsig[fsig_key] = max(parent_lb_by_fsig.get(fsig_key, 0), p_lb)
+                if g_lbs is not None:
+                    cur = valid_lb_by_fsig.get(fsig_key)
+                    if cur is None:
+                        valid_lb_by_fsig[fsig_key] = [x or 0 for x in g_lbs]
+                    else:
+                        valid_lb_by_fsig[fsig_key] = [max(a, b or 0) for a, b in zip(cur, g_lbs, strict=True)]
+
+            def _record_exact_v(msig_key: Any, p_v: int | None, g_vs_in: list[int | None] | None) -> None:
+                cur_p, cur_g = exact_gv_by_msig.get(msig_key, (None, [None] * len(parts)))
+                if p_v is not None:
+                    if cur_p is not None and cur_p != p_v:
+                        raise ValueError(f"{label} 同过滤同度量有效计数冲突（{cur_p} vs {p_v}）。")
+                    cur_p = p_v
+                if g_vs_in is not None:
+                    new_g = list(cur_g)
+                    for i_g, gv_in in enumerate(g_vs_in):
+                        if gv_in is not None:
+                            if new_g[i_g] is not None and new_g[i_g] != gv_in:
+                                raise ValueError(f"{label} 分组[{i_g}] 同过滤同度量有效计数冲突。")
+                            new_g[i_g] = gv_in
+                    cur_g = new_g
+                exact_gv_by_msig[msig_key] = (cur_p, cur_g)
+
+            sum_by_msig: dict[tuple[str, str, tuple[tuple[str, str, str], ...], str], tuple[Fraction, list[Fraction]]] = {}
             for oid_k, op_k in target_g.operands.items():
                 fsig_k = _operand_filter_sig(target_g, oid_k, rule_scheds)
-                if op_k.op == "count":
-                    pv_k = parent_vals[oid_k]
-                    gvs_k = [group_val_maps[i][oid_k] for i in range(len(parts))]
+                msig_k = (*fsig_k, op_k.measure_term or "")
+                pv_k = parent_vals[oid_k]
+                gvs_k = [group_val_maps[i][oid_k] for i in range(len(parts))]
+                if op_k.op == "sum" and op_k.measure_term:
+                    sum_by_msig.setdefault(msig_k, (pv_k, gvs_k))
+                elif op_k.op == "count":
                     if pv_k.denominator == 1 and pv_k >= 0 and all(gv.denominator == 1 and gv >= 0 for gv in gvs_k):
-                        g_ints = [int(gv) for gv in gvs_k]
+                        p_int, g_ints = int(pv_k), [int(gv) for gv in gvs_k]
                         if not op_k.measure_term or op_k.missing in {"zero", "reject"}:
-                            exact_q_by_fsig.setdefault(fsig_k, (int(pv_k), g_ints))
-                        cur_lb = valid_lb_by_fsig.get(fsig_k)
-                        valid_lb_by_fsig[fsig_k] = (
-                            g_ints if cur_lb is None else [max(a, b) for a, b in zip(cur_lb, g_ints, strict=True)]
-                        )
+                            exact_q_by_fsig.setdefault(fsig_k, (p_int, g_ints))
+                            exact_pq_by_fsig.setdefault(fsig_k, p_int)
+                        if op_k.measure_term and op_k.missing in {"skip", "reject"}:
+                            _record_exact_v(msig_k, p_int, g_ints)
+                        _record_lb(fsig_k, p_int, g_ints)
+                elif op_k.op == "distinct":
+                    if pv_k.denominator == 1 and pv_k >= 0 and all(gv.denominator == 1 and gv >= 0 for gv in gvs_k):
+                        _record_lb(fsig_k, int(pv_k), [int(gv) for gv in gvs_k])
+                elif op_k.op in {"min", "max", "avg", "latest"}:
+                    _record_lb(fsig_k, 1, [1] * len(parts))
                 if isinstance(red_states, dict) and isinstance(red_states.get(oid_k), dict):
                     st_k = red_states[oid_k]
                     pst_k, gsts_k = st_k.get("parent"), st_k.get("groups")
@@ -1176,13 +1216,58 @@ class CompositeExecutionResultV3(Contract):
                         and len(gsts_k) == len(parts)
                         and all(isinstance(gs, dict) and type(gs.get("qualified")) is int for gs in gsts_k)
                     ):
-                        exact_q_by_fsig.setdefault(fsig_k, (pst_k["qualified"], [gs["qualified"] for gs in gsts_k]))
-                        if all(type(gs.get("valid")) is int for gs in gsts_k):
+                        gq_ints = [gs["qualified"] for gs in gsts_k]
+                        exact_q_by_fsig.setdefault(fsig_k, (pst_k["qualified"], gq_ints))
+                        exact_pq_by_fsig.setdefault(fsig_k, pst_k["qualified"])
+                        _record_lb(fsig_k, pst_k["qualified"], gq_ints)
+                        if type(pst_k.get("valid")) is int and all(type(gs.get("valid")) is int for gs in gsts_k):
                             gv_ints = [gs["valid"] for gs in gsts_k]
-                            cur_lb = valid_lb_by_fsig.get(fsig_k)
-                            valid_lb_by_fsig[fsig_k] = (
-                                gv_ints if cur_lb is None else [max(a, b) for a, b in zip(cur_lb, gv_ints, strict=True)]
-                            )
+                            if op_k.measure_term:
+                                _record_exact_v(msig_k, pst_k["valid"], gv_ints)
+                            _record_lb(fsig_k, pst_k["valid"], gv_ints)
+
+            # Derive exact denominators from sibling SUM + AVG pairs on the same (fsig, measure_term).
+            for oid_k, op_k in target_g.operands.items():
+                if op_k.op != "avg" or not op_k.measure_term:
+                    continue
+                fsig_k = _operand_filter_sig(target_g, oid_k, rule_scheds)
+                msig_k = (*fsig_k, op_k.measure_term)
+                if msig_k not in sum_by_msig:
+                    continue
+                p_sum, g_sums = sum_by_msig[msig_k]
+                p_avg = parent_vals[oid_k]
+                g_avgs = [group_val_maps[i][oid_k] for i in range(len(parts))]
+                p_den: int | None = None
+                if p_avg != 0:
+                    ratio_p = p_sum / p_avg
+                    if ratio_p.denominator != 1 or ratio_p <= 0:
+                        raise ValueError(f"{label} 同条件 SUM/AVG（{oid_k}）推导父级有效计数非正整数。")
+                    p_den = int(ratio_p)
+                g_dens: list[int | None] = []
+                for idx_d, (gs_v, ga_v) in enumerate(zip(g_sums, g_avgs, strict=True)):
+                    if ga_v != 0:
+                        ratio_g = gs_v / ga_v
+                        if ratio_g.denominator != 1 or ratio_g <= 0:
+                            raise ValueError(f"{label} 分组[{idx_d}] 同条件 SUM/AVG（{oid_k}）推导有效计数非正整数。")
+                        g_dens.append(int(ratio_g))
+                    else:
+                        g_dens.append(None)
+                if p_den is not None and g_dens.count(None) == 1:
+                    miss_i = g_dens.index(None)
+                    rem = p_den - sum(x for x in g_dens if x is not None)
+                    if rem <= 0:
+                        raise ValueError(f"{label} 同条件 SUM/AVG（{oid_k}）分组计数之和超出父级计数。")
+                    g_dens[miss_i] = rem
+                if p_den is None and all(x is not None for x in g_dens):
+                    p_den = sum(int(x) for x in g_dens if x is not None)
+                if op_k.missing in {"zero", "reject"}:
+                    if p_den is not None:
+                        exact_pq_by_fsig.setdefault(fsig_k, p_den)
+                    if p_den is not None and all(x is not None for x in g_dens):
+                        exact_q_by_fsig.setdefault(fsig_k, (p_den, [int(x) for x in g_dens if x is not None]))
+                if op_k.missing in {"skip", "reject"}:
+                    _record_exact_v(msig_k, p_den, g_dens)
+                _record_lb(fsig_k, p_den, g_dens)
             # Reserved "__unknown__" cannot appear on any group term directly bound on a positive-support fact.
             for idx, row in enumerate(parts):
                 row_groups = row.get("groups") if isinstance(row.get("groups"), dict) else {}
@@ -1416,6 +1501,7 @@ class CompositeExecutionResultV3(Contract):
                                 unfilt = _operand_is_unfiltered(target_g, oid, rule_scheds)
                                 has_all_sups = type(parent_sup) is int and all(type(s) is int for s in part_sups)
                                 fsig_cur = _operand_filter_sig(target_g, oid, rule_scheds)
+                                msig_cur = (*fsig_cur, op.measure_term or "")
                                 exact_q_pair = exact_q_by_fsig.get(fsig_cur)
                                 if exact_q_pair is not None:
                                     ex_p_q, ex_g_qs = exact_q_pair
@@ -1434,6 +1520,12 @@ class CompositeExecutionResultV3(Contract):
                                     else max(int(part_vals[i]), sibling_lb[i] if sibling_lb is not None else 0)
                                     for i in range(len(parts))
                                 ]
+                                group_q_hi: list[int | None] = [
+                                    ex_g_qs[i]
+                                    if has_exact_q
+                                    else (part_sups[i] if type(part_sups[i]) is int else None)
+                                    for i in range(len(parts))
+                                ]
                                 u_sup_active = (
                                     sum(ex_g_qs[idx] for idx in unknown_indices if part_vals[idx] >= 1)
                                     if has_exact_q
@@ -1444,17 +1536,100 @@ class CompositeExecutionResultV3(Contract):
                                     )
                                 )
                                 has_u_upper = has_exact_q or has_all_sups
-                                q_lower = ex_p_q if has_exact_q else sum(group_q_lo)
+                                q_lower = (
+                                    ex_p_q
+                                    if has_exact_q
+                                    else max(
+                                        sum(group_q_lo),
+                                        exact_pq_by_fsig.get(fsig_cur, 0),
+                                        parent_lb_by_fsig.get(fsig_cur, 0),
+                                    )
+                                )
                                 u_q_lower = sum(group_q_lo[idx] for idx in unknown_indices)
                                 non_u_q_lower = (
                                     ex_p_q - u_q_lower
                                     if has_exact_q
                                     else sum(group_q_lo[j] for j in range(len(parts)) if j not in set(unknown_indices))
                                 )
+                                # Constrain per-unknown-group literal/NULL feasibility using exact same-measure valid counts when available!
+                                _, ex_g_vs = exact_gv_by_msig.get(msig_cur, (None, [None] * len(parts)))
+                                must_lit = False
+                                must_null = False
+                                can_any_lit = False
+                                can_any_null = False
+                                known_l_lo = 0
+                                known_l_hi = 0
+                                known_l_hi_bounded = True
+                                for idx in unknown_indices:
+                                    pv_i = int(part_vals[idx])
+                                    gv_exact = ex_g_vs[idx]
+                                    gq_lo_i = group_q_lo[idx]
+                                    gq_hi_i = group_q_hi[idx]
+                                    if gv_exact is not None:
+                                        if gq_hi_i is not None and gv_exact > gq_hi_i:
+                                            raise ValueError(f"{label} 未知分组[{idx}] 同度量有效计数大于最大可能支持量。")
+                                        lit_i = gv_exact > 0
+                                        known_l_lo += gv_exact
+                                        known_l_hi += gv_exact
+                                        if op.missing == "zero":
+                                            null_i_req = pv_i - int(lit_i)
+                                            if null_i_req not in (0, 1):
+                                                raise ValueError(
+                                                    f"{label} 未知分组[{idx}] 去重基数（{pv_i}）与同度量精确有效计数（{gv_exact}）冲突。"
+                                                )
+                                            if null_i_req == 1 and gq_hi_i is not None and gv_exact >= gq_hi_i:
+                                                raise ValueError(
+                                                    f"{label} 未知分组[{idx}] 全部行均非空却声称包含缺失零值。"
+                                                )
+                                            if null_i_req == 0 and gv_exact < gq_lo_i:
+                                                raise ValueError(
+                                                    f"{label} 未知分组[{idx}] 存在缺失行却未计入缺失零值。"
+                                                )
+                                            must_lit = must_lit or lit_i
+                                            must_null = must_null or (null_i_req == 1)
+                                            can_any_lit = can_any_lit or lit_i
+                                            can_any_null = can_any_null or (null_i_req == 1)
+                                        else:
+                                            if pv_i != int(lit_i):
+                                                raise ValueError(
+                                                    f"{label} 未知分组[{idx}] 去重基数（{pv_i}）与同度量精确有效计数（{gv_exact}）冲突。"
+                                                )
+                                            must_lit = must_lit or lit_i
+                                            can_any_lit = can_any_lit or lit_i
+                                    else:
+                                        if pv_i == 2:
+                                            must_lit = True
+                                            must_null = True
+                                            can_any_lit = True
+                                            can_any_null = True
+                                            known_l_lo += 1
+                                            if gq_hi_i is not None:
+                                                known_l_hi += max(0, gq_hi_i - 1)
+                                            else:
+                                                known_l_hi_bounded = False
+                                        elif pv_i == 1:
+                                            can_any_lit = True
+                                            if op.missing == "zero":
+                                                can_any_null = True
+                                            else:
+                                                must_lit = True
+                                                known_l_lo += 1
+                                            if gq_hi_i is not None:
+                                                known_l_hi += gq_hi_i
+                                            else:
+                                                known_l_hi_bounded = False
                                 feasible = False
                                 for has_lit in (False, True):
                                     for has_null in ((False, True) if op.missing == "zero" else (False,)):
                                         if int(has_lit) + int(has_null) != delta:
+                                            continue
+                                        if must_lit and not has_lit:
+                                            continue
+                                        if must_null and not has_null:
+                                            continue
+                                        if has_lit and not can_any_lit:
+                                            continue
+                                        if has_null and not can_any_null:
                                             continue
                                         if n_two > 0 and not (has_lit and has_null):
                                             continue
@@ -1467,8 +1642,13 @@ class CompositeExecutionResultV3(Contract):
                                         ok_jp = True
                                         for jp in edge_jps:
                                             n_in, u_unm = jp.input_fact_rows, jp.unmatched_rows
-                                            lo_l = max(0, q_lower - (n_in - u_unm))
+                                            lo_l = max(known_l_lo, q_lower - (n_in - u_unm))
                                             hi_l = min(u_unm, u_sup_active if has_u_upper else u_unm)
+                                            if known_l_hi_bounded:
+                                                hi_l = min(hi_l, known_l_hi)
+                                            if lo_l > hi_l:
+                                                ok_jp = False
+                                                break
                                             if not has_lit and lo_l > 0:
                                                 ok_jp = False
                                                 break
