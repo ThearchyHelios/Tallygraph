@@ -1,49 +1,77 @@
-"""Contract controls at the review-to-ledger boundary."""
-from types import SimpleNamespace
+"""Coordinate and dependency checks with no decision or approved state."""
+from copy import deepcopy
 
-from app.tally.contracts import digest
-from app.tally.host.learn_claim_evidence import bind_claims
-from app.tally.host.learn_knowledge import Knowledge
-from app.tally.host.learn_review import Review, effects
-from app.tally.host.learn_sources import Sources
+import pytest
+
+from app.api.deps import Principal
+from app.db.base import SessionLocal
+from app.tally.contracts import Refusal, digest
+from app.tally.host import active_learning, agent, learning_turn
+from tests.tally_source_controls import audit, role_check, span
+from tests.test_tally_learning_checks import checks  # noqa: F401
 
 
 def test_a_correction_binds_its_own_location_without_using_an_old_or_adjacent_operand():
-    data = dict(object="clinic", materials="分子仅计 grade>=7。分子仅计 grade>=9。分子仅计 grade>=6。",
-                tables={"Q": dict(table="visits", columns=dict(grade="INTEGER", tag="TEXT", day="DATE"))})
-    book = Sources(data)
-    memory = Knowledge(data, SimpleNamespace(uid="visit", actor="clerk", incoming={}, revision=1), book)
-    review = Review(book, memory)
-    old, fixed, other = (n for n in review.needs if n.kind == "test")
-    term = dict(op="count", where=[[dict(field="grade", op="ge", values=[9])]])
+    old, fixed, other = "分子仅计 grade>=7", "分子仅计 grade>=9", "分子仅计 grade>=6"
+    text = "。".join([old, fixed, other])+"。"
+    state = dict(materials=text, tables={"Q": dict(table="visits",
+                                                  columns=dict(grade="INTEGER", tag="TEXT", day="DATE"))})
+    term = dict(op="count", where=dict(field="grade", op="ge", values=[9]))
+    claim = dict(slot="left.grade", kind="condition", op="ge", values=[9],
+                 quote=fixed, start=span(text, fixed)["start"])
     proposal = dict(name="次数", unit="次", fact=dict(table="Q", day="day", keys=["tag"]),
-                    variants=[dict(left=term, right=None, population=[])])
-    # Producer wire for an audited local revision. The active position is in
-    # the old formula tree, the replacement has a distinct physical citation.
-    review.claims = [dict(effect=digest(effects(proposal)[0]), quote=fixed.cite(book),
-                          support={fixed.slot: [fixed.cite(book), other.cite(book)]}, conditions=[],
-                          corrections=[dict(prior=old.occurrence(book), source=fixed.occurrence(book))])]
-    bind_claims(memory, proposal, review)
-    [binding] = memory.ledger["bindings"].values()
-    assert binding["ref"] == fixed.cite(book)
-    assert memory.ledger["claims"][0]["bindings"] == [binding["id"]]
-    review.claims[0].pop("corrections")
-    bind_claims(memory, proposal, review)
-    assert not memory.ledger["bindings"]
+                    axes={}, variants=[dict(meaning="次数", quote=fixed, left=term)],
+                    grounding=dict(version=1, claims=[claim]))
+    result = active_learning.candidate(state, proposal)
+    assert result["locations"] == [[claim["start"], claim["start"] + len(fixed)]]
+    assert result["grounding"]["claims"][0]["start"] == claim["start"]
+    rows = [("prior", "rule", False, old), ("current", "rule", True, fixed)]
+    assert role_check(text, rows, [span(text, fixed)])["proofs"][0]["evidence"] == ["current"]
+    for wrong in (old, other):
+        updated = deepcopy(proposal)
+        updated["grounding"]["claims"][0]["start"] = span(text, wrong)["start"]
+        with pytest.raises(agent.Repair, match="原文"):
+            active_learning.candidate(state, updated)
+        assert audit(text, (span(text, wrong), fixed))["rejected"]
+        check = role_check(text, rows, [span(text, wrong)])
+        assert check["proofs"][0]["state"] == "unknown"
+    assert not role_check(text, rows[:-1], [span(text, fixed)])["proofs"][0]["evidence"]
 
 
-def test_projection_receipt_tracks_both_sides_but_ignores_an_unrelated_catalog_change():
-    from app.tally.host.learn_claim_evidence import dependencies, pin_evidence, stale
+async def test_projection_receipt_tracks_both_sides_but_ignores_an_unrelated_catalog_change(checks, monkeypatch):
+    state, turn, tools = checks
+    request = dict(table="T1", keys=["band", "slot"], day="d",
+                   other_table="T2", other_keys=["stripe", "pos"], other_day="stamp")
+    tool = tools["check_correspondence"]
+    await tool.ainvoke(request)
+    receipt, = state["probes"][0]["receipts"]  # Same physical file, two branches.
+    assert {tag: set(mapping) for tag, mapping in receipt["layout"].values()} == {
+        "T1": {"d", "band", "slot"}, "T2": {"stamp", "stripe", "pos"}}
+    assert not receipt["truncated"]
+    original, = turn.calls
+    tables = state["tables"]
+    assert original["tables"] == digest({tag: tables[tag] for tag in ("T1", "T2")})
+    # A probe identity is narrower than the authorized whole-study scope.
+    # Observe the next requested identity *before* any read of a changed pin.
+    proposed = []
 
-    tables = {t: dict(table=t, snapshot_id="v1", columns={"k": "TEXT"}) for t in ("in", "out", "other")}
-    data = dict(object="track", materials="核对到场和登记。", tables=tables, zone="UTC")
-    memory = Knowledge(data, SimpleNamespace(uid="verify", actor="clerk", incoming={}, revision=1), Sources(data))
-    probe = dict(tool="check_correspondence", table="in", args=dict(other_table="out"), status="observed")
-    pin_evidence(memory, {"probes": [probe]})
-    pins = memory.ledger["probe_refs"][0]["pins"]
-    assert set(pins) == {"in", "out"}
-    tables["other"]["snapshot_id"] = "v2"
-    assert not stale(pins, dependencies(tables, "UTC"))
-    assert stale(pins, dependencies(tables, "Asia/Shanghai"))
-    tables["out"]["snapshot_id"] = "v3"
-    assert stale(pins, dependencies(tables, "UTC"))
+    async def observe(kind, key, read):
+        assert kind == "probe"
+        proposed.append(key)
+        raise Refusal("read_timeout", "停止在派发前")
+
+    monkeypatch.setattr(turn, "evidence", observe)
+    for tag in ("T3", "T2", "T1"):
+        old = tables[tag]
+        tables[tag] = dict(old, snapshot_id="replacement")
+        try:
+            assert (await tool.ainvoke(request))["status"] == "deferred"
+            assert (original == proposed[-1]) is (tag == "T3")
+        finally:
+            tables[tag] = old
+    async with SessionLocal() as db:
+        p = Principal(username=None, via="off")
+        vector, _ = await learning_turn.scope(db, p, dict(state, zone="UTC"))
+        with pytest.raises(Refusal) as stale:
+            await learning_turn.scope(db, p, dict(state, zone="Asia/Shanghai", resources=dict(scope=vector)))
+        assert stale.value.code == "scope_changed"
