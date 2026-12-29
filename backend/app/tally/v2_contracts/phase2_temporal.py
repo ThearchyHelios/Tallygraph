@@ -6,12 +6,12 @@ active-learning probe contracts.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Literal, Protocol, Self, runtime_checkable
 
 from pydantic import Field, StrictBool, StringConstraints, model_validator
 
-from ..contracts import Contract, Json, Key, Period, Refusal, number
+from ..contracts import Contract, Json, Key, Period, Refusal, digest, exact, number
 from ..tsm.binding import Column
 from .host_storage import ConsequenceContrast
 from .proofs import (
@@ -88,8 +88,9 @@ class BiTemporalEvidence(Contract):
 
         period_wire = self.period.wire()
         shared_domain: tuple[object, object, object] | None = None
-        side_pins: dict[str, object] = {}
-        seen_obs: dict[tuple[str, str, str], tuple[str, dict[str, str]]] = {}
+        instant_pins: dict[str, str] = {}
+        seen_obs_by_release: dict[tuple[str, str, str], tuple[str, dict[str, str]]] = {}
+        seen_obs_by_graph: dict[tuple[str, str, str], tuple[str, dict[str, str]]] = {}
 
         for key, (rel, expected_as_of, cell) in expected_cells.items():
             if cell.parent_total is None:
@@ -103,17 +104,23 @@ class BiTemporalEvidence(Contract):
                 raise ValueError(f"单元 cell_{key} 的业务期间与请求 period 不一致。")
             if mat.get("release_id") != rel.release_id:
                 raise ValueError(f"单元 cell_{key} 的 release_id 与授权发布 {rel.release_id} 不一致。")
-            if "graph_fingerprint" in mat and mat["graph_fingerprint"] != rel.fingerprint:
-                raise ValueError(f"单元 cell_{key} 的发布指纹与 {rel.release_id} 不一致。")
+            expected_graph_fp = digest(rel.definition.wire())
+            if mat.get("graph_fingerprint") != expected_graph_fp:
+                raise ValueError(f"单元 cell_{key} 的 graph_fingerprint 与 {rel.release_id} 定义图指纹不一致。")
+            if mat.get("release_fingerprint") != rel.fingerprint:
+                raise ValueError(f"单元 cell_{key} 的 release_fingerprint 与 {rel.release_id} 发布指纹不一致。")
             cell_as_of = _parse_iso_instant(mat.get("as_of"))
             if cell_as_of != expected_as_of:
                 raise ValueError(f"单元 cell_{key} 的 as_of（{cell_as_of.isoformat()}）与期望时点不一致。")
+            utc_instant = expected_as_of.astimezone(UTC).isoformat()
             actor_domain = mat.get("actor_domain")
             groups = mat.get("groups")
             scope_filters = mat.get("scope_filters")
             if not isinstance(actor_domain, str) or not actor_domain.strip():
                 raise ValueError(f"单元 cell_{key} 缺少 actor_domain。")
-            domain_sig = (actor_domain, tuple(groups) if isinstance(groups, list) else groups, str(scope_filters))
+            if not isinstance(groups, list):
+                raise ValueError(f"单元 cell_{key} 缺少有效的 groups 列表。")
+            domain_sig = (actor_domain, tuple(groups), digest(scope_filters))
             if shared_domain is None:
                 shared_domain = domain_sig
             elif shared_domain != domain_sig:
@@ -121,15 +128,24 @@ class BiTemporalEvidence(Contract):
             pins = mat.get("source_pins")
             if not isinstance(pins, dict) or not pins:
                 raise ValueError(f"单元 cell_{key} 缺少 source_pins。")
-            side_key = key[1]
-            if side_key in side_pins and side_pins[side_key] != pins:
-                raise ValueError(f"同一知识时点侧的单元 cell_{key} source_pins 不一致。")
-            side_pins[side_key] = pins
-            obs_key = (rel.fingerprint, expected_as_of.isoformat(), str(sorted(pins.items())))
-            obs_val = (cell.parent_total, dict(cell.parent_operands))
-            if obs_key in seen_obs and seen_obs[obs_key] != obs_val:
-                raise ValueError(f"相同规则、时点与快照下的单元 cell_{key} 给出了矛盾的观测值。")
-            seen_obs[obs_key] = obs_val
+            pins_digest = digest(pins)
+            if utc_instant in instant_pins and instant_pins[utc_instant] != pins_digest:
+                raise ValueError(f"同一 UTC 知识时点（{utc_instant}）下的单元 cell_{key} source_pins 不一致。")
+            instant_pins[utc_instant] = pins_digest
+            try:
+                norm_total = exact(number(cell.parent_total))
+                norm_operands = {k: exact(number(v)) for k, v in sorted(cell.parent_operands.items())}
+            except Refusal as exc:
+                raise ValueError(f"单元 cell_{key} 包含非法数值：{exc.message}") from None
+            obs_val = (norm_total, norm_operands)
+            rel_obs_key = (rel.fingerprint, utc_instant, pins_digest)
+            if rel_obs_key in seen_obs_by_release and seen_obs_by_release[rel_obs_key] != obs_val:
+                raise ValueError(f"相同发布、UTC 时点与快照下的单元 cell_{key} 给出了矛盾的观测值。")
+            seen_obs_by_release[rel_obs_key] = obs_val
+            graph_obs_key = (expected_graph_fp, utc_instant, pins_digest)
+            if graph_obs_key in seen_obs_by_graph and seen_obs_by_graph[graph_obs_key] != obs_val:
+                raise ValueError(f"相同定义图、UTC 时点与快照下的单元 cell_{key} 给出了矛盾的观测值。")
+            seen_obs_by_graph[graph_obs_key] = obs_val
         return self
 
 

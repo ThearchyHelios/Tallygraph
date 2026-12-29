@@ -1,12 +1,12 @@
 """Phase 2.0 R1-hardened contract verification suite (sealed positive baselines + single-factor mutations)."""
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 
 import pytest
 from pydantic import ValidationError
 
-from app.tally.contracts import Period
+from app.tally.contracts import Period, digest
 from app.tally.v2_contracts import (
     AggregateAccumulator,
     AggregateNode,
@@ -181,7 +181,8 @@ def _phase2_multirole_graph(*, numeric: NumericPolicy | None = None, extra_relat
 
 
 def _sealed_cell(release: ReleaseWrapperV2, as_of: datetime, total: str, pins: dict[str, str], *,
-                 purpose: str = "restate", level: str = "L2", actor: str = "actor:1") -> ExecutionResultV2:
+                 purpose: str = "restate", level: str = "L2", actor: str = "actor:1",
+                 graph_fp: str | None = None, release_fp: str | None = None) -> ExecutionResultV2:
     receipt = AssuranceReceipt(
         achieved_level=level,
         requested_level=level,
@@ -197,7 +198,8 @@ def _sealed_cell(release: ReleaseWrapperV2, as_of: datetime, total: str, pins: d
             "purpose": purpose,
             "period": JAN.wire(),
             "release_id": release.release_id,
-            "graph_fingerprint": release.fingerprint,
+            "graph_fingerprint": graph_fp if graph_fp is not None else digest(release.definition.wire()),
+            "release_fingerprint": release_fp if release_fp is not None else release.fingerprint,
             "as_of": as_of.isoformat(),
             "actor_domain": actor,
             "groups": ["order_dept"],
@@ -307,13 +309,81 @@ def test_lookup_node_cross_source_plan_and_per_fact_proof_guards():
     )
     assert len(plan.statements) == 2
 
-    # Fallback engine with unknown node_id or unpinned statement MUST fail closed.
+    # Fallback engine with unknown node_id, unpinned statement, missing pushed lookup, or pushed cross-source join MUST fail closed.
     bad_stmt = CompiledStatement(source_id="erp_pg", dialect="postgres", sql="SELECT 1",
                                  statement_digest="3" * 32, node_ids=["ghost_node"])
     with pytest.raises(ValidationError):
         PhysicalPlan.model_validate({**plan.wire(), "statements": [bad_stmt.wire()]})
     with pytest.raises(ValidationError):
         PhysicalPlan.model_validate({**plan.wire(), "source_pins": {"erp_pg": "pin_erp"}})
+    # Missing pushed lookup statement in hybrid_streaming / python_exact_ref MUST fail (covered != pushed_set).
+    for eng in ("hybrid_streaming", "python_exact_ref"):
+        with pytest.raises(ValidationError):
+            PhysicalPlan.model_validate({
+                **plan.wire(),
+                "decision": {**plan.decision.wire(), "engine": eng},
+                "statements": [stmt_fact.wire()],
+            })
+    # Cross-source join pushed into SQL (even alone or on unrelated pinned source) MUST fail in all 3 engines.
+    for eng in ("sql_pushdown", "hybrid_streaming", "python_exact_ref"):
+        with pytest.raises(ValidationError):
+            PhysicalPlan.model_validate({
+                **plan.wire(),
+                "decision": {
+                    **plan.decision.wire(),
+                    "engine": eng,
+                    "pushed_node_ids": ["scan_0", "lookup_0", "join_0"],
+                    "local_node_ids": ["agg_0", "eval", "assurance"],
+                },
+                "statements": [
+                    stmt_fact.wire(),
+                    stmt_dim.wire(),
+                    CompiledStatement(source_id="erp_pg", dialect="postgres", sql="SELECT 1",
+                                      statement_digest="4" * 32, node_ids=["join_0"]).wire(),
+                ],
+            })
+    # Same-source join-only statement placed on an unrelated pinned source MUST fail in all 3 engines.
+    same_lookup = LookupNode(node_id="lookup_s", edge_id="emp_at_order", source_id="erp_pg",
+                             table="public.emp_org_scd2", temporal_mode="scd2_interval",
+                             projected_columns=["emp_id", "dept_code"])
+    same_join = JoinNode(node_id="join_s", left_id="scan_0", right_id="lookup_s", edge_id="emp_at_order")
+    same_agg = AggregateNode(node_id="agg_s", input_id="join_s", group_terms=["order_dept"],
+                             accumulators=[AggregateAccumulator(operand_id="amt", op="sum", measure_term="amount")])
+    same_logical = LogicalPlan(
+        release_id="rel_1", release_fingerprint="a" * 32,
+        nodes={n.node_id: n for n in (scan, same_lookup, same_join, same_agg,
+                                      FormulaEvalNode(node_id="eval", input_ids=["agg_s"], output_node="amt"),
+                                      AssuranceCheckNode(node_id="assurance", input_id="eval", target_level="L2"))},
+        root_id="assurance", assurance_target="L2",
+    )
+    # Valid same-source pushed join passes.
+    valid_same_join = PhysicalPlan(
+        plan_id="q" * 32, logical=same_logical,
+        decision=PushdownDecision(engine="sql_pushdown", dialect="postgres",
+                                  pushed_node_ids=["scan_0", "lookup_s", "join_s", "agg_s"],
+                                  local_node_ids=["eval", "assurance"]),
+        numeric_policy=NumericPolicy(), actor_domain="actor:1",
+        source_pins={"erp_pg": "pin_erp", "other_pg": "pin_other"},
+        statements=[CompiledStatement(source_id="erp_pg", dialect="postgres", sql="SELECT 1",
+                                      statement_digest="5" * 32, node_ids=["scan_0", "lookup_s", "join_s", "agg_s"])],
+    )
+    assert len(valid_same_join.statements) == 1
+    for eng in ("sql_pushdown", "hybrid_streaming", "python_exact_ref"):
+        with pytest.raises(ValidationError):
+            PhysicalPlan(
+                plan_id="q" * 32, logical=same_logical,
+                decision=PushdownDecision(engine=eng, dialect="postgres",
+                                          pushed_node_ids=["scan_0", "lookup_s", "join_s"],
+                                          local_node_ids=["agg_s", "eval", "assurance"]),
+                numeric_policy=NumericPolicy(), actor_domain="actor:1",
+                source_pins={"erp_pg": "pin_erp", "other_pg": "pin_other"},
+                statements=[
+                    CompiledStatement(source_id="erp_pg", dialect="postgres", sql="SELECT 1",
+                                      statement_digest="6" * 32, node_ids=["scan_0", "lookup_s"]),
+                    CompiledStatement(source_id="other_pg", dialect="postgres", sql="SELECT 1",
+                                      statement_digest="7" * 32, node_ids=["join_s"]),
+                ],
+            )
 
     # AlignNode rejects duplicate inputs.
     with pytest.raises(ValidationError):
@@ -388,10 +458,12 @@ def test_rule_schedule_bitemporal_restatement_and_probe_hardened_guards():
             relation="unknown", witness_description="budget exceeded", overlapping_domain_digest="b" * 32,
         )
 
-    # Sealed BiTemporalEvidence baseline + single-factor mutations.
+    # Sealed BiTemporalEvidence baseline + single-factor mutations (using genuine rule change g1 -> g2).
     g1 = _phase2_multirole_graph()
+    g2 = _phase2_multirole_graph(rule_layers=[])
     r1 = ReleaseWrapperV2(release_id="rel_1", space_id="ws", version=1, definition=g1, fingerprint="1" * 32)
-    r2 = ReleaseWrapperV2(release_id="rel_2", space_id="ws", version=2, definition=g1, fingerprint="2" * 32)
+    r2 = ReleaseWrapperV2(release_id="rel_2", space_id="ws", version=2, definition=g2, fingerprint="2" * 32)
+    r2_same_graph = ReleaseWrapperV2(release_id="rel_2b", space_id="ws", version=2, definition=g1, fingerprint="3" * 32)
     pins_0 = {"erp_pg": "pin_t0", "dim_pg": "dim_snap_1"}
     pins_1 = {"erp_pg": "pin_t1", "dim_pg": "dim_snap_1"}
     c00 = _sealed_cell(r1, T0, "100", pins_0)
@@ -404,6 +476,29 @@ def test_rule_schedule_bitemporal_restatement_and_probe_hardened_guards():
     )
     assert ev.cell_11.parent_total == "140"
 
+    # Production TAE/TSE coordinates produced by execution_coordinates() MUST be accepted!
+    from app.tally.tsm.identity import execution_coordinates
+    from app.tally.v2_contracts import ExecutionRequestV2
+    req_prod = ExecutionRequestV2(release_id=r1.release_id, purpose="restate", period=JAN, groups=["order_dept"], as_of=T0)
+    prod_coords = {
+        **execution_coordinates(g1, req_prod, "target"),
+        "release_fingerprint": r1.fingerprint,
+        "actor_domain": "actor:1",
+        "source_pins": pins_0,
+    }
+    prod_cell = ExecutionResultV2(
+        plan_id="p" * 16, parent_total="100", parent_operands={"amt": "100"},
+        assurance=AssuranceReceipt(achieved_level="L2", requested_level="L2", trust_label="L2 · prod", control_digest="d" * 32),
+        replay_material=prod_coords,
+    )
+    ev_prod = BiTemporalEvidence(
+        original_release=r1, current_release=r2, period=JAN,
+        as_of_before=T0, as_of_after=T1, mode="ordered_data_first",
+        cell_00=prod_cell, cell_01=c01, cell_11=c11,
+    )
+    assert ev_prod.cell_00.replay_material["graph_fingerprint"] == digest(g1.wire())
+    assert ev_prod.cell_00.replay_material["release_fingerprint"] == r1.fingerprint
+
     # Same release (pure data revision) is permitted!
     ev_same_rel = BiTemporalEvidence(
         original_release=r1, current_release=r1, period=JAN,
@@ -412,13 +507,45 @@ def test_rule_schedule_bitemporal_restatement_and_probe_hardened_guards():
     )
     assert ev_same_rel.original_release == ev_same_rel.current_release
 
-    # Mutations: wrong purpose, L1 cell, mismatched release, contradictory duplicate observation.
+    # Two releases wrapping the exact same DefinitionGraph with conflicting totals at same instant & pins MUST fail.
+    with pytest.raises(ValidationError):
+        BiTemporalEvidence(
+            original_release=r1, current_release=r2_same_graph, period=JAN,
+            as_of_before=T0, as_of_after=T1, mode="ordered_data_first",
+            cell_00=c00, cell_01=c01, cell_11=_sealed_cell(r2_same_graph, T1, "140", pins_1),
+        )
+
+    # Mutations: wrong purpose, L1 cell, mismatched graph/release fingerprints, contradictory duplicate observation,
+    # and same UTC instant written with different timezone offsets (+00:00 vs +08:00) having conflicting totals or pins.
     with pytest.raises(ValidationError):
         BiTemporalEvidence.model_validate({**ev.wire(), "cell_00": _sealed_cell(r1, T0, "100", pins_0, purpose="explore").wire()})
     with pytest.raises(ValidationError):
         BiTemporalEvidence.model_validate({**ev.wire(), "cell_00": _sealed_cell(r1, T0, "100", pins_0, level="L1").wire()})
     with pytest.raises(ValidationError):
+        BiTemporalEvidence.model_validate({**ev.wire(), "cell_00": _sealed_cell(r1, T0, "100", pins_0, graph_fp=r1.fingerprint).wire()})
+    with pytest.raises(ValidationError):
+        BiTemporalEvidence.model_validate({**ev.wire(), "cell_00": _sealed_cell(r1, T0, "100", pins_0, release_fp="f" * 32).wire()})
+    with pytest.raises(ValidationError):
         BiTemporalEvidence.model_validate({**ev_same_rel.wire(), "cell_11": _sealed_cell(r1, T1, "999", pins_1).wire()})
+    t0_plus8 = T0.astimezone(timezone(timedelta(hours=8)))
+    # Same UTC instant (+00:00 vs +08:00) with conflicting total MUST fail closed.
+    with pytest.raises(ValidationError):
+        BiTemporalEvidence(
+            original_release=r1, current_release=r1, period=JAN,
+            as_of_before=T0, as_of_after=t0_plus8, mode="ordered_data_first",
+            cell_00=_sealed_cell(r1, T0, "100", pins_0),
+            cell_01=_sealed_cell(r1, t0_plus8, "101", pins_0),
+            cell_11=_sealed_cell(r1, t0_plus8, "101", pins_0),
+        )
+    # Same UTC instant (+00:00 vs +08:00) with different source_pins MUST fail closed.
+    with pytest.raises(ValidationError):
+        BiTemporalEvidence(
+            original_release=r1, current_release=r2, period=JAN,
+            as_of_before=T0, as_of_after=t0_plus8, mode="ordered_data_first",
+            cell_00=_sealed_cell(r1, T0, "100", pins_0),
+            cell_01=_sealed_cell(r1, t0_plus8, "100", pins_1),
+            cell_11=_sealed_cell(r2, t0_plus8, "120", pins_1),
+        )
 
     # BiTemporalAttributionResult: naive/reversed times rejected, insufficient_evidence supported.
     with pytest.raises(ValidationError):

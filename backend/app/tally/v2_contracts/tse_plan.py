@@ -347,32 +347,63 @@ class PhysicalPlan(Contract):
                     f"与节点 {nid} 的 snapshot_id（{src_node.snapshot_id}）冲突。"
                 )
 
+        source_cache: dict[str, set[str]] = {}
+
+        def upstream_sources(nid: str) -> set[str]:
+            if nid in source_cache:
+                return source_cache[nid]
+            node = self.logical.nodes[nid]
+            if isinstance(node, (ScanNode, LookupNode)):
+                res = {node.source_id}
+            else:
+                res = set().union(*(upstream_sources(cid) for cid in _node_inputs(node)))
+            source_cache[nid] = res
+            return res
+
+        # Cross-source nodes (e.g. cross-source JoinNode) must execute locally in every engine.
+        for nid in pushed_set:
+            srcs = upstream_sources(nid)
+            if len(srcs) != 1:
+                raise ValueError(f"跨源节点 {nid}（涉及数据源 {sorted(srcs)}）必须本地执行，不得下推。")
+            missing_upstream = [cid for cid in _node_inputs(self.logical.nodes[nid]) if cid not in pushed_set]
+            if missing_upstream:
+                raise ValueError(f"下推节点 {nid} 的上游节点 {missing_upstream} 未同步下推。")
+
         # Validate every compiled statement across ALL engines (sql_pushdown, hybrid_streaming, python_exact_ref).
         covered: set[str] = set()
         for stmt in self.statements:
             if stmt.source_id not in self.source_pins:
                 raise ValueError(f"SQL 语句引用了未固定的数据源 {stmt.source_id}。")
-            if not set(stmt.node_ids) <= logical_ids:
+            stmt_node_set = set(stmt.node_ids)
+            if len(stmt_node_set) != len(stmt.node_ids):
+                raise ValueError(f"SQL 语句包含重复节点：{stmt.node_ids}。")
+            if not stmt_node_set <= logical_ids:
                 raise ValueError(f"SQL 语句引用了不在逻辑计划中的节点：{stmt.node_ids}。")
+            overlap = covered & stmt_node_set
+            if overlap:
+                raise ValueError(f"多个 SQL 语句重复覆盖了同一节点：{sorted(overlap)}。")
             for nid in stmt.node_ids:
-                if nid in source_nodes and source_nodes[nid].source_id != stmt.source_id:
-                    raise ValueError(
-                        f"SQL 语句数据源 {stmt.source_id} 与节点 {nid} 的数据源 {source_nodes[nid].source_id} 不匹配。"
-                    )
                 node_obj = self.logical.nodes[nid]
-                if isinstance(node_obj, JoinNode) and node_obj.right_id is not None:
-                    right = lookup_nodes[node_obj.right_id]
-                    if right.source_id != stmt.source_id and node_obj.right_id in stmt.node_ids:
-                        raise ValueError(f"跨源关联节点 {nid} 不得与异源 LookupNode 合并在同一语句中。")
-            covered.update(stmt.node_ids)
+                srcs = upstream_sources(nid)
+                if len(srcs) != 1:
+                    raise ValueError(f"跨源节点 {nid}（涉及数据源 {sorted(srcs)}）不得下推至单源 SQL 语句。")
+                if srcs != {stmt.source_id}:
+                    raise ValueError(
+                        f"SQL 语句数据源 {stmt.source_id} 与节点 {nid} 的上游数据源 {sorted(srcs)} 不匹配。"
+                    )
+                missing_in_stmt = [cid for cid in _node_inputs(node_obj) if cid not in stmt_node_set]
+                if missing_in_stmt:
+                    raise ValueError(
+                        f"SQL 语句中的节点 {nid} 缺少同语句上游节点 {missing_in_stmt}，禁止脱离上游单独下推。"
+                    )
+            covered.update(stmt_node_set)
 
-        if self.decision.engine == "sql_pushdown":
-            if not self.statements or not pushed_set:
-                raise ValueError("sql_pushdown 物理计划必须包含已编译参数化 SQL 语句与下推节点。")
-            if not all(set(stmt.node_ids) <= pushed_set for stmt in self.statements):
-                raise ValueError("sql_pushdown 模式下所有语句节点都必须列在 pushed_node_ids 中。")
-            if covered != pushed_set:
-                raise ValueError("SQL 语句覆盖的节点集合必须与 pushed_node_ids 完全一致。")
+        if not all(set(stmt.node_ids) <= pushed_set for stmt in self.statements):
+            raise ValueError("所有 SQL 语句节点都必须列在 pushed_node_ids 中。")
+        if covered != pushed_set:
+            raise ValueError("SQL 语句覆盖的节点集合必须与 pushed_node_ids 完全一致。")
+        if self.decision.engine == "sql_pushdown" and (not self.statements or not pushed_set):
+            raise ValueError("sql_pushdown 物理计划必须包含已编译参数化 SQL 语句与下推节点。")
         return self
 
 
