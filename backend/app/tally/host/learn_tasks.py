@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from typing import Annotated
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import AfterValidator, ValidationInfo
 
-from ..contracts import digest, require
+from ..contracts import Contract, Label, digest, require
+from ..tsm.binding import Column
 from ..tsm.knowledge import Proposal, Relation
+from ..tsm.predicates import Kind
 from . import learn_registration
 
 VERSION = "tally.learning.tasks/1"
@@ -105,16 +108,21 @@ def check_link(name, link, tables):
             raise Repair(f"{name}.keys[{i}] 必须是所选表中的原列名。")
 
 
+class _Links(Contract):
+    fact: Relation
+    roster: Relation | None = None
+
+
 def _relations(raw, tables, observed_only):
     from .agent import Repair
 
+    parsed = _Links.model_validate({name: raw.get(name) for name in FIELDS["relations"]})
     links = {}
     for name in FIELDS["relations"]:
-        value = raw.get(name)
-        if name == "roster" and value is None:
+        link = getattr(parsed, name)
+        if link is None:
             links[name] = None
             continue
-        link = Relation.model_validate(value)
         check_link(name, link, tables)
         keys = [key for key in link.keys if key != link.day]
         if not keys or len(keys) != len(set(keys)):
@@ -130,9 +138,23 @@ def _relations(raw, tables, observed_only):
     return links
 
 
+def _fact_column(key: str, info: ValidationInfo) -> str:
+    if key not in info.context:
+        raise ValueError("请选择事实列。")
+    return key
+
+
+_FactColumn = Annotated[Column, AfterValidator(_fact_column)]
+
+
+class _FieldMaps(Contract):
+    # Keep the protocol parent in every error, even if another task is invalid.
+    axes: dict[_FactColumn, Label]
+    types: dict[_FactColumn, Kind]
+
+
 def _fields(raw, columns, fact):
-    fields = {name: TypeAdapter(Proposal.model_fields[name].annotation).validate_python(raw.get(name, {}))
-              for name in FIELDS["fields"]}
+    fields = _FieldMaps.model_validate({k: raw.get(k, {}) for k in FIELDS["fields"]}, context=columns).wire()
     check_fields(fields["axes"], fields["types"], columns, fact["day"], fact["keys"])
     return fields
 
@@ -261,26 +283,14 @@ class Flow:
                          lambda: _fields(raw, columns, fact))
 
     def compile(self, raw):
-        from .agent import Repair
         from .learning import validate_proposal
 
         def validate():
             return validate_proposal(raw, self.state["tables"], self.state["materials"])
 
         self.metadata()
-        try:
-            self.relations(raw)
-            self.fields(raw)
-        except ValidationError as component:
-            # Component validators lose the parent key (e.g. "axes"). Reuse
-            # the full validator to recover paths without accepting any rule.
-            try:
-                validate()
-            except ValidationError as full:
-                raise full from component
-            except Repair:
-                pass
-            raise
+        self.relations(raw)
+        self.fields(raw)
         result = self._run("rules", [raw, self.turn.input_hash, self.turn.answers_hash], validate)
         self.current = "draft"
         return result

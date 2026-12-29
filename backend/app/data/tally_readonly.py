@@ -6,11 +6,13 @@ the session (including timeout settings and any SQLite projection functions).
 from __future__ import annotations
 
 import asyncio
+import os
+import stat
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
-from functools import lru_cache, partial
+from functools import lru_cache
 from typing import Any, AsyncIterator
 from urllib.parse import unquote
 
@@ -33,39 +35,58 @@ class ReadUnavailable(Exception):
 @dataclass(frozen=True)
 class _SQLiteFile:
     path: str
-    identity: tuple[int, int]
+    fd: int
+    fingerprint: engine.Fingerprint
 
     @classmethod
-    def capture(cls, url):
+    @contextmanager
+    def open(cls, url):
         # Parquet sources also use SQLite, on a separate backing file.
         database = make_url(url).database
         if not database or not database.startswith("file:"):
             raise ReadUnavailable
         path = unquote(database[5:])
-        fingerprint = engine._fingerprint(path)
-        if not fingerprint:
-            raise engine.SnapshotTampered
-        return cls(path, fingerprint[:2])
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            raise engine.SnapshotTampered from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ReadUnavailable
+            opened = cls(path, fd, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+            opened.check()
+            yield opened
+        finally:
+            os.close(fd)
+
+    @property
+    def identity(self):
+        return self.fingerprint[:2]
+
+    @property
+    def url(self):
+        # Use the very descriptor we identified, even during sqlite3_open.
+        return f"sqlite+aiosqlite:///file:/dev/fd/{self.fd}?mode=ro&immutable=1&uri=true"
 
     def check(self):
-        fingerprint = engine._fingerprint(self.path)
-        if not fingerprint or fingerprint[:2] != self.identity:
+        # An immutable descriptor cannot follow journals by pathname. Refuse
+        # WAL (including a temporarily missing sidecar), rollback journals
+        # and any change to the pinned file or its registered path.
+        st = os.fstat(self.fd)
+        if ((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != self.fingerprint
+                or engine._fingerprint(self.path) != self.fingerprint
+                or os.pread(self.fd, 2, 18) != b"\x01\x01"
+                or any(os.path.lexists(path + suffix)
+                       for path in {self.path, os.path.realpath(self.path)} for suffix in ("-wal", "-journal"))):
             raise engine.SnapshotTampered
 
 
 class _TallySQLiteConnection(engine._DqsOffConnection):
     """Order canonical rational key strings exactly, including on an uploaded roster."""
 
-    def __init__(self, *args, opened: _SQLiteFile, **kwargs):
-        # Bracket sqlite3_open on the driver thread as well as checking the
-        # snapshot after setup. A later lookup of the path cannot identify it.
-        opened.check()
+    def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        try:
-            opened.check()
-        except engine.SnapshotTampered:
-            self.close()
-            raise
         parse = lru_cache(maxsize=2048)(Fraction)
 
         def compare(left, right):
@@ -164,7 +185,7 @@ async def connection(source: Any, seconds: float) -> AsyncIterator[AsyncConnecti
     if type(seconds) not in (int, float) or not 0 < seconds <= engine.query_timeout(source):
         raise ReadUnavailable
     deadline = time.monotonic() + seconds
-    async with asyncio.timeout(seconds):
+    async with asyncio.timeout(seconds), AsyncExitStack() as stack:
         pin = None
         if source.origin == "upload":
             sha = getattr(source, "expected_sha256", None)
@@ -174,9 +195,11 @@ async def connection(source: Any, seconds: float) -> AsyncIterator[AsyncConnecti
         url, options = engine.engine_args(source)
         opened = None
         if source.kind in LOCAL:
-            # Register on the SQLite owner thread, retaining the engine's DQS hardening.
-            opened = _SQLiteFile.capture(url)
-            options["connect_args"]["factory"] = partial(_TallySQLiteConnection, opened=opened)
+            opened = stack.enter_context(_SQLiteFile.open(url))
+            if pin and opened.fingerprint != pin:
+                raise engine.SnapshotTampered
+            url = opened.url
+            options["connect_args"]["factory"] = _TallySQLiteConnection
         db = create_async_engine(url, poolclass=NullPool, hide_parameters=True, **options)
         try:
             async with db.connect() as conn:

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx2
 import pytest
+from pydantic import ValidationError
 
 from app.tally.contracts import digest
 from app.tally.host import active_learning, agent, learn_reextract, learn_tasks, learning
@@ -73,6 +74,27 @@ def test_candidate_repair_identifies_location_without_echoing_generated_notes(ch
     with pytest.raises(agent.Repair) as error:
         active_learning.candidate(structural(), obj)
     assert field in str(error.value) and "SUM(T1.amount)" not in str(error.value)
+
+
+@pytest.mark.parametrize(("parent", "column", "value", "visible"), [
+    ("types", "meaning", "unsupported", True),
+    ("axes", "unit", "bad", False),
+    ("axes", "fact", "", True),
+    ("types", "name", "number", False),
+])
+def test_field_component_errors_keep_private_keys_below_their_parent(parent, column, value, visible):
+    raw = proposed()
+    raw[parent] = {column: value}
+    raw["variants"][0]["population"] = {"any": []}
+    columns = structural()["tables"]["T1"]["columns"]
+    if visible:
+        columns[column] = "TEXT"
+    with pytest.raises(ValidationError) as error:
+        learn_tasks._fields(raw, columns, raw["fact"])
+    assert error.value.errors()[0]["loc"][:2] == (parent, column)
+    diagnostic = active_learning.proposal_diagnostic(error.value, {"diagnostic": {}})
+    assert diagnostic.field_path == parent + ".*"
+    assert diagnostic.field_path in diagnostic.detail and column not in diagnostic.detail
 
 
 @pytest.mark.parametrize(("error", "task_name", "path"), [

@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import unittest
 from contextlib import closing
 from copy import deepcopy
 from datetime import timedelta
 from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
 
 import httpx2
 from fastapi import FastAPI
@@ -569,6 +571,46 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Refusal) as independent:
             await service.execute_v2(self.s, self.actor, q, key=new_id())
         assert independent.exception.code == "control_mismatch"
+
+    async def test_sqlite_control_swap_inside_sqlite_connect_cannot_certify_the_fact(self):
+        begin, request, fact, totals, alias, point_to = await self.sales_studies()
+        rel = await self.publish(await begin(), "L2")
+        q = ExecutionRequestV2(release_id=rel.row.id, period=BASE)
+        valid = await service.execute_v2(self.s, self.actor, q, key=new_id())
+        assert valid["parent_total"] == "7"
+        uid = (await begin())["id"]
+        with closing(sqlite3.connect(totals)) as db, db:
+            db.execute("UPDATE sales SET control_count=99")
+
+        # Hook the connection factory inside sqlite3.connect. The alias points
+        # at the fact only during sqlite3_open, between the two path checks.
+        factory = tally_readonly.engine._DqsOffConnection
+        original = factory.__init__
+        opened = []
+
+        def swap(connection, database, *args, **kwargs):
+            if not isinstance(connection, tally_readonly._TallySQLiteConnection):
+                return original(connection, database, *args, **kwargs)
+            path = unquote(urlsplit(str(database)).path)
+            target = os.fstat(int(path.split("/")[-1])) if path.startswith("/dev/fd/") else os.stat(path)
+            if not os.path.samestat(target, alias.stat()):
+                return original(connection, database, *args, **kwargs)
+            opened.append(path)
+            point_to(fact)
+            try:
+                original(connection, database, *args, **kwargs)
+            finally:
+                point_to(totals)
+
+        with patch.object(factory, "__init__", swap):
+            with self.assertRaises(Refusal) as review:
+                await learn_registration.build_review_packet(self.s, self.actor, uid, request)
+            with self.assertRaises(Refusal) as execute:
+                await service.execute_v2(self.s, self.actor, q, plan_id=valid["plan_id"], key=new_id())
+        assert len(opened) == 2 and all(path.startswith("/dev/fd/") for path in opened)
+        assert review.exception.code == "batch_mismatch"
+        assert execute.exception.code == "control_mismatch"
+        assert (await service.verify_v2(self.s, self.actor, valid["id"]))["verified"]
 
     async def test_signed_l2_flagship_fences_and_offline_parity(self):
         rel = await self.flagship("L2")

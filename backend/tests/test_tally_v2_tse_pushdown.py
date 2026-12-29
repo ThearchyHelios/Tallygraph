@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 import time
+from contextlib import closing, nullcontext
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from fractions import Fraction
@@ -15,7 +17,7 @@ import sqlglot
 from pydantic import ValidationError
 from sqlglot import exp
 
-from app.data import table_versions
+from app.data import engine, table_versions, tally_readonly
 from app.tally.contracts import Refusal, digest
 from app.tally.tse import assurance, database
 from app.tally.tse.executor_v2 import PlanExecutor, execute_request
@@ -272,6 +274,55 @@ async def test_real_column_quantized_once_before_predicate(tmp_path, rounding, e
     assert result.assurance.numeric_mode == "bounded_decimal"
     with pytest.raises(ValidationError):
         PredicateExpr.model_validate(leaf("amount", "gt", 0.12345))
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_sqlite_descriptor_is_released_after_success_or_in_place_change(tmp_path, changed):
+    sales = source(tmp_path)
+    with pytest.raises(engine.SnapshotTampered) if changed else nullcontext():
+        async with tally_readonly.batch(sales, 5) as batch:
+            descriptor = batch.conn.info["tally_file"].fd
+            st = os.fstat(descriptor)
+            assert batch.file_identity == (st.st_dev, st.st_ino)
+            assert os.path.samestat(st, os.stat(sales.database))
+            assert (await batch.conn.exec_driver_sql("SELECT count(*) FROM orders")).scalar_one() == len(FACTS)
+            if changed:
+                with closing(sqlite3.connect(sales.database)) as writer, writer:
+                    writer.execute("UPDATE totals SET n=99")
+                with pytest.raises(engine.SnapshotTampered):
+                    batch.checked_connection(sales.id, "sqlite")
+    with pytest.raises(OSError):
+        os.fstat(descriptor)
+
+
+async def test_descriptor_reads_refuse_wal_header_and_uncheckpointed_control_changes(tmp_path):
+    sales = source(tmp_path)
+    ex = executor(sales)
+    path = tmp_path / "sales.db"
+    wal = tmp_path / "sales.db-wal"
+
+    async def refused():
+        with pytest.raises(Refusal) as error:
+            await ex.run(graph(), request())
+        assert error.value.code == "snapshot_changed"
+
+    wal.touch()
+    assert path.read_bytes()[18:20] == b"\x01\x01"
+    await refused()
+    wal.unlink()
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("UPDATE totals SET n=99")
+        writer.commit()
+        assert wal.stat().st_size > 0
+        await refused()
+    assert not wal.exists() and path.read_bytes()[18:20] == b"\x02\x02"
+    await refused()
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    with pytest.raises(Refusal) as mismatch:
+        await ex.run(graph(), request())
+    assert mismatch.value.code == "control_mismatch"
 
 
 async def test_dated_control_must_be_a_distinct_physical_relation_across_source_ids(tmp_path):

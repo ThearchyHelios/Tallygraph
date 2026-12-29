@@ -736,6 +736,35 @@ async def test_invalid_native_numbers_and_duplicate_keys_never_reach_replay(isol
 
 
 @pytest.mark.parametrize("mode", ["json_object", "prompt_validated"])
+@pytest.mark.parametrize(("mapping", "column", "value"), [
+    ("types", "meaning", "unsupported"), ("axes", "unit", "bad"),
+    ("axes", "fact", None), ("basis", "name", 123),
+])
+async def test_repair_diagnostics_keep_the_map_parent_and_hide_keyword_columns(isolated, wire, mode,
+                                                                               mapping, column, value):
+    t = isolated
+    await setup_model(t, mode=mode)
+    changes = {mapping: {column: value}}
+    if mapping != "basis":
+        # The invalid predicate used to interrupt the attempt to recover
+        # parent paths from the full proposal after component validation.
+        variants = proposal(t)["variants"]
+        variants[0]["population"] = {"any": []}
+        changes["variants"] = variants
+    wire.responses.extend([plain(t, **changes), plain(t), plain(t)])
+    state, event, usage = await begin(t)
+    assert learn_reextract.verify(event, usage)
+    first, fixed, blind = usage["models"]
+    assert first["decision"] == "repair" and fixed["adopted"] and blind["stage"] == "independent"
+    feedback = json.loads(json.loads(wire.requests[1].content)["messages"][-1]["content"])["rejected"]
+    audit = state["audit"]["steps"][0]
+    expected = mapping + ".*"
+    assert first["diagnostic"]["field_path"] == audit["diagnostic"]["field_path"] == expected
+    for text in (feedback, audit["reason"], audit["diagnostic"]["detail"], first["diagnostic"]["detail"]):
+        assert expected in text and column not in text
+
+
+@pytest.mark.parametrize("mode", ["json_object", "prompt_validated"])
 @pytest.mark.parametrize(("repairs", "payload"), [
     (0, '{"tool":"not_in_the_menu","args":{}}'),
     (0, '{"tool":"not_in_the_menu"}'),

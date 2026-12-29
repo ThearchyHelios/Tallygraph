@@ -47,14 +47,18 @@ def proposal_diagnostic(error: ValidationError, item, *, recoverable=True) -> Mo
     issues = []
     for problem in error.errors(include_url=False)[:4]:
         location = problem["loc"]
-        path = ".".join(str(x) if isinstance(x, int) or (
-            x in known and not (i and location[i-1] in {"axes", "types", "basis"})
-            and not (problem["type"] == "extra_forbidden" and i == len(location)-1)
-        ) else "*" for i, x in enumerate(location))
+        if len(location) > 1 and location[0] in {"axes", "types", "basis"}:
+            path = f"{location[0]}.*"
+        else:
+            path = ".".join(str(x) if isinstance(x, int) or (
+                x in known and not (problem["type"] == "extra_forbidden" and i == len(location)-1)
+            ) else "*" for i, x in enumerate(location))
         reason = problem["type"]
         # Pydantic builds this enumeration from the declared Literal, never its input.
         if reason == "literal_error":
             reason += " " + problem["ctx"]["expected"][:130]
+        if location[:1] in (("axes",), ("types",)) and location[-1:] == ("[key]",):
+            reason += " 键只能是事实表所属列，不填控制表或名册字段。"
         if prefix and not problem["loc"]:
             reason += ' grounding 必须为 {"version":1,"claims":[...]}，不是声明数组'
         elif prefix and problem["loc"] == ("version",):
