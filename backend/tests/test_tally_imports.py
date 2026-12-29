@@ -1,0 +1,53 @@
+"""A clean process must be able to load the offline study entry points without a credential store."""
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+
+def test_learning_import_and_masked_url_are_credential_free(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    # Do not inherit an application directory, a test database or provider settings.
+    probe = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+root = Path(sys.argv[1])
+sys.path[:0] = [str(root / p) for p in ("backend", "packages/harness/src", "packages/sdk-py/src")]
+accessed = []
+def check(event, args):
+    if event == "open" and isinstance(args[0], str) and Path(args[0]).name in (".secret_key", ".env"):
+        accessed.append(event)
+        raise PermissionError("unexpected credential access")
+    if event in ("socket.connect", "socket.bind", "socket.getaddrinfo", "socket.sendto"):
+        raise PermissionError("offline check")
+sys.addaudithook(check)
+from app.tally.host import learning, trials, learn_eligibility, learn_signing
+from app.api import tally
+from app.data.engine import build_url
+for module in (learning, trials, learn_eligibility, learn_signing, tally):
+    assert Path(module.__file__).resolve().is_relative_to(root / "backend" / "app")
+source = SimpleNamespace(kind="postgresql", username="u", host="example.invalid",
+                         database="test", port=None, options={})
+assert "***" in build_url(source)
+assert not accessed and "app.core.crypto" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(root)], check=True, cwd=tmp_path,
+                   env=dict(AGENTLAB_DISABLE_DOTENV="1", AGENTLAB_SCHEDULER="0",
+                            AGENTLAB_DATA_DIR=str(tmp_path), HOME=str(tmp_path)),
+                   timeout=60)
+    assert not (tmp_path / ".secret_key").exists()
+
+
+def test_missing_credential_store_still_blocks_real_resolution(monkeypatch):
+    from app.data.engine import build_url
+    from app.providers import factory
+
+    monkeypatch.setitem(sys.modules, "app.core.crypto", None)
+    source = SimpleNamespace(kind="postgresql", password=None, options={})
+    with pytest.raises(ModuleNotFoundError, match="app.core.crypto"):
+        build_url(source, reveal=True)
+    with pytest.raises(ModuleNotFoundError, match="app.core.crypto"):
+        factory._resolve_key(SimpleNamespace(api_key=None))

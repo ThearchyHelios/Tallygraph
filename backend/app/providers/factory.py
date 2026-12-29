@@ -12,7 +12,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.crypto import decrypt
 from app.db.models import Provider
 from app.providers import catalog
 from app.providers.mock_model import MockChatModel
@@ -210,6 +209,9 @@ async def resolve_provider(
 
 def _resolve_key(provider: Provider) -> str | None:
     """明文 key。没配就退回环境变量 —— 本地实验时最省事。"""
+    # Importing a provider contract must not initialize the credential store.
+    from app.core.crypto import decrypt
+
     key = decrypt(provider.api_key)
     if key:
         return key

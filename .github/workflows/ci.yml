@@ -49,6 +49,7 @@ jobs:
       - name: Verify learning decisions with search disabled and invariant obligation plans
         run: |
           python -m pytest -x -q \
+            backend/tests/test_tally_imports.py \
             backend/tests/test_tally_phase_invariants.py \
             backend/tests/test_tally_m1_registration.py \
             backend/tests/test_tally_m2_inquiry.py \

@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy import event, text
 
-from app.core.crypto import decrypt
 from app.data import guard
 from app.data.guard import QueryLimits, SqlRejected, check, is_write
 
@@ -183,7 +182,12 @@ def build_url(source: Any, *, reveal: bool = False) -> str:
             raise ValueError("Parquet 数据源需要填写文件路径")
         return f"parquet:///{source.database}"
 
-    password = decrypt(source.password) or "" if reveal else "***"
+    password = "***"
+    if reveal:
+        # A masked URL or a local table needs no credential store.
+        from app.core.crypto import decrypt
+
+        password = decrypt(source.password) or ""
     from urllib.parse import quote, quote_plus, urlencode
 
     user = quote_plus(source.username or "")
