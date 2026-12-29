@@ -2223,6 +2223,17 @@ def _snapshots_in(versions: Any) -> set[str]:
     return found
 
 
+def tally_v2_snapshots(definition: dict[str, Any]) -> set[str]:
+    """Keep a live V2 release's facts AND independent proof inputs, even before its first run."""
+    if definition.get("format") != "tallygraph/2":
+        return set()
+    assurance = definition.get("assurance", {})
+    links = [*definition["binding"].get("facts", {}).values(), *assurance.get("rosters", [])]
+    if assurance.get("roster"):
+        links.append(assurance["roster"])
+    return {link["snapshot_id"] for link in links if link.get("snapshot_id")}
+
+
 def _delete_store_file(path: str) -> None:
     """删一个版本库文件。只删上传目录里的：记录被改坏了也不能删到别处去。"""
     if not path or not _under(path, settings.uploads_dir):
@@ -2275,7 +2286,9 @@ async def gc(session: AsyncSession) -> None:
         for manifest in await session.scalars(select(TallyRelease.manifest).join(
             TallyHead, TallyHead.release_id == TallyRelease.id
         )):
-            program = manifest["definition"].get("program", {})
+            definition = manifest["definition"]
+            referenced.update(tally_v2_snapshots(definition))
+            program = definition.get("program", {})
             referenced.update(t["snapshot_id"] for t in program.get("sources", {}).values() if t.get("snapshot_id"))
             binding = manifest["definition"]["binding"]
             for path in binding.get("implementations", []):

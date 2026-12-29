@@ -55,3 +55,83 @@ def prove(model: ModelRevision, point: Json) -> Json:
     return {"method": "group_state_merge/1", "output": values[model.output], "states": states,
             "groups": groups, "count": len(cells), "partition": digest(point["partition"]),
             "parent": digest(parent), "window": point["window"], "basis": "same_facts_independent_reduction"}
+
+
+def align_v2(graph, facts, groups, raw_counts):
+    """Outer-align only aggregate states and prove the full partition before D."""
+    from fractions import Fraction
+    from .aggregate import evaluate_v2
+
+    keys = set().union(*(set(cells) for cells in facts.values())) - {None}
+    require(len(keys) <= graph.policy.max_groups, "too_many_groups", "超过分组上限，无法证明全量分区。")
+    parent, supports = {}, {}
+    for fid, cells in facts.items():
+        n, operands = cells[None]
+        require(n >= graph.policy.min_group_size or n == 0 and raw_counts[fid] == 0,
+                "small_population", "总体缺失或低于最小样本量。")
+        parent.update(operands)
+        supports[fid] = n
+        if groups:
+            partitions = [v for k, v in cells.items() if k is not None]
+            require(sum(size for size, _ in partitions) == n, "partition_gap", "分区无法还原父级计入数。")
+            for name, value in operands.items():
+                if graph.operands[name].op in {"sum", "count"}:
+                    require(sum(part[name] for _, part in partitions) == value,
+                            "partition_gap", "分区操作数无法还原独立父量。")
+    parent_values, total = evaluate_v2(graph, parent, parent=True)
+    rows = []
+    additive = graph.is_linear_additive(graph.output)
+    for key in sorted(keys):
+        operands, counts = {}, {}
+        for fid, cells in facts.items():
+            if key in cells:
+                size, values = cells[key]
+                require(size >= graph.policy.min_group_size, "small_group", "存在低于展示下限的分组。")
+            else:
+                require(graph.facts[fid].missing_group == "structural_zero" and
+                        all(graph.operands[o].op in {"sum", "count", "distinct"} for o in cells[None][1]),
+                        "missing_fact", "部分事实缺失，不能推定为零。")
+                size, values = 0, dict.fromkeys(cells[None][1], Fraction())
+            operands.update(values)
+            counts[fid] = size
+        values, value = evaluate_v2(graph, operands, parent=False)
+        parts = {k: exact(v) for k, v in operands.items()}
+        members = dict(zip(groups, key, strict=True))
+        row = {**members, **parts, "groups": members, "members": list(key), "support": counts,
+               "operands": parts, "value": exact(value) if value is not None else None}
+        if graph.policy.ratio:
+            numerator, denominator = graph.policy.ratio
+            # Single-period share of the parent. Two-period C06 uses the unmasked states.
+            if numerator in values:
+                row["contribution"] = exact(values[numerator] / parent_values[denominator])
+        elif additive:
+            row["contribution"] = row["value"]
+        rows.append(row)
+    return exact(total), {k: exact(v) for k, v in parent.items()}, rows, supports
+
+
+def display_v2(graph, rows, display):
+    if not display:
+        return list(rows), None
+    shown = [row for row in rows if all((row["groups"][f.dimension] in f.members) == (f.op == "in")
+                                        for f in display.filters)]
+    if display.order_by == "contribution_abs_desc":
+        require(all("contribution" in row for row in shown), "no_contribution", "无法证明可加贡献。")
+        shown.sort(key=lambda r: -abs(number(r["contribution"])))
+    elif display.order_by in {"value_asc", "value_desc"}:
+        sign = -1 if display.order_by == "value_desc" else 1
+        shown.sort(key=lambda r: (r["value"] is None, sign * number(r["value"] or 0)))
+    shown = shown[:display.limit]
+    visible = {tuple(r["members"]) for r in shown}
+    hidden = [r for r in rows if tuple(r["members"]) not in visible]
+    if not display.include_hidden_summary or not hidden:
+        return shown, None
+    parts = {k: exact(sum(number(r["operands"][k]) for r in hidden))
+             for k, op in graph.operands.items() if op.op in {"sum", "count"}}
+    summary = {"masked_members": len(hidden), "operands": parts}
+    if all("contribution" in r for r in hidden):
+        net = sum(number(r["contribution"]) for r in hidden)
+        summary.update(value=exact(net), contribution=exact(net))
+        if graph.policy.compare == "percentage_points":
+            summary["contribution_pp"] = exact(100 * net)
+    return shown, summary

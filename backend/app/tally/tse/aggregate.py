@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from decimal import Context, Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
 from fractions import Fraction
 from typing import Any
 
@@ -10,17 +11,38 @@ from ..tsm.binding import Calendar
 from ..tsm.evaluation import evaluate
 from ..tsm.model import Measure, ModelRevision
 from ..tsm.predicates import reject_float
+from ..v2_contracts.tsm_ir import NumericPolicy
 from .calendar import locate
 
 
-def reduce_state(rows: list[Json], key: str, spec: Measure, *, allow_float: bool) -> Json:
-    state: Json = {"operation": spec.state, "support": len(rows), "skipped": 0, "precision": "exact"}
+def ingest_numeric(raw: Any, policy: NumericPolicy) -> Fraction:
+    """Only source values pass this boundary. Literals and derived results stay exact."""
+    if policy.mode == "strict_exact":
+        reject_float(raw)
+        return number(raw)
+    value = number(raw)  # validates range and finiteness, using the driver's decimal spelling
+    # Isolate ingest from application precision, rounding and Inexact/Rounded
+    # traps. 1100 covers number()'s bounded numerator + denominator and scale.
+    with localcontext(Context(prec=1100)):
+        quantum = Decimal(1).scaleb(-policy.decimal_scale)
+        rounding = ROUND_HALF_UP if policy.rounding == "HALF_UP" else ROUND_HALF_EVEN
+        decimal = Decimal(value.numerator) / Decimal(value.denominator)
+        return Fraction(decimal.quantize(quantum, rounding=rounding))
+
+
+def reduce_state(rows: list[Json], key: str, spec: Measure, *, allow_float: bool = False,
+                 numeric_policy: NumericPolicy | None = None) -> Json:
+    # A legacy boolean supplies neither scale nor rounding. Never invent those for replay.
+    policy = numeric_policy or NumericPolicy()
+    state: Json = {"operation": spec.state, "support": len(rows), "skipped": 0,
+                   "precision": "exact" if policy.mode == "strict_exact" else policy.wire()}
     if spec.state == "count":
         return {**state, "value": str(len(rows))}
     values = []
     for row in rows:
         raw = row["values"][key]
-        reject_float(raw)
+        if allow_float and not numeric_policy and isinstance(raw, float):
+            raise Refusal("binary_precision", "请提供 DECIMAL 原值，或指定 bounded_decimal 精度和舍入规则。")
         if raw is None:
             require(spec.missing != "reject", "null_value", f"基础量 {spec.label} 有空值。")
             if spec.missing == "skip":
@@ -28,9 +50,13 @@ def reduce_state(rows: list[Json], key: str, spec: Measure, *, allow_float: bool
                 continue
             raw = 0
         if spec.state == "distinct":
-            values.append(digest([type(raw).__name__, raw]))
+            if policy.mode == "bounded_decimal" and type(raw) in {Decimal, float, int}:
+                values.append(digest(["number", exact(ingest_numeric(raw, policy))]))
+            else:
+                reject_float(raw)
+                values.append(digest([type(raw).__name__, raw]))
             continue
-        v = number(raw)
+        v = ingest_numeric(raw, policy)
         require(spec.domain == "signed" or (v >= 0 if spec.domain == "nonnegative" else v > 0),
                 "value_domain", f"基础量 {spec.label} 的明细值超出适用域。")
         values.append((row["at"], v))
@@ -137,3 +163,90 @@ def aggregate(model: ModelRevision, rows: dict[str, list[Json]], window: Json, g
         except Refusal as exc:
             result["partition_issue"] = exc.wire()
     return result
+
+
+def finish_operand(op, value, qualified, valid, invalid):
+    """Same postconditions for native SQL states and independently reduced reference states."""
+    require(not invalid, "value_domain", "计入明细值超出操作数适用域。")
+    require(op.missing != "reject" or qualified == valid, "null_value", "符合条件的操作数有空值。")
+    if op.missing == "skip":
+        require(not qualified or valid, "all_missing", "操作数全部缺失。")
+    if op.op in {"min", "max", "latest", "avg"}:
+        require(qualified and value is not None, "empty_state", "没有可用的聚合状态。")
+    value = number(0 if value is None else value)
+    if op.op == "avg":
+        value /= valid if op.missing == "skip" else qualified
+    return value
+
+
+class ReferenceState:
+    """Online reduction for one cell. Only exact distinct requires a set."""
+
+    def __init__(self, operand):
+        self.op = operand
+        self.qualified = self.valid = self.invalid = 0
+        self.total = self.last = None
+        self.conflict = False
+        self.seen = set()
+
+    def add(self, value, day):
+        self.qualified += 1
+        if value is None:
+            if self.op.missing != "zero":
+                return
+            value = Fraction()
+        else:
+            self.valid += 1
+        if self.op.domain != "signed":
+            self.invalid += int(value < 0 if self.op.domain == "nonnegative" else value <= 0)
+        match self.op.op:
+            case "sum" | "avg":
+                self.total = value if self.total is None else self.total + value
+            case "count":
+                self.total = (self.total or 0) + 1
+            case "distinct":
+                self.seen.add(value)
+                self.total = len(self.seen)
+            case "min" | "max":
+                reduce = min if self.op.op == "min" else max
+                self.total = value if self.total is None else reduce(value, self.total)
+            case "latest":
+                if self.last is None or day > self.last:
+                    self.last, self.total, self.conflict = day, value, False
+                elif day == self.last and self.total != value:
+                    self.conflict = True
+
+    def finish(self):
+        require(not self.conflict, "ambiguous_latest", "相同终态时刻存在不同值。")
+        return finish_operand(self.op, self.total, self.qualified, self.valid, self.invalid)
+
+
+def evaluate_v2(graph, operands, *, parent):
+    from math import prod
+
+    values = dict(operands)
+    for key in graph.topological_order():
+        if key in operands:
+            exact(values[key])
+            continue
+        node = graph.formulas[key]
+        terms = [values[k] for k in node.inputs]
+        match node.op:
+            case "constant":
+                value = number(node.constant_value)
+            case "add":
+                value = sum(terms, Fraction())
+            case "subtract":
+                value = terms[0] - terms[1]
+            case "multiply":
+                value = prod(terms, start=Fraction(1))
+            case "divide":
+                if not (terms[1] > 0 if node.denominator == "positive" else terms[1] != 0):
+                    require(not parent, "denominator_domain", "父量分母不满足适用域。")
+                    return values, None
+                value = terms[0] / terms[1]
+            case _:
+                raise Refusal("unsupported_formula", "遇到未解析的公式。")
+        exact(value)
+        values[key] = value
+    return values, values[graph.output]

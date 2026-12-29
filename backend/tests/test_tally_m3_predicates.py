@@ -445,3 +445,18 @@ def test_scoped_identity_retains_the_approved_slots_polarity_and_occurrence_grou
     assert member_scope(Request.model_validate(q.wire()), graph.decode(b.wire()).program) == expected
     assert member_scope(bound(b, filters, logic["not"]).request, b.program) != expected
     assert member_scope(bound(b).request, b.program) is None
+
+
+@pytest.mark.parametrize("tag,active,expected", [(None, False, False), (None, True, True),
+                                                ("X", False, False), ("Y", False, True)])
+def test_v2_negation_preserves_unknown_until_outer_disjunction(tag, active, expected):
+    from app.tally.tse.request import predicate_v2
+    from app.tally.v2_contracts import BusinessGlossary, PredicateExpr
+
+    glossary = BusinessGlossary(terms={k: dict(term_id=k, display_name=k, kind="attribute", value_kind=kind)
+                                       for k, kind in (("tag", "text"), ("active", "boolean"))})
+    expr = PredicateExpr(op="any", children=[
+        dict(op="not", children=[dict(op="leaf", leaf=dict(term_id="tag", op="in", values=["X"]))]),
+        dict(op="leaf", leaf=dict(term_id="active", op="eq", values=[True])),
+    ])
+    assert predicate_v2(expr, glossary)({"tag": tag, "active": active}) is expected

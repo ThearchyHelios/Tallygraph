@@ -1730,6 +1730,52 @@ class RowCollector:
         return True
 
 
+@asynccontextmanager
+async def stream_tally_query(batch, statement):
+    """Internal dispatch for recompiled TSE plans. No free-form SQL or implicit row cap.
+
+    The planner validates identifiers, projection privileges and policy before this
+    boundary. Keep driver decimals intact and use the exact checked transaction.
+    """
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    from app.data.tally_readonly import ReadBatch
+    from app.tally.contracts import digest, number
+    from app.tally.v2_contracts.tse_plan import CompiledStatement
+
+    if type(batch) is not ReadBatch or type(statement) is not CompiledStatement:
+        raise SqlRejected("无法核验参数化读取。")
+    conn = batch.checked_connection(statement.source_id, statement.dialect)
+    sql = check(statement.sql, readonly=True, dialect=statement.dialect)
+    if (guard.first_verb(sql, dialect=statement.dialect) != "select"
+            or digest([statement.source_id, statement.dialect, statement.node_ids, sql,
+                       [p.wire() for p in statement.params]]) != statement.statement_digest):
+        raise SqlRejected("只接受已核对的只读查询。")
+    values = {}
+    for param in statement.params:
+        value = param.value
+        if statement.dialect == "sqlite" and param.kind == "decimal":
+            exact_value = number(value)
+            if exact_value.denominator == 1 and -(2**63) <= exact_value < 2**63:
+                value = exact_value.numerator
+        elif statement.dialect != "sqlite":
+            if param.kind == "date":
+                value = date.fromisoformat(value)
+            elif param.kind == "timestamp":
+                value = datetime.fromisoformat(value)
+            elif param.kind == "decimal":
+                value = Decimal(value)
+            elif param.kind == "boolean" and statement.dialect == "oracle":
+                value = int(value)
+        values[param.name] = value
+    clause = text(sql)
+    if len(values) != len(statement.params) or values.keys() != clause.compile().params.keys():
+        raise SqlRejected("绑定参数与语句不一致。")
+    async with conn.stream(clause.bindparams(**values)) as cursor:
+        yield cursor
+
+
 async def run_query(
     source: Any, sql: str | BoundRead, *, limits: QueryLimits | None = None, principal: Any | None = None
 ) -> QueryResult:

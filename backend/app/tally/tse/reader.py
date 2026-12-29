@@ -7,9 +7,11 @@ The actual statement, principal domain and snapshot vector are sealed at dispatc
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Iterable, Protocol
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.data import engine, rls, table_versions, tally_readonly as ro
@@ -224,3 +226,30 @@ async def read(session: AsyncSession, links: dict[str, Link], vector: Json, prin
                          "columns": result.columns, "content": digest(result.rows), "layout": receipt_layout,
                          "windows": _windows(branches, rows, periods)})
     return rows, receipts
+
+
+class V2Dispatch:
+    """Meter business statements, including proof inputs, without buffering detail results."""
+
+    def __init__(self, batches, query_budget, function_failures=None):
+        self.batches = batches
+        self.knowledge_cutoff = datetime.now(UTC)
+        self.function_failures = function_failures or {}
+        self.query_budget = query_budget
+        self.reads = []
+        self.raw_counts = {}
+
+    @asynccontextmanager
+    async def stream(self, statement):
+        require(len(self.reads) < self.query_budget, "query_budget", "核验与计算超过查询预算。")
+        self.reads.append({"source_id": statement.source_id, "nodes": statement.node_ids,
+                           "statement_digest": statement.statement_digest})
+        try:
+            async with engine.stream_tally_query(self.batches[statement.source_id], statement) as cursor:
+                yield cursor
+        except SQLAlchemyError:
+            # SQLite replaces UDF exceptions with a generic OperationalError.
+            # Restore the domain refusal here so failed proofs still get receipts.
+            if errors := self.function_failures.get(statement.source_id):
+                raise errors[0] from None
+            raise

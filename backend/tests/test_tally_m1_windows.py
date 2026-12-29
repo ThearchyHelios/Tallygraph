@@ -12,6 +12,7 @@ from app.tally.contracts import Period, Refusal, digest
 from app.tally.host import learn_completeness
 from app.tally.tse import calendar, database, qualified
 from app.tally.tse.projection import compile_bound
+from app.tally.tsm import predicates
 from app.tally.tsm.binding import Calendar, FactBinding
 from app.tally.tsm.graph import compile_rule
 
@@ -233,6 +234,32 @@ def read_inputs(tmp_path):
     return source, branches, periods, principal, limits, digest([plan.sql, plan.params])
 
 
+@pytest.mark.parametrize("precision", [6, 7, 8, 9])
+@pytest.mark.parametrize("zone,mode", [
+    ("", "local_time"), (" WITH TIME ZONE", "instant"), (" WITHOUT TIME ZONE", "local_time"),
+])
+def test_native_timestamp_precision_matches_semantic_storage(read_inputs, precision, zone, mode):
+    physical = f"TIMESTAMP({precision}){zone}"
+    source, branches, *_ = read_inputs
+    source.schema_cache["tables"]["t"]["columns"][0]["type"] = physical
+    link = branches["a"]
+    link.date_kind = mode
+    link._calendar = Calendar(zone="UTC")
+    if precision > 6:
+        for lookup in (predicates.storage, database.storage):
+            with pytest.raises(Refusal) as error:
+                lookup(physical)
+            assert error.value.code == "physical_type"
+        with pytest.raises(Refusal, match="类型"):
+            database.verify_schema(source.schema_cache, source, link)
+        return
+    assert database.storage(physical) == predicates.storage(physical) == "timestamp"
+    assert database.verify_schema(source.schema_cache, source, link)
+    link.date_kind = "business_date"
+    with pytest.raises(Refusal):
+        database.verify_schema(source.schema_cache, source, link)
+
+
 async def test_managed_dispatch_only_on_the_verified_transaction(read_inputs, monkeypatch):
     source, _, _, actor, limits, _ = read_inputs
     original = engine.run_query
@@ -276,3 +303,12 @@ async def test_changed_plan_is_rejected_before_connection(read_inputs, monkeypat
     with pytest.raises(Refusal) as error:
         await database.execute(*read_inputs[:-1], "different")
     assert error.value.code == "projection_changed"
+
+
+def test_nanosecond_floor_does_not_cross_midnight_or_discard_offset():
+    cal = Calendar(zone="Asia/Shanghai")
+    day, at = calendar.locate("2026-01-02T15:59:59.999999999Z", "instant", cal)
+    assert day == date(2026, 1, 2) and at.microsecond == 999999
+    assert calendar.locate("2026-01-03T00:00:00.000000001+08:00", "instant", cal)[0] == date(2026, 1, 3)
+    with pytest.raises(Refusal, match="纳秒"):
+        calendar.locate("2026-01-03T00:00:00.0000000001Z", "instant", cal)
