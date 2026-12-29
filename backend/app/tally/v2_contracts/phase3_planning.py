@@ -143,11 +143,18 @@ def local_fact_subgraph(graph: DefinitionGraph) -> DefinitionGraph:
         output = oids[0]
     else:
         used = set(oids)
-        prefix = "local_agg"
-        while any(n.startswith(prefix) for n in used):
-            prefix += "x"
-        level_nodes = list(oids)
         counter = 0
+
+        def _alloc_id() -> str:
+            nonlocal counter
+            while True:
+                cand = f"la{counter}"
+                counter += 1
+                if cand not in used:
+                    used.add(cand)
+                    return cand
+
+        level_nodes = list(oids)
         while len(level_nodes) > 1:
             next_level: list[str] = []
             for idx in range(0, len(level_nodes), 12):
@@ -155,8 +162,7 @@ def local_fact_subgraph(graph: DefinitionGraph) -> DefinitionGraph:
                 if len(chunk) == 1:
                     next_level.append(chunk[0])
                 else:
-                    nid = f"{prefix}_{counter}"
-                    counter += 1
+                    nid = _alloc_id()
                     formulas[nid] = FormulaNode(
                         node_id=nid,
                         label="局部操作数汇总",
@@ -675,10 +681,10 @@ class CompositeExecutionResultV3(Contract):
     watermark_closure: CommonWatermarkClosure
     reused_child_aliases: dict[str, Member] = Field(default_factory=dict, max_length=_MAX_DAG_EDGES)
     hybrid_local_results: dict[Member, ExecutionResultV2] = Field(
-        default_factory=dict, max_length=_MAX_METRIC_RELEASES, exclude_if=lambda v: not v
+        default_factory=dict, max_length=_MAX_METRIC_RELEASES + 1, exclude_if=lambda v: not v
     )
     replay_displays: dict[Member, DisplaySpec] = Field(
-        default_factory=dict, max_length=_MAX_METRIC_RELEASES, exclude_if=lambda v: not v
+        default_factory=dict, max_length=_MAX_METRIC_RELEASES + 1, exclude_if=lambda v: not v
     )
 
     @model_validator(mode="after")
@@ -948,20 +954,32 @@ class CompositeExecutionResultV3(Contract):
                         (_safe_number(local_res.parent_operands[oid], f"{rid}.local.{oid}") for oid in sorted(g.operands)),
                         Fraction(),
                     )
-                    if exact(local_total_val) != exact(expected_local_sum):
+                    if exact(local_total_val) != exact(_safe_number(expected_local_sum, f"{rid}.local.sum")):
                         raise ValueError(f"混合复合发布 {rid} 的局部回执 parent_total 与局部操作数精确汇总不一致。")
-                    if local_res.full_partitions:
+                    if p_groups:
                         for lrow in local_res.full_partitions:
                             lops = lrow.get("operands") if isinstance(lrow, dict) else None
-                            ltot = lrow.get("total") if isinstance(lrow, dict) else None
-                            if not isinstance(lops, dict) or set(lops) != set(g.operands) or ltot is None:
-                                raise ValueError(f"混合复合发布 {rid} 的局部回执分区行操作数或总计不完整。")
+                            lval = lrow.get("value") if isinstance(lrow, dict) else None
+                            if not isinstance(lops, dict) or set(lops) != set(g.operands) or lval is None:
+                                raise ValueError(f"混合复合发布 {rid} 的局部回执分区行操作数或 value 不完整。")
                             lrow_sum = sum(
                                 (_safe_number(lops[oid], f"{rid}.local.part.{oid}") for oid in sorted(g.operands)),
                                 Fraction(),
                             )
-                            if exact(_safe_number(ltot, f"{rid}.local.part.total")) != exact(lrow_sum):
-                                raise ValueError(f"混合复合发布 {rid} 的局部回执分区行总计与操作数汇总不一致。")
+                            if exact(_safe_number(lval, f"{rid}.local.part.value")) != exact(
+                                _safe_number(lrow_sum, f"{rid}.local.part.sum")
+                            ):
+                                raise ValueError(f"混合复合发布 {rid} 的局部回执分区行 value 与操作数汇总不一致。")
+                        for oid, op in g.operands.items():
+                            if op.op in {"sum", "count"}:
+                                p_sum = sum(
+                                    (_safe_number(lrow["operands"][oid], f"{rid}.local.part.{oid}") for lrow in local_res.full_partitions),
+                                    Fraction(),
+                                )
+                                if exact(_safe_number(p_sum, f"{rid}.local.part_sum.{oid}")) != exact(
+                                    _safe_number(local_res.parent_operands[oid], f"{rid}.local.{oid}")
+                                ):
+                                    raise ValueError(f"混合复合发布 {rid} 的局部回执分组 {oid} 汇总与父操作数不守恒。")
                     local_pins = local_mat.get("source_pins")
                     if not isinstance(local_pins, dict) or any(pins.get(sid) != pin for sid, pin in local_pins.items()):
                         raise ValueError(f"混合复合发布 {rid} 的局部回执 source_pins 与合并来源向量冲突。")
@@ -969,6 +987,21 @@ class CompositeExecutionResultV3(Contract):
                     proof_mat = local_mat
                 else:
                     _verify_fact_backed_tse(rid, g, rel.fingerprint, res, c_as_of)
+                    if p_groups:
+                        for prow in res.full_partitions:
+                            pops = prow.get("operands") if isinstance(prow, dict) else None
+                            if not isinstance(pops, dict) or set(pops) != set(g.operands):
+                                raise ValueError(f"发布 {rid} 的分区行操作数键集与定义图不一致。")
+                        for oid, op in g.operands.items():
+                            if op.op in {"sum", "count"}:
+                                p_sum = sum(
+                                    (_safe_number(prow["operands"][oid], f"{rid}.part.{oid}") for prow in res.full_partitions),
+                                    Fraction(),
+                                )
+                                if exact(_safe_number(p_sum, f"{rid}.part_sum.{oid}")) != exact(
+                                    _safe_number(res.parent_operands[oid], f"{rid}.{oid}")
+                                ):
+                                    raise ValueError(f"发布 {rid} 的分组 {oid} 汇总与父操作数不守恒。")
 
             # Bottom-up bounded domain-checked arithmetic for EVERY non-scalar release!
             if not g.scalar_only:

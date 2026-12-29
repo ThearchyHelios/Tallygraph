@@ -1197,6 +1197,71 @@ async def test_phase3_0_17_authoritative_tse_parity_conflicts_budget_sametable_a
             )
             assert ok_d.parent_result.parent_total == "120"
 
+    # 11. R1 3ef766c3: grouped hybrid with operand named "total" passes genuinely and rejects mirrored 90 tamper!
+    hyb_tot_g = DefinitionGraph(
+        lifecycle="published", object_id="hyb_tot", name="分组混合总计", owner="owner", unit="CNY",
+        glossary=g_same.glossary,
+        facts={"fa": g_same.facts["fa"]},
+        operands={"total": OperandSpec(operand_id="total", label="局部总计", fact_id="fa", op="sum", measure_term="amt", unit="CNY")},
+        formulas={
+            "c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_same.release_id, object_id="same_tbl", version=1, fingerprint=rel_same.fingerprint)),
+            "out": FormulaNode(node_id="out", label="合计", op="add", inputs=["total", "c"], unit="CNY"),
+        },
+        output="out",
+        assurance=AssurancePolicy(batch_controls=[BatchControlRef(source_id="src1", fact_id="fa", table="f_a", watermark_column="wm")]),
+        binding=PhysicalBindingV2(facts={"fa": g_same.binding.facts["fa"]}),
+    )
+    hyb_tot = ReleaseWrapperV2(release_id="rel_hyb_tot", space_id="workspace", version=1, definition=hyb_tot_g, fingerprint=digest(hyb_tot_g.wire()))
+    dag_ht = MetricDagBundle(parent_release=hyb_tot, resolved_releases={rel_same.release_id: rel_same}, topological_releases=[rel_same.release_id], dependency_digest=_metric_dag_digest(hyb_tot, {rel_same.release_id: rel_same}, [rel_same.release_id]))
+    loc_ht_g = local_fact_subgraph(hyb_tot_g)
+    for force_ref in (False, True):
+        res_child_g = await exe.run(g_same, ExecutionRequestV2(release_id=rel_same.release_id, purpose="explore", period=period, groups=["eid"], requested_assurance="L2"), release_fingerprint=rel_same.fingerprint, force_reference_engine=force_ref)
+        loc_ht_res = await exe.run(loc_ht_g, ExecutionRequestV2(release_id=hyb_tot.release_id, purpose="explore", period=period, groups=["eid"], requested_assurance="L2"), release_fingerprint=digest(loc_ht_g.wire()), force_reference_engine=force_ref)
+        ht_parent_res = ExecutionResultV2(
+            plan_id=loc_ht_res.plan_id, parent_total="180", parent_operands=loc_ht_res.parent_operands,
+            assurance=loc_ht_res.assurance,
+            replay_material={
+                "release_id": hyb_tot.release_id, "release_fingerprint": hyb_tot.fingerprint,
+                "graph_fingerprint": digest(hyb_tot_g.wire()), "period": period.wire(),
+                "actor_domain": loc_ht_res.replay_material["actor_domain"], "groups": ["eid"],
+                "side": "target", "purpose": "explore", "scope_filters": None,
+                "source_pins": loc_ht_res.replay_material["source_pins"],
+            },
+        )
+        dep_ht = dep_same.model_copy(update={"referenced_nodes": [f"{hyb_tot.release_id}:c"]})
+        cl_ht = cl_same.model_copy(update={"parent_release_id": hyb_tot.release_id, "parent_fingerprint": hyb_tot.fingerprint, "dependencies": [dep_ht]})
+        assert CompositeExecutionResultV3(
+            dag=dag_ht, parent_result=ht_parent_res, child_results={rel_same.release_id: res_child_g},
+            watermark_closure=cl_ht, hybrid_local_results={hyb_tot.release_id: loc_ht_res},
+        ).parent_result.parent_total == "180"
+        if force_ref:
+            # Tamper local & parent total=90 while partitions remain 20+40 -> MUST FAIL conservation!
+            bad_loc = loc_ht_res.model_copy(update={"parent_total": "90", "parent_operands": {"total": "90"}})
+            bad_par = ht_parent_res.model_copy(update={"parent_total": "210", "parent_operands": {"total": "90"}})
+            with pytest.raises(ValidationError, match="不守恒"):
+                CompositeExecutionResultV3(
+                    dag=dag_ht, parent_result=bad_par, child_results={rel_same.release_id: res_child_g},
+                    watermark_closure=cl_ht, hybrid_local_results={hyb_tot.release_id: bad_loc},
+                )
+
+    # 12. R1 3ef766c3: 96-char local_agg... operand name allocates short unused ID cleanly!
+    long_oid = "local_agg" + ("x" * 87)
+    assert len(long_oid) == 96
+    g_long_id = hyb_g.model_copy(update={
+        "operands": {
+            long_oid: OperandSpec(operand_id=long_oid, label="长名", fact_id="fa", op="sum", measure_term="amt", unit="CNY"),
+            "la0": OperandSpec(operand_id="la0", label="冲突名", fact_id="fa", op="sum", measure_term="amt", unit="CNY"),
+        },
+        "formulas": {
+            "c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_same.release_id, object_id="same_tbl", version=1, fingerprint=rel_same.fingerprint)),
+            "s1": FormulaNode(node_id="s1", label="s1", op="add", inputs=[long_oid, "la0"], unit="CNY"),
+            "out": FormulaNode(node_id="out", label="out", op="add", inputs=["s1", "c"], unit="CNY"),
+        },
+        "output": "out",
+    })
+    sub_long = local_fact_subgraph(g_long_id)
+    assert sub_long.output == "la1"
+
 
 def test_multidim_whitespace_truncation_duplicates_and_coverage():
     cells = [
