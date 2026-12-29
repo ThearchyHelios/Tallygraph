@@ -1279,49 +1279,13 @@ class CompositeExecutionResultV3(Contract):
                         supplied_unknown_literal = bool(unknown_member_edges)
                         fp_fact = target_res.assurance.fact_proofs.get(op.fact_id)
                         jp_list = fp_fact.join_proofs if fp_fact is not None else []
-                        has_unmatched_supply = (
-                            True
-                            if not jp_list
-                            else any(jp.edge_id in unknown_member_edges and jp.unmatched_rows > 0 for jp in jp_list)
-                        )
+                        edge_jps = [jp for jp in jp_list if jp.edge_id in unknown_member_edges]
                         active_keys: set[tuple[str, Any]] = set()
+                        unknown_indices: list[int] = []
                         for idx, (row, pv) in enumerate(zip(parts, part_vals, strict=True)):
                             raw_gval = row["groups"][op.measure_term] if isinstance(row.get("groups"), dict) else None
                             if supplied_unknown_literal and raw_gval == "__unknown__":
-                                if g_qs is not None and g_vs is not None:
-                                    gq_i, gv_i = g_qs[idx], g_vs[idx]
-                                    if gv_i > 0 and not has_unmatched_supply:
-                                        raise ValueError(
-                                            f"{label} 按度量键 {op.measure_term} 分组的 '__unknown__' 分组[{idx}] 无未匹配关联行却存在非空计数。"
-                                        )
-                                    has_null_rows = gv_i < gq_i
-                                    has_lit_rows = gv_i > 0
-                                    expected_pv = int(has_lit_rows) + (int(has_null_rows) if op.missing == "zero" else 0)
-                                    if int(pv) != expected_pv:
-                                        raise ValueError(
-                                            f"{label} 按度量键 {op.measure_term} 分组的 '__unknown__' 分组[{idx}] 基数（{int(pv)}）与有效行数冲突。"
-                                        )
-                                    if has_lit_rows:
-                                        active_keys.add(("str", "__unknown__"))
-                                    if has_null_rows and op.missing == "zero":
-                                        active_keys.add(("null_zero", 0))
-                                elif not has_unmatched_supply:
-                                    if pv not in (Fraction(0), Fraction(1)):
-                                        raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 distinct 分组[{idx}] 基数只能为 0 或 1。")
-                                    if pv == 1:
-                                        if op.missing == "skip":
-                                            raise ValueError(
-                                                f"{label} 按度量键 {op.measure_term} 分组的 distinct(skip) 空值分组不得计入基数 1。"
-                                            )
-                                        active_keys.add(("null_zero", 0))
-                                else:
-                                    allowed_pvs = (Fraction(0), Fraction(1), Fraction(2)) if op.missing == "zero" else (Fraction(0), Fraction(1))
-                                    if pv not in allowed_pvs:
-                                        raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 '__unknown__' 分组[{idx}] 基数非法。")
-                                    if pv >= 1:
-                                        active_keys.add(("str", "__unknown__"))
-                                    if pv == 2:
-                                        active_keys.add(("null_zero", 0))
+                                unknown_indices.append(idx)
                                 continue
                             if pv not in (Fraction(0), Fraction(1)):
                                 raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 distinct 分组[{idx}] 基数只能为 0 或 1。")
@@ -1349,7 +1313,124 @@ class CompositeExecutionResultV3(Contract):
                                     raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 distinct(skip) 空值分组不得计入基数 1。")
                                 assert norm_key is not None
                                 active_keys.add(norm_key)
-                        if int(parent_val) != len(active_keys):
+
+                        if supplied_unknown_literal:
+                            if g_qs is not None and g_vs is not None and p_q is not None:
+                                total_l = 0
+                                for idx in unknown_indices:
+                                    gq_i, gv_i = g_qs[idx], g_vs[idx]
+                                    total_l += gv_i
+                                    has_null_rows = gv_i < gq_i
+                                    has_lit_rows = gv_i > 0
+                                    expected_pv = int(has_lit_rows) + (int(has_null_rows) if op.missing == "zero" else 0)
+                                    if int(part_vals[idx]) != expected_pv:
+                                        raise ValueError(
+                                            f"{label} 按度量键 {op.measure_term} 分组的 '__unknown__' 分组[{idx}] 基数"
+                                            f"（{int(part_vals[idx])}）与有效行数冲突。"
+                                        )
+                                    if has_lit_rows:
+                                        active_keys.add(("str", "__unknown__"))
+                                    if has_null_rows and op.missing == "zero":
+                                        active_keys.add(("null_zero", 0))
+                                for jp in edge_jps:
+                                    n_in, u_unm = jp.input_fact_rows, jp.unmatched_rows
+                                    lo_l = max(0, p_q - (n_in - u_unm))
+                                    hi_l = min(u_unm, p_q)
+                                    if not (lo_l <= total_l <= hi_l):
+                                        raise ValueError(
+                                            f"{label} 按度量键 {op.measure_term} 分组的未知分组非空计数 {total_l} "
+                                            f"超出关联证明可行区间 [{lo_l}, {hi_l}]。"
+                                        )
+                                if int(parent_val) != len(active_keys):
+                                    raise ValueError(
+                                        f"{label} 按度量键 {op.measure_term} 分组的 distinct 父基数（{int(parent_val)}）"
+                                        f"与可见有效分组成员去重数（{len(active_keys)}）不一致。"
+                                    )
+                            else:
+                                # Pre-state (legacy) feasibility across unknown groups without inventing per-group assignments.
+                                allowed_pvs = (
+                                    (Fraction(0), Fraction(1), Fraction(2))
+                                    if op.missing == "zero"
+                                    else (Fraction(0), Fraction(1))
+                                )
+                                for idx in unknown_indices:
+                                    pv_i = part_vals[idx]
+                                    if pv_i not in allowed_pvs:
+                                        raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 '__unknown__' 分组[{idx}] 基数非法。")
+                                    if pv_i == 2 and type(part_sups[idx]) is int and part_sups[idx] < 2:
+                                        raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 '__unknown__' 分组[{idx}] 基数超过支持数。")
+                                delta = int(parent_val) - len(active_keys)
+                                n_pos = sum(1 for idx in unknown_indices if part_vals[idx] >= 1)
+                                n_two = sum(1 for idx in unknown_indices if part_vals[idx] == 2)
+                                unfilt = _operand_is_unfiltered(target_g, oid, rule_scheds)
+                                has_all_sups = type(parent_sup) is int and all(type(s) is int for s in part_sups)
+                                u_sup_all = sum(part_sups[idx] for idx in unknown_indices if type(part_sups[idx]) is int)
+                                u_sup_active = sum(
+                                    part_sups[idx]
+                                    for idx in unknown_indices
+                                    if part_vals[idx] >= 1 and type(part_sups[idx]) is int
+                                )
+                                q_lower = (
+                                    parent_sup
+                                    if (unfilt and has_all_sups)
+                                    else sum(int(pv_j) for pv_j in part_vals)
+                                )
+                                u_q_lower = (
+                                    u_sup_all
+                                    if (unfilt and has_all_sups)
+                                    else sum(int(part_vals[idx]) for idx in unknown_indices)
+                                )
+                                non_u_q_lower = (
+                                    (parent_sup - u_sup_all)
+                                    if (unfilt and has_all_sups)
+                                    else sum(int(part_vals[j]) for j in range(len(parts)) if j not in set(unknown_indices))
+                                )
+                                feasible = False
+                                for has_lit in (False, True):
+                                    for has_null in ((False, True) if op.missing == "zero" else (False,)):
+                                        if int(has_lit) + int(has_null) != delta:
+                                            continue
+                                        if n_two > 0 and not (has_lit and has_null):
+                                            continue
+                                        if n_pos > 0 and not (has_lit or has_null):
+                                            continue
+                                        if n_pos == 0 and (has_lit or has_null):
+                                            continue
+                                        if has_lit and has_null and n_two == 0 and n_pos < 2:
+                                            continue
+                                        ok_jp = True
+                                        for jp in edge_jps:
+                                            n_in, u_unm = jp.input_fact_rows, jp.unmatched_rows
+                                            lo_l = max(0, q_lower - (n_in - u_unm))
+                                            hi_l = min(u_unm, u_sup_active if has_all_sups else u_unm)
+                                            if not has_lit and lo_l > 0:
+                                                ok_jp = False
+                                                break
+                                            if has_lit and hi_l < max(1, n_two):
+                                                ok_jp = False
+                                                break
+                                            if op.missing == "zero":
+                                                if not has_null and u_q_lower > hi_l:
+                                                    ok_jp = False
+                                                    break
+                                                if has_null:
+                                                    if (n_in - u_unm) - non_u_q_lower < max(1, n_two):
+                                                        ok_jp = False
+                                                        break
+                                                    if has_all_sups and lo_l > u_sup_active - max(1, n_two):
+                                                        ok_jp = False
+                                                        break
+                                        if ok_jp:
+                                            feasible = True
+                                            break
+                                    if feasible:
+                                        break
+                                if not feasible:
+                                    raise ValueError(
+                                        f"{label} 按度量键 {op.measure_term} 分组的 distinct 父基数（{int(parent_val)}）"
+                                        "与可见分组及关联证明可行范围不一致。"
+                                    )
+                        elif int(parent_val) != len(active_keys):
                             raise ValueError(
                                 f"{label} 按度量键 {op.measure_term} 分组的 distinct 父基数（{int(parent_val)}）"
                                 f"与可见有效分组成员去重数（{len(active_keys)}）不一致。"

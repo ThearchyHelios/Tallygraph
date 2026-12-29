@@ -2825,9 +2825,116 @@ async def test_phase3_hybrid_root_closure_and_complex_grouped_reconciliation(tmp
             bad_mat_un = {**res_un.replay_material, "reduction_states": {"oc": {"parent": {"qualified": 2, "valid": 2}, "groups": bad_rs}}}
             bad_mat_un.pop("proof_digest", None)
             bad_mat_un["proof_digest"] = digest([res_un.plan_id, bad_mat_un, res_un.assurance.wire()])
-            with pytest.raises(ValidationError, match="无未匹配关联行"):
+            with pytest.raises(ValidationError, match="关联证明可行区间"):
                 CompositeExecutionResultV3(
                     dag=dag_un, parent_result=pr_un,
                     child_results={rel_un.release_id: res_un.model_copy(update={"replay_material": bad_mat_un})},
                     watermark_closure=cl_un,
                 )
+
+    # 10. R1b Phase 3.0.31 regression: 3-row mixed (staff 11->HQ, staff 12->SQL NULL, staff 13 unmatched)
+    #     grouped by ["day", "dept"] under unknown_member + missing=zero -> genuine DISTINCT=3 (both with & without reduction_states)
+    #     MUST PASS, while forging L=0 or L=2 (DISTINCT=2) MUST FAIL!
+    con7 = sqlite3.connect(db)
+    con7.execute("CREATE TABLE f_staff3 (d DATE, sid TEXT, wm TEXT)")
+    con7.executemany(
+        "INSERT INTO f_staff3 VALUES (?,?,?)",
+        [
+            ("2026-01-01", "s11", "2026-01-04 09:00:00"),
+            ("2026-01-02", "s12", "2026-01-04 09:00:00"),
+            ("2026-01-03", "s13", "2026-01-04 09:00:00"),
+        ],
+    )
+    con7.commit()
+    con7.close()
+    period_m3 = Period(start="2026-01-01", end="2026-01-04")
+    wm_m3 = datetime(2026, 1, 4, 1, 0, 0, tzinfo=UTC)
+    g_m3 = g_un.model_copy(update={
+        "object_id": "c_m3_mix",
+        "assurance": AssurancePolicy(batch_controls=[BatchControlRef(source_id="src1", fact_id="fc", table="f_staff3", watermark_column="wm")]),
+        "binding": PhysicalBindingV2(
+            calendar=cal,
+            facts={"fc": FactBindingV2(fact_id="fc", source_id="src1", table="f_staff3", day_column="d", term_columns={"day": "d", "sid": "sid"})},
+            relations={
+                "e_dept": EntityRelation(
+                    edge_id="e_dept", from_fact="fc", role="dept", to_source_id="src1", to_table="dim_dept_null",
+                    join_keys=[("sid", "sid")], cardinality="N:1", temporal_mode="static",
+                    unmatched_policy="unknown_member", exposed_terms={"dept": "dept_txt"},
+                )
+            },
+        ),
+    })
+    rel_m3 = ReleaseWrapperV2(release_id="rel_m3", space_id="workspace", version=1, definition=g_m3, fingerprint=digest(g_m3.wire()))
+    pg_m3 = pg_un.model_copy(update={
+        "object_id": "p_m3_mix",
+        "formulas": {"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_m3.release_id, object_id="c_m3_mix", version=1, fingerprint=rel_m3.fingerprint))},
+    })
+    rel_p_m3 = ReleaseWrapperV2(release_id="rel_p_m3", space_id="workspace", version=1, definition=pg_m3, fingerprint=digest(pg_m3.wire()))
+    dag_m3 = MetricDagBundle(parent_release=rel_p_m3, resolved_releases={rel_m3.release_id: rel_m3}, topological_releases=[rel_m3.release_id], dependency_digest=_metric_dag_digest(rel_p_m3, {rel_m3.release_id: rel_m3}, [rel_m3.release_id]))
+    res_m3 = await exe.run(
+        g_m3,
+        ExecutionRequestV2(release_id=rel_m3.release_id, purpose="explore", period=period_m3, groups=["day", "dept"], requested_assurance="L2"),
+        release_fingerprint=rel_m3.fingerprint,
+    )
+    assert res_m3.parent_total == "3"
+    dep_m3 = MetricDependencyPin(
+        release_id=rel_m3.release_id, object_id="c_m3_mix", version=1,
+        release_fingerprint=rel_m3.fingerprint, graph_fingerprint=digest(g_m3.wire()),
+        referenced_nodes=[f"{rel_p_m3.release_id}:c"], unit="", achieved_level="L2",
+        source_pins=res_m3.replay_material["source_pins"], latest_closed_watermark=wm_m3, parent_total="3",
+    )
+    cl_m3 = CommonWatermarkClosure(
+        parent_release_id=rel_p_m3.release_id, parent_fingerprint=rel_p_m3.fingerprint, period=period_m3, calendar=cal,
+        dependencies=[dep_m3], common_watermark=wm_m3, minimum_achieved_level="L2",
+    )
+    pr_m3 = ExecutionResultV2(
+        plan_id="p" * 32, parent_total="3",
+        full_partitions=[{"groups": r["groups"], "members": r["members"], "value": r["value"]} for r in res_m3.full_partitions],
+        assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+        replay_material={
+            "release_id": rel_p_m3.release_id, "release_fingerprint": rel_p_m3.fingerprint,
+            "graph_fingerprint": digest(pg_m3.wire()), "period": period_m3.wire(),
+            "actor_domain": res_m3.replay_material["actor_domain"], "groups": ["day", "dept"],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": res_m3.replay_material["source_pins"], "metric_ref_values": {"c": "3"},
+        },
+    )
+    # (a) Legacy receipt (without reduction_states) with genuine DISTINCT=3 MUST PASS!
+    assert CompositeExecutionResultV3(dag=dag_m3, parent_result=pr_m3, child_results={rel_m3.release_id: res_m3}, watermark_closure=cl_m3).parent_result.parent_total == "3"
+    # (b) Legacy receipt forging DISTINCT=2 MUST FAIL!
+    dep_m3_2 = dep_m3.model_copy(update={"parent_total": "2"})
+    cl_m3_2 = cl_m3.model_copy(update={"dependencies": [dep_m3_2]})
+    pr_m3_2 = pr_m3.model_copy(update={"parent_total": "2", "replay_material": {**pr_m3.replay_material, "metric_ref_values": {"c": "2"}}})
+    with pytest.raises(ValidationError, match="关联证明可行范围"):
+        CompositeExecutionResultV3(
+            dag=dag_m3, parent_result=pr_m3_2,
+            child_results={rel_m3.release_id: res_m3.model_copy(update={"parent_total": "2", "parent_operands": {"oc": "2"}})},
+            watermark_closure=cl_m3_2,
+        )
+    # (c) With reduction_states: genuine L=1 (valid=[1, 0, 1]) PASSES, while forging L=0 or L=2 (DISTINCT=2) MUST FAIL!
+    rs_ok = [
+        {"qualified": 1, "valid": 0 if r["groups"]["day"] == "2026-01-02" else 1}
+        for r in res_m3.full_partitions
+    ]
+    mat_m3_ok = {**res_m3.replay_material, "reduction_states": {"oc": {"parent": {"qualified": 3, "valid": 2}, "groups": rs_ok}}}
+    mat_m3_ok.pop("proof_digest", None)
+    mat_m3_ok["proof_digest"] = digest([res_m3.plan_id, mat_m3_ok, res_m3.assurance.wire()])
+    assert CompositeExecutionResultV3(
+        dag=dag_m3, parent_result=pr_m3,
+        child_results={rel_m3.release_id: res_m3.model_copy(update={"replay_material": mat_m3_ok})},
+        watermark_closure=cl_m3,
+    ).parent_result.parent_total == "3"
+    for forged_v, parent_v in ((0, 1), (1, 3)):
+        rs_bad = [
+            {"qualified": 1, "valid": (forged_v if r["groups"]["dept"] == "__unknown__" else 1)}
+            for r in res_m3.full_partitions
+        ]
+        mat_bad = {**res_m3.replay_material, "reduction_states": {"oc": {"parent": {"qualified": 3, "valid": parent_v}, "groups": rs_bad}}}
+        mat_bad.pop("proof_digest", None)
+        mat_bad["proof_digest"] = digest([res_m3.plan_id, mat_bad, res_m3.assurance.wire()])
+        with pytest.raises(ValidationError, match="关联证明可行区间"):
+            CompositeExecutionResultV3(
+                dag=dag_m3, parent_result=pr_m3_2,
+                child_results={rel_m3.release_id: res_m3.model_copy(update={"parent_total": "2", "parent_operands": {"oc": "2"}, "replay_material": mat_bad})},
+                watermark_closure=cl_m3_2,
+            )
