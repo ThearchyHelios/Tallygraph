@@ -3,8 +3,12 @@
 These helpers call the production binding and document checks. None creates a
 registry, an actor, a signature, an approval or even a closed coverage claim.
 """
+from copy import deepcopy
+
 from app.tally.contracts import digest
-from app.tally.host import learn_coverage, learn_inventory, learn_obligation_core as core
+from app.tally.host import active_learning, learn_coverage, learn_inventory, learn_obligation_core as core
+from app.tally.host import learn_registration
+from tests.tally_logic_samples import unsigned
 
 
 def span(text, literal, *, last=False):
@@ -50,3 +54,35 @@ def role_check(text, records, citations, *, demanded="rule", positions=None, can
     assert result["plan"] == core.plan(dict(controls, evidence=[]), [use])
     assert not result["ready"] and {"reason": "coverage_unknown"} in result["gaps"]
     return result
+
+
+def propose(state, claims, *, pending=(), quote=None):
+    """Freeze an unsigned offer over a catalog, without editing a rule on its behalf."""
+    ctx = dict(materials=state["materials"], object="study", zone="UTC", tables=deepcopy(state["tables"]))
+    for entry in ctx["tables"].values():
+        entry["column_order"] = list(entry["columns"])
+        entry.update(source=digest([entry["source_id"], entry["table"]]), domain="local")
+    packet = deepcopy(state["proposal"])
+    if quote:
+        packet["variants"][0]["quote"] = quote
+    packet.update(grounding=dict(version=1, claims=claims), unresolved=list(pending))
+    ctx.update(active_learning.candidate(ctx, packet))
+    learn_inventory.pin("study", ctx)
+    learn_registration.propose(ctx, "study", 1, "builder")
+    assert ctx["mandate"]["status"] == "open" and "signed" not in ctx["mandate"]
+    assert learn_registration.coverage(ctx) is None
+    unsigned(ctx)
+    return ctx
+
+
+def anchor(text, role, table, clause):
+    return dict(kind="source", slot=role, table=table, quote=clause, start=text.index(clause))
+
+
+def coordinates(ctx):
+    option, = learn_registration.options(ctx["mandate"])
+    assert option["execution"]["fact"] == ctx["proposal"]["fact"]
+    assert option["execution"]["roster"] == ctx["proposal"]["roster"]
+    items = {item["label"]: item for item in option["items"]}
+    assert items["correspondence"]["value"] == [items[slot]["value"] for slot in ("fact", "roster")]
+    return items

@@ -1,13 +1,10 @@
 """Ordered declarations in synthetic cold storage and observatory materials."""
-from types import SimpleNamespace
-
 import pytest
 
-from app.tally.host import learn_protocol
-from app.tally.host.learn_knowledge import Knowledge
-from app.tally.host.learn_review import Review, anchors
-from app.tally.host.learn_sources import Sources
-from app.tally.host.learning import validate_proposal
+from tests.tally_logic_samples import cite, distinguish
+from tests.tally_role_samples import (
+    ambiguous, condition, declarations, evaluate, reject, revise, role, study,
+)
 
 
 @pytest.fixture(params=[("入库日", "封装日", "库区", "批次"), ("曝光日", "排期日", "星区", "镜号")])
@@ -15,27 +12,36 @@ def fields(request):
     return request.param
 
 
-def study(fields, text, *, axis=False, composite=False):
+def options(fields, *, axis=False, composite=False):
     day, key, group, extra = fields
-    # Both dates are ISO text columns. Either can type-check as day or identity.
-    tables = {"T1": dict(columns=dict.fromkeys(reversed(fields), "TEXT"), table="合成明细", name="演示表")}
-    book = Sources(dict(materials=text, tables=tables))
-    fact = dict(table="T1", day=day, keys=[key, extra] if composite else [key])
-    rule = dict(quote=text, meaning=text, left=dict(op="count"))
-    obj = dict(name="合成计数", unit="", fact=fact, axes={group: group} if axis else {}, variants=[rule])
-    return book, validate_proposal(obj, tables, text)
+    return dict(day=day, keys=(key, extra) if composite else (key,), axes={group: group} if axis else {},
+                columns=dict.fromkeys(reversed(fields), "TEXT"))
 
 
-def review(book, answer):
-    turn = SimpleNamespace(uid="synthetic", actor="synthetic", revision=1, incoming=None)
-    audit = Review(book, Knowledge(dict(object="synthetic", tables=book.tables), turn, book))
-    audit.discover([])
-    return audit.check(answer, {})
+def materialize(fields, state, *, axis=False, composite=False):
+    day, key, group, extra = fields
+    # Both day and key are ISO text, but one date outside the window has an in-window key.
+    data = [{day: "2026-05-17", key: "2026-05-16", group: "N", extra: "1"},
+            {day: "2026-05-18", key: "2026-05-17", group: "S", extra: "1"}]
+    if composite:
+        data.append({day: "2026-05-17", key: "2026-05-16", group: "S", extra: "2"})
+    evaluate(state, data, day=day, keys=[key, extra] if composite else [key],
+             axes={group: group} if axis else {})
 
 
-def declarations(book):
-    return [(n.kind, n.value, book.text[slice(*n.span)]) for n in anchors(book)
-            if n.kind in ("day", "key", "axis") and not n.background]
+def dates(fields, statement):
+    day, key, *_ = fields
+    text = statement.format(day, key)
+    state = study(text, role(text, "time", day), role(text, "identity", key), **options(fields))
+    assert declarations(state) == [("day", day, day), ("key", key, key)]
+    materialize(fields, state)
+    reject(state, day=key, keys=[day])
+    reversed_text = statement.format(key, day)
+    reversed_state = study(reversed_text, role(reversed_text, "time", key), role(reversed_text, "identity", day),
+                           **dict(options(fields), day=key, keys=(day,)))
+    assert reversed_state["tables"] == state["tables"]
+    reject(reversed_state, day=day, keys=[key])
+    materialize((key, day, *fields[2:]), reversed_state)
 
 
 @pytest.mark.parametrize("statement", [
@@ -43,11 +49,7 @@ def declarations(book):
     "业务日和业务键依次为{}和{}。",
 ])
 def test_swap_only_column_order_with_equally_typed_dates(fields, statement):
-    day, key, *_ = fields
-    book, answer = study(fields, statement.format(day, key))
-    assert not review(book, answer)
-    assert review(*study(fields, statement.format(key, day)))
-    assert declarations(book) == [("day", day, day), ("key", key, key)]
+    dates(fields, statement)
 
 
 @pytest.mark.parametrize("statement", [
@@ -57,14 +59,18 @@ def test_swap_only_column_order_with_equally_typed_dates(fields, statement):
 def test_bind_in_order_including_a_group_and_two_distinct_keys(fields, statement):
     day, key, group, extra = fields
     text = statement.format(key, group, day, extra)
-    book, answer = study(fields, text, axis=True, composite=True)
-    assert declarations(book) == [("key", key, key), ("axis", group, group), ("day", day, day),
-                                  ("key", extra, extra)]
-    assert not review(book, answer)
-    axis = dict(kind="axis", slot="axes." + group, quote=text)
-    assert learn_protocol.validate(book, answer, dict(version=1, claims=[axis]))
-    assert review(*study(fields, text, composite=True))
-    assert review(*study(fields, text, axis=True))
+    refs = [role(text, name, col) for name, col in [
+        ("identity", key), ("axis", group), ("time", day), ("identity", extra)]]
+    state = study(text, *refs, **options(fields, axis=True, composite=True))
+    assert declarations(state) == [("key", key, key), ("axis", group, group), ("day", day, day),
+                                   ("key", extra, extra)]
+    materialize(fields, state, axis=True, composite=True)
+    axis_only = revise(state, claims=[role(text, "axis", group, text)])
+    assert axis_only["grounding"]["claims"][0]["quote"] == text
+    reject(state, axes=())
+    reject(state, keys=(key,))
+    reversed_keys = revise(state, keys=(extra, key))
+    distinguish(state, reversed_keys, path="fact")
 
 
 @pytest.mark.parametrize("statement", [
@@ -76,18 +82,26 @@ def test_bind_in_order_including_a_group_and_two_distinct_keys(fields, statement
     "{}、{}为业务日、业务键。",
 ])
 def test_incomplete_or_denied_pairing_is_not_a_positive_binding(fields, statement):
-    book, answer = study(fields, statement.format(*fields))
-    assert review(book, answer)
-    assert not declarations(book)
+    text = statement.format(*fields)
+    state = ambiguous(text, text, **options(fields))
+    assert not declarations(state)
+    assert [c["kind"] for c in state["grounding"]["claims"]] == ["requirement"]
+    # A direct positive declaration remains usable with exactly the same catalog.
+    dates(fields, "{}、{}分别为业务日、业务键。")
 
 
 def test_existing_direct_and_joint_declarations_are_independent(fields):
     day, key, group, extra = fields
     text = f"{day}为业务日、{key}和{extra}为业务键、按{group}分组。"
-    book, answer = study(fields, text, axis=True, composite=True)
-    assert not review(book, answer)
-    assert declarations(book) == [("day", day, day), ("key", key, key), ("key", extra, extra),
-                                  ("axis", group, group)]
+    refs = [role(text, name, col) for name, col in [
+        ("time", day), ("identity", key), ("identity", extra), ("axis", group)]]
+    state = study(text, *refs, **options(fields, axis=True, composite=True))
+    assert declarations(state) == [("day", day, day), ("key", key, key), ("key", extra, extra),
+                                   ("axis", group, group)]
+    materialize(fields, state, axis=True, composite=True)
+    reject(state, axes=())
+    reject(state, keys=(key,))
+    reject(state, keys=(extra,))
 
 
 @pytest.mark.parametrize("statement", [
@@ -98,41 +112,55 @@ def test_existing_direct_and_joint_declarations_are_independent(fields):
     "业务日字段、业务键列分别为{}列、{}字段。",
 ])
 def test_metadata_preserves_direct_and_ordered_roles(fields, statement):
-    day, key, *_ = fields
-    book, answer = study(fields, statement.format(day, key))
-    assert declarations(book) == [("day", day, day), ("key", key, key)]
-    assert not review(book, answer)
-    assert review(*study(fields, statement.format(key, day)))
+    dates(fields, statement)
 
 
 @pytest.mark.parametrize("gap", ["列不为", "字段合计为", "字段或", "列>=3且"])
 def test_metadata_never_hides_an_intervening_operation(fields, gap):
     day, key, *_ = fields
-    book, _ = study(fields, f"{day}{gap}业务日、{key}为业务键。")
-    assert ("day", day, day) not in declarations(book)
+    clause = f"{day}{gap}业务日"
+    text = f"{clause}、{key}为业务键。"
+    state = ambiguous(text, clause, role(text, "identity", key), **options(fields))
+    assert declarations(state) == [("key", key, key)]
+    assert cite(text, [(len(day), gap)]) == [gap]
+    reject(state, keys=(fields[3],))
 
 
 def test_vector_does_not_consume_a_predicate_on_a_second_occurrence(fields):
     day, key, *_ = fields
     text = f"{day}和{key}分别为业务日和业务键且第一项只计{key}=P8。"
-    book, answer = study(fields, text)
-    assert declarations(book) == [("day", day, day), ("key", key, key)]
-    predicate, = [n for n in anchors(book) if n.kind == "test"]
-    assert book.text[slice(*predicate.span)] == key + "=P8"
-    assert review(book, answer)
+    test = condition(text, key, "eq", "P8", key + "=P8")
+    state = study(text, role(text, "time", day), role(text, "identity", key), test,
+                  where=dict(field=key, op="eq", values=["P8"]), **options(fields))
+    assert declarations(state) == [("day", day, day), ("key", key, key)]
+    identity, = [c for c in state["grounding"]["claims"] if c["slot"] == "identity"]
+    assert identity["start"] < test["start"] and test["quote"] == key + "=P8"
+    evaluate(state, [{day: "2026-05-17", key: v} for v in ("P7", "P8", "P9")],
+             day=day, keys=[key], contributions={1: 1})
+    reject(state, where=None)
+    reject(state, claims=[dict(test, start=identity["start"])])
 
 
 def test_only_the_local_pair_of_lists_has_an_ordering_marker(fields):
     day, key, group, _ = fields
     text = f"按{group}分组且{day}、{key}分别是业务日、业务键。"
-    book, answer = study(fields, text, axis=True)
-    assert declarations(book) == [("axis", group, group), ("day", day, day), ("key", key, key)]
-    assert not review(book, answer)
+    state = study(text, role(text, "axis", group), role(text, "time", day), role(text, "identity", key),
+                  **options(fields, axis=True))
+    assert declarations(state) == [("axis", group, group), ("day", day, day), ("key", key, key)]
+    materialize(fields, state, axis=True)
+    reject(state, axes=())
+    reject(state, day=key, keys=[day])
 
 
 def test_history_cannot_supply_a_second_ordering_for_current_operands(fields):
     day, key, *_ = fields
     old = f"旧口径{key}、{day}分别为业务日、业务键。"
-    book, _ = study(fields, old + f"现行{day}、{key}分别为业务日、业务键。")
-    assert declarations(book) == [("day", day, day), ("key", key, key)]
-    assert all(n.span[0] >= len(old) for n in anchors(book) if n.kind in ("day", "key") and not n.background)
+    text = old + f"现行{day}、{key}分别为业务日、业务键。"
+    current = [role(text, "time", day, offset=len(old)), role(text, "identity", key, offset=len(old))]
+    state = study(text, *current, aside=[dict(quote=old, reason="历史口径")], **options(fields))
+    assert declarations(state) == [("day", day, day), ("key", key, key)]
+    assert all(c["start"] >= len(old) for c in state["grounding"]["claims"])
+    materialize(fields, state)
+    reject(state, day=key, keys=[day])
+    historical = revise(state, claims=[role(text, "time", day), role(text, "identity", key)])
+    distinguish(state, historical, path="grounding.claims")

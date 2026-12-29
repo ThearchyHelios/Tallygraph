@@ -1,158 +1,90 @@
-"""Host integration controls, empty synthetic databases and a local mock transport only."""
-from __future__ import annotations
-
-from contextlib import closing
+"""Metered diagnostics on synthetic data. Evidence and business authorization are separate."""
 from copy import deepcopy
-import hashlib
 import json
-import sqlite3
 
+import httpx2
 import pytest
 
-from app.api.deps import Principal
-from app.db.base import SessionLocal, new_id
-from app.db.models import DataSource, Provider, SourceSnapshot
-from app.db.models_tally import TallyDraft
-from app.providers import factory
-from app.tally.contracts import Refusal, digest
-from app.tally.host import agent, learn_eligibility, learn_path, learning, trials
-from app.tally.host import governance
-from app.tally.tsm import graph
-from tests.test_tally_r4_guard_models import reply, wire  # noqa: F401
-
-DAY = "2037-03-11"
-PERIOD = {"start": DAY, "end": "2037-03-12"}
+from app.db.base import new_id
+from app.tally.contracts import Refusal
+from app.tally.host import active_learning, agent, learn_eligibility, learning, learning_events, learning_turn, trials
+from app.tally.tse import reader
+from tests.m6_interviews import interview, predicate, reply, wire  # noqa: F401
+from tests.m6_studies import DAY, PERIOD, example, field_case, manual, supplement  # noqa: F401
 
 
-@pytest.fixture(params=[("滤片", "shade", "backing"), ("排期", "stage", "room")], ids=["optics", "theatre"])
-async def example(request, tmp_path, monkeypatch, scratch_source, wire):
-    title, x, y = request.param
-    monkeypatch.setattr(factory, "_resolve_key", lambda _: "synthetic")
-    person = Principal(username=None, via="off")
-    async with SessionLocal() as session:
-        provider = Provider(name=new_id(), kind="openai_compatible",
-                            base_url="http://127.0.0.1:1", default_model="unused")
-        session.add(provider)
-        await session.commit()
-        await session.refresh(provider)
-        consent = agent.Consent(provider=provider.id, destination=agent.destination(provider), approved=True)
-
-        async def make(pairs, *, notice="", mapping=False, values=True, wrong=False, extra=None, control=True,
-                       assignment=None, spare=False):
-            db_file = tmp_path / (new_id() + ".sqlite")
-            with closing(sqlite3.connect(db_file)) as db, db:
-                db.execute(f"CREATE TABLE details (stamp TEXT, serial TEXT, {x} TEXT, {y} TEXT)")
-                db.execute(f"CREATE TABLE schedule (stamp TEXT, serial TEXT{f', {y} TEXT' if assignment else ''})")
-                if spare:
-                    db.execute(f"CREATE TABLE extras (stamp TEXT, serial TEXT, {x} TEXT, {y} TEXT)")
-                rows = [(DAY, f"K{i}", a, b) for i, (a, b) in enumerate(pairs)]
-                db.executemany("INSERT INTO details VALUES (?,?,?,?)", rows)
-                if assignment:
-                    db.executemany("INSERT INTO schedule VALUES (?,?,?)",
-                                   [(*r[:2], v) for r, v in zip(rows, assignment, strict=True)])
-                else:
-                    db.executemany("INSERT INTO schedule VALUES (?,?)", [r[:2] for r in rows])
-            sid = await scratch_source(new_id(), db_file, schema=True)
-            src = await session.get(DataSource, sid)
-            snap = SourceSnapshot(id=new_id(), source_id=sid, schema_cache=src.schema_cache, db_path=str(db_file),
-                                  db_sha256=hashlib.sha256(db_file.read_bytes()).hexdigest())
-            src.origin, src.current_snapshot_id = "upload", snap.id
-            session.add(snap)
-            await session.commit()
-            sources = [learning.Source(source_id=sid, table=t) for t in ("details", "schedule")]
-            if spare:
-                sources.append(learning.Source(source_id=sid, table="extras"))
-            quote = f"第一输入按记录计数，第一输入只计 {x}=AA。"
-            selector = f"{x} 与 {y} 中，实际同时包含 AA 和 BB 的那一列表示对应列。" if mapping else ""
-            text = (f"计算{title}记录数。T1 为实际记录，T2 是独立应报清单。"
-                    "业务日 stamp。唯一键 serial。两表按业务日和完整标识逐项对应。" + selector + quote + notice)
-            link = dict(day="stamp", keys=["serial"])
-            plan = dict(name=title+"记录数", unit="", fact=dict(table="T1", **link), roster=dict(table="T2", **link),
-                        axes={}, variants=[dict(quote=quote, meaning="符合条件的记录数",
-                                               left=dict(op="count", field=None, where=dict(
-                                                   field=x, op="eq", values=["AA"])))])
-            if assignment:
-                plan["axes"] = {y: "组别"}
-            body = learning.Begin(materials=text, sources=sources, consent=consent, zone="UTC", share_values=values)
-            first = deepcopy(plan)
-            if wrong:
-                first["variants"][0]["left"]["where"]["field"] = y
-            if not control:
-                first["roster"] = None
-            sequence = (extra if isinstance(extra, list) else [extra] if extra else []) + [first, first if wrong else plan, plan, plan, plan, plan]
-            wire.responses.extend(reply(json.dumps(p, ensure_ascii=False)) for p in sequence)
-            study = await learning.begin(session, person, body)
-            return person, study, wire, body, plan
-        yield make
-        await session.delete(provider)
-        await session.commit()
+def profile(table, *columns):
+    return dict(tool="profile", args=dict(table=table, columns=list(columns)))
 
 
-async def reload_and_check(p, view, valid):
-    async with SessionLocal() as session:
-        task = await learning.study(session, p, view["id"], view["revision"])
-        saved = learning.view(task)
-        assert saved["progress"] == view["progress"]
-        assert learn_eligibility.current(task) is valid
-        assert saved["progress"]["can_submit"] is valid
-        body = trials.Decision(revision=task.revision, index=0, independent=True, basis="仅技术验证")
-        if valid:
-            result, = task.state["trial"]["feedback"]["results"]
-            assert result["value"] == "1" and result["proof"]["complete"]
-            assert (await trials.decide(session, p, task.id, body, preview=True))["risk"] == "new"
-        else:
-            with pytest.raises(Refusal):
-                await trials.decide(session, p, task.id, body)
-        return saved
+def distribution(table, columns, **conditions):
+    return dict(tool="check_distribution", args=dict(table=table, columns=columns, **conditions))
 
 
-async def submit_and_reopen(p, state):
-    async with SessionLocal() as session:
-        decision = trials.Decision(revision=state["revision"], index=0, independent=True, basis="复核本次合成投影")
-        row = await trials.decide(session, p, state["id"], decision)
-        uid, fingerprint = row.id, row.fingerprint
-    async with SessionLocal() as session:
-        draft = await session.get(TallyDraft, uid)
-        assert draft.id == uid and digest(draft.definition) == draft.fingerprint == fingerprint
-        compiled = graph.decode(draft.definition)
-        assert compiled.program.study == state["id"] and compiled.program.revision == state["revision"]
-        assert compiled.program.evidence["feedback"] == state["trial"]["feedback"]
-        await governance._current_learning(session, compiled, pending=True)
+def observed(rev):
+    assert rev.view["resources"]["used"]["interviews"] == 0
+    assert all(p["status"] == "observed" for p in rev.view["probes"])
+    return [p["summary"] for p in rev.view["probes"]]
+
+
+def measured(rev, *, rows=2):
+    result, = rev.results
+    assert result["proof"]["complete"] and result["value"] == "1"
+    assert result["proof"]["observed"] == result["proof"]["expected"] == rows
+    assert result["inputs"]["left"]["support"] == 1
+    assert rev.view["progress"]["verification"]["trial_basis"]
+    return result
+
+
+async def repeated(flow, first):
+    # The initial manual proof must have its own receipt. A second manual
+    # request may reuse that proof, never the proposal's diagnostic receipt.
+    current = await manual(flow, first, period=PERIOD)
+    again = await manual(flow, current, period=PERIOD)
+    assert again.results == current.results == first.results
+    assert first.state["trial"]["receipts"] != current.state["trial"]["receipts"]
+    assert current.state["trial"]["receipts"] == again.state["trial"]["receipts"]
+    assert {r["execution_id"] for r in again.state["trial"]["receipts"]} == {current.event["action_id"]}
+    assert current.view["resources"]["used"]["trials"] == again.view["resources"]["used"]["trials"] == 2
+    assert again.view["resources"]["used"]["cache_hits"] == current.view["resources"]["used"]["cache_hits"] + 1
+    return again
 
 
 @pytest.mark.parametrize("mode", ["support", "substitute", "missing", "other_day", "background"])
-async def test_external_evidence_limits_manual_and_automatic_trials(example, mode):
+async def test_external_evidence_limits_manual_and_automatic_trials(example, interview, mode):
     notice = {"support": f"{DAY} 应报名单为 K0、K1。", "substitute": f"{DAY} 应报名单为 K0、K2。",
               "missing": "本批每日应报 3 个成员。", "other_day": "2037-03-12 应报名单为 K0、K1。",
               "background": f"历史版本：{DAY} 应报名单为 K0、K2。"}[mode]
-    p, study, wire, _, plan = await example([("AA", "XT"), ("BB", "YT")], notice=notice)
-    valid = mode in ("support", "background")
-    saved = await reload_and_check(p, study, valid)
-    assert len(wire.requests) == 1
-    result, = saved["trial"]["feedback"]["results"]
-    if mode == "support":
-        assert result["proof"]["external"]["complete"]
-    elif mode == "background":
-        assert "external" not in result["proof"]
+    terms = [predicate("stamp", "eq", "2037-03-12" if mode == "other_day" else DAY)]
+    if mode != "missing":
+        terms.append(dict(field="serial", op="in", values=["K0", "K2" if mode in ("substitute", "background") else "K1"]))
+    scan = distribution("T2", ["stamp", "serial"], where={"all": terms})
+    first = await example([("AA", "XT"), ("BB", "YT")], notice=notice, tools=[scan], background=mode == "background")
+    evidence, = observed(first)
+    count = {"support": 2, "substitute": 1, "missing": 2, "other_day": 0, "background": 1}[mode]
+    assert evidence["matched"] == count and evidence["excluded"] == 2 - count
+    assert {tuple(row) for row, n in evidence["common"] if n == 1} == {(DAY, f"K{i}") for i in range(count)}
+    if mode == "missing":
+        assert evidence["distinct"] == 2 < 3
+    if mode == "background":
+        assert first.state["suggestions"]["aside"][0]["quote"] == notice
+        assert all(c["quote"] != notice for c in first.state["grounding"]["claims"])
     else:
-        assert result["issue"]["code"] == "population_gap"
-        assert result["issue"]["proof"]["external"]["errors"]
-    async with SessionLocal() as session:
-        manual = await trials.trial(session, p, saved["id"], trials.Trial(revision=saved["revision"], period=PERIOD))
-        assert manual["progress"]["manual"]["scheduled"][0]["status"] == "reused"
-        assert manual["trial"]["feedback"]["results"] == [result]
-        await reload_and_check(p, manual, valid)
+        assert first.state["grounding"]["claims"][-1]["quote"] == notice
+    result = measured(first)
+    assert "external" not in result["proof"]
+    again = await repeated(interview, first)
+    assert again.state["grounding"] == first.state["grounding"]
     if mode == "support":
-        altered = deepcopy(saved)
-        altered["trial"]["feedback"]["results"][0]["proof"].pop("external")
-        assert not learn_eligibility.verified(altered)
-        key = trials._key(saved, PERIOD, "edition")
-        substituted = dict(saved, materials=saved["materials"].replace("K1", "K2"))
-        assert trials._key(substituted, PERIOD, "edition") != key
+        altered = deepcopy(first.events)
+        altered[0]["payload"]["materials"] = first.state["materials"].replace("K1", "K2")
+        with pytest.raises(ValueError, match="event"):
+            learning_events.project(altered)
 
 
 @pytest.mark.parametrize("mode", ["support", "opposite", "conflict", "missing", "partial", "unrelated", "denied"])
-async def test_same_request_different_evidence_drives_next_step(example, mode):
+async def test_same_request_different_evidence_drives_next_step(example, request, mode):
+    _, x, y = request.node.callspec.params["example"]
     pairs = [("AA", "AA"), ("BB", "XX")]
     if mode == "opposite":
         pairs = [("AA", "AA"), ("XX", "BB")]
@@ -164,36 +96,45 @@ async def test_same_request_different_evidence_drives_next_step(example, mode):
         pairs = [("AA", "AA")] + [(f"V{i}", "XX") for i in range(10)] + [("BB", "XX")]
     elif mode == "unrelated":
         pairs[1] = ("BB", "different")
-    p, study, wire, body, plan = await example(pairs, mapping=True, values=mode != "denied")
-    checks = study["progress"]["checks"]
+    tools = [profile("T1", x, y)]
+    if mode == "partial":
+        tools.append(distribution("T1", [x], where=dict(field=x, op="in", values=["AA", "BB"])))
+    first = await example(pairs, mapping=True, values=mode != "denied", tools=tools)
+    used = first.view["resources"]["used"]
     if mode == "denied":
-        assert study["progress"]["status"] == "permission"
-        assert not study["resources"]["used"]["read_dispatches"]
-        assert len(wire.requests) == 1
-        await reload_and_check(p, study, False)
+        attempt, = first.view["probes"]
+        assert attempt["status"] == "permission" and "summary" not in attempt and "receipts" not in attempt
+        assert used["denied"] == 1 and used["probes"] == 0
+        assert used["read_dispatches"] == used["trials"] == 1
+        assert not first.view["progress"]["verification"]["probe_basis"]
         return
-    assert checks[0]["scheduled"][0]["kind"] == "probe" and not checks[0]["suggested"]
-    assert checks[0]["next"] == "repair" and len(wire.requests) >= 2
-    findings = [f for c in checks for f in c["checks"] if f["purpose"] == "mapping"]
-    assert findings and all(f["refs"] and f["observation"] == digest(study["probes"][0]) for f in findings)
-    valid = mode in ("support", "unrelated", "partial")
-    await reload_and_check(p, study, valid)
-    if valid:
-        assert findings[-1]["finding"] == "supported"
-        assert checks[-1]["trial"]["binding"] == study["trial"]["binding"]
-        assert checks[-1]["next"] == "review"
-        assert len(wire.requests) == 2
-        assert study["resources"]["used"]["probes"] == 1 + (mode == "partial")
-    else:
-        assert not study.get("trial")
-        assert findings[-1]["finding"] == ("conflict" if mode == "conflict" else "refuted")
+    findings, *extra = observed(first)
+    assert used["probes"] == 1 + (mode == "partial")
+    pairs_seen = {col: {v for v, n in findings[col]["common"] if n > 0} for col in (x, y)}
+    if mode == "partial":
+        assert findings[x]["distinct"] == 12 and "BB" not in pairs_seen[x]
+        summary, = extra
+        assert (summary["matched"], summary["excluded"], summary["unknown"]) == (2, 10, 0)
+        assert summary["distinct"] == 2 and summary["common"] == [[["AA"], 1], [["BB"], 1]]
+        pairs_seen[x].update(k[0] for k, n in summary["common"])
+    supports = {col for col in (x, y) if {"AA", "BB"} <= pairs_seen[col]}
+    assert supports == {"opposite": {y}, "conflict": {x, y}, "missing": set()}.get(mode, {x})
+    assert first.state["grounding"]["claims"][-1]["kind"] == "requirement"
+    assert first.state["proposal"]["variants"][0]["left"]["where"] == [[predicate(x, "eq", "AA")]]
+    measured(first, rows=len(pairs))
 
 
 @pytest.mark.parametrize("defect", ["hidden", "unknown", "other", "miscount", "duplicated", "unsupported"])
-def test_no_negative_from_partial_or_unrelated_distribution(defect):
-    summary = dict(common=[[["low"], 3]], matched=3, excluded=4, unknown=0, distinct=1)
-    expected = ["low", "high"]
-    assert learn_path.distribution_support(summary, expected) == {"low"}
+async def test_no_negative_from_partial_or_unrelated_distribution(interview, defect):
+    # The visible three rows are low. Four high rows are excluded by the
+    # original probe. A later complete read must still find all four.
+    limited = distribution("T1", ["backing"], where=predicate("backing", "eq", "low"))
+    all_rows = distribution("T1", ["backing"])
+    first = await field_case(interview, ("滤片", "shade", "backing"),
+                             [("AA", "low")] + [("BB", "low")]*2 + [("BB", "high")]*4, tools=[limited])
+    summary, = observed(first)
+    assert summary == dict(common=[[["low"], 3]], matched=3, excluded=4, unknown=0, distinct=1)
+    original = deepcopy(summary)
     if defect == "hidden":
         summary["distinct"] = 2
     elif defect == "unknown":
@@ -206,131 +147,190 @@ def test_no_negative_from_partial_or_unrelated_distribution(defect):
         summary.update(common=[[["low"], 1], [["low"], 2]], distinct=2)
     else:
         summary["common"][0][1] = -1
-    assert learn_path.distribution_support(summary, expected) is None
+    assert summary != original
+    again = await supplement(interview, first, "核对完整分布中是否另有 high。", kind="fact", tools=[limited, all_rows])
+    restored, complete = observed(again)
+    assert restored == original and complete["matched"] == 7 and complete["excluded"] == 0
+    assert complete["common"] == [[["high"], 4], [["low"], 3]]
+    assert again.view["resources"]["used"]["probes"] == 2
+    assert again.view["probes"][0]["receipts"] == first.view["probes"][0]["receipts"]
+    assert again.view["probes"][1]["receipts"] != first.view["probes"][0]["receipts"]
 
 
-async def test_wrong_mapping_needs_specific_feedback_and_is_reverified(example):
-    person, state, wire, _, plan = await example([("AA", "XX"), ("BB", "AA")], mapping=True, wrong=True)
-    await reload_and_check(person, state, True)
-    steps = state["progress"]["checks"]
-    assert [c["next"] for c in steps] == ["repair", "repair", "review"]
-    assert len(wire.requests) == 3 and steps[1]["proposal"] == steps[0]["proposal"] != steps[2]["proposal"]
-    assert [f["finding"] for c in steps for f in c["checks"] if f["purpose"] == "mapping"] == ["refuted", "supported"]
-    assert steps[1]["scheduled"] == [] and len(state["probes"]) == 1
-    assert state["resources"]["used"]["reads"] == 2
-    assert state["resources"]["used"]["interviews"] == 0
+async def test_wrong_mapping_needs_specific_feedback_and_is_reverified(example, request, interview):
+    _, x, y = request.node.callspec.params["example"]
+    first = await example([("AA", "XX"), ("BB", "AA")], mapping=True, wrong=True, tools=[profile("T1", x, y)])
+    findings, = observed(first)
+    assert findings[x]["common"] == [["AA", 1], ["BB", 1]]
+    assert findings[y]["common"] == [["XX", 1], ["AA", 1]]
+    attempts = first.view["audit"]["steps"]
+    assert [step["action"] for step in attempts].count("repair") == 2
+    for issued in interview.transport.requests[2:4]:
+        messages = json.loads(issued.content)["messages"]
+        assert "引文声明与执行条件或分支不符" in str(messages[-1])
+    assert first.view["resources"]["used"]["reads"] == 2
+    assert first.state["grounding"]["claims"][4]["slot"] == f"left.{x}"
+    assert first.state["proposal"]["variants"][0]["left"]["where"] == [[predicate(x, "eq", "AA")]]
+    measured(first)
 
 
-async def test_an_unrelated_model_profile_does_not_waive_the_host_check(example):
-    other = {"tool": "profile", "args": {"table": "T2", "columns": ["serial"]}}
-    person, state, wire, body, plan = await example([("AA", "XX"), ("BB", "AA")], mapping=True, extra=other)
-    saved = await reload_and_check(person, state, True)
-    first, second = saved["progress"]["checks"]
-    assert first["suggested"][0]["key"] != first["scheduled"][0]["key"]
-    assert first["suggested"][0]["index"] == 0 and first["scheduled"][0]["index"] == 1
-    assert [p["table"] for p in saved["probes"]] == ["T2", "T1"]
-    assert second["checks"][0]["observation"] == digest(saved["probes"][1])
+async def test_an_unrelated_model_profile_does_not_waive_the_host_check(example, request):
+    _, x, y = request.node.callspec.params["example"]
+
+    async def choose(request):
+        incoming = json.loads(request.content)["messages"]
+        menu = json.loads(incoming[-1]["content"])["menu"]
+        scan, = [a for a in menu["actions"] if a["purpose"] == "observed_columns" and a["kind"] == "profile"]
+        choice = dict(action_id=scan["action_id"], fingerprint=menu["fingerprint"])
+        return httpx2.Response(200, json=reply(json.dumps(choice)), request=request)
+
+    first = await example([("AA", "XX"), ("BB", "AA")], mapping=True,
+                          tools=[profile("T2", "serial")], inquiry=choose)
+    action, = first.state["investigations"]
+    assert action["purpose"] == "observed_columns" and action["before"] != action["after"]
+    assert len(first.options) == 1 and first.options[0]["execution"]["left"]["where"] == [[predicate(x, "eq", "AA")]]
+    unrelated, target = observed(first)
+    assert [p["table"] for p in first.view["probes"]] == ["T2", "T1"]
+    assert set(unrelated) == {"serial"} and set(target) == {x, y}
+    assert target[x]["common"] == [["AA", 1], ["BB", 1]]
+    assert target[y]["common"] == [["XX", 1], ["AA", 1]]
+    assert first.view["resources"]["used"]["probes"] == 2
+    measured(first)
 
 
-async def test_reused_observation_is_limited_to_the_declared_obligation(example):
-    person, study, wire, body, plan = await example([("AA", "XX"), ("BB", "AA")],
-                                                    notice=f"{DAY} 应报名单为 K0、K1。")
-    await reload_and_check(person, study, True)
-    # Do not let a forged presentation flag, a changed pair or an obsolete
-    # learning implementation reissue an approval through manual re-trial.
-    prior = deepcopy(study)
-    assert learn_eligibility.trial_permission(prior)
+async def test_reused_observation_is_limited_to_the_declared_obligation(example, interview):
+    first = await example([("AA", "XX"), ("BB", "AA")], notice=f"{DAY} 应报名单为 K0、K1。")
+    measured(first)
+    again = await repeated(interview, first)
+    extended = await manual(interview, again, period={**PERIOD, "end": "2037-03-15"})
+    assert extended.view["resources"]["used"]["trials"] == 3
+    assert extended.results[0]["issue"]["code"] == "population_gap"
+    assert extended.state["trial"]["receipts"] != again.state["trial"]["receipts"]
+    prior = deepcopy(first.view)
     prior["resources"]["method"] = "old"
-    prior["review_basis"] = learn_eligibility.material_basis(prior)
-    assert not learn_eligibility.trial_permission(prior)
-    bad = deepcopy(study)
-    bad["knowledge"]["relation"]["sources"]["T1"] = "wrong"
-    assert not learn_eligibility.verified(bad)
-    bad = deepcopy(study)
-    bad["knowledge"]["relation"]["supplement"] = {"period": {**PERIOD, "end": "2037-03-15"}}
-    assert not learn_eligibility.verified(bad)
-    bad = deepcopy(study)
-    bad["trial"]["feedback"]["results"][0]["proof"]["external"]["basis"] = "different"
-    assert not learn_eligibility.verified(bad)
+    assert learning_turn.prior_method(prior)
+    for bad in ("source", "period", "requirement", "receipt"):
+        changed = deepcopy(first.events)
+        state = changed[0]["payload"]
+        if bad == "source":
+            state["tables"]["T1"]["source_id"] = "wrong"
+        elif bad == "period":
+            state["trial"]["feedback"]["period"]["end"] = "2037-03-15"
+        elif bad == "requirement":
+            state["grounding"]["claims"][-1]["quote"] = "different"
+        else:
+            state["trial"]["receipts"][0]["truncated"] = True
+            assert not learn_eligibility.receipts_match(state["trial"])
+        with pytest.raises(ValueError, match="event"):
+            learning_events.project(changed)
 
 
 @pytest.mark.parametrize("kind", ["left_first", "right_first", "incomplete", "unrelated"])
-async def test_separate_authorized_profiles_cover_the_same_pinned_columns(example, request, kind):
+async def test_separate_authorized_profiles_cover_the_same_pinned_columns(example, interview, request, kind):
     _, x, y = request.node.callspec.params["example"]
-
-    def scan(t, col):
-        return {"tool": "profile", "args": {"table": t, "columns": [col]}}
-
-    extra = [scan("T1", c) for c in ([y, x] if kind == "right_first" else [x, y])]
+    order = [y, x] if kind == "right_first" else [x, y]
+    tools = [profile("T1", name) for name in order]
     if kind == "unrelated":
-        extra.insert(0, scan("T2", "serial"))
+        tools.insert(0, profile("T2", "serial"))
     pairs = [("AA", "AA"), ("BB", "XX")]
     if kind == "incomplete":
         pairs = [("AA", "AA")] + [(f"V{i}", "XX") for i in range(10)] + [("BB", "XX")]
-    person, state, wire, _, _ = await example(pairs, mapping=True, extra=extra)
-    assert state["progress"]["status"] == "review", (state["progress"]["reason"], state["resources"]["used"])
-    await reload_and_check(person, state, True)
-    assert state["resources"]["used"]["probes"] == len(extra) + (kind == "incomplete")
-    assert len(wire.requests) == len(extra) + 1
-    assert state['resources']['used']['interviews'] == 0
-    checks = state["progress"]["checks"]
-    final = next(c for c in checks if c.get("proposal"))
-    assert [r["kind"] for r in final["scheduled"]] == (["probe", "trial"] if kind == "incomplete" else ["trial"])
-    mapping, = [c for c in final["checks"] if c["purpose"] == "mapping"]
-    assert mapping["finding"] == "supported"
-    scans = [row for row in state["probes"] if row["tool"] == "profile" and row["table"] == "T1"]
-    assert mapping["observations"] == list(map(digest, scans))
-    table = state["tables"]["T1"]
+        tools.append(distribution("T1", [x], where=dict(field=x, op="in", values=["AA", "BB"])))
+    first = await example(pairs, mapping=True, tools=tools)
+    observed(first)
+    assert first.view["resources"]["used"]["probes"] == len(tools)
+    scans = [p for p in first.view["probes"] if p["table"] == "T1" and p["tool"] == "profile"]
+    assert [p["args"]["columns"][0] for p in scans] == order
+    table = first.state["tables"]["T1"]
     sid = table["source_id"]
-    join = learn_path.combine_profiles
-    fields = {x, y}
-    assert join(scans, fields, "T1", table)
-    assert not join(scans[:1], fields, "T1", table)
-    assert not join(scans, fields, "T2", table)
-    assert not join(scans, fields, "T1", dict(table, snapshot_id=None))
-    assert not join(scans, fields, "T1", dict(table, domain="changed"))
-    for key in ("snapshot", "domain", "sha", "source"):
-        mismatched = deepcopy(scans)
-        mismatched[1]["vector"][sid][key] = "other"
-        assert not join(mismatched, fields, "T1", table)
-    other = deepcopy(scans)
-    other[0]["vector"][sid]["schemas"] = {"T2": "other"}
-    assert not join(other, fields, "T1", table)
-    for key, value in (("truncated", True), ("content", ""), ("row_count", 0)):
-        incomplete = deepcopy(scans)
-        incomplete[1]["receipts"][0][key] = value
-        assert not join(incomplete, fields, "T1", table)
-    restricted = deepcopy(scans)
-    restricted[1]["args"]["where"] = {}
-    assert not join(restricted, fields, "T1", table)
-    assert not join([scans[0], dict(scans[1], status="permission")], fields, "T1", table)
+    # Column projections have distinct schema hashes within the same snapshot.
+    async with interview.sessions() as session:
+        for name, scan in zip(order, scans, strict=True):
+            link = learning.projection(table, [name])
+            expected = await reader.describe_sources(session, {"T1": link}, interview.actor)
+            assert scan["vector"] == expected["vector"]
+    assert scans[0]["vector"][sid]["schemas"] != scans[1]["vector"][sid]["schemas"]
+    assert scans[0]["vector"][sid]["snapshot"] == table["snapshot_id"]
+    assert scans[0]["vector"][sid]["domain"] == table["domain"]
+    summaries = {name: scan["summary"][name] for name, scan in zip(order, scans, strict=True)}
+    assert "BB" not in dict(summaries[y]["common"])
+    if kind == "incomplete":
+        assert "BB" not in dict(summaries[x]["common"]) and summaries[x]["distinct"] == 12
+        assert first.view["probes"][-1]["summary"]["common"] == [[["AA"], 1], [["BB"], 1]]
+    else:
+        assert dict(summaries[x]["common"]) == {"AA": 1, "BB": 1}
+    measured(first, rows=len(pairs))
+    # A changed return value is neither a replacement for the granted read
+    # nor an input to the next scan. Replay must consult metered receipts.
+    originals = deepcopy(scans)
+    for key in ("snapshot", "domain"):
+        damaged = deepcopy(scans[1])
+        damaged["vector"][sid][key] = "other"
+        assert not learn_eligibility.receipts_match(damaged)
+    for key, value in (("truncated", True), ("content", "")):
+        damaged = deepcopy(scans[1])
+        damaged["receipts"][0][key] = value
+        assert not learn_eligibility.receipts_match(damaged)
+    scans[1]["vector"][sid].update(sha="other", source="other", schemas={"T2": "other"})
+    scans[1]["receipts"][0]["row_count"] = 0
+    scans[1]["args"]["where"] = {}
+    second = await supplement(interview, first, "按原批次复核两列。", kind="fact",
+                              tools=[profile("T1", field) for field in reversed(order)])
+    assert second.view["probes"] == originals[::-1]
+    assert second.view["resources"]["used"]["probes"] == len(tools)
+    assert second.view["resources"]["used"]["cache_hits"] >= 2
+    assert second.results == first.results
+
+
+async def assignments(example, y, notice, assignment, *, joint, spare=False):
+    # Compare full day/key pairs first. The second check includes the axis in
+    # the correspondence probe only, leaving the calculation key untouched.
+    pair = dict(day="stamp", other_day="stamp", table="T1", other_table="T2")
+    ids = dict(tool="check_correspondence", args=dict(**pair, keys=["serial"], other_keys=["serial"]))
+    if joint:
+        axis = dict(tool="check_correspondence", args=dict(**pair, keys=["serial", y], other_keys=["serial", y]))
+    else:
+        axis = dict(tool="check_identity", args=dict(table="T1", day="stamp", keys=["serial"], dependent=y))
+    first = await example([("AA", "a"), ("CC", "b")], notice=notice, assignment=assignment,
+                          tools=[ids, axis], spare=spare)
+    keys, group = observed(first)
+    assert keys["one_to_one"] == "no_counterexample" and keys["matched"] == 2
+    assert keys["left_only"] == keys["right_only"] == 0
+    prop = first.state["proposal"]
+    assert prop["fact"]["keys"] == prop["roster"]["keys"] == ["serial"]
+    assert prop["fact"]["table"] == "T1" and prop["roster"]["table"] == "T2"
+    assert prop["axes"] == {y: "组别"}
+    assert len(first.state["tables"]) == 2 + spare
+    claim, = [c for c in first.state["grounding"]["claims"] if c["kind"] == "axis"]
+    assert (claim["field"], claim["table"], claim["quote"]) == (y, "T1", notice)
+    if spare:
+        assert first.state["tables"]["T3"]["table"] == "extras"
+        assert all(probe["table"] == "T1" and probe["args"].get("other_table", "T2") == "T2"
+                   for probe in first.view["probes"])
+    if not joint:
+        assert group["dependency"] == "no_counterexample" and group["distinct"] == 2 and not group["unknown"]
+    else:
+        wrong = [(i, a, b) for i, (a, b) in enumerate(zip(["a", "b"], assignment, strict=True)) if a != b]
+        assert group["matched"] == 2 - len(wrong)
+        assert group["left_only"] == len(wrong)
+        assert group["left_examples"] == [[DAY, f"K{i}", a] for i, a, b in wrong]
+        assert group["right_examples"] == [[DAY, f"K{i}", b] for i, a, b in wrong if b is not None]
+        if None in assignment:
+            assert group["one_to_one"] == "insufficient" and group["right"]["incomplete"] == 1
+        else:
+            assert group["one_to_one"] == ("counterexample" if wrong else "no_counterexample")
+            assert group["right_only"] == len(wrong)
+    measured(first)
+    return first
 
 
 @pytest.mark.parametrize("kind", ["same", "swapped", "outside", "empty", "unrelated"])
-async def test_group_obligations_are_checked_for_each_key_before_filters(example, request, kind):
+async def test_group_obligations_are_checked_for_each_key_before_filters(example, interview, request, kind):
     _, _, y = request.node.callspec.params["example"]
     notice = f"两表按 {y} 分组，编码含义相同。" if kind != "unrelated" else f"仅 T1 按 {y} 分组。"
     assignment = {"same": ["a", "b"], "outside": ["a", "c"], "empty": ["a", None]}.get(kind, ["b", "a"])
-    person, study, wire, body, _ = await example([("AA", "a"), ("CC", "b")], notice=notice, assignment=assignment)
-    ok = kind in ("same", "unrelated")
-    assert study.get("trial"), study["progress"]
-    first, = study["trial"]["feedback"]["results"]
-    assert study["progress"]["can_submit"] == ok
-    if ok:
-        assert first["value"] == "1"
-        assert ("checks" in first["proof"]) == (kind == "same")
-    else:
-        assert first["issue"]["code"] == "population_gap"
-        assert first["issue"]["proof"]["checks"]["errors"]
-    await reload_and_check(person, study, ok)
-    assert len(wire.requests) == 1
-    async with SessionLocal() as session:
-        again = await trials.trial(session, person, study["id"],
-                                   trials.Trial(revision=study["revision"], period=PERIOD))
-        assert again["trial"]["feedback"]["results"] == [first]
-        await reload_and_check(person, again, ok)
-    if ok:
-        await submit_and_reopen(person, again)
+    first = await assignments(example, y, notice, assignment, joint=kind != "unrelated")
+    await repeated(interview, first)
 
 
 @pytest.mark.parametrize("mode", ["good", "outside", "empty", "permitted_empty", "past", "above"])
@@ -344,38 +344,60 @@ async def test_domain_is_data_evidence_not_row_qualification(example, request, m
     if mode == "above":
         notice = f"T1 的 {y} 必须非空。"
     value = {"good": "B", "outside": "C", "past": "C"}.get(mode)
-    person, study, wire, body, _ = await example([("AA", "A"), ("CC", value)], notice=notice)
-    ok = mode in {"good", "permitted_empty", "past"}
-    assert study.get("trial"), study["progress"]
-    first, = study["trial"]["feedback"]["results"]
-    assert study["progress"]["can_submit"] == ok, study["progress"]
-    if ok:
-        assert first["value"] == "1"
-        assert ("checks" in first["proof"]) == (mode != "past")
+    choices = dict(field=y, op="in", values=["A", "B"])
+    scan = distribution("T1", [y], where=choices, against=dict(field=y, op="present", values=[]))
+    first = await example([("AA", "A"), ("CC", value)], notice=notice, tools=[scan], background=mode == "past")
+    found, = observed(first)
+    assert found["matched"] == 1 + (mode == "good")
+    assert found["excluded"] == (value == "C")
+    assert found["unknown"] == (value is None)
+    assert found["contrast"]["against_only"] == (value == "C")
+    assert found["contrast"]["unknown"] == (value is None)
+    if mode == "past":
+        assert first.state["suggestions"]["aside"][0]["quote"] == notice
     else:
-        assert first["issue"]["code"] == "population_gap"
-        expected = "outside_domain" if mode == "outside" else "missing"
-        assert first["issue"]["proof"]["checks"]["errors"][0]["reason"] == expected
-    await reload_and_check(person, study, ok)
-    if ok:
-        await submit_and_reopen(person, study)
+        assert first.state["grounding"]["claims"][-1]["quote"] == notice
+    # The off-domain or missing field belongs to K1, outside the AA filter.
+    # It is visible to the full-column read and cannot become another filter.
+    rule, = first.state["proposal"]["variants"]
+    assert rule["left"]["where"] == [[predicate(x, "eq", "AA")]] and not rule["population"]
+    measured(first)
 
 
-async def test_revocation_does_not_reuse_a_successful_trial(example):
-    person, first, wire, body, plan = await example([("AA", "a")])
-    await reload_and_check(person, first, True)
-    async with SessionLocal() as session:
-        event = learning.Continue(revision=first["revision"], answer_kind="correction",
-                                  response="撤回 T2 是独立应报清单的说明。T2 不再独立。",
-                                  consent=body.consent, share_values=body.share_values)
-        second = await learning.respond(session, person, first["id"], event)
-        await reload_and_check(person, second, False)
-        assert not second.get("trial")
-        with pytest.raises(Refusal) as e:
-            await trials.trial(session, person, first["id"],
-                               trials.Trial(revision=second["revision"], period=PERIOD))
-        assert e.value.code in {"source_revoked", "no_proposal"}
-        await reload_and_check(person, second, False)
+async def source_change(flow, first, text, *, drop):
+    plan = deepcopy(flow.plan)
+    if drop:
+        plan["roster"] = None
+        with pytest.raises(agent.Repair, match="来源绑定"):
+            active_learning.candidate(first.state, plan)
+        plan["grounding"]["claims"] = [c for c in plan["grounding"]["claims"] if c["slot"] != "roster"]
+    second = await supplement(flow, first, text, plan=plan)
+    assert second.state["proposal"]["fact"] == first.state["proposal"]["fact"]
+    assert second.state["proposal"]["variants"] == first.state["proposal"]["variants"]
+    assert second.state["grounding"]["claims"][0] == first.state["grounding"]["claims"][0]
+    if drop:
+        assert not second.state["proposal"]["roster"] and not second.state.get("trial")
+        assert any(g["reason"] == "missing_roster" for g in second.state["inquiry"]["gaps"])
+        assert not second.view["progress"]["verification"]["trial_basis"]
+        assert second.view["resources"]["used"]["cache_hits"] == 0
+        async with flow.sessions() as session:
+            with pytest.raises(Refusal) as exc:
+                await trials.trial(session, flow.actor, second.view["id"],
+                                   trials.Trial(revision=second.view["revision"], period=PERIOD, request_id=new_id()))
+            assert exc.value.code == "no_proposal"
+    else:
+        assert second.state["proposal"]["roster"] == first.state["proposal"]["roster"]
+        assert second.state["trial"]["receipts"] == first.state["trial"]["receipts"]
+        assert second.state["trial"]["binding"] != first.state["trial"]["binding"]
+        assert second.view["resources"]["used"]["cache_hits"] == 1
+        measured(second, rows=1)
+    return second
+
+
+async def test_revocation_does_not_reuse_a_successful_trial(example, interview):
+    first = await example([("AA", "a")], values=False)
+    measured(first, rows=1)
+    await source_change(interview, first, "撤回 T2 是独立应报清单的说明。T2 不再独立。", drop=True)
 
 
 @pytest.mark.parametrize("mode", ["present", "missing", "unresolved", "multiple", "named", "other"])
@@ -389,18 +411,24 @@ async def test_column_is_checked_on_the_required_side(example, request, mode):
         "named": f"T2 的 {y} 的字典允许值为 R1 和 R2。",
         "other": f"T1 的 {y} 的字典允许值为 R1 和 R2。",
     }[mode]
-    p, view, *_ = await example([("AA", "R1"), ("CC", "R3")], notice=f"仅 T1 按 {y} 分组。" + notice,
-                               assignment=["R1", "R2"])
-    ok = mode in {"present", "named"}
-    assert view.get("trial"), view["progress"]
-    result, = view["trial"]["feedback"]["results"]
-    if ok:
-        assert result["proof"]["checks"]["complete"]
-        await submit_and_reopen(p, view)
-    else:
-        reason = {"other": "outside_domain", "missing": "unobserved"}.get(mode, "unresolved")
-        assert result["issue"]["proof"]["checks"]["errors"][0]["reason"] == reason
-    await reload_and_check(p, view, ok)
+    tables = {"present": ["T2"], "named": ["T2"], "multiple": ["T1", "T2"]}.get(mode, ["T1"])
+    terms = dict(field=y, op="in", values=["R1", "R2"])
+    tools = [distribution(t, [y], where=terms) if mode != "unresolved" else profile(t, y) for t in tables]
+    first = await example([("AA", "R1"), ("CC", "R3")], notice=f"仅 T1 按 {y} 分组。" + notice,
+                          assignment=["R1", "R2"], tools=tools)
+    scans = observed(first)
+    assert [p["table"] for p in first.view["probes"]] == tables
+    for table, result in zip(tables, scans, strict=True):
+        if mode == "unresolved":
+            assert dict(result[y]["common"]) == {"R1": 1, "R3": 1}
+        elif table == "T1":
+            assert result["matched"] == result["excluded"] == 1
+            assert result["common"] == [[["R1"], 1]]
+        else:
+            assert result["matched"] == 2 and result["excluded"] == 0
+            assert result["common"] == [[["R1"], 1], [["R2"], 1]]
+    assert first.state["grounding"]["claims"][-1]["quote"].endswith(notice)
+    measured(first)
 
 
 @pytest.mark.parametrize("context", ["prior_subject", "subject_switch", "separate", "same", "rebound"])
@@ -412,25 +440,12 @@ async def test_joint_axis_follows_subject_within_one_statement(example, request,
              "same": f"按 {y} 分组。",
              "rebound": f"分别存储，T1 保存 {y}，按 {y} 分组。",
              "separate": f"分别存储。T1 按 {y} 分组。"}
-    person, state, wire, _, _ = await example([("AA", "a"), ("CC", "b")], notice=intro+words[context],
-                                              assignment=["a", "b"] if context == "same" else ["b", "a"])
-    assert state.get("trial"), (state["progress"]["reason"], state["knowledge"]["gaps"])
-    result, = state["trial"]["feedback"]["results"]
-    valid = context != "prior_subject"
-    if not valid:
-        checks = result["issue"]["proof"]["checks"]
-        assert checks["errors"][0]["reason"] == "assignment"
-    elif context == "same":
-        assert result["proof"]["checks"]["complete"]
-    else:
-        assert "checks" not in result["proof"]
-    await reload_and_check(person, state, valid)
-    if valid:
-        await submit_and_reopen(person, state)
+    await assignments(example, y, intro + words[context], ["a", "b"] if context == "same" else ["b", "a"],
+                      joint=context in {"prior_subject", "same"})
 
 
 @pytest.mark.parametrize("role", ["both", "policy", "attribute", "opposite"])
-async def test_only_affected_dependencies_expire_on_a_multi_source_event(example, request, role):
+async def test_only_affected_dependencies_expire_on_a_multi_source_event(example, interview, request, role):
     _, _, y = request.node.callspec.params["example"]
     merges = {
         "both": "T2 为 T1 的副本，T2 不具备独立性。此前的独立性声明作废。",
@@ -438,24 +453,9 @@ async def test_only_affected_dependencies_expire_on_a_multi_source_event(example
         "attribute": f"撤销关于 T2 的 {y} 列的说明。",
         "opposite": "T2 没有复制 T1，T2 仍为独立应报清单。",
     }
-    person, first, wire, body, plan = await example([("AA", "a")])
-    await reload_and_check(person, first, True)
-    async with SessionLocal() as session:
-        event = learning.Continue(revision=first["revision"], answer_kind="correction",
-                                  response=merges[role], consent=body.consent, share_values=body.share_values)
-        second = await learning.respond(session, person, first["id"], event)
-        valid = role in {"attribute", "opposite"}
-        assert second["progress"]["can_submit"] == valid, (
-            second["progress"]["reason"], second["knowledge"].get("gaps"), second["knowledge"]["answers"][-1])
-        await reload_and_check(person, second, valid)
-        if valid:
-            await submit_and_reopen(person, second)
-        else:
-            assert not second.get("trial")
-            with pytest.raises(Refusal) as e:
-                await trials.trial(session, person, first["id"],
-                                   trials.Trial(revision=second["revision"], period=PERIOD))
-            assert e.value.code in {"source_revoked", "no_proposal"}
+    first = await example([("AA", "a")], values=False)
+    measured(first, rows=1)
+    await source_change(interview, first, merges[role], drop=role in {"both", "policy"})
 
 
 @pytest.mark.parametrize("relation", ["explicit", "other", "pair", "separate", "verified"])
@@ -467,24 +467,12 @@ async def test_widening_catalog_does_not_release_proven_participant_pair(example
     if relation != "other":
         notice = "两表依据业务日 stamp 及标识 serial 对应，" + notice
     matched = relation == "verified"
-    person, state, _, _, _ = await example([("AA", "a"), ("CC", "b")], notice=notice,
-                                            assignment=["a", "b"] if matched else ["b", "a"], spare=True)
-    assert state.get("trial"), state["progress"]["reason"]
-    result, = state["trial"]["feedback"]["results"]
-    ok = matched or relation in {"other", "separate"}
-    if matched:
-        assert result["proof"]["checks"]["complete"]
-    elif not ok:
-        assert result["issue"]["proof"]["checks"]["errors"][0]["reason"] == "assignment"
-    else:
-        assert "checks" not in result["proof"]
-    await reload_and_check(person, state, ok)
-    if ok:
-        await submit_and_reopen(person, state)
+    await assignments(example, axis, notice, ["a", "b"] if matched else ["b", "a"],
+                      joint=relation not in {"other", "separate"}, spare=True)
 
 
 @pytest.mark.parametrize("kind", ["inline", "bound", "conform", "separate", "inactive", "one", "quoted", "extra"])
-async def test_axis_role_uses_the_bound_column_and_joint_subject(example, request, kind):
+async def test_axis_role_uses_the_bound_column_and_joint_subject(example, interview, request, kind):
     _, _, axis = request.node.callspec.params["example"]
     common = f"该对象的归属由 {axis} 表示。"
     notice = {
@@ -496,24 +484,6 @@ async def test_axis_role_uses_the_bound_column_and_joint_subject(example, reques
     }.get(kind, "两表按同日同一标识对应，" + common)
     matched = kind == "conform"
     check = kind in {"inline", "bound", "conform", "extra"}
-    person, state, _, _, _ = await example([("AA", "a"), ("CC", "b")], notice=notice,
-                                            assignment=["a", "b"] if matched else ["a", "c"], spare=kind == "extra")
-    assert state.get("trial"), (state["progress"], state["knowledge"]["gaps"])
-    first, = state["trial"]["feedback"]["results"]
-    ok = not check or matched
-    if not ok:
-        assert first["issue"]["code"] == "population_gap"
-        record = first["issue"]["proof"]["checks"]
-        assert not record["complete"] and record["errors"][0]["reason"] == "assignment"
-    elif check:
-        assert first["proof"]["checks"]["complete"] and first["proof"]["checks"]["checked"]
-    else:
-        assert "checks" not in first["proof"]
-    await reload_and_check(person, state, ok)
-    async with SessionLocal() as session:
-        repeated = await trials.trial(session, person, state["id"],
-                                      trials.Trial(revision=state["revision"], period=PERIOD))
-        assert repeated["trial"]["feedback"]["results"] == [first]
-        await reload_and_check(person, repeated, ok)
-    if ok:
-        await submit_and_reopen(person, repeated)
+    first = await assignments(example, axis, notice, ["a", "b"] if matched else ["a", "c"],
+                              joint=check, spare=kind == "extra")
+    await repeated(interview, first)

@@ -14,6 +14,9 @@ from app.tally.contracts import digest
 from app.tally.host import active_learning, learn_eligibility, learn_signing, learning, trials
 from tests.m6_interviews import Revision, reply
 
+DAY = "2037-03-11"
+PERIOD = {"start": DAY, "end": "2037-03-12"}
+
 
 async def snapshot(flow, tables):
     """Correspondence probes require both projections to belong to the same snapshot."""
@@ -71,15 +74,15 @@ async def reload_study(flow, view, kind="propose"):
         return Revision(view, row.state["learning_events"])
 
 
-async def start(flow, text, plan, tables, *, tools=(), values=False):
+async def start(flow, text, plan, tables, *, tools=(), values=False, share_trial=False):
     sources = await snapshot(flow, tables)
     flow.body = learning.Begin(materials=text, zone="UTC", sources=sources, consent=flow.consent,
-                               share_values=values, request_id=new_id())
+                               share_values=values, share_trial=share_trial, request_id=new_id())
     flow.plan = deepcopy(plan)
     flow.script(plan)
     # A tool call or a rejected attempt precedes the proposal. The interview
     # transport owns the sequence of proposal and independent extraction.
-    flow.transport.responses[:0] = [reply(json.dumps(tool, ensure_ascii=False)) for tool in tools]
+    flow.transport.responses[:0] = [t if callable(t) else reply(json.dumps(t, ensure_ascii=False)) for t in tools]
     count = len(flow.transport.requests)
     async with flow.sessions() as session:
         with active_learning.without_hints():
@@ -95,7 +98,7 @@ async def supplement(flow, before, text, *, plan=None, kind="correction", tools=
     plan = flow.plan if plan is None else plan
     request = flow.request(before, text, kind=kind).model_copy(update={"share_values": flow.body.share_values})
     flow.script(plan)
-    flow.transport.responses[:0] = [reply(json.dumps(tool, ensure_ascii=False)) for tool in tools]
+    flow.transport.responses[:0] = [t if callable(t) else reply(json.dumps(t, ensure_ascii=False)) for t in tools]
     async with flow.sessions() as session:
         with active_learning.without_hints():
             view = await learning.respond(session, flow.actor, before.view["id"], request)
@@ -148,13 +151,8 @@ async def conflict(flow, x, y, p, q):
     return before
 
 
-
-DAY = "2037-03-11"
-PERIOD = {"start": DAY, "end": "2037-03-12"}
-
-
 async def field_case(flow, domain, pairs, *, notice="", mapping=False, values=True, tools=(),
-                     assignment=None, spare=False, background=False, wrong=False):
+                     assignment=None, spare=False, background=False, wrong=False, inquiry=None):
     title, x, y = domain
     rows = [(DAY, f"K{i}", a, b) for i, (a, b) in enumerate(pairs)]
     table = ["stamp", "serial", x, y]
@@ -190,7 +188,19 @@ async def field_case(flow, domain, pairs, *, notice="", mapping=False, values=Tr
         bad = deepcopy(plan)
         bad["variants"][0]["left"]["where"]["field"] = y
         tools = [*tools, bad, bad]
-    return await start(flow, text, plan, tables, tools=tools, values=values)
+    if inquiry:
+        # Both possible bindings are proposed. Only the host may decide which
+        # diagnostic handles exist and determine their effective arguments.
+        candidates = deepcopy(plan)
+        alternate = deepcopy(plan["variants"][0])
+        alternate["left"]["where"]["field"] = y
+        alternate.update(meaning=f"待查 {y} 列", quote=selector)
+        candidates["variants"].append(alternate)
+        candidates["grounding"]["claims"][4]["variant"] = 1
+        candidates["issues"] = [dict(kind="fact", slot="left", quote=selector)]
+        candidates["question"] = f"第一输入应采用 {x} 还是 {y}？"
+        tools = [*tools, candidates, inquiry]
+    return await start(flow, text, plan, tables, tools=tools, values=values, share_trial=inquiry is not None)
 
 
 @pytest.fixture(params=[("滤片", "shade", "backing"), ("排期", "stage", "room")], ids=["optics", "theatre"])
