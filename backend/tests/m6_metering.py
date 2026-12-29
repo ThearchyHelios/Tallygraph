@@ -15,22 +15,30 @@ from app.tally.host import (
     governance, learn_eligibility, learn_registration, learn_signing, learning, learning_turn, trials,
 )
 from app.tally.host.access import identity
-from app.tally.host.learn_guard_reads import current_read
+from app.tally.host.learn_guard_reads import ReadMeter
 
 
-def watch(monkeypatch):
+def watch(monkeypatch, *, periods=False):
     """Observe the engine call, forwarding its original arguments and result."""
     calls = []
+    import asyncio
     execute = data_engine.run_query
+    begin = ReadMeter.begin
+    pending = {}
+
+    async def dispatch(meter, *args, **kwargs):
+        await begin(meter, *args, **kwargs)
+        pending[asyncio.current_task()] = meter
 
     async def record(*args, **kwargs):
-        meter = current_read.get()
+        meter = pending.pop(asyncio.current_task())
         query = meter.item["queries"][-1]
         assert meter.pending and query["status"] == "dispatched"
-        calls.append((meter.turn.uid, meter.turn.action_id, meter.item["kind"],
+        calls.append(meter.turn.body.period if periods else (meter.turn.uid, meter.turn.action_id, meter.item["kind"],
                       query["source_id"], query["snapshot"], query["query_id"]))
         return await execute(*args, **kwargs)
 
+    monkeypatch.setattr(ReadMeter, "begin", dispatch)
     monkeypatch.setattr(data_engine, "run_query", record)
     return calls
 
@@ -485,143 +493,3 @@ async def runtime_pair(task, plan, monkeypatch):
             opened = await learning.begin(session, task.p, flow.body)
     assert not opened["progress"]["can_submit"] and not wire.responses
     return flow, opened
-
-
-async def alias_diagnostic(flow, study, chosen, calls, override, expected):
-    """Exercise Turn's opt-in per-index cache independently of the public trial key.
-
-    This diagnostic deliberately supplies the original test's extra choices
-    map to the low-level read meter. Both inputs are actual managed reads.
-    No option is selected on the study and no diagnostic is attached to it.
-    """
-    uid = study.view["id"]
-    period = study.state["trial"]["feedback"]["period"]
-    method = study.state["trial"]["method"]
-    async with flow.sessions() as s:
-        row = await learning.study(s, flow.actor, uid, study.view["revision"])
-        defs, links, old = await trials._plan(s, flow.actor, row)
-        assert len(defs) == 2 and old is None
-        key = trials._trial_key(row.state, None, method, links)
-        choice = trials._trial_key(chosen.state, period, method, links)
-        assert "choices" not in key and "choices" not in choice
-        assert key["rule"] != choice["rule"]
-        assert {k for k in key if key[k] != choice[k]} == {"period", "rule"}
-        grouped = dict(key, choices={"0": "unproven", "1": choice["rule"]})
-        request = trials.Trial(revision=study.view["revision"], period=override.get("period", period),
-                               request_id=new_id())
-        op = learning_turn.Turn(s, flow.actor, deepcopy(row.state), row, request, "trial")
-        await op.reserve()
-        start = len(calls)
-
-        async def read_pair():
-            from app.tally.host import learn_omissions
-
-            raw, receipts, vector = await trials.read_projection(s, flow.actor, links)
-            window = trials._period(defs[0], links, raw)
-            results, witnesses = zip(*(trials._result(d, raw, window) for d in defs), strict=True)
-            for d, result, members in zip(defs, results, witnesses, strict=True):
-                if members is not None:
-                    result["census"] = learn_omissions.census(
-                        d, raw["base"], window, members, learn_omissions.fields(row.state))
-            feedback = trials._feedback(defs, old, list(results), witnesses, window)
-            return dict(receipts=receipts, vector=vector, feedback=feedback)
-
-        async def read_again():
-            raw, receipts, vector = await trials.read_projection(s, flow.actor, links)
-            # A changed lookup requires its own read. It cannot certify the
-            # changed method, projection, rule or period with the old result.
-            return dict(receipts=receipts, vector=vector, rows=len(raw["base"]))
-
-        try:
-            pair = await op.evidence("trial", grouped, read_pair)
-            assert len(calls) == start+1 and pair["feedback"]["effects"]["complete"] == [False, True]
-            assert pair["feedback"] == study.state["trial"]["feedback"]
-            assert pair["feedback"]["results"][0]["issue"]["code"] == "empty_population"
-            assert pair["feedback"]["results"][1]["value"] == "3"
-            assert pair["feedback"]["comparisons"][0]["status"] == "missing_evidence"
-            with pytest.raises(Refusal) as incomplete:
-                trials.single_result(pair, 0)
-            assert incomplete.value.code == "invalid_evidence"
-            value = await op.evidence("trial", {**choice, **override}, read_again)
-            original, lookup = op.usage["reads"]
-            assert len(calls)-start == expected
-            assert all(q[0] == uid and q[1] == op.action_id for q in calls[start:])
-            assert original["status"] == "received" and set(original["choices"].values()) == {1}
-            assert original["key"] != lookup["key"] and original["digest"] == digest(pair)
-            assert lookup["digest"] == digest(value)
-            if expected == 1:
-                assert lookup["key"] in original["choices"] and lookup["option"] == 1
-                assert lookup["status"] == "reused" and lookup["source"] == op.action_id
-                assert not lookup["dispatched"] and lookup["original"] == original["digest"]
-                assert value["receipts"] == pair["receipts"]
-                assert value["feedback"]["results"] == [pair["feedback"]["results"][1]]
-                assert "effects" not in value["feedback"]
-                assert not value["feedback"]["examples"] and not value["feedback"]["comparisons"]
-                assert value["feedback"]["different"] is None and value["feedback"]["prior"] is None
-            else:
-                assert lookup["key"] not in original["choices"] and "option" not in lookup
-                assert lookup["status"] == "received" and lookup["dispatched"]
-                assert "feedback" not in value and value["rows"] == 3
-                assert value["receipts"] != pair["receipts"]
-        finally:
-            await op.abort(Refusal("diagnostic", "只核对原始读取，不生成决定。"))
-        action = op.action_id
-    async with flow.sessions() as s:
-        recorded, = [a for a in await learning_turn.actions(s, flow.actor) if a["action"] == action]
-        assert recorded["status"] == "failed" and recorded["counts"]["model_dispatches"] == 0
-        assert recorded["counts"]["cache_hits"] == int(expected == 1)
-        assert recorded["counts"]["queries"] == recorded["counts"]["read_dispatches"] == expected
-        assert recorded["counts"]["rows"] == expected*6 and not recorded["counts"]["read_unknown"]
-        current = await learning.study(s, flow.actor, uid, study.view["revision"])
-        assert current.state["learning_events"] == study.events and current.learning_head == study.event["head"]
-        assert not learning.view(current)["progress"]["can_submit"] and not current.live_signature
-        assert len(calls)-start == expected
-
-
-async def whole_diagnostic(flow, study, measured, calls, override, expected):
-    """Reopen the stored manual pair in a separate action with no alias in its key."""
-    uid = study.view["id"]
-    start = len(calls)
-    trial = measured.state["trial"]
-    period = trial["feedback"]["period"]
-    async with flow.sessions() as s:
-        row = await learning.study(s, flow.actor, uid, study.view["revision"])
-        _, links, _ = await trials._plan(s, flow.actor, row)
-        key = trials._trial_key(row.state, period, trial["method"], links)
-        request = trials.Trial(revision=row.revision, request_id=new_id(), period=override.get("period", period))
-        op = learning_turn.Turn(s, flow.actor, deepcopy(row.state), row, request, "trial")
-        await op.reserve()
-
-        async def read():
-            raw, receipts, vector = await trials.read_projection(s, flow.actor, links)
-            return dict(receipts=receipts, vector=vector, rows=len(raw["base"]))
-
-        try:
-            prior = op.resources["used"]
-            value = await op.evidence("trial", {**key, **override}, read)
-            lookup, = op.usage["reads"]
-            assert "option" not in lookup and lookup["digest"] == digest(value)
-            assert len(calls)-start == expected-1
-            assert op.resources["used"]["cache_hits"] - prior["cache_hits"] == int(expected == 1)
-            if expected == 1:
-                assert lookup["status"] == "reused" and lookup["source"] == measured.event["action_id"]
-                assert value["receipts"] == trial["receipts"] and value["feedback"] == trial["feedback"]
-                assert len(value["feedback"]["results"]) == 2
-                selected = trials.single_result(value, 1)["feedback"]
-                assert selected["results"] == [measured.results[1]] and "effects" not in selected
-                assert not selected["examples"] and not selected["comparisons"]
-            else:
-                assert lookup["status"] == "received" and "feedback" not in value
-                assert value["receipts"] != trial["receipts"] and value["rows"] == 3
-                assert calls[-1][1] == value["receipts"][0]["execution_id"] == op.action_id
-        finally:
-            await op.abort(Refusal("diagnostic", "只核对整组读取，不生成决定。"))
-    async with flow.sessions() as s:
-        record, = [a for a in await learning_turn.actions(s, flow.actor) if a["action"] == op.action_id]
-        assert record["status"] == "failed" and record["usage"]["attempt"] == 2
-        assert record["counts"]["queries"] == record["counts"]["read_dispatches"] == expected-1
-        assert record["counts"]["cache_hits"] == int(expected == 1) and not record["counts"]["model_dispatches"]
-        current = await learning.study(s, flow.actor, uid, study.view["revision"])
-        assert current.learning_head == study.event["head"] and current.state["learning_events"] == study.events
-        assert not learning.view(current)["progress"]["can_submit"] and not current.live_signature
-        assert len(calls)-start == expected-1

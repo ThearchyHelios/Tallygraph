@@ -36,6 +36,7 @@ _SCOPED = {
 _GRAPH = {
     "observation": ("tse.graph/2.0.0", {}),
     "analysis": (_GRAPH_ANALYSIS, {"observation": "tse.graph/2.0.0"}),
+    "analysis_v2": (_GRAPH_ANALYSIS, {"observation": "tse.graph/2.0.0"}),
     "version": ("tae.versions.graph/2.0.0", {"observation": "tse.graph/2.0.0"}),
 }
 

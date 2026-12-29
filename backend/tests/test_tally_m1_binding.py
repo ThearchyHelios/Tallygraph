@@ -16,9 +16,9 @@ from app.data import tally_readonly as ro
 from app.db.models import DataSource, SourceSnapshot
 from app.tally.contracts import Period, Refusal, digest
 from app.tally.host import service
-from app.tally.tse import aggregate, calendar, database, facts, planning, qualified, reader
+from app.tally.tse import aggregate, calendar, database, facts, materials, planning, qualified, reader
 from app.tally.tse.request import Request
-from app.tally.tsm import graph, predicates
+from app.tally.tsm import graph
 from app.tally.tsm.binding import BindingRevision, Calendar, Definition, FactBinding
 from app.tally.tsm.model import Measure
 
@@ -89,6 +89,21 @@ async def planned(src, d, periods=(SPRING,)):
     return bound, selected, links
 
 
+@pytest.mark.parametrize("mode,start,allowed", [
+    ("reject", "2024-02-01", False), ("calendar_month", "2024-02-01", True),
+    ("calendar_month", "2024-02-02", False), ("daily_rate", "2024-02-02", True),
+])
+def test_comparison_offer_checks_the_published_window_policy(mode, start, allowed):
+    d = scoped()
+    d.model.policy.unequal_months = mode
+    q = Request(release_id="r", period=Period(start=start, end="2024-03-01"), operations=["C04"],
+                reference={"kind": "actual", "period": Period(start="2024-01-01", end="2024-02-01")})
+    bound = planning.bind(d, q, "explore")
+    need = next(n for n in service.demands(bound) if n["operation"] == "C04")
+    offer = materials.offer(bound, d.binding.implementations[0], need, [], "")
+    assert (not offer["issue"]) == allowed
+
+
 async def test_pinned_timestamp_real_projection_qualification_and_replay(tmp_path):
     src = Source(tmp_path, """
         CREATE TABLE a(at_time TIMESTAMP, k TEXT, v INTEGER, spare TEXT);
@@ -137,11 +152,17 @@ def test_timestamp_requires_explicit_lossless_mapping_and_calendar(settings):
 @pytest.mark.parametrize("raw,mode", [
     ("2024-03-10T02:30:00", "local_time"), ("2024-11-03T01:30:00", "local_time"),
     ("2024-03-10T02:30:00", "instant"), ("2024-11-03T01:30:00-04:00", "local_time"),
-    ("2024-03-10", "local_time"), ("2024-03-10T03:00:00.0000009Z", "instant")
+    ("2024-03-10", "local_time"), ("2024-03-10T03:00:00.0000000009Z", "instant")
 ])
 def test_no_guessed_offset_or_precision(raw, mode):
     with pytest.raises(Refusal):
         calendar.locate(raw, mode, Calendar(zone=ZONE))
+
+
+def test_nanosecond_tail_floors_before_midnight():
+    day, at = calendar.locate("2024-03-10T23:59:59.999999999Z", "instant", Calendar(zone="UTC"))
+    assert day == date(2024, 3, 10)
+    assert at.isoformat() == "2024-03-10T23:59:59.999999+00:00"
 
 
 def test_cutoff_exceptions_and_interior_dst():
@@ -447,39 +468,44 @@ async def test_timeout_cannot_fall_back_to_general_engine(tmp_path, monkeypatch)
 
 
 async def test_service_dispatch_seal_and_offline_replay(tmp_path, monkeypatch):
-    """Temporary catalog fixture. No publication, approval, external source or model call."""
+    """A signed L2 release reads both sides of the spring clock cut in one union."""
     from app.api.deps import Principal
     from app.db.base import SessionLocal, new_id
-    from app.db.models_tally import TallyAction, TallyHead, TallyRecord, TallyRelease
-    from app.tally.host import governance
+    from app.db.models_tally import TallyAction, TallyRecord
+    from app.tally.host import governance, learning, learn_registration, trials
+    from tests.test_tally_m1_registration import packet_command
 
     src = Source(tmp_path, """
         CREATE TABLE a(at_time TIMESTAMP, k TEXT, v INTEGER, spare TEXT);
-        CREATE TABLE b(d DATE, k TEXT);
+        CREATE TABLE b(d DATE, n INTEGER);
         INSERT INTO a VALUES ('2024-03-10T05:00:00Z','x',7,'u'),('2024-03-11T04:00:00Z','x',2,'u');
-        INSERT INTO b VALUES ('2024-03-10','x'),('2024-03-11','x');
-    """, upload=True)
-    sid, vid, rid = new_id(), new_id(), new_id()
+        INSERT INTO b VALUES ('2024-03-10',1),('2024-03-11',1);
+    """)
+    src.row.id = src.row.name = new_id()
     principal = Principal(username=None, mode="off", via="off")
-    d = scoped()
-    for link in [*d.program.sources.values(), *d.binding.implementations[0].facts.values()]:
-        link.source_id, link.snapshot_id = sid, vid
-    src.row.id, src.row.name, src.row.current_snapshot_id = sid, sid, vid
+    text = "按当地业务日汇总金额"
+    proposal = dict(name="M", unit="元", axes={"spare": "Axis"},
+                    fact=dict(table="T1", day="at_time", keys=["k"], date_kind="instant"),
+                    variants=[dict(meaning=text, quote=text, left=dict(op="sum", field="v"))])
     async with SessionLocal() as s:
         s.add(src.row)
-        s.add(SourceSnapshot(id=vid, source_id=sid, db_path=str(src.file), db_sha256=src.snap.db_sha256,
-                             schema_cache=src.row.schema_cache))
-        await s.flush()
-        catalog = await reader.describe_sources(s, d.program.links(), principal)
-        manifest = {"release_id": rid, "family": rid, "version": 1, "format": graph.FORMAT,
-                    "definition": d.wire(), "model_revision": new_id(), "binding_revision": new_id(),
-                    "contracts": {"paths": {"native": governance.pin_metadata(catalog)}}}
-        s.add(TallyRelease(id=rid, family=rid, version=1, actor="test", actor_id="off", object_id="m",
-                           space_id="workspace", binding_key="default", draft_id=new_id(),
-                           manifest=manifest, fingerprint=digest(manifest)))
-        s.add(TallyHead(family=rid, release_id=rid))
         await s.commit()
-        q = Request(release_id=rid, period=SPRING, row_budget=2)
+        study = await learning.begin_manual(s, principal, learning.ManualStudy(
+            sources=[dict(source_id=src.row.id, table=t) for t in ("a", "b")],
+            materials=text, zone=ZONE, proposal=proposal))
+        packet = await learn_registration.build_review_packet(s, principal, study["id"],
+            learn_registration.PacketRequest(revision=1, variant_index=0, period=SPRING,
+                                             batch=dict(table="T2", day="d", count="n")))
+        signed = await learn_registration.register_v2(s, principal, packet_command(packet))
+        assert not signed["progress"]["can_submit"]
+        trial = await trials.trial(s, principal, study["id"], trials.Trial(revision=2, request_id=new_id()))
+        assert trial["progress"]["can_submit"]
+        draft = await trials.decide(s, principal, study["id"], trials.Decision(
+            revision=3, index=0, independent=False, basis=text, request_id=new_id()))
+        for step in ("model", "binding"):
+            await governance.review(s, principal, draft.id, step=step, reason=text, fingerprint=draft.fingerprint)
+        release = await governance.publish(s, principal, draft.id)
+        q = Request(release_id=release.row.id, period=SPRING, row_budget=2)
         prepared = await service.prepare(s, principal, q)
         result = await service.execute(s, principal, q, plan_id=prepared.plan["plan_id"], key=new_id())
     async with SessionLocal() as s:
@@ -488,7 +514,7 @@ async def test_service_dispatch_seal_and_offline_replay(tmp_path, monkeypatch):
         assert action.state == "committed" and action.consumed == {"queries": 1, "rows": 2}
         point = await s.get(TallyRecord, analysis.body["endpoints"]["target"])
         assert point.body["endpoint"]["parent"]["value"] == "7"
-        assert point.body["receipts"][0]["windows"].keys() == {"base", "expected"}
+        assert point.body["receipts"][0]["windows"].keys() == {"base", "batch"}
 
         async def no_new_query(*args, **kwargs):
             pytest.fail("replay issued a source read")

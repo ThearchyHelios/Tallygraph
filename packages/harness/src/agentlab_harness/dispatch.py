@@ -88,16 +88,3 @@ class Repair(ValueError):
         super().__init__(message)
         self.diagnostic = diagnostic
         self.response = response
-
-
-class _LegacyMeter:
-    """Temporary no-op for W4 learning._advance's set/reset pair. Never stores a callback."""
-
-    def set(self, _meter):
-        return None
-
-    def reset(self, _token):
-        pass
-
-
-invocation_meter = _LegacyMeter()

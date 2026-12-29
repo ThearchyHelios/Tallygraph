@@ -424,6 +424,124 @@ async def test_blind_filter_checks_all_earlier_revisions_and_verifies_omission_r
         assert not learn_reextract.verify(changed, receipts)
 
 
+@pytest.mark.parametrize("copied", ["PRIVATE_FIRST", "PRIVATE_AXIS", "PRIVATE_UNIT"])
+async def test_blind_filter_withholds_first_revision_labels_after_db_reload(isolated, wire, copied):
+    from sqlalchemy import select
+    from app.db.models_tally import TallyLearningEvent
+
+    t = isolated
+    wire.responses.extend([plain(t, name="PRIVATE_FIRST", axes={"seq": "PRIVATE_AXIS"}, unit="PRIVATE_UNIT"),
+                           plain(t)])
+    state, event, _ = await begin(t)
+    uid = event["task_id"]
+    safe = "编号 [A1] 属于 {A, B}。"
+    for revision, answer in enumerate([safe, "请沿用 " + copied], 1):
+        wire.responses.extend([plain(t), plain(t)])
+        req = learning.Continue(revision=revision, response=answer, answer_kind="fact",
+                                issue_id=state["mandate"]["issue_id"], consent=t.body.consent)
+        async with t.sessions() as session:
+            result = await learning.respond(session, t.p, uid, req)
+        state, event, usage = await opened(t, result)
+    async with t.sessions() as session:
+        rows = list(await session.scalars(select(TallyLearningEvent).where(
+            TallyLearningEvent.study_id == uid).order_by(TallyLearningEvent.revision)))
+    assert [row.revision for row in rows] == [1, 2, 3]
+    assert "learning_events" not in state and rows[0].delta["mandate"] is True
+    assert copied.casefold() in rows[0].delta["draft_fragments"]
+    assert copied.casefold() not in rows[1].delta["draft_fragments"]
+    assert state["independent_extraction"]["withheld"] == [1] and learn_reextract.verify(event, usage)
+    blind = json.loads(wire.requests[-1].content)["messages"]
+    assert json.loads(blind[1]["content"])["answers"] == [safe]
+
+
+@pytest.mark.parametrize("lengths,copy", [((106, 108), "axis"), ((106, 108), "array"),
+                                          ((148, 149), "name"), ((148, 149), "first_name"),
+                                          ((106, 108), "missing_history")])
+async def test_blind_reloads_complete_overflow_from_authenticated_revisions(isolated, wire, lengths, copy):
+    from sqlalchemy import delete, select
+    from app.db.models_tally import TallyEvent, TallyLearningEvent
+    t = isolated
+    values = list(range(100000, 100078))
+    variants = proposal(t)["variants"]
+    variants[0]["population"] = dict(field="seq", op="in", values=values)
+    names = ["甲" * lengths[0], "乙" * lengths[1]]
+    axes = ["丙" * 112, "丁" * 110]
+    wire.responses.extend(plain(t, name=name, axes={"seq": axis}, variants=variants)
+                          for name, axis in zip(names, axes, strict=True))
+    state, event, _ = await begin(t)
+    uid = event["task_id"]
+    assert state["independent_extraction"]["second"]["name"] == names[1]
+    indexed = await t.s.scalar(select(TallyLearningEvent.delta).where(TallyLearningEvent.study_id == uid))
+    assert indexed["projection_version"] == 2 and not indexed["draft_fragments_complete"]
+    assert len(json.dumps(indexed)) < 4096
+    missing = copy == "missing_history"
+    copied = {"name": names[1], "first_name": names[0], "axis": axes[0], "array": json.dumps(values),
+              "missing_history": "新增人工解释"}[copy]
+    assert "".join(copied.split()) not in indexed["draft_fragments"]
+    safe = "编号 [A1] 属于 {A, B}。"
+    for revision, response in enumerate([safe, "保留 " + copied], 1):
+        if missing and revision == 2:
+            async with t.sessions() as session:
+                await session.execute(delete(TallyEvent).where(TallyEvent.subject_id == uid,
+                                                              TallyEvent.kind == "study_revision"))
+                await session.commit()
+        wire.responses.extend([plain(t), plain(t)])
+        req = learning.Continue(revision=revision, response=response, answer_kind="fact",
+                                issue_id=state["mandate"]["issue_id"], consent=t.body.consent)
+        async with t.sessions() as session:
+            result = await learning.respond(session, t.p, uid, req)
+        state, event, usage = await opened(t, result)
+    assert state["independent_extraction"]["withheld"] == ([0, 1] if missing else [1])
+    assert learn_reextract.verify(event, usage)
+    assert json.loads(json.loads(wire.requests[-1].content)["messages"][1]["content"])["answers"] == (
+        [] if missing else [safe])
+
+
+@pytest.mark.parametrize("legacy", ["base", "bounded"])
+async def test_original_normalized_heads_remain_readable_and_protect_blind_answers(isolated, wire, monkeypatch, legacy):
+    from app.tally.host import learning_events
+    from app.db.models_tally import TallyLearningEvent
+
+    t = isolated
+    compact = learning_events.compact
+
+    def historical(payload, action):
+        delta = compact(payload, action)
+        delta.pop("projection_version")
+        delta.pop("draft_fragments_complete")
+        if legacy == "base":
+            delta.pop("draft_fragments")
+        return delta
+
+    wire.responses.extend([plain(t, name="PRIVATE_LEGACY"), plain(t)])
+    with monkeypatch.context() as old:
+        old.setattr(learning_events, "compact", historical)
+        state, event, _ = await begin(t)
+    wire.responses.extend([plain(t), plain(t)])
+    async with t.sessions() as session:
+        prior = await learning.study(session, t.p, event["task_id"])
+        assert prior.learning_head == event["head"]
+        request = learning.Continue(revision=1, response="保留 PRIVATE_LEGACY", answer_kind="fact",
+                                    issue_id=state["mandate"]["issue_id"], consent=t.body.consent)
+        result = await learning.respond(session, t.p, prior.id, request)
+        row = await session.get(TallyLearningEvent, event["event_id"], populate_existing=True)
+        assert learning_events.head(row) == event["head"] and "projection_version" not in row.delta
+    state, current, usage = await opened(t, result)
+    assert current["revision"] == 2 and state["independent_extraction"]["withheld"] == [0]
+    assert learn_reextract.verify(current, usage)
+    assert json.loads(json.loads(wire.requests[-1].content)["messages"][1]["content"])["answers"] == []
+
+
+def test_draft_fragment_index_has_fixed_wire_bounds():
+    payload = {"proposal": {"name": "Draft", "axes": {"private": "Axis"}, "unit": "Unit",
+                            "variants": [{"meaning": "多" * 1000 + str(i), "values": [i]} for i in range(200)]}}
+    fragments = learn_reextract.draft_fragments(payload)
+    assert {"draft", "axis", "unit", "[1]"} <= set(fragments)
+    assert len(set(fragments)) == len(fragments) <= 64
+    assert max(len(value.encode()) for value in fragments) <= 512
+    assert len(json.dumps(fragments).encode()) <= 1792
+
+
 @pytest.mark.parametrize(("aliases", "charged", "category"), [
     ({"completion_tokens": 3300, "output_tokens": 0}, 3300, "budget_exhausted"),
     ({"completion_tokens": 0, "output_tokens": 3300}, 3300, "budget_exhausted"),

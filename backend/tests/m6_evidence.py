@@ -1,12 +1,13 @@
 """Physical citations and scoped two-sided measurements for the public R7 studies."""
 from copy import deepcopy
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from app.db.base import new_id
 from app.db.models import DataSource
-from app.tally.contracts import digest
+from app.tally.contracts import Refusal, digest
 from app.tally.host import (
     active_learning, agent, learn_coverage, learn_eligibility, learn_inventory, learn_signing, learning, learning_events,
 )
@@ -40,10 +41,15 @@ def rejected(inputs, citation, reason, **changes):
 
 
 def damaged(revision, edit):
-    history = deepcopy(revision.events)
-    edit(history[-1]["payload"])
-    with pytest.raises(ValueError, match="event"):
-        learning_events.project(history)
+    entry = revision.event.entry
+    row = SimpleNamespace(**entry, id=entry["event_id"], study_id=entry["task_id"], delta=entry["payload"],
+                          parent_digest=revision.events[-2]["head"] if len(revision.events) > 1 else "")
+    payload = deepcopy(revision.state)
+    assert learning_events.project_row(row, payload)["head"] == entry["head"]
+    edit(payload)
+    with pytest.raises(Refusal) as error:
+        learning_events.project_row(row, payload)
+    assert error.value.code == "invalid_history"
 
 
 def invalid(revision, plan, *, message=None):

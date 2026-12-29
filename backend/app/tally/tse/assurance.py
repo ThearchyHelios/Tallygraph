@@ -21,8 +21,12 @@ from .planner_v2 import branches
 from .projection import boolean_encoding
 from .pushdown import FactSQL, SQL, choose, func
 
-_LABELS = {"L1": "L1 探索 · 已核对可见日键", "L2": "L2 已核对批次闭合或逐日控制总数",
-           "L3": "L3 已逐键核对独立应报快照"}
+
+def trust_label(level):
+    return {"L1": "L1 · 仅探索，未验证完整性", "L2": "L2 · 已核对批次，未验证逐键完整性",
+            "L3": "L3 · 已核对独立清单与逐日业务键"}[level]
+
+
 _LIMITS = {"L1": "仅供探索，不可发布，不能证明应报范围完整。",
            "L2": "批次或控制总量不能证明逐键应报身份。",
            "L3": "仅证明固定清单所列业务日与应报键，不证明清单之外的业务事实。"}
@@ -431,7 +435,7 @@ async def check_assurance(graph, physical, dispatch, *, builders=None) -> Assura
         limits.append(f"明细在筛选前按 {graph.numeric.rounding} 保留 {graph.numeric.decimal_scale} 位小数。")
     receipt = AssuranceReceipt(
         achieved_level=level, requested_level=target, claim_limits=limits,
-        trust_label="L1 核验未通过 · 不可发布" if invalid else _LABELS[level],
+        trust_label="L1 核验未通过 · 不可发布" if invalid else trust_label(level),
         allow_empty_days=policy.allow_empty_days, verified_empty_days=sorted(verified - missing),
         missing_days=sorted(missing), missing_keys_count=missing_keys, extra_keys_count=extra_keys,
         duplicate_keys_count=duplicates, numeric_mode=graph.numeric.mode,

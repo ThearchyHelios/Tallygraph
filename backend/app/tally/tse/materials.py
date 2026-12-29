@@ -1,6 +1,7 @@
 """Negotiate structural requirements before reading and discharge them on actual endpoints."""
 from ..contracts import Refusal, digest, require
 from ..tsm.binding import Workflow
+from ..tsm.evaluation import comparable_windows
 from ..tsm.capabilities import restriction
 from . import rollup
 from .request import scope
@@ -36,8 +37,9 @@ def offer(bound, path, need, disabled, error):
             require(set(need["sides"]) <= (bound.windows.keys() | ({"reference"} if bound.approval else set())),
                     "missing_side", "缺少本次分析需要的端点。")
             if "comparison" in shape and not bound.approval:
-                ref = bound.periods.get("reference")
-                require(ref and ref.days == bound.request.period.days, "window", "实际比较要求等长业务窗。")
+                require(comparable_windows(model.policy.unequal_months, bound.windows["target"],
+                                           bound.windows["reference"]),
+                        "window", "不等长业务窗须获准按完整自然月或日均值比较。")
             require("actual" not in shape or not bound.approval, "scalar_only", "批准参照没有可证明的实际构成。")
             require(not isinstance(path, Workflow) or not (need["states"] or "cells" in shape),
                     "scalar_only", "固定工作流仅能证明精确总值。")

@@ -28,7 +28,6 @@ from app.tally.host import (
     active_learning, agent, governance, learn_eligibility, learn_registration as registry,
     learn_signing, learning, learning_turn, trials,
 )
-from app.tally.tsm import graph
 
 
 def proposed(quote="αβ"):
@@ -343,13 +342,11 @@ class Offline(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(registry.confirmed(without))
 
     async def test_transport_and_diagnostic_read(self):
-        from agentlab_harness.agent.structured import invocation_meter
         state = self.state
         state.pop("source_log")
         req = self.request()
         turn = learning_turn.Turn(self.s, self.actor, state, None, req, "begin")
         await turn.reserve()
-        token = invocation_meter.set(turn.invoke)
         try:
             with self.transport(proposed()), turn.model_scope():
                 await active_learning.run(self.s, self.actor, state, req.consent, turn)
@@ -360,7 +357,6 @@ class Offline(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state["trial"]["feedback"]["results"][0]["value"], "2")
             self.assertFalse(registry.coverage(state))
         finally:
-            invocation_meter.reset(token)
             await self.s.rollback()
 
     async def test_heuristic_off_preserves_all_proofs_and_gaps(self):
@@ -968,7 +964,6 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(task["inquiry"]["ask"])
 
     async def test_unreserved_or_mismatched_turn_never_invokes_proposal_or_reads_data(self):
-        from agentlab_harness.agent.structured import invocation_meter
         req = self.request()
         state = self.state
         turn = learning_turn.Turn(self.s, self.actor, state, None, req, "begin")
@@ -985,11 +980,7 @@ class Joined(unittest.IsolatedAsyncioTestCase):
             try:
                 with turn.model_scope():
                     await denied(turn, state)
-                    token = invocation_meter.set(turn.invoke)
-                    try:
-                        await denied(turn, deepcopy(state))
-                    finally:
-                        invocation_meter.reset(token)
+                    await denied(turn, deepcopy(state))
             finally:
                 await self.s.rollback()
             model.assert_not_called()

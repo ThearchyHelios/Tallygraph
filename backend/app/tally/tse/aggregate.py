@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from decimal import Context, Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
+from decimal import Decimal
 from fractions import Fraction
 from typing import Any
 
@@ -10,24 +10,14 @@ from ..contracts import Json, Refusal, digest, exact, number, require
 from ..tsm.binding import Calendar
 from ..tsm.evaluation import evaluate
 from ..tsm.model import Measure, ModelRevision
-from ..tsm.predicates import reject_float
+from ..tsm.predicates import quantize_numeric, reject_float
 from ..v2_contracts.tsm_ir import NumericPolicy
 from .calendar import locate
 
 
 def ingest_numeric(raw: Any, policy: NumericPolicy) -> Fraction:
     """Only source values pass this boundary. Literals and derived results stay exact."""
-    if policy.mode == "strict_exact":
-        reject_float(raw)
-        return number(raw)
-    value = number(raw)  # validates range and finiteness, using the driver's decimal spelling
-    # Isolate ingest from application precision, rounding and Inexact/Rounded
-    # traps. 1100 covers number()'s bounded numerator + denominator and scale.
-    with localcontext(Context(prec=1100)):
-        quantum = Decimal(1).scaleb(-policy.decimal_scale)
-        rounding = ROUND_HALF_UP if policy.rounding == "HALF_UP" else ROUND_HALF_EVEN
-        decimal = Decimal(value.numerator) / Decimal(value.denominator)
-        return Fraction(decimal.quantize(quantum, rounding=rounding))
+    return quantize_numeric(raw, policy)
 
 
 def reduce_state(rows: list[Json], key: str, spec: Measure, *, allow_float: bool = False,

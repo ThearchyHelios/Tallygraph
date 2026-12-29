@@ -10,6 +10,15 @@ import { historical, registrationView } from './LearnSelection'
 import { LearnTrial, Types } from './LearnTrial'
 import type { Sources } from './Sources'
 
+const learningModes: Record<string, string> = {
+  openai_tools_strict: '已声明 OpenAI 严格原生工具调用。每次调用均按严格参数结构核对。',
+  native_tools_strict: '已声明严格原生工具调用。每次调用均按严格参数结构核对。',
+  native_tools_tolerant: '原生工具调用采用兼容模式，允许省略可选参数。工具和参数仍须通过本地校验。',
+  json_schema: '已声明严格 JSON Schema。每次提交均须符合约束。',
+  json_object: '接入仅保证 JSON 对象格式，字段和内容由本地校验。',
+  prompt_validated: '通过提示词约束输出，结果须通过本地校验。',
+}
+
 export function ModelChoice({ providers, value, change, learning = false }: {
   providers: Data[]; value: Data; change: (v: Data) => void; learning?: boolean
 }) {
@@ -24,9 +33,7 @@ export function ModelChoice({ providers, value, change, learning = false }: {
     </select></Field>
     {learning && selected?.learning_output && <p className="tg-note">
       {selected.learning_output.status === 'unsupported' ? '输出协议与当前模型不匹配，请在模型接入设置中重新声明。' :
-        selected.learning_output.format === 'openai_tools_strict' ? '已声明严格原生工具调用。实际工具和参数会逐步核对。' :
-        selected.learning_output.format === 'json_schema' ? '已声明严格 JSON Schema。每次提交均须符合约束。' :
-        '此接入未声明严格输出能力。'}
+        learningModes[selected.learning_output.format] ?? '此接入未声明严格输出能力，结果须通过本地校验。'}
     </p>}
     {selected && <label className="tg-pick"><input type="checkbox" checked={!!value.approved}
       onChange={e => change({ ...value, approved: e.target.checked })} />

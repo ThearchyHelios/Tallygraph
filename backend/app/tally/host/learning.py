@@ -187,7 +187,7 @@ def validate_proposal(obj, tables, text):
     return _validate_rules(Proposal.model_validate(obj), catalog, text, normalized)
 
 
-def _validate_rules(prop, catalog, text, normalized):
+def _validate_rules(prop, catalog, text, normalized, *, calendar=None):
     locations = []
     for link in (prop.fact, prop.roster):
         if link:
@@ -200,7 +200,7 @@ def _validate_rules(prop, catalog, text, normalized):
         if item.population and any(term.where == item.population for term in item.inputs().values()):
             raise agent.Repair("总体条件和输入条件完全重复。请按业务原文分别核对总体和每项局部计入资格。")
         try:
-            graph.type_rule(prop, item, catalog)
+            graph.type_rule(prop, item, catalog, calendar=calendar)
         except Refusal as exc:
             raise agent.Repair(exc.message + " 请核对类型和业务依据，不能丢弃条件。") from None
         at = text.find(item.quote)
@@ -443,7 +443,6 @@ def _trial_response(result):
 
 
 async def _advance(s, p, row, state, request, *, evaluate=None):
-    from agentlab_harness.dispatch import invocation_meter
     learn_signing.event_store()
     # A saved request from an older revision must still reach idempotent replay.
     # Refuse fresh work on a broken head before allocating a revision slot.
@@ -451,14 +450,13 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
         _require_current(row)
     if row is not None and not evaluate and not request.selection:
         # The model receives only a transient consent index and the current facts.
-        state["learning_events"] = row.journal
+        state["learning_events"] = await learn_signing.event_store().extraction_history(s, row)
     kind = "trial" if evaluate else ("begin" if row is None else "answer")
     turn = learning_turn.Turn(s, p, state, row, request, kind)
     async with learn_eligibility.reservation(row.id if row is not None else None):
         replay = await turn.reserve()
     if replay:
         return _trial_response(replay) if evaluate else replay
-    token = invocation_meter.set(turn.invoke)
     try:
         if row is not None:
             _require_current(row)
@@ -544,8 +542,6 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
     except BaseException as exc:
         await turn.abort(exc)
         raise
-    finally:
-        invocation_meter.reset(token)
     return _trial_response(result) if evaluate else result
 
 
@@ -556,7 +552,7 @@ async def begin_manual(s, p, request: ManualStudy):
     calendar = learn_preflight.start(request)
     catalog = await tables(s, request.sources, p)
     try:
-        rules = _validate_rules(request.proposal, catalog, request.materials, [])
+        rules = _validate_rules(request.proposal, catalog, request.materials, [], calendar=calendar)
     except agent.Repair as exc:
         raise Refusal("invalid_mapping", str(exc)) from None
     state = dict(object="m_" + new_id(), tables=catalog, zone=calendar.zone, materials=request.materials,

@@ -17,7 +17,6 @@ from app.tally.contracts import Refusal
 from app.tally.v2_contracts.llm_protocol import ModelDecodeDiagnostic, ModelResponseEnvelope
 from app.tally.host import learn_signing, learning, learning_turn, trials
 from app.tally.host.agent import Consent, destination
-from app.tally.host.learn_guard_reads import current_read
 from app.tally.host.trials import Trial
 
 
@@ -81,16 +80,9 @@ async def task(tmp_path):
 @pytest.fixture
 async def trial_reads(task, monkeypatch):
     """Observe physical dispatches without replacing the reader or its receipts."""
-    calls = []
-    run_query = data_engine.run_query
+    from tests.m6_metering import watch
     source = task.src.id
-
-    async def observe(*args, **kwargs):
-        calls.append(current_read.get().turn.body.period)
-        return await run_query(*args, **kwargs)
-
-    monkeypatch.setattr(data_engine, "run_query", observe)
-    yield calls
+    yield watch(monkeypatch, periods=True)
     await data_engine.engines.invalidate(source, broadcast=False)
 
 

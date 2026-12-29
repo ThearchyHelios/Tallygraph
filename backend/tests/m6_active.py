@@ -196,7 +196,7 @@ class Active:
             assert not learn_eligibility.current(row) and not row.live_signature
             assert row.learning_head == learn_signing.projection(row)["head"]
             assert learning.view(row) == view
-            rev = Revision(view, row.state["learning_events"])
+            rev = await Revision.load(session, row, view)
             record = await session.get(TallyLearningAction, rev.event["action_id"])
             assert record.status == "saved" and record.actor_id == flow.actor.user_id
             assert record.usage["kind"] == ("answer" if before else "begin")

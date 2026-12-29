@@ -1,6 +1,8 @@
 """Identity and current-use checks. Never trust a principal, purpose or source hash from a request."""
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -9,12 +11,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal
 from app.auth import current_mode
-from app.db.models import DataSource
-from app.db.models_tally import TallyEvent, TallyHead, TallyRegistration, TallyRelease
+from app.db.models import DataSource, SourceSnapshot
+from app.db.models_tally import (
+    TallyDependencyEdge, TallyEvent, TallyGrantGeneration, TallyHead, TallyLearningAction,
+    TallyObligation, TallyRegistration, TallyRelease,
+)
 
 from ..contracts import Json, Refusal, digest, require
 from ..tse.reader import domain
 from ..tsm.binding import Definition
+from ..tsm.glossary import GlossaryRenderer
 from ..tsm import graph
 from ..tsm.capabilities import restriction
 from ..v2_contracts.tsm_ir import BusinessGlossary, DefinitionGraph, GlossaryTerm, PredicateExpr
@@ -22,64 +28,68 @@ from ..v2_contracts.tsm_ir import BusinessGlossary, DefinitionGraph, GlossaryTer
 GLOSSARY_VERSION = "tally.business-glossary/2"
 
 
-class _LocalRenderer:
-    """Deterministic contract bridge for staged installations without tsm.glossary."""
-    def render_predicate(self, expr, glossary):
-        if expr is None:
-            return "无附加限制"
-        if expr.op == "leaf":
-            a = expr.leaf
-            op = {"eq": "等于", "ne": "不等于", "gt": "大于", "lt": "小于", "ge": "不小于", "le": "不大于",
-                  "in": "属于", "not_in": "不属于", "is_null": "为空", "present": "非空"}[a.op]
-            values = "、".join(f"「{glossary.value_label(a.term_id, v)}」" for v in a.values)
-            return glossary.label_of(a.term_id) + op + values
-        if expr.op == "not":
-            return "非（" + self.render_predicate(expr.children[0], glossary) + "）"
-        join = " 且 " if expr.op == "all" else " 或 "
-        return "（" + join.join(self.render_predicate(c, glossary) for c in expr.children) + "）"
-
-    def render_definition(self, g):
-        if g.scalar_only:
-            return g.name + "（工作流输出）", "按批准的工作流范围"
-        def render(expr):
-            return self.render_predicate(expr, g.glossary)
-        names = {"sum": "求和", "count": "计数", "distinct": "去重计数", "min": "最小值",
-                 "max": "最大值", "latest": "最新值", "avg": "均值"}
-        values = {}
-        for key, op in g.operands.items():
-            measure = g.glossary.label_of(op.measure_term) if op.measure_term else "业务记录"
-            values[key] = measure + names[op.op] + ("（" + render(op.where) + "）" if op.where else "")
-        symbols = {"divide": " ÷ ", "multiply": " × ", "subtract": " − ", "add": " + "}
-        for key in g.topological_order():
-            if key in g.formulas:
-                node = g.formulas[key]
-                values[key] = (node.constant_value or node.label if node.op not in symbols else
-                               "（" + symbols[node.op].join(values[n] for n in node.inputs) + "）")
-        population = [render(g.evaluation_scope.population)] if g.evaluation_scope.population else []
-        population.extend(f.label + "：" + render(f.population) for f in g.facts.values() if f.population)
-        summary = " 且 ".join(population) or render(None)
-        text = values[g.output] + "。总体" + summary + "。"
-        policy = g.assurance
-        if policy.batch_controls or policy.effective_rosters():
-            control = "按日控制总数" if policy.batch_controls else "独立清单"
-            days = "允许已核实的空日" if policy.allow_empty_days else "不允许空日"
-            text += f"企业底线 {policy.enterprise_floor}，发布门槛 {policy.minimum_publish_level}，{days}，{control}。"
-        return text, summary
-
-    def render_diff(self, before, after):
-        return " → ".join(self.render_definition(g)[0] for g in (before, after))
-
-
-try:
-    from ..tsm.glossary import GlossaryRenderer
-except ModuleNotFoundError as exc:
-    if exc.name != "app.tally.tsm.glossary":
-        raise
-    GlossaryRenderer = _LocalRenderer
-
-
 def logical_id(column):
     return "t_" + digest(column)[:16]
+
+
+def check_labels(identifiers, labels):
+    """Check every public label against the whole bound catalog, including other tables."""
+    def canonical(value):
+        return unicodedata.normalize("NFKC", value).strip().casefold()
+
+    private = {canonical(name) for name in identifiers if name}
+    private.update(name.rsplit(".", 1)[-1] for name in tuple(private) if "." in name)
+    # A quoted, qualified or non-ASCII identifier can span more than one token.
+    compound = {name for name in private if not re.fullmatch(r"[a-z0-9_$]+", name)}
+    for label in labels:
+        if label:
+            text = canonical(label)
+            tokens = re.findall(r"[a-z0-9_$]+", text)
+            require(text not in private and private.isdisjoint(tokens) and not any(name in text for name in compound),
+                    "private_label", "业务名称、单位或展示标签不能包含物理字段名或表名。")
+
+
+async def catalog_identifiers(s, tables):
+    """Include masked and unprojected columns, without adding them to any model input."""
+    private = set()
+    catalogs = {}
+    for item in tables:
+        table = item["table"]
+        private.add(table)
+        private.update(item.get("columns", ()))
+        snapshot = item.get("snapshot_id")
+        key = (SourceSnapshot, snapshot) if snapshot else (DataSource, item["source_id"])
+        if key not in catalogs:
+            catalog = await s.get(*key, populate_existing=True)
+            catalogs[key] = ((catalog.schema_cache if catalog else None) or {}).get("tables", {})
+        private.update(c["name"] for c in catalogs[key].get(table, {}).get("columns", ()))
+    return private
+
+
+async def check_release_labels(s, d, definition, *, labels=()):
+    tables = (link.wire() for link in d.program.links().values())
+    check_public_graph(definition, identifiers=await catalog_identifiers(s, tables), labels=labels)
+
+
+def check_public_graph(g, *, identifiers=(), labels=()):
+    private = set(identifiers)
+    for path in g.binding.facts.values():
+        private.update((path.table, path.day_column, path.revision_column, path.known_at_column,
+                        path.cancelled_column, *path.term_columns.values(), *path.physical_types))
+    for relation in g.binding.relations.values():
+        private.update((relation.to_table, relation.valid_from_col, relation.valid_to_col, relation.known_at_col,
+                        *relation.exposed_terms.values(), *(name for pair in relation.join_keys for name in pair)))
+    for roster in g.assurance.effective_rosters():
+        private.update((roster.table, roster.day_column, *roster.key_columns))
+    for batch in g.assurance.batch_controls:
+        private.update((batch.table, batch.control_table, batch.control_day_column, batch.control_count_column,
+                        batch.watermark_column, batch.watermark_closed_at_col))
+    public = [g.name, g.unit, *g.aliases, *labels]
+    for term in g.glossary.terms.values():
+        public.extend((term.display_name, term.unit, *term.codebook.values()))
+    for node in (*g.facts.values(), *g.operands.values(), *g.formulas.values()):
+        public.extend((node.label, getattr(node, "unit", "")))
+    check_labels(private, public)
 
 
 def vocabulary(d, labels=None):
@@ -147,7 +157,7 @@ def business_graph(d, *, published=False, glossary=None):
                          allow_empty_days=ctl["allow_empty_days"])
         if ctl.get("batch"):
             assurance["batch_controls"] = [ctl["batch"]]
-        else:
+        if ctl["level"] == "L3":
             r = p.roster
             # Packets have a verified projection but no signed registration yet.
             # Previously encoded releases store the digest on the registration alone.
@@ -158,8 +168,8 @@ def business_graph(d, *, published=False, glossary=None):
             assurance["roster"] = dict(fact_id="base", **p.sources[r.table].wire(), day_column=r.day,
                                        day_kind=r.date_kind, key_columns=r.keys,
                                        content_digest=roster_digest, independent_attested=True)
-    return DefinitionGraph(lifecycle="published" if published else "draft_explore", object_id=m.object_id,
-                           owner=m.owner, name=m.name, unit=m.unit, digits=m.digits, display_format=m.format,
+    definition = DefinitionGraph(lifecycle="published" if published else "draft_explore", object_id=m.object_id,
+                           owner=m.owner, name=m.name, aliases=m.aliases, unit=m.unit, digits=m.digits, display_format=m.format,
                            glossary=book, evaluation_scope=dict(population=predicate(p.rule.population),
                                                                calendar_zone=d.binding.calendar.zone),
                            facts={"base": dict(fact_id="base", label=m.name, day_term=logical_id(fact.day),
@@ -172,10 +182,15 @@ def business_graph(d, *, published=False, glossary=None):
                            provenance=dict(study=p.study, revision=p.revision, quote=p.rule.quote, slots=p.slots,
                                            axes=list(p.roles.values()), fact_tag=fact.table,
                                            evidence={k: v for k, v in p.evidence.items() if k != "glossary"}))
+    if published:
+        check_public_graph(definition)
+    return definition
 
 
 def describe(d):
     if isinstance(d, DefinitionGraph):
+        if d.lifecycle == "published":
+            check_public_graph(d)
         return GlossaryRenderer().render_definition(d)
     if not isinstance(d, graph.Scoped):
         return d.model.description, d.model.population
@@ -223,7 +238,9 @@ def publication_label(data):
     require(data.get("format") == "tallygraph/2" and data.get("lifecycle") == "published",
             "assurance_required", "旧版草案只能回看，请先登记并核对 L2 或 L3 依据。", status=409)
     try:
-        policy = DefinitionGraph.model_validate(data).assurance
+        definition = DefinitionGraph.model_validate(data)
+        check_public_graph(definition)
+        policy = definition.assurance
     except ValueError as exc:
         raise Refusal("assurance_required", "发布缺少可验证的保障依据。", status=409) from exc
     level = policy.minimum_publish_level
@@ -241,11 +258,32 @@ async def require_publishable(s, row):
     label = publication_label(row.manifest["definition"])
     require(row.manifest.get("format") == "tallygraph/2" and row.manifest.get("trust_label") == label,
             "trust_label", "发布缺少有效的保障标识。", status=409)
-    # A rejected retrial invalidates just the decision that backed this release.
-    # Historical verification continues to use the original immutable receipts.
-    signature = row.manifest["definition"]["provenance"]["evidence"]["registration"]["id"]
-    revoked = await s.scalar(select(TallyRegistration.re_review_required).where(TallyRegistration.id == signature))
-    require(revoked is False, "registration_revoked", "原登记已失效，请重新登记、试算并发布。", status=409)
+    evidence = row.manifest["definition"]["provenance"]["evidence"]["registration"]
+    await require_active_registration(s, evidence["id"])
+
+
+async def require_active_registration(s, uid):
+    """Only a live decision, sealed trial and complete obligation set permit a fresh read."""
+    reg, trial = TallyRegistration, TallyLearningAction
+    sealed = await s.scalar(select(trial.revision).join(reg, reg.sealed_trial_id == trial.id).where(
+        reg.id == uid, reg.status == "active", reg.re_review_required.is_(False), reg.sealed_trial_id != "",
+        trial.study_id == reg.study_id, trial.actor_id == reg.actor_id, trial.revision > reg.revision,
+        trial.kind == "trial", trial.status == "saved"))
+    require(sealed, "registration_revoked", "原登记已失效，请重新登记、试算并发布。", status=409)
+    edge, proof = TallyDependencyEdge, TallyObligation
+    expected = set(await s.scalars(select(edge.downstream_id).where(
+        edge.upstream_kind == "registration", edge.upstream_id == uid,
+        edge.downstream_kind == "obligation", edge.relation == "attests")))
+    obligations = (await s.execute(select(proof.id, proof.status, proof.revision).where(
+        proof.registration_id == uid))).all()
+    require(expected and {o.id for o in obligations} == expected
+            and all(o.status == "satisfied" and o.revision == sealed for o in obligations),
+            "obligation_changed", "原登记义务与封存试算不一致，请重新审核。", status=409)
+
+
+async def grant_generation(s, p):
+    return await s.scalar(select(TallyGrantGeneration.generation).where(
+        TallyGrantGeneration.actor_id == identity(p))) or 0
 
 
 def decode(data):
@@ -289,6 +327,7 @@ def decode(data):
     state = dict(object=g.object_id, zone=g.binding.calendar.zone, proposal=proposal, tables=tables)
     task = SimpleNamespace(id=meta["study"], revision=meta["revision"], state=state)
     result = graph.compile_rule(task, 0, g.owner, readers=g.binding.readers, review=evidence, inherited=meta["slots"])
+    result.model.aliases = g.aliases
     result.binding.calendar = g.binding.calendar
     result = controlled(result, ctl)
     require(encode(result) == data, "definition_drift", "执行结构与已核对的业务定义不一致。")

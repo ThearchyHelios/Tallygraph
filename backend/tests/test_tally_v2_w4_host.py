@@ -588,7 +588,7 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blocked.exception.code, "assurance_floor")
         self.assertIsNone(await self.s.scalar(select(TallyRelease).where(TallyRelease.draft_id == draft.id)))
 
-    async def test_only_inside_pinned_roster_range_can_be_verified_empty(self):
+    async def test_roster_range_alone_never_proves_empty_days(self):
         self.choices = []
         for name, header in (("facts", "d,k"), ("roster", "day,id")):
             src = DataSource(id=new_id(), name=name, kind="sqlite", readonly=True, origin="upload")
@@ -604,21 +604,23 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
             rid = await service.execute(self.s, self.actor, request, plan_id=plan.plan["plan_id"], key=new_id())
             return await records.present(self.s, self.actor, rid)
 
-        holiday = await read(Period(start="2026-01-02", end="2026-01-03"))
-        point, = holiday["observations"].values()
-        self.assertEqual(point["assurance"]["verified_empty_days"], ["2026-01-02"])
-        self.assertEqual(point["parent"]["value"], "0")
+        with self.assertRaises(Refusal) as gap:
+            await read(Period(start="2026-01-02", end="2026-01-03"))
+        self.assertEqual(gap.exception.code, "population_gap")
+        self.assertEqual(gap.exception.details["missing_days"], ["2026-01-02"])
+        self.assertEqual(gap.exception.details["verified_empty_days"], [])
+        self.assertTrue(gap.exception.details["action_id"])
         outside = Period(start="2035-01-17", end="2035-01-18")
         with self.assertRaises(Refusal) as denied:
             await read(outside)
-        self.assertEqual(denied.exception.code, "missing_days")
+        self.assertEqual(denied.exception.code, "population_gap")
         self.assertEqual(denied.exception.details["missing_days"], ["2035-01-17"])
         self.assertEqual(denied.exception.details["verified_empty_days"], [])
         fresh = await self.start()
         with self.assertRaises(Refusal) as blocked:
             await registry.build_review_packet(self.s, self.actor, fresh["id"],
                 registry.PacketRequest(revision=1, variant_index=0, period=outside))
-        self.assertEqual(blocked.exception.code, "missing_days")
+        self.assertEqual(blocked.exception.code, "population_gap")
         self.assertEqual(blocked.exception.details, dict(missing_days=["2035-01-17"], verified_empty_days=[]))
 
     async def test_new_discrepancy_requires_new_review_before_activation(self):

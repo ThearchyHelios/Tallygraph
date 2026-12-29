@@ -8,6 +8,7 @@ from pydantic import Field
 
 from ..tsm.graph import Program
 from ..tse import calendar, qualified
+from ..tse.assurance import classify_days, trust_label as label
 from ..tse.request import tree
 from ..v2_contracts.tse_plan import AssuranceReceipt
 from ..tsm.binding import DayBinding, TableRef
@@ -130,13 +131,8 @@ def levels(task, report):
     return output
 
 
-def label(level):
-    return {"L1": "L1 · 仅探索，未验证完整性", "L2": "L2 · 已核对批次，未验证逐键完整性",
-            "L3": "L3 · 已核对独立清单与逐日业务键"}[level]
-
-
 class ControlledProgram(Program):
-    """Compatibility projection for the existing TSE reader while the plan executor lands."""
+    """Include the approved daily controls in study and scoped replay projections."""
     def links(self, axes=None):
         links = super().links(axes)
         control = self.evidence.get("control") or {}
@@ -144,8 +140,9 @@ class ControlledProgram(Program):
             batch = control["batch"]
             day, total = batch["control_day_column"], batch["control_count_column"]
             link = DayBinding(source_id=batch["source_id"], table=batch["control_table"],
-                              snapshot_id=control["snapshot_id"], date_column=day, fields={"total": total})
-            link._physical = control["physical"]
+                              snapshot_id=control.get("batch_snapshot", control["snapshot_id"]),
+                              date_column=day, fields={"total": total})
+            link._physical = control.get("batch_physical", control["physical"])
             links["batch"] = link
         return links
 
@@ -167,14 +164,6 @@ def query_obligations(d, request):
     return result
 
 
-def roster_range(d, rows):
-    """Derive the calendar envelope from the full authorized snapshot, before windowing."""
-    relation = d.program.roster
-    raw_dates = {item["row"][relation.day] for item in rows}
-    dates = {calendar.locate(value, relation.date_kind, d.binding.calendar)[0].isoformat() for value in raw_dates}
-    return [min(dates), max(dates)] if dates else []
-
-
 def prove_window(d, raw, window, filters=(), logic=None):
     """Compare the unfiltered day/identity projection first. Only then evaluate P and U/Q."""
     pg = d.program
@@ -186,24 +175,21 @@ def prove_window(d, raw, window, filters=(), logic=None):
     actual, duplicates = qualified.index_rows(raw["base"], pg.fact, window, d.binding.calendar, pg.domains)
     require(not duplicates, "duplicate_fact", "未筛选的事实中存在重复业务日键。")
     counts = Counter(k[0] for k in actual)
-    empty = sorted(days - counts.keys())
+    totals = {}
+    obligated = set()
     if level == "L3":
-        bounds = ctl.get("roster_range")
-        missing = sorted(day for day in days if not bounds or not bounds[0] <= day <= bounds[1])
-        require(not missing, "missing_days", "所选日期超出了独立清单可核对的期间。",
-                missing_days=missing, verified_empty_days=[])
         expected, conflicts = qualified.index_rows(raw["expected"], pg.roster, window, d.binding.calendar, pg.control)
         require(not conflicts and actual.keys() == expected.keys(), "population_gap",
                 "过滤前实收与独立应报清单不一致。", missing=len(expected.keys() - actual.keys()),
                 extra=len(actual.keys() - expected.keys()), duplicates=len(conflicts))
         proof_digest = digest(sorted(expected))
         expected_count = len(expected)
-    else:
+        obligated = {key[0] for key in expected}
+    if ctl.get("batch"):
         batch = pg.links()["batch"]
         day, count = batch.date_column, batch.fields["total"]
         date_value = predicates.domain(batch._physical[day], "date").read
         amount = predicates.domain(batch._physical[count], "number").read
-        totals = {}
         for item in raw["batch"]:
             row = item["row"]
             date = date_value(row[day])
@@ -218,12 +204,14 @@ def prove_window(d, raw, window, filters=(), logic=None):
         require(totals.keys() == days and all(counts[k] == totals[k] for k in days),
                 "batch_mismatch", "缺少日期控制或实收行数不符。零业务日也需提供零控制数。",
                 missing_days=sorted(days - totals.keys()))
-        proof_digest = digest(totals)
+        proof_digest = digest([proof_digest, totals]) if level == "L3" else digest(totals)
         expected_count = sum(totals.values())
-    require(not empty or ctl["allow_empty_days"], "missing_days", "当前登记不允许无业务记录日。",
-            missing_days=empty, verified_empty_days=[])
+    empty, missing = classify_days(days, counts, totals, allow_empty_days=ctl["allow_empty_days"],
+                                   obligated=obligated)
+    require(not missing, "population_gap", "缺少已获准的逐日零控制数，不能把缺报算作空日。",
+            missing_days=sorted(missing), verified_empty_days=sorted(empty))
     assurance = AssuranceReceipt(achieved_level=level, requested_level=level, trust_label=label(level),
-                                 control_digest=proof_digest, verified_empty_days=empty,
+                                 control_digest=proof_digest, verified_empty_days=sorted(empty),
                                  allow_empty_days=ctl["allow_empty_days"])
     proof = dict(expected=expected_count, observed=len(actual), complete=True, differences={},
                  keys=digest(sorted(actual)), assurance=assurance.wire())

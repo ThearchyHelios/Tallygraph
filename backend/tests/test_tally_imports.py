@@ -64,8 +64,7 @@ def test_host_and_runtime_share_ports_without_ambient_state():
 
     assert agent.Repair is structured.Repair is dispatch.Repair
     assert agent.Dispatch is structured.Dispatch is dispatch.Dispatch
-    assert not hasattr(dispatch.invocation_meter, "get")
-    for name in ("invocation_trace", "invocation_decision", "accept_named_calls", "native_actions"):
+    for name in ("invocation_meter", "invocation_trace", "invocation_decision", "accept_named_calls", "native_actions"):
         assert not hasattr(structured, name) and not hasattr(dispatch, name)
 
 

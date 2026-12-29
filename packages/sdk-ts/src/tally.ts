@@ -30,6 +30,111 @@ export interface TallyRequest extends TallyOptions {
 }
 
 type Json = Record<string, unknown>
+export type TallyPredicateV2 =
+  | { op: 'leaf'; leaf: {
+      term_id: string
+      op: 'eq' | 'ne' | 'gt' | 'ge' | 'lt' | 'le' | 'in' | 'not_in' | 'is_null' | 'present'
+      values?: (string | number | boolean)[]
+    } }
+  | { op: 'all' | 'any'; children: TallyPredicateV2[] }
+  | { op: 'not'; children: [TallyPredicateV2] }
+
+export interface TallyDisplaySpec {
+  filters?: TallyRequest['filters']
+  order_by?: 'value_desc' | 'value_asc' | 'contribution_abs_desc' | 'member_asc'
+  limit?: number | null
+  include_hidden_summary?: boolean
+}
+
+export type TallyAssuranceLevel = 'L1' | 'L2' | 'L3'
+export interface TallyRequestV2 {
+  release_id: string
+  purpose?: 'explore' | 'workflow' | 'monitor' | 'report' | 'investigation' | 'restate'
+  period: TallyPeriod
+  reference_period?: TallyPeriod | null
+  groups?: string[]
+  scope_filters?: TallyPredicateV2 | null
+  display?: TallyDisplaySpec | null
+  as_of?: string | null
+  requested_assurance?: TallyAssuranceLevel
+  query_budget?: number
+  timeout_s?: number
+}
+
+export interface TallyPlanV2 {
+  plan_id: string
+  trust_label: string
+  assurance: { target_level: TallyAssuranceLevel; requested_level: TallyAssuranceLevel; allow_empty_days: boolean }
+  engine: 'sql_pushdown' | 'hybrid_streaming' | 'python_exact_ref'
+  source_pins: Record<string, string>
+  dimensions: Record<string, string>
+  rendered_definition: string
+  rendered_population: string
+}
+
+export interface TallyAssuranceReceipt {
+  achieved_level: TallyAssuranceLevel
+  requested_level: TallyAssuranceLevel
+  trust_label: string
+  allow_empty_days: boolean
+  verified_empty_days: string[]
+  missing_days: string[]
+  missing_keys_count: number
+  extra_keys_count: number
+  duplicate_keys_count: number
+  control_digest: string | null
+  numeric_mode: 'strict_exact' | 'bounded_decimal'
+  claim_limits: string[]
+}
+
+export interface TallyClaimV2 {
+  id: string
+  kind: TallyOperation
+  scope: string
+  basis: string[]
+  payload: Json & { assurance: Partial<Record<'target' | 'reference', TallyAssuranceReceipt>> }
+  status: 'verified'
+  limit: string
+}
+
+export interface TallyResultV2 {
+  id: string
+  record_id: string
+  kind: 'analysis_v2'
+  release_id: string
+  action_id: string
+  fingerprint: string
+  plan_id: string
+  trust_label: string
+  engine: TallyPlanV2['engine']
+  assurance: TallyAssuranceReceipt
+  aggregate_rows: number
+  parent_total: string
+  parent_operands: Record<string, string>
+  analysis: Omit<NonNullable<TallyResult['analysis']>, 'claims'> & {
+    edition: string
+    status: 'complete' | 'partial'
+    claims: TallyClaimV2[]
+    options: TallyOptions & { display?: TallyDisplaySpec }
+    needs: Json[]
+    receipts: Partial<Record<TallyOperation, Json>>
+  }
+  claims: TallyClaimV2[]
+  displayed_rows: (Json & { members: string[]; net?: string; value?: string | null })[]
+  hidden_net: string | Json | null
+  notices: Json[]
+}
+
+export interface TallyVerificationV2 {
+  id: string
+  verified: boolean
+  scope: 'sealed_execution_results'
+  trust_label: string
+  edition: string
+  checks: string[]
+  notices: Json[]
+}
+
 export interface TallyPlan extends Json {
   plan_id: string
   request: TallyRequest
@@ -158,6 +263,10 @@ export function createTallyClient(requestJson: <T>(path: string, init?: RequestI
     resolve: (text: string, options: { release_id?: string; source_ids?: string[] } = {}) =>
       post<Json & { request?: Partial<TallyRequest>; status: 'clarify' | 'review' }>('/resolve', { text, ...options }),
     plan: (request: TallyRequest) => post<TallyPlan>('/plan', request),
+    planV2: (request: TallyRequestV2) => post<TallyPlanV2>('/v2/plan', request),
+    executeV2: (request: TallyRequestV2, planId: string | null, key: string) =>
+      post<TallyResultV2>('/v2/execute', { request, plan_id: planId, key }),
+    verifyV2: (id: string) => post<TallyVerificationV2>('/v2' + record(id) + '/verify', {}),
     execute: (request: TallyRequest, planId: string, key: string, allowPartial = false) =>
       post<TallyResult>('/execute', { request, plan_id: planId, key, allow_partial: allowPartial }),
     read: (id: string) => requestJson<TallyResult>(root + record(id)),

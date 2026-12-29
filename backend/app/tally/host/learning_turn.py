@@ -29,7 +29,7 @@ from ..v2_contracts.tse_plan import ExecutionRequestV2
 from . import agent, learn_output, learn_step_metrics
 from .access import identity, manager, validate_actor
 from .learn_guard_models import Binding, endpoint, known_cost, token_count
-from .learn_guard_reads import ReadMeter, current_read
+from .learn_guard_reads import ReadMeter
 
 
 def implementation() -> str:
@@ -513,7 +513,6 @@ class Turn:
         started = monotonic()
         meter = ReadMeter(self, item)
         self.read_meter = meter
-        token = current_read.set(meter)
         try:
             await self.check()
             async with asyncio.timeout(max(0, (self.deadline - utcnow()).total_seconds())):
@@ -531,7 +530,6 @@ class Turn:
             item.setdefault("complete", None if unknown else False)
             raise
         finally:
-            current_read.reset(token)
             self.read_meter = None
             item["ms"] = round((monotonic() - started) * 1000)
             if not item["adopted"]:

@@ -591,6 +591,28 @@ def test_c10_input_zero_must_use_the_requested_reference_window(mode, keys):
     assert error.value.code == "different_scope"
 
 
+def test_paired_restatement_uses_the_c04_calendar_and_daily_quantity():
+    for mode in ("calendar_month", "reject", "daily_rate"):
+        before, after, _ = versions()
+        for release in (before, after):
+            release.definition.policy.unequal_months = mode
+            release.fingerprint = digest(release.definition.wire())
+        query = ExecutionRequestV2(release_id=after.release_id, purpose="restate", period=FEB,
+                                   reference_period={**JAN, "start": "2025-01-02"})
+        cells = {key: result(key, {"left": value, "right": "100"}, str(Fraction(int(value), 100)),
+                             graph=after.definition, query=query, side=side, release_fingerprint=after.fingerprint)
+                 for key, side, value in (("10", "reference", "30"), ("11", "target", "56"))}
+        compared = analyze_v2(after, query, cells["11"], cells["10"], options=AnalysisOptions(operations=["C10"]),
+                              version=VersionEvidence(before, cells))
+        if mode == "daily_rate":
+            view = compared["views"]["C10"]
+            assert view["restated"] == compared["comparison"]["value"] == "1"
+            assert view["unit"] == compared["comparison"]["unit"] and view["unit"].endswith("/天")
+        else:
+            assert {"C04", "C10"} <= set(compared["missing"])
+            assert "C10" not in compared["views"] and not any(c["kind"] == "C10" for c in compared["claims"])
+
+
 def test_c10_cannot_attribute_a_change_in_value_to_a_rename_or_other_presentation_edits():
     revised = flagship()
     revised.name = "改名后的线上销售占比"

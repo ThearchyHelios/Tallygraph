@@ -260,7 +260,7 @@ async def evaluate(s, p, state, turn, period=None):
         if basis:
             raw, receipts, vector = await learning.read_trial(s, p, links, turn=turn, period=period)
         else:
-            raw, receipts, vector = await read_projection(s, p, links)
+            raw, receipts, vector = await read_projection(s, p, links, meter=turn.read_meter)
         try:
             window = period or _period(defs[0], links, raw)
         except Refusal as exc:

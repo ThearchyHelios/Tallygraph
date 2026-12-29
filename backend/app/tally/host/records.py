@@ -23,7 +23,7 @@ async def original(s: AsyncSession, uid: str) -> TallyRecord:
             and data["release"] == row.release_id and data["kind"] == row.kind and data["parents"] == row.parents
             and data["actor_id"] == row.actor_id and data["run_id"] == row.run_id and row.purpose == data["purpose"]
             and data["expires_at"] == row.expires_at.isoformat(), "record_mismatch", "原件身份校验失败。", status=409)
-    action = await s.get(TallyAction, row.action_id)
+    action = await s.get(TallyAction, row.action_id, populate_existing=True)
     require(action and action.state == "committed" and data["attempt"] == action.attempt
             and action.actor_id == row.actor_id, "uncommitted", "原件尚未提交。", status=409)
     return row
@@ -49,7 +49,7 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
         if key in result:
             return
         require(len(result) < 500, "dependency_limit", "原件依赖过多，请分批查看。")
-        row = await s.get(TallyRecord, key)
+        row = await s.get(TallyRecord, key, populate_existing=True)
         require(row, "record_unavailable", "原件不存在或无权访问。", status=404)
         if key == uid and row.actor_id != who and not recipient:
             delivered = await s.scalar(select(TallyDelivery).where(
@@ -236,6 +236,24 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
     builder = p.at_least("builder")
     excluded = []
     changes = await notices(s, graph, p=p, excluded=excluded)
+    if row.kind == "analysis_v2":
+        from ..v2_contracts import DefinitionGraph
+        from .access import check_release_labels
+        analysis = data["analysis"]
+        units = [c["payload"].get("unit") for c in (*data["claims"], *analysis["claims"])]
+        units.append((analysis.get("comparison") or {}).get("unit"))
+        units.extend(view.get("unit") for view in analysis["views"].values())
+        await check_release_labels(s, rel.d, DefinitionGraph.model_validate(rel.row.manifest["definition"]),
+                                   labels=units)
+        # Keep unmasked partitions, source metadata and statement receipts in
+        # the sealed record. Only the post-attribution projection is public.
+        public = {key: data[key] for key in (
+            "id", "kind", "plan_id", "trust_label", "assurance", "engine", "aggregate_rows",
+            "parent_total", "parent_operands", "analysis", "claims", "displayed_rows", "hidden_net")}
+        if data.get("origin"):
+            public["origin"] = data["origin"]
+        return dict(**public, record_id=uid, release_id=row.release_id, action_id=row.action_id,
+                    fingerprint=row.fingerprint, notices=changes)
     out = {"id": uid, "kind": row.kind, "created_at": row.created_at.isoformat(), "actor": row.actor,
            "expires_at": row.expires_at.isoformat(), "parents": row.parents, "purpose": row.purpose,
            "fingerprint": row.fingerprint, "release": descriptor(rel, p), "action_id": row.action_id,

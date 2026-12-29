@@ -70,7 +70,8 @@ def _references(state, units):
         for ordinal in range(len(layout)):
             branch, mapping = layout[str(ordinal)]
             if branch == "batch":
-                binding = ({"table": state["control"]["tag"]} if state.get("control") else
+                control = state.get("control")
+                binding = ({"table": control.get("batch_tag", control["tag"])} if control else
                            state["observation"]["decision"]["batch"])
             else:
                 binding = proposal[{"base": "fact", "expected": "roster"}[branch]]
@@ -121,7 +122,8 @@ def audit(task_id, state, verified=None):
         index = {(u["source_id"], u["position"]["name"]): u["id"] for u in units if u["kind"] == "catalog"}
         sources = _required(verified["rule"])
         if batch := (state.get("control") or {}).get("batch"):
-            sources["batch"] = (state["control"]["tag"], {batch["control_day_column"], batch["control_count_column"]})
+            tag = state["control"].get("batch_tag", state["control"]["tag"])
+            sources["batch"] = (tag, {batch["control_day_column"], batch["control_count_column"]})
         required = [dict(item_id=branch, unit_ids=[index[tag, name] for name in sorted(names)])
                     for branch, (tag, names) in sources.items()]
 

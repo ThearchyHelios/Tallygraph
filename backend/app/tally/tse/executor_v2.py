@@ -13,7 +13,7 @@ from app.data.guard import SqlRejected
 from app.db.models import DataSource
 
 from ..contracts import Refusal, digest, number, require
-from ..tsm import identity
+from ..tsm.identity import execution_coordinates
 from ..v2_contracts import (
     DefinitionGraph, DisplayProjectNode, ExecutionRequestV2, ExecutionResultV2, PhysicalPlan,
 )
@@ -24,17 +24,6 @@ from .planning import v2_source_requirements
 from .projection import check_source
 from .pushdown import FactSQL, compile_physical_plan, lower_verified_plan
 from .request import predicate_v2
-
-
-def _execution_coordinates(graph, request, side):
-    """Use the shared TSM seal when available, with the same wire on pre-integration branches."""
-    if hasattr(identity, "execution_coordinates"):
-        return identity.execution_coordinates(graph, request, side)
-    wire = request.wire()
-    period = wire["reference_period"] if side == "reference" else wire["period"]
-    require(period and side in ("target", "reference", "trial"), "missing_period", "缺少获准的执行期间。")
-    return {**{k: wire[k] for k in ("release_id", "purpose", "scope_filters", "as_of", "groups")},
-            "side": side, "period": period, "graph_fingerprint": digest(graph.wire())}
 
 
 async def _prepare(builder, dispatch):
@@ -150,9 +139,10 @@ class PlanExecutor:
     compile_physical_plan = staticmethod(compile_physical_plan)
 
     def __init__(self, sources: Mapping[str, Any], *, principal, actor_domain=None,
-                 timeout_s: int = 60, query_budget: int = 16):
+                 timeout_s: int = 60, query_budget: int = 16, meter: reader.Meter | None = None):
         self.sources = dict(sources)
         self.principal = principal
+        self.meter = meter
         self.timeout_s, self.query_budget = timeout_s, query_budget
         self.source_pins, self._identity = self._resolve()
         self.actor_domain = actor_domain or self._identity
@@ -201,11 +191,17 @@ class PlanExecutor:
         require(len(dialects) == 1, "mixed_dialects", "多个事实须使用同一 SQL 方言。")
         return dialects.pop()
 
+    def preview(self, graph: DefinitionGraph, request: ExecutionRequestV2, *, release_fingerprint=None,
+                side: Side = "target", force_reference_engine=False) -> PhysicalPlan:
+        """Compile both stages without opening any business connection."""
+        logical = build_logical_plan(graph, request, release_fingerprint=release_fingerprint, side=side)
+        return compile_physical_plan(graph, logical, dialect=self._dialect(graph), source_pins=self.source_pins,
+                                     actor_domain=self.actor_domain, force_reference_engine=force_reference_engine)
+
     async def run(self, graph: DefinitionGraph, request: ExecutionRequestV2, *, release_fingerprint=None,
                   side: Side = "target", force_reference_engine=False) -> ExecutionResultV2:
-        logical = build_logical_plan(graph, request, release_fingerprint=release_fingerprint, side=side)
-        plan = compile_physical_plan(graph, logical, dialect=self._dialect(graph), source_pins=self.source_pins,
-                                     actor_domain=self.actor_domain, force_reference_engine=force_reference_engine)
+        plan = self.preview(graph, request, release_fingerprint=release_fingerprint, side=side,
+                            force_reference_engine=force_reference_engine)
         return await self._execute(graph, plan, request, min(self.timeout_s, request.timeout_s),
                                    min(self.query_budget, request.query_budget))
 
@@ -220,7 +216,7 @@ class PlanExecutor:
                                      source_pins=self.source_pins, actor_domain=self.actor_domain,
                                      force_reference_engine=physical.decision.engine == "python_exact_ref")
         require(plan == physical, "projection_changed", "派发计划或参数已发生变化。")
-        coordinates = _execution_coordinates(graph, request, plan.logical.side)
+        coordinates = execution_coordinates(graph, request, plan.logical.side)
         failures = {}
         try:
             async with asyncio.timeout(timeout_s), AsyncExitStack() as stack:
@@ -230,7 +226,7 @@ class PlanExecutor:
                     batches[sid] = batch
                     if ro.dialect(source) == "sqlite":
                         failures[sid] = await database.register_v2_functions(batch, graph)
-                dispatch = reader.V2Dispatch(batches, query_budget, failures)
+                dispatch = reader.V2Dispatch(batches, query_budget, failures, meter=self.meter)
                 builders = [FactSQL(graph, path, plan.decision.dialect) for path in branches(plan.logical)]
                 for builder in builders:
                     await _prepare(builder, dispatch)
@@ -270,9 +266,11 @@ class PlanExecutor:
 
 async def execute_request(session, principal, graph: DefinitionGraph, request: ExecutionRequestV2, *,
                           release_fingerprint=None, side: Side = "target", force_reference_engine=False,
-                          source_pins=None) -> ExecutionResultV2:
+                          source_pins=None, meter: reader.Meter | None = None,
+                          query_budget: int | None = None) -> ExecutionResultV2:
     """Host entry point after source authorization. Resolve snapshots without changing the active pointer."""
-    executor = await PlanExecutor.from_session(session, principal, graph, source_pins=source_pins,
-                                               query_budget=request.query_budget, timeout_s=request.timeout_s)
+    executor = await PlanExecutor.from_session(session, principal, graph, source_pins=source_pins, meter=meter,
+                                               query_budget=request.query_budget if query_budget is None else query_budget,
+                                               timeout_s=request.timeout_s)
     return await executor.run(graph, request, release_fingerprint=release_fingerprint, side=side,
                               force_reference_engine=force_reference_engine)

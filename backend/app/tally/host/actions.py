@@ -20,7 +20,7 @@ from app.db.models_tally import TallyAction, TallyEvent, TallyHead, TallyMateria
 
 from .. import editions
 from ..contracts import Json, Refusal, digest, require
-from .access import Release, event, identity, signer, validate_actor
+from .access import Release, event, grant_generation, identity, require_active_registration, signer, validate_actor
 
 log = logging.getLogger(__name__)
 
@@ -83,9 +83,11 @@ def seal(s: AsyncSession, p: Principal, rel: Release, action: TallyAction, *, ki
          ) -> TallyRecord:
     record_id = uid or new_id()
     until = utcnow() + timedelta(days=rel.d.binding.retention_days)
+    unified = kind == "analysis_v2"
+    scoped = not unified and hasattr(rel.d, "program")
     data = {**body, "id": record_id, "release": rel.row.id, "manifest": rel.row.fingerprint,
-            **({"scoped": True} if hasattr(rel.d, "program") else {}),
-            "method_manifest": editions.active(kind, hasattr(rel.d, "program")),
+            **({"unified": True} if unified else {"scoped": True} if scoped else {}),
+            "method_manifest": editions.active(kind, scoped, unified=unified),
             "actor_id": identity(p), "action": action.id, "attempt": action.attempt, "kind": kind,
             "purpose": action.purpose, "parents": parents, "run_id": run_id, "expires_at": until.isoformat()}
     if material is not None:
@@ -103,6 +105,38 @@ def seal(s: AsyncSession, p: Principal, rel: Release, action: TallyAction, *, ki
     return record
 
 
+async def execution_seal(s, action, results):
+    """Reconcile both ordered execution transcripts with durable physical reads."""
+    rows = list(await s.scalars(select(TallyEvent).where(
+        TallyEvent.subject_id == action.id, TallyEvent.kind == "read_received")
+        .execution_options(populate_existing=True)))
+    rows.sort(key=lambda e: e.details["sequence"])
+    statements = []
+    for i, row in enumerate(rows):
+        data = row.details
+        group = data["evidence"]["statements"]
+        require(row.actor_id == action.actor_id and data["attempt"] == action.attempt and data["sequence"] == i
+                and data["queries"] == len(group) and data["rows"] == sum(q["rows"] for q in group),
+                "receipt_gap", "读取回执与动作或实收消耗不一致。")
+        statements.extend(group)
+    actual = [q for side in ("target", "reference") if side in results
+              for q in results[side]["replay_material"]["queries"]]
+    require(statements and digest(statements) == digest(actual), "receipt_gap", "读取顺序或执行语句与回执不符。")
+    return {"sides": {side: digest(value) for side, value in results.items()},
+            "reads": digest([[row.id, row.details] for row in rows])}
+
+
+async def verify_execution(s, action, results, cost):
+    """The independent commit event and the action must attest the same receipts."""
+    seal = await execution_seal(s, action, results)
+    commits = list(await s.scalars(select(TallyEvent).where(
+        TallyEvent.subject_id == action.id, TallyEvent.kind == "committed").execution_options(populate_existing=True)))
+    require(len(commits) == 1 and commits[0].actor_id == action.actor_id
+            and commits[0].details.get("result") == action.result_id
+            and digest(commits[0].details["cost"]) == digest(action.consumed) == digest(dict(cost, execution=seal)),
+            "action_mismatch", "原操作、执行回执或消耗与提交事件不一致。")
+
+
 class Dispatch:
     """The only owner of query charges, including work discarded before sealing."""
     def __init__(self, row: TallyAction, session: AsyncSession, principal: Principal):
@@ -112,9 +146,15 @@ class Dispatch:
         self.result: str | None = None
         self.cost: Json = {"queries": 0, "rows": 0}
         self.pending: Json | None = None
+        self.sequence = 0
 
     async def guard(self) -> None:
         await validate_actor(self.session, self.principal)
+        if self.row.kind == "query_v2":
+            require(await grant_generation(self.session, self.principal) == self.budget["grant_generation"],
+                    "stale_plan", "执行授权已变化，请重新预览。", status=409)
+            for uid in self.budget["registrations"]:
+                await require_active_registration(self.session, uid)
         head = await self.session.get(TallyHead, self.budget["family"], populate_existing=True)
         require(head and not head.paused and head.generation == self.budget["generation"],
                 "approval_changed", "执行期间生效版本或允许操作已变更。", status=409)
@@ -135,7 +175,8 @@ class Dispatch:
 
     async def begin(self, coordinate: str, *, queries: int, request_hash: str) -> None:
         require(not self.pending and 0 < queries <= self.budget["queries"] - self.cost["queries"]
-                and self.cost["rows"] < self.budget["rows"], "budget_exhausted", "没有剩余查询或行数额度。")
+                and (self.row.kind == "query_v2" or self.cost["rows"] < self.budget["rows"]),
+                "budget_exhausted", "没有剩余查询或行数额度。")
         self.pending = {"coordinate": coordinate, "queries": queries, "request_hash": request_hash}
         await self._checkpoint("read_dispatched", self.pending)
 
@@ -147,8 +188,9 @@ class Dispatch:
         self.cost["rows"] += rows
         self.pending = None
         await self._checkpoint("read_received", {"coordinate": coordinate, "queries": queries,
-                                                  "rows": rows, "evidence": evidence})
-        require(queries <= ceiling and self.cost["rows"] <= self.budget["rows"],
+                                                  "rows": rows, "evidence": evidence, "sequence": self.sequence})
+        self.sequence += 1
+        require(queries <= ceiling and (self.row.kind == "query_v2" or self.cost["rows"] <= self.budget["rows"]),
                 "budget_exceeded", "实际读取超过批准额度。")
 
     def finish(self, result: TallyRecord, **cost: int) -> None:
@@ -186,6 +228,8 @@ async def dispatch(s: AsyncSession, p: Principal, action: TallyAction) -> AsyncI
             await s.flush()
             result = await s.get(TallyRecord, work.result)
             require(result and result.action_id == uid, "bad_result", "动作和结果的坐标不符。")
+            if current.kind == "query_v2":
+                work.cost["execution"] = await execution_seal(s, current, result.body["results"])
             await s.execute(update(TallyPin).where(TallyPin.action_id == uid).values(expires_at=result.expires_at))
             current.result_id, current.state, current.consumed = work.result, "committed", work.cost
             s.add(event(p, uid, "committed", result=work.result, cost=work.cost))
