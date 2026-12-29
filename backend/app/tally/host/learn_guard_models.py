@@ -98,11 +98,17 @@ def _schema_name(stage):
             "revise_rules": "amend", "revise_fields": "amend"}.get(stage, stage)
 
 
-def _request(spec, kind):
+def _reasoning_hint(row):
+    hint = (getattr(row, "extra", None) or {}).get("reasoning_hint")
+    require(hint in (None, True, False, "auto", "none", "enable_thinking"), "consent", _CONSENT)
+    return hint
+
+
+def _request(spec, kind, *, reasoning_hint=None):
     from app.providers.factory import learning_options
 
     options = learning_options(kind, spec.destination_model, spec.thinking, spec.temperature,
-                               native_tools=spec.mode in learn_output.NATIVE)
+                               native_tools=spec.mode in learn_output.NATIVE, reasoning_hint=reasoning_hint)
     allowed = {"temperature", *spec.policy.allowed_extra_body_keys}
     if kind == "anthropic":
         allowed.add("output_config")
@@ -126,9 +132,10 @@ def _request(spec, kind):
     return payload
 
 
-def _failed(category, field, *, usage=None, finish_reason=None):
+def _failed(category, field, *, usage=None, finish_reason=None, detail=""):
     counts, _ = learn_output.usage_counts(usage or {})
     diagnostic = ModelDecodeDiagnostic(category=category, field_path=field, recoverable=False,
+                                       detail=detail,
                                        finish_reason=finish_reason[:80] if finish_reason is not None else None, **counts)
     return ModelResponseEnvelope(ok=False, diagnostic=diagnostic)
 
@@ -144,6 +151,7 @@ class LearningModelClient:
         from app.providers.factory import learning_key
 
         self.base_url, self.model, self.kind = endpoint(row), row.default_model, row.kind
+        self.reasoning_hint = _reasoning_hint(row)
         key = learning_key(row)
         self.keyless = key is None
         headers = {}
@@ -181,7 +189,7 @@ class LearningModelClient:
                 and spec.keyless == self.keyless, "consent", _CONSENT)
         anthropic = self.kind == "anthropic"
         url = self.base_url + ("/v1/messages" if anthropic else "/chat/completions")
-        payload = _request(spec, self.kind)
+        payload = _request(spec, self.kind, reasoning_hint=self.reasoning_hint)
         expected = digest(payload)
         dispatched = False
 
@@ -230,9 +238,14 @@ class LearningModelClient:
             category = "json_syntax" if 200 <= response.status_code < 300 else "transport_error"
             return _failed(category, "response", usage=usage, finish_reason=stop)
         if not 200 <= response.status_code < 300:
+            from app.providers.factory import rejects_reasoning_hint_response
+
             error = data.get("error")
             if isinstance(error, dict) and learn_output.truncated(error.get("code")):
                 return _failed("budget_exhausted", "max_tokens", usage=usage)
+            if rejects_reasoning_hint_response(response.status_code, data, set(payload)):
+                return _failed("transport_error", "thinking", usage=usage,
+                               detail="网关不支持思考控制参数，请在模型接入配置中将 reasoning_hint 设为 none 或 enable_thinking。")
             param = error.get("param") if isinstance(error, dict) else None
             rejected = ("tools", "tool_choice", "parallel_tool_calls") if spec.mode in learn_output.NATIVE else (
                 "response_format",)
@@ -256,6 +269,7 @@ class Binding:
         self.stage = "proposal"
         self.contract = self.native = None
         self.client: ClientPort | None = None
+        self.reasoning_hint = None
         self.closed = False
 
     def prepare(self, stage, prompt, tools=(), *, revision=None):
@@ -296,6 +310,7 @@ class Binding:
         row = await self.turn.check()
         require(self.client is None and row and not self.closed, "consent", _CONSENT)
         self.name, self.base_url = row.default_model, endpoint(row)
+        self.reasoning_hint = _reasoning_hint(row)
         self.url = self.base_url + ("/v1/messages" if row.kind == "anthropic" else "/chat/completions")
         if self.turn.client is None:
             client = LearningModelClient(row, before_send=self.dispatch, received=self.receive)
@@ -359,11 +374,12 @@ class Binding:
         elif self.mode == "json_schema":
             require(self.contract, "model_protocol_missing", "缺少本轮输出协议。")
             item["schema"] = digest(self.contract)
+        thinking = "auto" if self.reasoning_hint in (False, "none") else "off"
         item.update(format=self.output["format"], stage=self.stage, mode=self.mode, repair_scope=scope)
         spec = ModelCallSpec(stage=stage, destination_model=self.name, endpoint_url=self.base_url,
                              keyless=self.keyless, mode=self.mode, policy=self.turn.policy,
                              messages=wire, tools=tools, tool_choice="required" if tools else "none",
-                             output_schema=self.contract, repair_scope=scope)
+                             output_schema=self.contract, repair_scope=scope, thinking=thinking)
         if not tools:
             require(len(_compact(wire)) + len(_compact(self.contract)) <= 42000,
                     "agent_incomplete", "材料和输出协议超过上下文预算，请缩小本次材料范围。")
@@ -376,7 +392,8 @@ class Binding:
         if not tracked:
             # An opaque port can report success but cannot attest to an HTTP
             # status. Charge its call conservatively and never invent a receipt.
-            await self.dispatch(_request(spec, (await self.turn.check()).kind), self.url, {})
+            await self.dispatch(_request(spec, (await self.turn.check()).kind, reasoning_hint=self.reasoning_hint),
+                                self.url, {})
         result = await client.invoke(spec)
         self.verify(client)
         require(isinstance(result, ModelResponseEnvelope), "consent", _CONSENT)
@@ -472,7 +489,9 @@ class Binding:
                 response.response_metadata["invalid_json"] = digest(result.raw_text)
             raise Repair(feedback[:self.turn.policy.max_repair_feedback_chars], diagnostic=d.wire(),
                          response=response) from cause
-        if d.field_path in ("tools", "tool_choice", "parallel_tool_calls", "response_format"):
+        if d.field_path == "thinking":
+            code, item["format_status"] = "model_format_rejected", "reasoning_hint_rejected"
+        elif d.field_path in ("tools", "tool_choice", "parallel_tool_calls", "response_format"):
             code, item["format_status"] = "model_format_rejected", "format_rejected"
         elif d.field_path == "message.refusal":
             code, item["format_status"] = "model_output_refused", "refused"

@@ -987,3 +987,95 @@ def test_provider_editor_exposes_every_tagged_learning_mode():
     for mode in modes:
         assert ProviderPatch(tally_learning_format=mode).tally_learning_format == mode
     assert "form.kind !== 'anthropic'" in select and select.index("prompt_validated") > select.index("</>}")
+
+
+async def test_gateway_reasoning_hint_options_and_single_dispatch_diagnostic(isolated, wire):
+    from app.tally.host import agent as tally_agent
+
+    t = isolated
+    model = "deepseek-v4.1-flash-1214"
+    await setup_model(t, model, "native_tools_tolerant")
+
+    # 1. Unconfigured proxy rejecting `thinking`: strictly 1 HTTP call (no hidden reissue), clear diagnostic.
+    async def reject_thinking(request):
+        return httpx2.Response(
+            400,
+            request=request,
+            json={
+                "error": {
+                    "message": "litellm.UnsupportedParamsError: dashscope does not support parameters: ['thinking'], for model=deepseek-v4.1-flash-1214.",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+
+    wire.responses.append(reject_thinking)
+    with pytest.raises(Refusal) as exc:
+        await begin(t)
+    assert exc.value.code == "model_format_rejected"
+    assert exc.value.details["diagnostic"]["field_path"] == "thinking"
+    assert len(wire.requests) == 1
+    assert json.loads(wire.requests[0].content).get("thinking") == {"type": "disabled"}
+
+    # 2. Explicit `reasoning_hint="enable_thinking"` binds into destination digest and passes blind verify.
+    ok_call = completion(call("submit_proposal", minimal(t)), model)
+    before_dest = tally_agent.destination(t.prov)
+    t.prov.extra = {**(t.prov.extra or {}), "reasoning_hint": "enable_thinking"}
+    await t.s.commit()
+    await t.s.refresh(t.prov)
+    after_dest = tally_agent.destination(t.prov)
+    assert after_dest != before_dest
+    # Stale consent destination is rejected before any outbound HTTP call.
+    with pytest.raises(Refusal) as stale_exc:
+        await begin(t)
+    assert stale_exc.value.code == "consent"
+    t.body.consent.destination = after_dest
+    wire.requests.clear()
+    wire.responses.extend([deepcopy(ok_call), deepcopy(ok_call)])
+    state, event, usage = await begin(t)
+    assert len(wire.requests) == 2
+    for req in wire.requests:
+        body = json.loads(req.content)
+        assert body.get("enable_thinking") is False and "thinking" not in body
+    assert learn_reextract.verify(event, usage) is True
+
+    # 3. Explicit `reasoning_hint="none"` omits all thinking parameters.
+    t.prov.extra = {**(t.prov.extra or {}), "reasoning_hint": "none"}
+    await t.s.commit()
+    await t.s.refresh(t.prov)
+    t.body.consent.destination = tally_agent.destination(t.prov)
+    wire.requests.clear()
+    wire.responses.extend([deepcopy(ok_call), deepcopy(ok_call)])
+    state2, event2, usage2 = await begin(t)
+    assert len(wire.requests) == 2
+    for req in wire.requests:
+        body = json.loads(req.content)
+        assert not (set(body) & {"thinking", "enable_thinking", "chat_template_kwargs", "reasoning_effort"})
+    assert learn_reextract.verify(event2, usage2) is True
+
+
+async def test_gateway_tool_400_and_invalid_reasoning_hint_fail_closed(isolated, wire):
+    t = isolated
+    model = "deepseek-v4.1-flash-1214"
+    await setup_model(t, model, "native_tools_tolerant")
+
+    async def reject_tools(request):
+        return httpx2.Response(
+            400,
+            request=request,
+            json={"error": {"message": "tools parameter is not supported", "param": "tools"}},
+        )
+
+    wire.responses.append(reject_tools)
+    with pytest.raises(Refusal) as exc:
+        await begin(t)
+    assert exc.value.code == "model_format_rejected"
+    assert exc.value.details["diagnostic"]["field_path"] == "tools"
+    assert len(wire.requests) == 1
+
+    t.prov.extra = {**(t.prov.extra or {}), "reasoning_hint": "bogus"}
+    await t.s.commit()
+    await t.s.refresh(t.prov)
+    with pytest.raises(Refusal) as bad_hint:
+        await begin(t)
+    assert bad_hint.value.code == "consent"

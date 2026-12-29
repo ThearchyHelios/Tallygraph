@@ -23,8 +23,11 @@ class Consent(Contract):
 def destination(row: Provider) -> str:
     from .learn_output import SETTING, VERSION
     identity = [row.id, row.kind, row.base_url, row.default_model, str(row.updated_at)]
-    if SETTING in (getattr(row, "extra", None) or {}):
-        identity.extend([VERSION, row.extra[SETTING]])
+    extra = getattr(row, "extra", None) or {}
+    if SETTING in extra:
+        identity.extend([VERSION, extra[SETTING]])
+    if "reasoning_hint" in extra:
+        identity.extend(["reasoning_hint", extra["reasoning_hint"]])
     return digest(identity)
 
 

@@ -232,15 +232,32 @@ def learning_key(provider: Provider) -> str | None:
     return key or None
 
 
-def learning_options(kind: str, model: str, thinking: str, temperature: float, *, native_tools=False) -> dict:
+_VALID_REASONING_HINTS = (None, True, False, "auto", "none", "enable_thinking")
+
+
+def learning_options(
+    kind: str,
+    model: str,
+    thinking: str,
+    temperature: float,
+    *,
+    native_tools: bool = False,
+    reasoning_hint: Any = None,
+) -> dict:
     """Return only model-specific wire options, without SDK retry or fallback behavior."""
+    if reasoning_hint not in _VALID_REASONING_HINTS:
+        raise ValueError(f"Unsupported reasoning_hint: {reasoning_hint!r}")
     options = {"temperature": temperature} if catalog.supports_sampling(model) else {}
+    if reasoning_hint in (False, "none"):
+        return options
     if kind == "anthropic":
         if thinking == "off" and catalog.supports_adaptive_thinking(model):
             if catalog.requires_thinking(model):
                 return {"thinking": {"type": "adaptive", "display": "omitted"}, "output_config": {"effort": "low"}}
             options["thinking"] = {"type": "disabled"}
         return options
+    if reasoning_hint == "enable_thinking":
+        return {**options, "enable_thinking": False} if thinking == "off" else options
     # Qwen's MLX template emits XML in content for tool calls at effort=none.
     # Keep the native function channel intact while bounding its reasoning.
     effort = ("low" if native_tools else "none") if thinking == "off" and catalog._norm(model).startswith("qwen") else None
@@ -699,6 +716,52 @@ def _record_no_reasoning_hint(key: tuple[str, str]) -> None:
     while len(_NO_REASONING_HINT) >= _NO_REASONING_HINT_MAX:
         _NO_REASONING_HINT.pop()
     _NO_REASONING_HINT.add(key)
+
+
+def has_no_reasoning_hint(endpoint: str, model: str) -> bool:
+    return _has_no_reasoning_hint((endpoint.rstrip("/"), model))
+
+
+def record_no_reasoning_hint(endpoint: str, model: str) -> None:
+    _record_no_reasoning_hint((endpoint.rstrip("/"), model))
+
+
+_REASONING_HINT_KEYS = frozenset({
+    "thinking",
+    "enable_thinking",
+    "chat_template_kwargs",
+    "reasoning_effort",
+    "output_config",
+})
+
+
+def rejects_reasoning_hint_response(status_code: int, data: Any, sent_keys: set[str] | frozenset[str]) -> bool:
+    """Return True only when an HTTP 400/422 payload rejects a sent reasoning-hint parameter."""
+    if status_code not in (400, 422) or not isinstance(data, dict):
+        return False
+    sent_hints = set(sent_keys) & _REASONING_HINT_KEYS
+    if not sent_hints:
+        return False
+    error = data.get("error")
+    param = error.get("param") if isinstance(error, dict) else None
+    if isinstance(error, dict):
+        raw_text = " ".join(str(error.get(k) or "") for k in ("message", "code", "type", "param"))
+    else:
+        raw_text = str(error or data.get("message") or data.get("detail") or "")
+    text = raw_text.lower()
+    if param in ("tools", "tool_choice", "parallel_tool_calls", "response_format"):
+        return False
+    if any(bad in text for bad in (*_NON_REASONING_400_INDICATORS, "response_format", "messages[")):
+        return False
+    if isinstance(param, str) and param in sent_hints:
+        return True
+    if any(hint in text for hint in sent_hints):
+        return True
+    if any(w in text for w in _REASONING_PARAM_NAMES):
+        return True
+    if any(p in text for p in _SCHEMA_REJECTION_PHRASES):
+        return True
+    return False
 
 
 def _endpoint_key(model: Any) -> str:
