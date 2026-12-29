@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -226,14 +225,17 @@ async def _ordered(cursor, *, period, evidence, builder=None, content=None, kind
 
 async def _roster(dispatch, builder, roster, evidence):
     binding = builder.binding
-    actual = dispatch.batches[binding.source_id].source
+    fact = dispatch.batches[binding.source_id]
+    actual = fact.source
     batch = dispatch.batches[roster.source_id]
     source = batch.source
+    require(not await database.same_relation(fact, binding.table, batch, roster.table),
+            "invalid_control", "应报清单不能复用事实表本身。")
     require(roster.independent_attested and source.id != actual.id and source.origin == "upload"
             and source.immutable and source.snapshot_id == roster.snapshot_id
             and source.snapshot_id != getattr(actual, "snapshot_id", None)
             and source.expected_sha256 != getattr(actual, "expected_sha256", None)
-            and (actual.kind not in ro.LOCAL or not os.path.samefile(source.database, actual.database)),
+            and (actual.kind not in ro.LOCAL or batch.file_identity != fact.file_identity),
             "no_control", "应报清单必须来自经确认的独立固定快照。")
     await database.verify_table(batch, roster.table, {roster.day_column, *roster.key_columns},
                                 numeric=builder.graph.numeric)
@@ -281,10 +283,13 @@ async def _roster(dispatch, builder, roster, evidence):
 
 async def _control(dispatch, builder, control, days, evidence):
     batch = dispatch.batches[control.source_id]
+    fact = builder.binding
+    require(not await database.same_relation(dispatch.batches[fact.source_id], fact.table, batch, control.control_table),
+            "invalid_control", "按日控制数必须来自独立的物理控制表，不能复用事实表本身。")
     b = SQL(ro.dialect(batch.source))
     cols = [control.control_day_column, control.control_count_column]
     require(all(cols) and len(set(cols)) == 2, "invalid_control", "逐日控制总量缺少日期或总数列。")
-    await database.verify_table(batch, control.control_table, set(cols), allow_views=True)
+    await database.verify_table(batch, control.control_table, set(cols))
     day, count = (b.col(c) for c in cols)
     query = sql.select(day, count).from_(b.table(control.control_table)).where(b.window(day, builder.branch.scan.period))
     values = {}
@@ -310,10 +315,14 @@ async def _watermark(dispatch, builder, control, evidence):
     if control.watermark_closed_at_col:
         columns.append(control.watermark_closed_at_col)
     fact = builder.binding
-    if fact.day_column.casefold() in {c.casefold() for c in columns}:
-        require(not await database.same_relation(dispatch.batches[fact.source_id], fact.table, batch, table),
-                "invalid_control", "事实业务日本身不能证明批次已闭合。")
-    types = await database.verify_table(batch, table, set(columns), allow_views=True)
+    same = await database.same_relation(dispatch.batches[fact.source_id], fact.table, batch, table)
+    # A separate closure column on the base fact is valid. An overlapping
+    # effective view may rename the business day and cannot use this exception.
+    if same:
+        require(table.split(".")[-1].casefold() == fact.table.split(".")[-1].casefold()
+                and fact.day_column.casefold() not in {c.casefold() for c in columns},
+                "invalid_control", "事实业务日或重叠视图不能证明批次已闭合。")
+    types = await database.verify_table(batch, table, set(columns))
     scan, calendar = builder.branch.scan, builder.graph.binding.calendar
     boundary = cut(scan.period.end, calendar).astimezone(UTC)
     lag = timedelta(minutes=control.max_lateness_minutes)

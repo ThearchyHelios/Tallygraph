@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from typing import Annotated
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import AfterValidator, ValidationInfo
 
-from ..contracts import digest, require
+from ..contracts import Contract, Label, digest, require
+from ..tsm.binding import Column
 from ..tsm.knowledge import Proposal, Relation
+from ..tsm.predicates import Kind
 from . import learn_registration
 
 VERSION = "tally.learning.tasks/1"
@@ -39,64 +42,139 @@ PROMPTS = {
     "evidence": "只从本次查证菜单选一项能区分解释的动作。仅提供动作的 action_id 和原 fingerprint。",
     "draft": "只整理原文主张、必要未决项和待核对的位置。逐项核对声明与执行条件的来源、变体和分支。不得替人选择或确认。",
 }
-_LINK = """fact 与 roster 为 {table:目录标识,keys:[不含日期的有序键列],day:日期列}，独立清单未知写 null。
-axes 是列到分类角色的映射。types 是事实列到 number/text/code/identity/boolean/date 的映射。不需要映射时给空映射。"""
-_RULE = """各 variants 项含 meaning、quote、population、left、right。总体无条件用 null。
-left 和可选 right 含 op(sum/count)、field(计数时 null)、where(无限制时 null)。过滤用 all、any、not 组合。
-原子含 field、op(eq/ne/gt/ge/lt/le/in/not_in/is_null/present)、values 数组。"""
-_SOURCE = """grounding 的 version 为 1，claims 逐项给 kind、slot、quote 和适用的 table、field、op、values、start、variant、branch。
-source 对应 fact/roster，identity 对应 identity/time，measure 对应 left/right，requirement 对应 goal/scope，
-axis 对应 axes.列名，condition/exception 对应 population.列名、left.列名或 right.列名。引用重复时给字符起点。
-每条条件按需注明从 1 起的候选和规范分支，省略候选表示全部解释。"""
+_LINK = """fact 为 {table:表标识,keys:[不含日期的唯一键列],day:业务日期列}。table 只填 T1、T2 等首列标识，不用库名、表名或编号串。roster 仅限另一张逐键应报名册，同结构。
+无名册或只有按日汇总控制表必须 roster=null，不能复制 fact。控制表不参与计算、映射或分组。
+axes 只映射原文要求的事实分组列到业务名称，业务日不是分组。types 只声明必要的事实列类型(number/text/code/identity/boolean/date)，日期与键已自动定型。没有分组或额外类型时用空映射。"""
+_RULE = """variants 含 meaning、quote、population、left、right。非比率必须 right=null，不得虚构计数分母。
+left 和比率的 right 含 op(sum/count)、field(求和原列名，计数为 null)、where。无过滤时 population 和 where 都写 null。
+过滤用 all、any、not 组合，原子含 field、op(eq/ne/gt/ge/lt/le/in/not_in/is_null/present)、values 数组。"""
+_SOURCE = """必须写 "grounding":{"version":1,"claims":[...]}。每项均含 kind、slot、quote。严格复制以下 kind 与 slot 字面值，列名另填 field：
+事实 {"kind":"source","slot":"fact"}，逐键名册 {"kind":"source","slot":"roster"}，填 table。
+日期 {"kind":"identity","slot":"time"}，唯一键 {"kind":"identity","slot":"identity"}，填 table、field。
+计量 {"kind":"measure","slot":"left"}，分母 slot="right"，填 op 及实际列。没有分母、分组就不写对应声明。
+目标 {"kind":"requirement","slot":"goal"}，范围或按日控制表 {"kind":"requirement","slot":"scope"}，table、field 为 null。
+只有 axis 用 slot="axes.列名"，condition/exception 用 population.列名、left.列名或 right.列名并填 op、values。
+每条都必须有 quote，逐字复制最短连续原文。默认 "variant":null,"start":null,"branch":null。start 不是编号，禁止填 0 占位或估算；仅同一引文重复才填从 0 起的准确位置。指定候选、分支时从 1 起。
+禁止在 basis 写列名或公式。无额外引文或问题时 basis 为空映射，aside、issues、unresolved 为 []。"""
+_TOLERANT = ('无问题时用 "question":"" 或省略 question，禁止填 null。'
+             '已明确的事项不要再提问。无额外备注请省略 issues、basis、aside、unresolved；如传空值必须用 []，不能用 {}。')
+_NATIVE_FIELDS = """映射用 key、value 对象数组，空映射一律用 "axes":[],"types":[],"basis":[]。默认日期类型 business_date。
+grounding 参考结构（按原文替换占位符，仅列实际涉及的声明）：
+{"version":1,"claims":[{"kind":"source","slot":"fact","table":"T1","quote":"事实表原文"},{"kind":"identity","slot":"time","table":"T1","field":"日期列","quote":"日期原文"},{"kind":"identity","slot":"identity","table":"T1","field":"键列","quote":"键原文"},{"kind":"measure","slot":"left","op":"sum","field":"金额列","quote":"计量原文"},{"kind":"requirement","slot":"scope","quote":"范围原文"}]}"""
 _WIRE = ("候选含 name、unit、fact、roster、axes、types、variants、question、unresolved、grounding。"
-         "无问题写空串，无未决项写空数组。可另给 issues、basis、aside。\n" + _LINK + "\n" + _RULE)
+         "axes、types、basis 是 JSON 对象，空映射写 {}。无问题时 question 为空串。"
+         '必须包含 "grounding":{"version":1,"claims":[{"kind":"identity","slot":"time","table":"T1","field":"实际日期列","quote":"逐字原文"},...]}。'
+         'source 一定要写 table，identity 一定要写 table 和 field，measure 写 op 和 field。')
+_SCHEMA_LINKS = ('\n提交前检查 grounding.claims。若 roster=null，source 只能有一条，slot 必须为 fact。'
+                 '控制总数表不是名册；提及它只能写 {"kind":"requirement","slot":"scope","quote":"逐字原文",'
+                 '"variant":null,"start":null,"branch":null,"op":null,"values":null,"field":null,"table":null}。')
+
+
+def native_hint(model, mode, function="submit_proposal"):
+    """LM Studio's generic Qwen4 tool template expects this delimiter, not XML."""
+    from app.providers import catalog
+    if mode != "native_tools_tolerant" or not catalog._norm(model).startswith("qwen4"):
+        return ""
+    if not function:
+        return "\nUse one current function in [TOOL_REQUEST]... [END_TOOL_REQUEST] format. No XML."
+    prefix = '[TOOL_REQUEST]{"name":"' + function + '","arguments":'
+    return ("\nIMPORTANT: The server only recognizes " + prefix + "{...}}[END_TOOL_REQUEST]. No XML. "
+            "Use only a function call on a single line, starting with [TOOL_REQUEST] and ending with "
+            "[END_TOOL_REQUEST]. The first characters of your response must be " + prefix
+            + ('{"name":' if function == "submit_proposal" else "{"))
 
 
 def prompt(stage, *, structured=False):
     """No operation includes a transcript of the other task prompts."""
     if stage == "amend":
         return ("仅根据本次已获查证结果修正受影响的规则。保留未受影响的身份、字段、限定和引文。"
-                "查证不能覆盖业务决定。提交修订后的完整候选。" + ("" if structured else "\n" + _WIRE))
+                "查证不能覆盖业务决定。提交修订后的完整候选。\n" + _LINK + "\n" + _RULE + "\n" + _SOURCE
+                + ("" if structured else "\n" + _WIRE))
     if stage == "rules":
-        return PROMPTS["rules"] + "\n" + _SOURCE + ("" if structured else "\n" + _WIRE)
+        return "\n".join([PROMPTS["rules"], _LINK, _RULE, _SOURCE] + ([] if structured else [_WIRE]))
     return PROMPTS[stage]
+
+
+def check_link(name, link, tables):
+    from .agent import Repair
+
+    if link.table not in tables:
+        raise Repair(f"{name}.table 只能用本次目录中的 T 编号，不要用物理表名。")
+    visible = tables[link.table]["columns"]
+    if link.day not in visible:
+        raise Repair(f"{name}.day 应引用所选表中的业务日期列。")
+    for i, key in enumerate(link.keys):
+        if key not in visible:
+            raise Repair(f"{name}.keys[{i}] 必须是所选表中的原列名。")
+
+
+class _Links(Contract):
+    fact: Relation
+    roster: Relation | None = None
 
 
 def _relations(raw, tables, observed_only):
     from .agent import Repair
 
+    parsed = _Links.model_validate({name: raw.get(name) for name in FIELDS["relations"]})
     links = {}
     for name in FIELDS["relations"]:
-        value = raw.get(name)
-        if name == "roster" and value is None:
+        link = getattr(parsed, name)
+        if link is None:
             links[name] = None
             continue
-        link = Relation.model_validate(value)
-        visible = tables.get(link.table, {}).get("columns", {})
-        if not {link.day, *link.keys} <= visible.keys():
-            raise Repair("来源和身份必须引用本次可见目录。")
+        check_link(name, link, tables)
         keys = [key for key in link.keys if key != link.day]
         if not keys or len(keys) != len(set(keys)):
-            raise Repair("业务日以外需要不重复的身份列。")
+            raise Repair(f"{name}.keys 至少填一个业务日以外的唯一键列，不能重复。")
         links[name] = dict(link.wire(), keys=keys)
     a, b = links.values()
     if observed_only and b:
-        raise Repair("本任务只允许探索实收记录，不能指定独立清单。")
-    if b and (a["table"] == b["table"] or len(a["keys"]) != len(b["keys"])):
-        raise Repair("独立清单须使用另一张表，业务键与明细逐项对应。")
+        raise Repair("roster 必须为 null，本任务只允许探索实收记录。")
+    if b and a["table"] == b["table"]:
+        raise Repair("roster.table 不得复制 fact.table。只有独立逐键应报名册才填 roster，按日总数控制表用 roster=null。")
+    if b and len(a["keys"]) != len(b["keys"]):
+        raise Repair("roster.keys 须与 fact.keys 逐项对应，只有按日总数控制表时 roster=null。")
     return links
 
 
-def _fields(raw, columns):
+def _fact_column(key: str, info: ValidationInfo) -> str:
+    if key not in info.context:
+        raise ValueError("请选择事实列。")
+    return key
+
+
+_FactColumn = Annotated[Column, AfterValidator(_fact_column)]
+
+
+class _FieldMaps(Contract):
+    # Keep the protocol parent in every error, even if another task is invalid.
+    axes: dict[_FactColumn, Label]
+    types: dict[_FactColumn, Kind]
+
+
+def _fields(raw, columns, fact):
+    fields = _FieldMaps.model_validate({k: raw.get(k, {}) for k in FIELDS["fields"]}, context=columns).wire()
+    check_fields(fields["axes"], fields["types"], columns, fact["day"], fact["keys"])
+    return fields
+
+
+def check_fields(axes, types, columns, day, keys):
     from .agent import Repair
 
-    fields = {name: TypeAdapter(Proposal.model_fields[name].annotation).validate_python(raw.get(name, {}))
-              for name in FIELDS["fields"]}
-    axes = fields["axes"]
-    if (not (axes.keys() | fields["types"].keys()) <= columns.keys()
-            or len(set(axes.values())) != len(axes) or len(axes) > 24):
-        raise Repair("角色和类型只指向事实目录中的不同列，分类角色必须可区分。")
-    return fields
+    for name, mapping in (("axes", axes), ("types", types)):
+        for i, key in enumerate(mapping):
+            if key not in columns:
+                raise Repair(f"{name}[{i}].key 只能是 fact 所属列，不填控制表或名册字段。")
+    if day in axes:
+        raise Repair("axes 不得包含 fact.day，业务日期是归期依据。仅列出原文要求的分组列，无分组用空映射。")
+    if types.get(day, "date") != "date":
+        raise Repair("types.* 中的 fact.day 已确定为 date，请省略该项或使用 date。")
+    for i, key in enumerate(keys):
+        if types.get(key, "identity") != "identity":
+            raise Repair(f"types.* 中的 fact.keys[{i}] 已确定为 identity，请省略该项或使用 identity。")
+    if len(set(axes.values())) != len(axes) or len(axes) > 24:
+        raise Repair("axes 的业务角色名称不能重复，最多 24 个。")
 
 
 def _probes(state, usage, names):
@@ -198,39 +276,28 @@ class Flow:
                          lambda: _relations(raw, self.state["tables"], observed))
 
     def fields(self, raw):
-        columns = self.state["tables"][self.values["relations"]["fact"]["table"]]["columns"]
+        fact = self.values["relations"]["fact"]
+        columns = self.state["tables"][fact["table"]]["columns"]
         probes = _probes(self.state, self.turn.usage, {"check_distribution"})
         return self._run("fields", [probes, {k: raw.get(k) for k in FIELDS["fields"]}],
-                         lambda: _fields(raw, columns))
+                         lambda: _fields(raw, columns, fact))
 
     def compile(self, raw):
-        from .agent import Repair
         from .learning import validate_proposal
 
         def validate():
             return validate_proposal(raw, self.state["tables"], self.state["materials"])
 
         self.metadata()
-        try:
-            self.relations(raw)
-            self.fields(raw)
-        except ValidationError as component:
-            # Component validators lose the parent key (e.g. "axes"). Reuse
-            # the full validator to recover paths without accepting any rule.
-            try:
-                validate()
-            except ValidationError as full:
-                raise full from component
-            except Repair:
-                pass
-            raise
+        self.relations(raw)
+        self.fields(raw)
         result = self._run("rules", [raw, self.turn.input_hash, self.turn.answers_hash], validate)
         self.current = "draft"
         return result
 
     def correct(self, obj, *, ambiguous=False):
         """Restrict the next native menu to an independently replaceable part of this same packet."""
-        task = self.current
+        task = next((name for name in FIELDS if self.nodes[name]["status"] == "rejected"), self.current)
         if task not in FIELDS or type(obj) is not dict:
             return
         if task == "draft":

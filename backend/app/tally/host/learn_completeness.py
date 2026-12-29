@@ -144,6 +144,17 @@ class ControlledProgram(Program):
                               date_column=day, fields={"total": total})
             link._physical = control.get("batch_physical", control["physical"])
             links["batch"] = link
+        # The reader checks every pair of DayBindings on the consumption
+        # transactions. An omitted proof or a generic projection must not
+        # bypass that check when a packet or a fresh trial is compiled.
+        if control:
+            required = {"base"}
+            if control["level"] == "L3":
+                required.add("expected")
+            if control["level"] == "L2" or control.get("batch"):
+                required.add("batch")
+            require(set(links) == required and all(isinstance(link, DayBinding) for link in links.values()),
+                    "control_scope", "实收、逐键清单与按日控制数须作为同一组完整的按日绑定核验。")
         return links
 
 

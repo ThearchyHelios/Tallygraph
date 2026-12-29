@@ -1,13 +1,17 @@
 """Real managed reads through the frozen V2 contracts, including exact differential checks."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import os
 import sqlite3
 import time
+from contextlib import closing, nullcontext
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
@@ -15,7 +19,7 @@ import sqlglot
 from pydantic import ValidationError
 from sqlglot import exp
 
-from app.data import table_versions
+from app.data import engine, table_versions, tally_readonly
 from app.tally.contracts import Refusal, digest
 from app.tally.tse import assurance, database
 from app.tally.tse.executor_v2 import PlanExecutor, execute_request
@@ -25,6 +29,7 @@ from app.tally.v2_contracts import (
     AggregateNode, AlignNode, DefinitionGraph, ExecutionRequestV2, FilterNode, NumericPolicy,
     PlanExecutor as PlanProtocol, PredicateExpr, TypedParam,
 )
+from tests.tally_sqlite_writer import crash_control, spilled_control
 
 FRIDAY = "2026-01-02"
 PERIOD = dict(start=FRIDAY, end="2026-01-03")
@@ -272,6 +277,321 @@ async def test_real_column_quantized_once_before_predicate(tmp_path, rounding, e
     assert result.assurance.numeric_mode == "bounded_decimal"
     with pytest.raises(ValidationError):
         PredicateExpr.model_validate(leaf("amount", "gt", 0.12345))
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_sqlite_descriptor_is_released_after_success_or_in_place_change(tmp_path, changed):
+    sales = source(tmp_path)
+    with pytest.raises(engine.SnapshotTampered) if changed else nullcontext():
+        async with tally_readonly.batch(sales, 5) as batch:
+            descriptor = batch.conn.info["tally_file"].fd
+            st = os.fstat(descriptor)
+            assert batch.file_identity == (st.st_dev, st.st_ino)
+            assert os.path.samestat(st, os.stat(sales.database))
+            assert (await batch.conn.exec_driver_sql("SELECT count(*) FROM orders")).scalar_one() == len(FACTS)
+            if changed:
+                with closing(sqlite3.connect(sales.database, timeout=0)) as writer:
+                    writer.execute("UPDATE totals SET n=99")
+                    with pytest.raises(sqlite3.OperationalError) as locked:
+                        writer.commit()
+                    assert locked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                    writer.rollback()
+                # A non-SQLite writer can still change the file in place.
+                with open(sales.database, "ab") as raw:
+                    raw.write(b"\x00")
+                with pytest.raises(engine.SnapshotTampered):
+                    batch.checked_connection(sales.id, "sqlite")
+    with pytest.raises(OSError):
+        os.fstat(descriptor)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "MEMORY"])
+@pytest.mark.parametrize("second_reader", ["live", "upload", "failed_hash"])
+async def test_overlapping_readers_retain_the_first_sqlite_lock(tmp_path, journal, second_reader):
+    sales = source(tmp_path, rows=[FACTS[0]])
+    with closing(sqlite3.connect(sales.database)) as db:
+        db.executescript("CREATE TABLE padding(data BLOB); UPDATE totals SET n=99 WHERE n=1;")
+    other = sales
+    if second_reader != "live":
+        sha = hashlib.sha256((tmp_path / "sales.db").read_bytes()).hexdigest()
+        other = table_versions.SourceView(id="upload", name="Upload", database=sales.database,
+                                         snapshot_id="snap", expected_sha256=sha if second_reader == "upload" else "0"*64)
+
+    async def read_again():
+        with pytest.raises(engine.SnapshotTampered) if second_reader == "failed_hash" else nullcontext():
+            async with tally_readonly.batch(other, 5) as second:
+                assert first.file_identity == second.file_identity
+                assert second.conn.info["tally_file"].fd == fd
+
+    async with tally_readonly.batch(sales, 10) as first:
+        fd = first.conn.info["tally_file"].fd
+        await asyncio.to_thread(asyncio.run, read_again())
+        # The first reader has touched only sqlite_master. The control page
+        # is still uncached when another process tries to spill the update.
+        with spilled_control(sales.database, journal, "UPDATE totals SET n=1 WHERE n=99"):
+            count = await first.conn.exec_driver_sql("SELECT n FROM totals WHERE d=?", (FRIDAY,))
+            assert count.scalar_one() == 99
+        assert os.path.samestat(os.fstat(fd), os.stat(sales.database))
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+async def test_raced_open_defers_duplicate_close_to_the_actual_inode(tmp_path, monkeypatch):
+    sales = source(tmp_path, rows=[FACTS[0]])
+    with closing(sqlite3.connect(sales.database)) as db:
+        db.executescript("CREATE TABLE padding(data BLOB); UPDATE totals SET n=99 WHERE n=1;")
+    other = tmp_path / "other.db"
+    other.touch()
+    extra = table_versions.SourceView(id="other", name="Other", database=str(other), origin="manual", immutable=False)
+    original = os.open
+    duplicates = []
+
+    def raced_open(path, flags, *args, **kwargs):
+        if path == str(other.resolve()):
+            assert flags & os.O_NOFOLLOW
+            fd = original(sales.database, flags, *args, **kwargs)
+            duplicates.append(fd)
+            return fd
+        return original(path, flags, *args, **kwargs)
+
+    async with tally_readonly.batch(sales, 10) as first:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", raced_open)
+            with pytest.raises(engine.SnapshotTampered):
+                async with tally_readonly.batch(extra, 5):
+                    pytest.fail("raced descriptor admitted")
+        duplicate, = duplicates
+        assert os.path.samestat(os.fstat(duplicate), os.stat(sales.database))
+        with spilled_control(sales.database, "MEMORY", "UPDATE totals SET n=1 WHERE n=99"):
+            count = await first.conn.exec_driver_sql("SELECT n FROM totals WHERE d=?", (FRIDAY,))
+            assert count.scalar_one() == 99
+    with pytest.raises(OSError):
+        os.fstat(duplicate)
+
+
+@pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm", ".hardlink"])
+@pytest.mark.parametrize("after_lock", [False, True])
+async def test_canonical_sidecars_and_link_count_checked_on_both_sides_of_lock(
+        tmp_path, monkeypatch, suffix, after_lock):
+    sales = source(tmp_path)
+    real = tmp_path / "sales.db"
+    alias = tmp_path / "link.db"
+    alias.symlink_to(real)
+    sales.database = str(alias)
+    extra = tmp_path / (real.name + suffix)
+    setup = tally_readonly._setup
+    acquired = []
+
+    def introduce():
+        if suffix == ".hardlink":
+            extra.hardlink_to(real)
+        else:
+            extra.touch()
+
+    async def observe_setup(*args):
+        await setup(*args)
+        acquired.append(True)
+        if after_lock:
+            introduce()
+
+    monkeypatch.setattr(tally_readonly, "_setup", observe_setup)
+    if not after_lock:
+        introduce()
+    with pytest.raises(engine.SnapshotTampered):
+        async with tally_readonly.batch(sales, 5):
+            pytest.fail("unsafe connection reached the reader")
+    assert bool(acquired) == after_lock
+
+
+async def test_crashed_writer_cannot_hide_a_hot_journal_at_a_hard_link(tmp_path):
+    sales = source(tmp_path, rows=[FACTS[0]])
+    writer = tmp_path / "sales.db"
+    with closing(sqlite3.connect(writer)) as db:
+        db.executescript("CREATE TABLE padding(data BLOB); UPDATE totals SET n=99 WHERE n=1;")
+    crash_control(writer, "UPDATE totals SET n=1 WHERE n=99")
+    with closing(sqlite3.connect(writer.as_uri() + "?mode=ro", uri=True)) as db:
+        with pytest.raises(sqlite3.OperationalError) as hot:
+            db.execute("SELECT n FROM totals")
+        assert hot.value.sqlite_errorcode == sqlite3.SQLITE_READONLY_ROLLBACK
+    with pytest.raises(Refusal) as direct:
+        await executor(sales).run(graph(), request())
+    assert direct.value.code == "snapshot_changed"
+    alias = tmp_path / "reader.db"
+    alias.hardlink_to(writer)
+    sales.database = str(alias)
+    assert not os.path.exists(str(alias) + "-journal")
+    with pytest.raises(Refusal) as hidden:
+        await executor(sales).run(graph(), request())
+    assert hidden.value.code == "snapshot_changed"
+    alias.unlink()
+    with closing(sqlite3.connect(writer)) as db:
+        assert db.execute("SELECT n FROM totals WHERE d=?", (FRIDAY,)).fetchone() == (99,)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "MEMORY"])
+async def test_live_descriptor_refuses_spilled_control_pages(tmp_path, journal):
+    sales = source(tmp_path, rows=[FACTS[0]])
+    writer = tmp_path / "sales.db"
+    with closing(sqlite3.connect(writer)) as db:
+        db.executescript("CREATE TABLE padding(data BLOB); UPDATE totals SET n=99 WHERE n=1;")
+    if journal == "DELETE":
+        # The writer's rollback journal is invisible at the read alias.
+        alias = tmp_path / "reader.db"
+        alias.hardlink_to(writer)
+        sales.database = str(alias)
+    ex = executor(sales)
+    with spilled_control(writer, journal, "UPDATE totals SET n=1 WHERE n=99"):
+        assert not os.path.exists(sales.database + "-journal")
+        # Confirm that the dirty page actually reached disk before the read.
+        with closing(sqlite3.connect(writer.as_uri() + "?mode=ro&immutable=1", uri=True)) as bypass:
+            assert bypass.execute("SELECT n FROM totals WHERE d=?", (FRIDAY,)).fetchone() == (1,)
+        with pytest.raises(Refusal) as locked:
+            await ex.run(graph(), request(timeout_s=1))
+        if journal == "DELETE":
+            assert locked.value.code == "snapshot_changed"
+        else:
+            assert locked.value.code in {"read_timeout", "read_unavailable"}
+    if journal == "DELETE":
+        alias.unlink()
+        sales.database = str(writer)
+        ex = executor(sales)
+    with closing(sqlite3.connect(writer)) as db:
+        assert db.execute("SELECT n FROM totals WHERE d=?", (FRIDAY,)).fetchone() == (99,)
+    with pytest.raises(Refusal) as mismatch:
+        await ex.run(graph(), request())
+    assert mismatch.value.code == "control_mismatch"
+
+
+async def test_only_hash_verified_upload_uses_immutable_descriptor(tmp_path, monkeypatch):
+    sales = source(tmp_path)
+    sales.immutable = True  # A manual source flag alone must never disable locking.
+    ref, roster = independent(tmp_path)
+    opened = {}
+    connect = tally_readonly._TallySQLiteConnection.__init__
+
+    def observe(connection, database, *args, **kwargs):
+        uri = urlsplit(database)
+        assert kwargs["uri"] is True and uri.path.startswith("/dev/fd/")
+        st = os.fstat(int(uri.path.split("/")[-1]))
+        opened[st.st_dev, st.st_ino] = parse_qs(uri.query)
+        connect(connection, database, *args, **kwargs)
+
+    monkeypatch.setattr(tally_readonly._TallySQLiteConnection, "__init__", observe)
+    result = await executor(sales, roster).run(graph(roster=ref), request(requested_assurance="L3"))
+    assert result.assurance.achieved_level == "L3"
+    assert opened == {
+        engine._fingerprint(sales.database)[:2]: {"mode": ["ro"]},
+        engine._fingerprint(roster.database)[:2]: {"mode": ["ro"], "immutable": ["1"]},
+    }
+
+
+async def test_descriptor_reads_refuse_wal_header_and_uncheckpointed_control_changes(tmp_path):
+    sales = source(tmp_path)
+    ex = executor(sales)
+    path = tmp_path / "sales.db"
+    wal = tmp_path / "sales.db-wal"
+
+    async def refused():
+        with pytest.raises(Refusal) as error:
+            await ex.run(graph(), request())
+        assert error.value.code == "snapshot_changed"
+
+    wal.touch()
+    assert path.read_bytes()[18:20] == b"\x01\x01"
+    await refused()
+    wal.unlink()
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("UPDATE totals SET n=99")
+        writer.commit()
+        assert wal.stat().st_size > 0
+        await refused()
+    assert not wal.exists() and path.read_bytes()[18:20] == b"\x02\x02"
+    await refused()
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    with pytest.raises(Refusal) as mismatch:
+        await ex.run(graph(), request())
+    assert mismatch.value.code == "control_mismatch"
+
+
+async def test_dated_control_must_be_a_distinct_physical_relation_across_source_ids(tmp_path):
+    sales = source(tmp_path, rows=[FACTS[0]])
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(sales.database)
+    other = table_versions.SourceView(id="alias", name="Alias", origin="manual", database=str(alias),
+                                      immutable=False)
+    ex = executor(sales, other)
+    for control in (CONTROL, WATERMARK):
+        valid = await ex.run(graph(controls=[dict(control, source_id="alias")]), request())
+        assert valid.assurance.achieved_level == "L2"
+    # The sole row's tenant is 1, so even the fraudulent count would match exactly.
+    invalid = dict(CONTROL, source_id="alias", control_table="orders", control_day_column="day",
+                   control_count_column="tenant")
+    with pytest.raises(Refusal) as err:
+        await ex.run(graph(controls=[invalid]), request())
+    assert err.value.code == "invalid_control"
+    roster, _ = independent(tmp_path, [1])
+    roster.update(table="orders", day_column="day", key_columns=["id"])
+    pinned = table_versions.SourceView(id="expected", name="Roster", database=str(alias), snapshot_id="snap-01",
+                                       expected_sha256=hashlib.sha256(alias.read_bytes()).hexdigest())
+    with pytest.raises(Refusal) as err:
+        await executor(sales, pinned).run(graph(controls=[], roster=roster), request(requested_assurance="L3"))
+    assert err.value.code == "invalid_control"
+
+
+@pytest.mark.parametrize("proof", ["daily", "nested", "watermark", "roster"])
+async def test_controls_must_be_base_tables_on_the_checked_session(tmp_path, proof):
+    sales = source(tmp_path, rows=[FACTS[0]])
+    with sqlite3.connect(sales.database) as db:
+        db.executescript("""
+            CREATE VIEW daily AS SELECT day AS d, tenant AS n FROM orders;
+            CREATE VIEW nested AS SELECT * FROM daily;
+            CREATE VIEW marks AS SELECT '2026-01-03T00:00:00Z' AS watermark,
+                '2026-01-03T01:00:00Z' AS closed_at FROM orders;
+        """)
+    roster, snapshot = independent(tmp_path, [1])
+    if proof == "roster":
+        with sqlite3.connect(snapshot.database) as db:
+            db.execute("CREATE VIEW expected AS SELECT * FROM roster")
+        snapshot.expected_sha256 = hashlib.sha256((tmp_path / "obligations.db").read_bytes()).hexdigest()
+        roster["table"] = "expected"
+        definition = graph(controls=[], roster=roster)
+        ex = executor(sales, snapshot)
+    else:
+        control = dict(WATERMARK, table="marks") if proof == "watermark" else dict(CONTROL, control_table=proof)
+        definition = graph(controls=[control])
+        ex = executor(sales)
+    with pytest.raises(Refusal) as denied:
+        await ex.run(definition, request(requested_assurance="L3" if proof == "roster" else "L2"))
+    assert denied.value.code == "invalid_control"
+
+
+async def test_effective_fact_view_cannot_hide_its_control_dependency(tmp_path):
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.executescript("""
+            CREATE VIEW inner_orders AS SELECT o.* FROM orders o JOIN totals t ON t.d=o.day;
+            CREATE VIEW effective_orders AS SELECT * FROM inner_orders;
+        """)
+    definition = graph()
+    definition.binding.facts["orders"].table = "effective_orders"
+    with pytest.raises(Refusal) as denied:
+        await executor(sales).run(definition, request())
+    assert denied.value.code == "invalid_control"
+
+
+async def test_effective_fact_view_cannot_rename_the_day_to_certify_a_watermark(tmp_path):
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.execute("CREATE VIEW effective_orders AS SELECT day AS order_day, * FROM orders")
+    definition = graph(controls=[dict(fact_id="orders", source_id="sales", table="orders", watermark_column="day")])
+    binding = definition.binding.facts["orders"]
+    binding.table = "effective_orders"
+    binding.day_column = binding.term_columns["day"] = "order_day"
+    with pytest.raises(Refusal) as denied:
+        await executor(sales).run(definition, request())
+    assert denied.value.code == "invalid_control"
 
 
 async def test_l1_explore_only_and_l2_closed_watermark(tmp_path):
@@ -900,7 +1220,8 @@ async def test_postgres_source_alias_cannot_certify_the_same_physical_day(table,
             assert "pg_catalog.pg_class" in sql and "pg_catalog.pg_database" in sql
             assert params["name"] == "orders"
             oid = 202 if params["schema"] == "audit" else 101
-            return SimpleNamespace(one=lambda: (datetime(2026, 1, 1, tzinfo=UTC), 5432, 42, oid, host))
+            assert "c.relkind" in sql
+            return SimpleNamespace(one=lambda: (datetime(2026, 1, 1, tzinfo=UTC), 5432, 42, oid, host, "r"))
 
         source = table_versions.SourceView(id=source_id, name=source_id, kind=driver, host=host, origin="manual",
                                           database="sales", username=source_id)
@@ -924,12 +1245,14 @@ async def test_postgres_source_alias_cannot_certify_the_same_physical_day(table,
 
 async def test_mysql_watermark_identity_uses_server_uuid_and_resolved_database():
     def batch(server):
-        async def execute(sql):
+        async def execute(query, params):
+            sql = str(query)
             assert "@@server_uuid" in sql and "@@hostname" not in sql
-            return SimpleNamespace(one=lambda: (server, 3306, "sales"))
+            assert "information_schema.TABLES" in sql and "TABLE_TYPE" in sql
+            return SimpleNamespace(one=lambda: (server, 3306, params["schema"] or "sales", "BASE TABLE"))
 
         return SimpleNamespace(source=SimpleNamespace(id=server, kind="mysql"),
-                               checked_connection=lambda *_: SimpleNamespace(exec_driver_sql=execute))
+                               checked_connection=lambda *_: SimpleNamespace(execute=execute))
 
     server, other = str(uuid4()), str(uuid4())
     assert await database.same_relation(batch(server), "orders", batch(server), "sales.orders")
@@ -937,12 +1260,41 @@ async def test_mysql_watermark_identity_uses_server_uuid_and_resolved_database()
     assert not await database.same_relation(batch(server), "orders", batch(server), "batches")
 
 
+@pytest.mark.parametrize(("dialect", "kind"), [
+    ("postgres", "v"), ("postgres", "m"), ("postgres", "f"), ("mysql", "VIEW"),
+    ("oracle", "VIEW"), ("oracle", "MATERIALIZED VIEW"), ("oracle", "SYNONYM"),
+])
+async def test_catalog_non_base_controls_fail_closed(dialect, kind):
+    looked_up = []
+
+    async def execute(query, params):
+        sql = str(query)
+        name = params["name"].lower()
+        looked_up.append(name)
+        if dialect == "postgres":
+            assert "pg_catalog.pg_class" in sql and "c.relkind" in sql
+            row = (datetime.now(UTC), 5432, 42, 100, "::1", "r" if name == "orders" else kind)
+        elif dialect == "mysql":
+            assert "information_schema.TABLES" in sql and "TABLE_TYPE" in sql
+            row = ("server", 3306, "sales", "BASE TABLE" if name == "orders" else kind)
+        else:
+            assert "ALL_OBJECTS" in sql and "OBJECT_TYPE" in sql
+            row = ("server", "SALES", "TABLE" if name == "orders" else kind)
+        return SimpleNamespace(one=lambda: row)
+
+    batch = SimpleNamespace(source=SimpleNamespace(id="sales", kind=dialect),
+                            checked_connection=lambda *_: SimpleNamespace(execute=execute))
+    with pytest.raises(Refusal) as error:
+        await database.same_relation(batch, "orders", batch, "daily")
+    assert looked_up == ["orders", "daily"] and error.value.code == "invalid_control"
+
+
 @pytest.mark.parametrize("failure", ["unavailable", "missing_oid"])
 async def test_unresolved_watermark_identity_fails_closed(failure):
     async def execute(query, params):
         if failure == "unavailable":
             raise RuntimeError("catalog unavailable")
-        return SimpleNamespace(one=lambda: (datetime.now(UTC), 5432, 42, None, "::1"))
+        return SimpleNamespace(one=lambda: (datetime.now(UTC), 5432, 42, None, "::1", "r"))
 
     batch = SimpleNamespace(source=SimpleNamespace(id="sales", kind="postgres"),
                             checked_connection=lambda *_: SimpleNamespace(execute=execute))

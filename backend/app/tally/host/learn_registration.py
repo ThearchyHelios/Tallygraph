@@ -181,6 +181,7 @@ def present(state, event, allowed):
 
 
 def _control(state, request):
+    """Check catalog scope here. Only the paired DayBinding read can establish physical independence."""
     from .learn_signing import floor
     prop = state["mandate"]["original"]
     base = state["tables"][prop["fact"]["table"]]
@@ -292,6 +293,8 @@ async def _packet(s, p, task, request, packet_id):
     proposal = {**m["original"], "roster": control.get("roster")}
     preview = dict(state, proposal=proposal, control=control, observation=None)
     definitions, links, _ = await trials._plan(s, p, SimpleNamespace(id=task.id, revision=task.revision, state=preview))
+    # Both preview and register-v2 open fresh checked transactions through
+    # reader.read. Never reuse the prior packet's physical identity check.
     raw, receipts, vector = await learning.read_trial(s, p, links, period=request.period)
     runs = [trials._result(d, raw, request.period) for d in definitions]
     for result, _ in runs:

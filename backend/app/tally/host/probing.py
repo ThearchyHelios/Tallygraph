@@ -87,7 +87,13 @@ def rounds(p, uid):
 
 
 async def latest(s, p, uid):
-    return await s.scalar(rounds(p, uid).limit(1))
+    """A revision can reuse only a lead from a checked, current chain."""
+    last = await s.scalar(rounds(p, uid).with_only_columns(TallyEvent.id).limit(1))
+    if last is None:
+        return None
+    state, _, chain, _, _ = await open_chain(s, p, uid, writing=True)
+    require(state["id"] == last, "stale_investigation", "调查已更新，请刷新。")
+    return chain[-1]
 
 
 async def open_chain(s, p, uid, *, writing=False, checking=False):
@@ -102,13 +108,20 @@ async def _open_chain(s, p, uid, *, writing, checking):
     graph = await records.load(s, p, uid)
     row = graph[uid]
     rel = await authorize(s, p, row.release_id, purpose="investigation", historical=not writing)
-    require(isinstance(rel.d, Scoped) and row.kind == "analysis", "wrong_anchor", "请选择学习发布的正式分析。")
-    op = contribution(rel.d.model)
-    if writing:
+    require(isinstance(rel.d, Scoped) and row.kind in ("analysis", "analysis_v2"),
+            "wrong_anchor", "请选择学习发布的正式分析。")
+    unified = row.kind == "analysis_v2"
+    if unified:
+        # Includes the action seals and a complete offline TAE replay. The V2
+        # anchor holds both execution receipts, not V1 endpoint record IDs.
+        await service.verify_v2(s, p, uid)
+        definition = service._wrapper(rel).definition
+    op = contribution(definition if unified else rel.d.model)
+    require(op and op in row.body["analysis"]["views"], "no_proof", "需要已核验的两期贡献分析。")
+    if writing or unified:
         service.check_enabled(rel, {op, "C09"})
         await records.ensure_usable(s, graph, {op, "C09"})
-    require(op in row.body["analysis"]["views"], "no_proof", "需要已核验的两期贡献分析。")
-    sides = row.body["endpoints"]
+    sides = {} if unified else row.body["endpoints"]
     endpoints = {k: graph[v].body["endpoint"] for k, v in sides.items()}
     material = {k: await records.materials(s, graph[v]) for k, v in sides.items()}
     chain = list(await s.scalars(rounds(p, uid).limit(probe_replay.MAX_ROUNDS + 1)
@@ -123,17 +136,21 @@ async def _open_chain(s, p, uid, *, writing, checking):
         method = editions.active("probe")
     except (KeyError, Refusal):
         method = None
+    anchors = graph.keys() if unified else (uid, *sides.values())
     dependencies = {
         "release": rel.row.fingerprint, "analysis": uid,
         "records": {k: {"fingerprint": graph[k].fingerprint,
                         "method": (graph[k].body.get("method_manifest") or {}).get("fingerprint"),
-                        "material": graph[k].body.get("material_hash")} for k in (uid, *sides.values())},
+                        "material": (digest(graph[k].body["results"]) if graph[k].kind == "analysis_v2"
+                                     else graph[k].body.get("material_hash"))} for k in anchors},
         "probe": method and method["fingerprint"], "sqlite": sqlite3.sqlite_version, "sqlalchemy": sqlalchemy.__version__,
     }
     original = anchor and method is not None
     prior = None
     for number, current in enumerate(chain, 1):
         data = current.details
+        if "dependencies" in data or "seal" in data:
+            require(data.get("seal") == seal(current), "probe_drift", "轮次内容与原始登记不符。")
         previous = prior.details if prior else {}
         prefix = len(previous.get("history", []))
         sources, history = data["sources"], data["history"]
@@ -148,19 +165,20 @@ async def _open_chain(s, p, uid, *, writing, checking):
         await current_sources(s, p, source["vector"])
         if "domain" in asset or not source["vector"]:
             await current_sources(s, p, {asset["source_id"]: asset})
-        if (writing or checking) and source["vector"]:
+        if source["vector"] or "dependencies" in data:
             pin = await s.get(TallyPin, (row.action_id, asset["snapshot_id"]), populate_existing=True)
-            require(pin and pin.expires_at >= row.expires_at,
-                    "evidence_expired", "原始取证快照不再由该分析保留，不能复核或续查。")
+            require(pin and pin.expires_at >= row.expires_at and pin.expires_at > utcnow(),
+                    "evidence_expired", "原始取证快照不再由该分析保留，不能展示、复核或续查。")
         if "dependencies" in data:
             require(all(data["dependencies"][k] == dependencies[k] for k in ("analysis", "release", "records")),
                     "scope_drift", "调查关联的分析、发布或原始材料发生变化。")
         installed = data.get("method_manifest") == method and data.get("dependencies") == dependencies
         original = original and installed
         if writing:
-            require(installed and data.get("seal") == seal(current),
-                    "historical_probe", "原调查方法、依赖或记录无法确认，仅可查阅。")
-            # Previews check prior commitments without reading the new evidence.
+            require(installed, "historical_probe", "原调查方法、依赖或记录无法确认，仅可查阅。")
+        if original and not checking:
+            # Inspect and continue from the same commitments. Full verification
+            # repeats these checks against the independently replayed evidence.
             require(source["proposal"], "approval_drift", "历史提案缺失。")
             authorized = prior.created_at if prior else None
             for key, kind in (("proposal", "probe_proposal"), ("approval", "probe_implications")):
@@ -169,19 +187,30 @@ async def _open_chain(s, p, uid, *, writing, checking):
                     require(owned(saved, kind, uid, p) and saved.details["seal"] == seal(saved) == source[key + "_seal"]
                             and (not authorized or authorized <= saved.created_at) and saved.created_at <= current.created_at,
                             "approval_drift", "历史提案或确认无法核对。")
+                    if key == "proposal":
+                        require(saved.details["dependencies"] == dependencies
+                                and saved.details["plan"] == source["plan"]
+                                and saved.details["binding"] == source["binding"] == bound(source, data["focus"], rel),
+                                "approval_drift", "补查所依据的提案或范围已改变。")
                     authorized = saved.created_at
             probe_replay.verify_reads(history[:prefix], history[prefix:], authorized, current.created_at)
             vector = await probe_replay.fixed(s, p, rel, asset)
             require(probe_replay.same_snapshot(source["vector"], vector),
                     "source_drift", "续查所依赖的取证快照发生变化。")
+            _check_followup(data, source, history, data["verdict"], source["plan"]["need"],
+                            observed=len(history) > prefix)
         prior = current
     require(not writing or original, "historical_probe", "旧版调查仅可查阅。请按已核对的语义版本重新计算。")
     state = prior.details if prior else {}
     if original:
-        subject = probes.focus(rel.d, endpoints, material)
+        subject = (probes.focus_v2(definition, row.body["request"], row.body["analysis"]["views"][op])
+                   if unified else probes.focus(rel.d, endpoints, material))
         require(not prior or state.get("focus") == subject, "focus_drift", "调查对象或贡献依据已变化，请重新核对。")
         state = {**state, "id": prior.id if prior else None, "focus": subject}
     else:
+        # Legacy observations remain readable, but their recommendations
+        # cannot be authenticated against the installed method.
+        state = {k: v for k, v in state.items() if k != "next"}
         limit = "原调查方法或依赖缺失、版本不符。仅展示当时记录，可按固定快照核对已有观察，不能续查或沿用裁决。"
         if prior and anchor:
             state = {**state, "id": prior.id, "read_only": True, "replay_limit": limit}
@@ -201,7 +230,10 @@ def context(state, rel, asset, notes, *, legacy=False, archived=False):
     previous = state.get("hypotheses")
     aliases = {f"H{i+1}": text for i, text in enumerate(previous or [])}
     confirmed = probes.confirmed(state.get("propositions", {}), state.get("history", []))
-    goal = {"线索": {k: focus[k] for k in ("axis", "member", "keys", "subject", "local", "unit")},
+    partition = focus.get("level") == "partition" and "net" in focus and "local" not in focus
+    fields = ("axis", "member", "keys", "subject")
+    fields += ("net", "unit", "level", "limit") if partition else ("local", "unit")
+    goal = {"线索": {k: focus[k] for k in fields},
             "本期": [focus["window"][k] for k in ("start", "end")],
             "正式定义": rel.d.model.description if legacy else render(rel.d)[0], "证据说明": notes,
             "T1": {"name": asset["table"], "columns": asset["columns"]},
@@ -209,6 +241,8 @@ def context(state, rel, asset, notes, *, legacy=False, archived=False):
             "此前核查": [[v["text"], v["status"], v["pending"]] for v in state.get("verdict", [])]}
     prompt = PROMPT + ("\n已固定解释。hypotheses 只填写编号数组 " + str(list(aliases))
                            + "，不重复输出文字。按该编号顺序给出预测。" if aliases else "")
+    if partition:
+        prompt += "\n调查对象仅为当前展示分区，keys 按顺序对应分组字段。分区净贡献不能作为单条记录或个人的变化。"
     return prompt, goal
 
 
@@ -314,6 +348,17 @@ def followup(verdict, history):
     return (f"根据已核查的预测和分歧，仅返回 {schema}。"
             "优先核查反证和来源矛盾，避免索取已有材料，不给出原因断言。",
             {"判断": verdict, "已核查": [[i["probe"]["question"], i["finding"]] for i in history]})
+
+
+def _check_followup(data, source, history, verdict, need, *, observed):
+    if observed:
+        review = source["audit"]["followup"]
+        require(matches_call(source["followup"], review, data["next"], *followup(verdict, history), FOLLOWUP)
+                and (data["next"] == UNAVAILABLE if "unavailable" in review else 1 <= len(data["next"].strip()) <= 500),
+                "probe_drift", "补查调用的依据或结果不一致。")
+    else:
+        require("followup" not in source and "followup" not in source["audit"] and data["next"] == need,
+                "probe_drift", "未执行检查时的补查方向与提案不同。")
 
 
 async def run(s, p, uid, body):
@@ -476,16 +521,7 @@ async def replay(s, p, uid, rel, chain, *, original):
         if original:
             require(digest(verdict) == digest(data["verdict"]), "verdict_drift", "结论不能从记录中的预测复现。")
             require(data["limit"] == LIMIT, "probe_drift", "裁决适用范围与原方法不符。")
-            if recorded:
-                review = source["audit"]["followup"]
-                require(matches_call(source["followup"], review, data["next"], *followup(verdict, history), FOLLOWUP)
-                        and (data["next"] == UNAVAILABLE if "unavailable" in review else 1 <= len(data["next"].strip()) <= 500),
-                        "probe_drift", "补查调用的依据或结果不一致。")
-            else:
-                require("followup" not in source and "followup" not in source["audit"] and data["next"] == plan.need,
-                        "probe_drift", "未执行检查时的补查方向与提案不同。")
-        if original or "dependencies" in data or "seal" in data:
-            require(data.get("seal") == seal(row), "probe_drift", "轮次内容与原始登记不符。")
+            _check_followup(data, source, history, verdict, plan.need, observed=bool(recorded))
         prior = row
     return len(history)
 

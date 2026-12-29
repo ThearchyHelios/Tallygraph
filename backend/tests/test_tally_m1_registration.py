@@ -1213,6 +1213,8 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         with self.transport(reply):
             item = await learning.begin(self.s, self.actor, self.request())
         self.assertIn("grounding.claims.0 value_error", seen[1])
+        self.assertIn("grounding.claims[0].slot", seen[1])
+        self.assertIn("goal 或 scope", seen[1])
         self.assertEqual(len(seen), 3)
         self.assertTrue(item["progress"]["observation_allowed"])
         self.assertFalse(item["progress"]["can_submit"])

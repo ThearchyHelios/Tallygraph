@@ -6,12 +6,19 @@ the session (including timeout settings and any SQLite projection functions).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
+import stat
+import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import lru_cache
 from typing import Any, AsyncIterator
+from urllib.parse import unquote
 
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -25,6 +32,150 @@ SUPPORTED = LOCAL | POSTGRES | MYSQL | {"oracle"}
 
 class ReadUnavailable(Exception):
     """The provider cannot establish the requested read contract."""
+
+
+@dataclass
+class _Descriptor:
+    fd: int
+    immutable: bool
+    readers: int = 0
+    deferred: list[int] = field(default_factory=list)
+
+
+# Closing *any* descriptor for an inode drops this process's POSIX locks
+# on it. SQLite coordinates its own handles. Coordinate our pins separately.
+_descriptor_lock = threading.Lock()
+_descriptors: dict[tuple[int, int], _Descriptor] = {}
+_unidentified: list[int] = []
+
+
+@contextmanager
+def _borrow_descriptor(path: str, upload: bool):
+    with _descriptor_lock:
+        expected = os.lstat(path)
+        if not stat.S_ISREG(expected.st_mode):
+            raise ReadUnavailable
+        inode = expected.st_dev, expected.st_ino
+        held = _descriptors.get(inode)
+        if held is None:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                actual = os.fstat(fd)
+            except BaseException:
+                # We cannot exclude *any* active inode without fstat.
+                if _descriptors:
+                    _unidentified.append(fd)
+                else:
+                    os.close(fd)
+                raise
+            if not os.path.samestat(expected, actual):
+                # The file changed between lstat and open. If we accidentally
+                # opened a busy inode, let its last reader close the duplicate.
+                other = _descriptors.get((actual.st_dev, actual.st_ino))
+                if other is not None:
+                    other.deferred.append(fd)
+                else:
+                    os.close(fd)
+                raise engine.SnapshotTampered
+            held = _descriptors[inode] = _Descriptor(fd, upload)
+        elif held.immutable and not upload:
+            # An already-open immutable SQLite handle could close without
+            # respecting a live reader's shared lock. Never mix lock modes.
+            raise ReadUnavailable
+        held.readers += 1
+    try:
+        yield held
+    finally:
+        with _descriptor_lock:
+            held.readers -= 1
+            if not held.readers:
+                del _descriptors[inode]
+                os.close(held.fd)
+                for duplicate in held.deferred:
+                    os.close(duplicate)
+                if not _descriptors:
+                    while _unidentified:
+                        os.close(_unidentified.pop())
+
+
+@dataclass(frozen=True)
+class _SQLiteFile:
+    path: str
+    real_path: str
+    fd: int
+    fingerprint: engine.Fingerprint
+    immutable: bool
+
+    @classmethod
+    @contextmanager
+    def open(cls, url, *, upload=False):
+        # Parquet sources also use SQLite, on a separate backing file.
+        database = make_url(url).database
+        if not database or not database.startswith("file:"):
+            raise ReadUnavailable
+        path = unquote(database[5:])
+        with ExitStack() as stack:
+            try:
+                real_path = os.path.realpath(path, strict=True)
+                held = stack.enter_context(_borrow_descriptor(real_path, upload))
+                st = os.fstat(held.fd)
+            except OSError:
+                raise engine.SnapshotTampered from None
+            fingerprint = st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+            opened = cls(path, real_path, held.fd, fingerprint, held.immutable)
+            opened.check()
+            yield opened
+
+    @property
+    def identity(self):
+        return self.fingerprint[:2]
+
+    def url(self, verified_upload: engine.Fingerprint | None) -> str:
+        # Live files need SQLite's shared lock even when no journal is visible
+        # at this path. Only a hash-verified upload may bypass locking.
+        url = f"sqlite+aiosqlite:///file:/dev/fd/{self.fd}?mode=ro&uri=true"
+        if verified_upload is not None and self.fingerprint != verified_upload:
+            raise engine.SnapshotTampered
+        return url + "&immutable=1" if self.immutable and verified_upload is not None else url
+
+    def check(self):
+        # A descriptor URI cannot locate journals by source pathname. Check
+        # the canonical name before and after SQLite acquires its shared lock.
+        try:
+            st = os.fstat(self.fd)
+            if (not stat.S_ISREG(st.st_mode) or (not self.immutable and st.st_nlink != 1)
+                    or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != self.fingerprint
+                    or os.path.realpath(self.path, strict=True) != self.real_path
+                    or not os.path.samestat(st, os.lstat(self.real_path))
+                    or engine._fingerprint(self.path) != self.fingerprint
+                    or os.pread(self.fd, 2, 18) != b"\x01\x01"):
+                raise engine.SnapshotTampered
+            for suffix in ("-journal", "-wal", "-shm"):
+                try:
+                    os.lstat(self.real_path + suffix)
+                except FileNotFoundError:
+                    continue
+                raise engine.SnapshotTampered
+        except OSError:
+            raise engine.SnapshotTampered from None
+
+
+def _verify_upload(url, expected):
+    # A path-based hash reader would close an independent descriptor, dropping
+    # live locks on the same inode. Retain a pin for the full worker lifetime.
+    with _SQLiteFile.open(url, upload=True) as opened:
+        digest = hashlib.sha256()
+        offset = 0
+        while offset < opened.fingerprint[2]:
+            block = os.pread(opened.fd, 1024 * 1024, offset)
+            if not block:
+                raise engine.SnapshotTampered
+            digest.update(block)
+            offset += len(block)
+        opened.check()
+        if digest.hexdigest() != str(expected).strip().lower():
+            raise engine.SnapshotTampered
+        return opened.fingerprint
 
 
 class _TallySQLiteConnection(engine._DqsOffConnection):
@@ -78,6 +229,7 @@ async def _setup(conn: AsyncConnection, kind: str, deadline: float) -> None:
                 or (await execute("PRAGMA busy_timeout")).scalar_one() != ms):
             raise ReadUnavailable
         await execute("BEGIN")
+        await execute("SELECT 1 FROM main.sqlite_master LIMIT 1")
     elif kind in POSTGRES:
         await execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         await execute(f"SET LOCAL statement_timeout = {ms}")
@@ -129,16 +281,18 @@ async def connection(source: Any, seconds: float) -> AsyncIterator[AsyncConnecti
     if type(seconds) not in (int, float) or not 0 < seconds <= engine.query_timeout(source):
         raise ReadUnavailable
     deadline = time.monotonic() + seconds
-    async with asyncio.timeout(seconds):
+    async with asyncio.timeout(seconds), AsyncExitStack() as stack:
+        url, options = engine.engine_args(source)
         pin = None
         if source.origin == "upload":
             sha = getattr(source, "expected_sha256", None)
-            if not (sha and getattr(source, "immutable", False) and getattr(source, "snapshot_id", None)):
+            if not (sha and getattr(source, "immutable", False) is True and getattr(source, "snapshot_id", None)):
                 raise ReadUnavailable
-            pin = await engine._verify_snapshot(source, sha)
-        url, options = engine.engine_args(source)
+            pin = await asyncio.to_thread(_verify_upload, url, sha)
+        opened = None
         if source.kind in LOCAL:
-            # Register on the SQLite owner thread, retaining the engine's DQS hardening.
+            opened = stack.enter_context(_SQLiteFile.open(url, upload=pin is not None))
+            url = opened.url(verified_upload=pin)
             options["connect_args"]["factory"] = _TallySQLiteConnection
         db = create_async_engine(url, poolclass=NullPool, hide_parameters=True, **options)
         try:
@@ -148,11 +302,16 @@ async def connection(source: Any, seconds: float) -> AsyncIterator[AsyncConnecti
                     if pin and engine._fingerprint(source.database) != pin:
                         raise ReadUnavailable
                     info = conn.info
+                    if opened:
+                        opened.check()
+                        info["tally_file"] = opened
                     info["tally_readonly"] = (id(source), seconds, asyncio.current_task(), conn.get_transaction())
                     try:
                         yield conn
                     finally:
                         info.pop("tally_readonly", None)
+                    if opened:
+                        opened.check()
                     if pin and engine._fingerprint(source.database) != pin:
                         raise ReadUnavailable
                     if time.monotonic() >= deadline:
@@ -175,16 +334,21 @@ def dialect(source: Any) -> str:
     raise ReadUnavailable
 
 
-class ReadBatch:
-    """Keep proof, schema checks and aggregates on one verified snapshot per source."""
+class ReadSession:
+    """Inspect metadata before the one-shot business read claims this transaction."""
 
     def __init__(self, conn: AsyncConnection, source: Any, seconds: float):
-        if not claim_read(conn, source, seconds):
+        if conn.info.get("tally_readonly") != (id(source), seconds, asyncio.current_task(), conn.get_transaction()):
             raise ReadUnavailable
         self.source = source
         self.conn = conn
+        self._file = conn.info["tally_file"] if source.kind in LOCAL else None
         self._transaction = conn.get_transaction()
         self._task = asyncio.current_task()
+
+    @property
+    def file_identity(self) -> tuple[int, int] | None:
+        return self._file.identity if self._file else None
 
     def checked_connection(self, source_id: str, provider: str) -> AsyncConnection:
         conn = self.conn
@@ -192,7 +356,18 @@ class ReadBatch:
                 or conn.closed or conn.invalidated or not conn.in_transaction()
                 or conn.get_transaction() is not self._transaction or asyncio.current_task() is not self._task):
             raise ReadUnavailable
+        if self._file:
+            self._file.check()
         return conn
+
+
+class ReadBatch(ReadSession):
+    """Keep proof, schema checks and aggregates on one verified snapshot per source."""
+
+    def __init__(self, conn: AsyncConnection, source: Any, seconds: float):
+        super().__init__(conn, source, seconds)
+        if not claim_read(conn, source, seconds):
+            raise ReadUnavailable
 
 
 @asynccontextmanager

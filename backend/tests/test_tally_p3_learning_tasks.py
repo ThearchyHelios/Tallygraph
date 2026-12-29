@@ -1,11 +1,17 @@
 """Narrow learning tasks tested through real SDK serialization and isolated unsigned studies."""
 import json
+import sqlite3
+from copy import deepcopy
+from hashlib import sha256
+from pathlib import Path
 
 import httpx2
 import pytest
+from pydantic import ValidationError
 
 from app.tally.contracts import digest
-from app.tally.host import learn_reextract, learn_tasks, learning
+from app.tally.host import active_learning, agent, learn_reextract, learn_tasks, learning
+from tests.test_tally_m1_registration import proposed, structural
 from tests.test_tally_learning_runtime import task
 from tests.test_tally_p3_model_output import proposal
 from tests.test_tally_p3_native_tools import call, configured, menu, submit
@@ -52,6 +58,87 @@ def invalid(t, name):
     return obj
 
 
+@pytest.mark.parametrize(("change", "field"), [
+    (dict(basis={"fact.table": "T1.amount"}), "basis.fact.table"),
+    (dict(aside=[dict(quote="SUM(T1.amount)", reason="计量")]), "aside[0].quote"),
+    (dict(issues=[dict(slot="scope", quote="SUM(T1.amount)")]), "issues[0].quote"),
+    (dict(grounding=dict(version=1, claims=[dict(kind="measure", slot="time", quote="αβ")])),
+     "grounding.claims[0].slot"),
+    (dict(grounding=dict(version=1, claims=[dict(kind="requirement", slot="scope", quote="αβ", table="T2")])),
+     "grounding.claims[0].table"),
+    (dict(axes={"d": "业务日"}), "axes"),
+    (dict(types={"id": "identity"}), "types[0].key"),
+])
+def test_candidate_repair_identifies_location_without_echoing_generated_notes(change, field):
+    obj = dict(proposed(), roster=None, **change)
+    with pytest.raises(agent.Repair) as error:
+        active_learning.candidate(structural(), obj)
+    assert field in str(error.value) and "SUM(T1.amount)" not in str(error.value)
+
+
+@pytest.mark.parametrize(("parent", "column", "value", "visible"), [
+    ("types", "meaning", "unsupported", True),
+    ("axes", "unit", "bad", False),
+    ("axes", "fact", "", True),
+    ("types", "name", "number", False),
+])
+def test_field_component_errors_keep_private_keys_below_their_parent(parent, column, value, visible):
+    raw = proposed()
+    raw[parent] = {column: value}
+    raw["variants"][0]["population"] = {"any": []}
+    columns = structural()["tables"]["T1"]["columns"]
+    if visible:
+        columns[column] = "TEXT"
+    with pytest.raises(ValidationError) as error:
+        learn_tasks._fields(raw, columns, raw["fact"])
+    assert error.value.errors()[0]["loc"][:2] == (parent, column)
+    diagnostic = active_learning.proposal_diagnostic(error.value, {"diagnostic": {}})
+    assert diagnostic.field_path == parent + ".*"
+    assert diagnostic.field_path in diagnostic.detail and column not in diagnostic.detail
+
+
+@pytest.mark.parametrize(("error", "task_name", "path"), [
+    ("identity", "fields", "types.*"),
+    ("measure", "rules", "variants[0].left.field"),
+    ("unordered", "rules", "where"),
+])
+async def test_native_repairs_do_not_echo_physical_identifiers(configured, wire, error, task_name, path):
+    t = configured
+    key, amount = "sensitive_customer_key", "sensitive_amount"
+    with sqlite3.connect(t.snap.db_path) as db:
+        db.execute(f"ALTER TABLE events ADD COLUMN {key} INTEGER")
+        db.execute(f"ALTER TABLE events ADD COLUMN {amount} TEXT")
+        db.execute(f"UPDATE events SET {key}=seq")
+    db.close()
+    schema = deepcopy(t.src.schema_cache)
+    schema["tables"]["events"]["columns"].extend([
+        {"name": key, "type": "INTEGER"}, {"name": amount, "type": "TEXT"}])
+    t.src.schema_cache = t.snap.schema_cache = schema
+    t.snap.db_sha256 = sha256(Path(t.snap.db_path).read_bytes()).hexdigest()
+    await t.s.commit()
+
+    valid = proposal(t)
+    valid["fact"]["keys"] = [key]
+    broken = deepcopy(valid)
+    left = broken["variants"][0]["left"]
+    if error == "identity":
+        broken["types"] = [dict(key=key, value="number")]
+    elif error == "measure":
+        left.update(op="sum", field=amount)
+    else:
+        left.update(where=dict(field=amount, op="gt", values=["10"]))
+    fix = {k: valid[k] for k in learn_tasks.FIELDS[task_name]}
+    wire.responses.extend([call("submit_proposal", broken), call("revise_" + task_name, fix),
+                           call("submit_proposal", valid)])
+    state, event, usage = await begin(t)
+    assert learn_reextract.verify(event, usage)
+    assert usage["models"][0]["repair_task"] == task_name
+    repair = json.loads(wire.requests[1].content)["messages"][-1]
+    assert repair["role"] == "tool" and path in repair["content"]
+    for payload in (repair, state["audit"]["steps"][0]["reason"], [m["diagnostic"] for m in usage["models"]]):
+        assert key not in json.dumps(payload) and amount not in json.dumps(payload)
+
+
 @pytest.mark.parametrize("name", ["relations", "fields", "rules", "draft"])
 async def test_only_the_failed_scope_can_be_replaced(configured, wire, name):
     t = configured
@@ -71,6 +158,25 @@ async def test_only_the_failed_scope_can_be_replaced(configured, wire, name):
     assert state["resources"]["used"]["model_dispatches"] == 3
     nodes = tasks(state, usage)
     assert {n: v["runs"] for n, v in nodes.items()} == {n: 2 if n == name else 1 for n in nodes}
+
+
+@pytest.mark.parametrize("earlier", ["relations", "fields", "rules"])
+async def test_draft_notes_never_preempt_a_failing_dependency(configured, wire, earlier):
+    t = configured
+    broken = invalid(t, earlier)
+    broken["basis"] = [{"key": "left", "value": "SUM(T1.amount)"}]
+    fixes = [call("revise_" + name, {k: proposal(t)[k] for k in learn_tasks.FIELDS[name]})
+             for name in (earlier, "draft")]
+    wire.responses.extend([call("submit_proposal", broken), *fixes, submit(t)])
+    _, event, usage = await begin(t)
+    assert [m.get("repair_task") for m in usage["models"][:2]] == [earlier, "draft"]
+    assert learn_reextract.verify(event, usage)
+    for name, request in zip((earlier, "draft"), wire.requests[1:3], strict=True):
+        tool, = json.loads(request.content)["tools"]
+        assert tool["function"]["name"] == "revise_" + name
+        assert set(tool["function"]["parameters"]["properties"]) == set(learn_tasks.FIELDS[name])
+        assert all(key in tool["function"]["description"] for key in learn_tasks.FIELDS[name])
+    assert "basis.left" in json.loads(wire.requests[2].content)["messages"][-1]["content"]
 
 
 @pytest.mark.parametrize("change", ["different_task", "extra"])

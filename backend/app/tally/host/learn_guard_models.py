@@ -101,7 +101,8 @@ def _schema_name(stage):
 def _request(spec, kind):
     from app.providers.factory import learning_options
 
-    options = learning_options(kind, spec.destination_model, spec.thinking, spec.temperature)
+    options = learning_options(kind, spec.destination_model, spec.thinking, spec.temperature,
+                               native_tools=spec.mode in learn_output.NATIVE)
     allowed = {"temperature", *spec.policy.allowed_extra_body_keys}
     if kind == "anthropic":
         allowed.add("output_config")
@@ -259,6 +260,8 @@ class Binding:
 
     def prepare(self, stage, prompt, tools=(), *, revision=None):
         """Only the host can select a stage and enumerate its permitted actions."""
+        from . import learn_tasks
+
         self.stage = stage
         require(revision is None or (stage == "amend" and self.mode in learn_output.NATIVE),
                 "consent", _CONSENT)
@@ -267,23 +270,27 @@ class Binding:
             self.native = Menu(self.turn, stage, tools)
             if revision:
                 self.native.focus(*revision)
+            if revision or stage in ("independent", "inquiry"):
                 return prompt
-            if stage in ("independent", "inquiry"):
-                return prompt
-            return prompt + ("\n以当前原生函数菜单为准。每步调用一项，不写正文，也不单独返回 JSON。"
-                             "完整候选用 submit_proposal，映射用 key、value 对象数组，默认日期类型为 business_date。")
+            prompt += "\n" + (learn_tasks._TOLERANT if not self.native.require_keys else "无问题时 question 为空串。")
+            return prompt + ("\n每步只调用一个当前函数，不写正文。首次完整候选用 submit_proposal。"
+                             "revise_* 仅传该函数列出的字段，禁止重发完整候选。"
+                             + learn_tasks._NATIVE_FIELDS)
         if self.output["format"] != "json_schema":
+            if stage in ("proposal", "amend"):
+                return prompt + ('\nOutput raw JSON only. No explanation, no code fences. '
+                                 'For a proposal start with {"name": and end with }.')
             return prompt
-        self.contract = learn_output.schema(stage, tools)
+        self.contract = learn_output.schema(stage, tools, table_tags=tuple(self.turn.state["tables"]))
         if stage in ("inquiry", "independent"):
             return prompt
         return prompt + (
             "\n本轮采用原生 JSON Schema，传输层以指定结构为准。仅返回 action 对象。"
-            "完整提议置于 action.proposal，材料缺口用 action.question 和 action.issues。"
+            "有可试算的解释就提交 action.proposal，不要求用户确认。仅材料不足以建立任何候选时用 action.question 和 action.issues。"
             "工具用 action 下的对应工具名，其值为参数。axes、types、basis 字典按 key 和 value 的对象数组传输，"
             "无项填 []。未指定日期类型用 business_date。条件仍按原子或 all、any、not 的结构传输。"
             "下方工具目录仅说明用途和参数。若示例或目录的格式不同，最终以本轮 JSON Schema 为准。"
-        )
+        ) + learn_tasks._SCHEMA_LINKS
 
     async def resolve(self) -> ClientPort:
         row = await self.turn.check()

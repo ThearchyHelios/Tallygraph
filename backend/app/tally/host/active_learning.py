@@ -45,20 +45,42 @@ def proposal_diagnostic(error: ValidationError, item, *, recoverable=True) -> Mo
                               Issue, Aside, Grounding, Claim) for key in cls.model_fields}
     prefix = "grounding." if error.title == "Grounding" else ""
     issues = []
-    for problem in error.errors(include_input=False, include_url=False)[:4]:
-        path = ".".join(str(x) if isinstance(x, int) or x in known else "*" for x in problem["loc"])
+    for problem in error.errors(include_url=False)[:4]:
+        location = problem["loc"]
+        if len(location) > 1 and location[0] in {"axes", "types", "basis"}:
+            path = f"{location[0]}.*"
+        else:
+            path = ".".join(str(x) if isinstance(x, int) or (
+                x in known and not (problem["type"] == "extra_forbidden" and i == len(location)-1)
+            ) else "*" for i, x in enumerate(location))
         reason = problem["type"]
         # Pydantic builds this enumeration from the declared Literal, never its input.
         if reason == "literal_error":
             reason += " " + problem["ctx"]["expected"][:130]
-        if reason == "extra_forbidden":
+        if location[:1] in (("axes",), ("types",)) and location[-1:] == ("[key]",):
+            reason += " 键只能是事实表所属列，不填控制表或名册字段。"
+        if prefix and not problem["loc"]:
+            reason += ' grounding 必须为 {"version":1,"claims":[...]}，不是声明数组'
+        elif prefix and problem["loc"] == ("version",):
+            reason += " grounding.version 必须为整数 1"
+        elif reason == "extra_forbidden":
             reason += " 删除协议外字段"
         elif reason == "dict_type":
             reason += " 必须是 JSON 对象，空对象写 {}"
         elif reason == "value_error" and problem["loc"][-1:] in (("left",), ("right",)):
-            reason += " count 的 field 为 null，sum 需原列名，条件按非空分支表达"
-        elif reason == "value_error" and prefix and problem["loc"][:1] == ("claims",):
-            reason += " 核对 kind 和 slot，身份列用 identity，日期用 time，资料约束用 goal 或 scope，不能把字段名当 slot"
+            reason += " count 的 field 为 null，sum 需原列名，非比率必须 right=null，条件用非空分支"
+        elif (reason == "value_error" and prefix and problem["loc"][:1] == ("claims",)
+              and len(problem["loc"]) > 1 and isinstance(problem["loc"][1], int)):
+            claim = problem.get("input")
+            kind = claim.get("kind") if isinstance(claim, dict) else None
+            choices = {"source": "fact 或 roster（按日控制改用 kind=requirement、slot=scope、table=null）",
+                       "identity": "identity（唯一键）或 time（业务日）",
+                       "measure": "left 或 right（无分母只填 left）",
+                       "axis": "axes.列名（日期改用 kind=identity、slot=time）",
+                       "requirement": "goal 或 scope"}
+            hint = choices.get(kind) if isinstance(kind, str) else None
+            reason += f" grounding.claims[{problem['loc'][1]}].slot 请填 "
+            reason += hint or "population.列名、left.列名或 right.列名，核对 op 与 values"
         issues.append((prefix + (path or "object"), reason))
     hint = " | ".join(f"{path} {reason}" for path, reason in issues)
     return ModelDecodeDiagnostic.model_validate({
@@ -138,10 +160,17 @@ class Materials:
         return page
 
 
-def _locate(text, quote, start=None):
+_BASIS_PATHS = {"fact", "roster", "goal", "scope", "left", "right", "time", "identity", "population",
+                "name", "unit", "measure", "metric", "axes", "types", "denominator", "numerator", "variants"}
+_BASIS_PATHS.update(f"{role}.{key}" for role in ("fact", "roster") for key in ("table", "day", "keys"))
+_BASIS_PATHS.update(f"{role}.{key}" for role in ("left", "right") for key in ("op", "field", "where"))
+
+
+def _locate(text, quote, path, start=None):
     at = text.find(quote) if start is None else start
     if not quote or at < 0 or not text.startswith(quote, at):
-        raise agent.Repair("请逐字定位原文及其起点。")
+        raise agent.Repair(f"{path} 必须逐字复制一段连续原文，不得用列名、公式或概述替代。"
+                           + ("核对 start，唯一引文用 null。" if start is not None else ""))
     return [at, at + len(quote)]
 
 
@@ -152,60 +181,80 @@ class _SourceMismatch(agent.Repair):
 def candidate(state, obj, *, compile_rule=None):
     """Parse only typed fields and literal locations. No model-supplied approval fields."""
     if not isinstance(obj, dict):
-        raise agent.Repair("请提交结构化候选。")
-    notes = Notes.model_validate({k: v for k, v in obj.items() if k in Notes.model_fields})
+        raise agent.Repair("$ 必须是单个 JSON 候选对象。")
     raw = {k: v for k, v in obj.items() if k not in Notes.model_fields}
     text = state["materials"]
-    for quote in [*notes.basis.values(), *(i.quote for i in notes.issues if i.quote),
-                  *(a.quote for a in notes.aside)]:
-        _locate(text, quote)
-    if set(raw) == {"question"} and isinstance(raw["question"], str) and 0 < len(raw["question"].strip()) <= 700:
+    question = set(raw) == {"question"} and isinstance(raw["question"], str) and 0 < len(raw["question"].strip()) <= 700
+    # Check a proposed rule in dependency order before focusing a notes-only repair.
+    if not question:
+        answer = compile_rule(raw) if compile_rule else learning.validate_proposal(raw, state["tables"], text)
+        if state.get("observed_only") and answer["proposal"].get("roster"):
+            raise agent.Repair("roster 必须为 null，本任务仅允许探索实收记录。")
+    notes = Notes.model_validate({k: v for k, v in obj.items() if k in Notes.model_fields})
+    for i, (key, quote) in enumerate(notes.basis.items()):
+        # Never echo a model-supplied value or free-form key into the repair log.
+        path = f"basis.{key}" if key in _BASIS_PATHS else f"basis[{i}].value"
+        _locate(text, quote, path)
+    for i, issue in enumerate(notes.issues):
+        if issue.quote:
+            _locate(text, issue.quote, f"issues[{i}].quote")
+    for i, aside in enumerate(notes.aside):
+        _locate(text, aside.quote, f"aside[{i}].quote")
+    if question:
         return dict(question=raw["question"], notices=[i.wire() for i in notes.issues])
-    answer = compile_rule(raw) if compile_rule else learning.validate_proposal(raw, state["tables"], text)
-    if state.get("observed_only") and answer["proposal"].get("roster"):
-        raise agent.Repair("本任务只允许探索实收记录。不得据此建立应报关系。")
     variants = answer["proposal"]["variants"]
     if notes.grounding is not None:
         grounding = Grounding.model_validate(notes.grounding)
         for ordinal, claim in enumerate(grounding.claims):
-            _locate(text, claim.quote, claim.start)
+            path = f"grounding.claims[{ordinal}]"
+            _locate(text, claim.quote, path + ".quote", claim.start)
             indexes = [claim.variant - 1] if claim.variant else range(len(variants))
             for i in indexes:
                 if i >= len(variants):
-                    raise agent.Repair("引文对应的候选不存在。")
+                    raise agent.Repair(f"{path}.variant 应为 1 至 {len(variants)}，适用于全部候选时填 null。")
                 slot, _, field = claim.slot.partition(".")
                 rule = variants[i]
+                if claim.kind == "requirement":
+                    if slot not in ("scope", "goal"):
+                        raise agent.Repair(f"{path}.slot 仅限 goal 或 scope，按日控制用 scope，table、field 填 null。")
+                    if claim.table and not any(link and claim.table == link["table"] for link in
+                                               (answer["proposal"]["fact"], answer["proposal"]["roster"])):
+                        raise agent.Repair(f"{path}.table 必须绑定实际来源。按日控制用 slot=scope，table、field 填 null。")
                 if claim.kind in ("condition", "exception"):
                     expr = rule[slot] if slot == "population" else (rule[slot] or {}).get("where", [])
                     atom = dict(field=field, op=claim.op, values=claim.values)
                     if not any(digest(t) == digest(atom) for n, terms in enumerate(expr, 1)
                                if not claim.branch or n == claim.branch for t in terms):
-                        raise agent.Repair("引文声明与执行条件或分支不符。")
+                        raise agent.Repair(f"{path}.slot 请用 population.列名、left.列名或 right.列名，"
+                                           f"op、values 和 branch 必须对应 variants[{i}] 的实际条件。")
                 if claim.kind == "measure" and (slot not in ("left", "right") or not rule[slot]
                         or (claim.field and claim.field != rule[slot]["field"])
                         or (claim.op and claim.op != rule[slot]["op"])):
-                    raise agent.Repair("引文声明与执行分量不符。")
+                    raise agent.Repair(f"{path}.slot 只能用 left 或 right，field、op 对应 variants[{i}] 的计算项，无分母不写 right 声明。")
                 if claim.kind == "source" and (slot not in ("fact", "roster")
                         or not answer["proposal"][slot] or claim.table != answer["proposal"][slot]["table"]):
-                    choices = [{"slot": role, "table": answer["proposal"][role]["table"]}
-                               for role in ("fact", "roster") if answer["proposal"].get(role)]
+                    # Only the host-issued T ordinals may appear in feedback.
+                    tags = {f"T{i+1}" for i in range(len(state["tables"]))}
+                    choices = [{"slot": role, "table": link["table"]}
+                               for role in ("fact", "roster") if (link := answer["proposal"].get(role))
+                               and link["table"] in tags]
                     raise _SourceMismatch(
                         f"grounding.claims.{ordinal} 的来源绑定与提议不符。"
                         f"kind=source 必须同时写 slot 和 table，当前映射仅有 {json.dumps(choices)}。"
-                        "来源不存在不构成来源证据，相关要求要保留为 requirement，不能据此声称覆盖。")
+                        "仅有按日控制表时 roster=null，控制要求用 kind=requirement、slot=scope，table、field=null。")
                 if claim.kind == "axis" and (field not in answer["proposal"]["axes"]
                                              or (claim.field and claim.field != field)):
-                    raise agent.Repair("引文声明与分组不符。")
+                    raise agent.Repair(f"{path}.slot 应为 axes.列名，field 须与实际分组列一致，日期用 kind=identity、slot=time。")
                 if claim.kind == "identity":
                     links = [answer["proposal"][r] for r in ("fact", "roster")]
                     bound = [link for link in links if link and (not claim.table or claim.table == link["table"])]
                     if (slot not in ("identity", "time") or not claim.field or not bound
                             or not all(claim.field in (x["keys"] if slot == "identity" else [x["day"]])
                                        for x in bound)):
-                        raise agent.Repair("身份及日期须逐侧对应实际字段。")
+                        raise agent.Repair(f"{path}.slot 日期填 time、键填 identity，table 和 field 对应实际来源的 day 或 keys。")
                 if claim.kind in ("condition", "exception", "measure", "axis") and claim.table:
                     if claim.table != answer["proposal"]["fact"]["table"]:
-                        raise agent.Repair("执行分量须绑定事实来源。")
+                        raise agent.Repair(f"{path}.table 执行分量仅可绑定 fact.table。")
         answer["grounding"] = grounding.wire()
     # A repeated literal may be located by an explicit proposal interval.
     # It cannot be projected onto all matching sources or resolve a business choice.
@@ -215,8 +264,8 @@ def candidate(state, obj, *, compile_rule=None):
             starts = {c["start"] for c in answer.get("grounding", {}).get("claims", [])
                       if c["quote"] == quote and c["start"] is not None and c["variant"] in (None, index+1)}
             if len(starts) != 1:
-                raise agent.Repair("重复原文须标明本次引用的唯一位置。")
-            answer["locations"][index] = _locate(text, quote, starts.pop())
+                raise agent.Repair(f"variants[{index}].quote 出现多次，grounding.claims 中对应引文须标明唯一的 start。")
+            answer["locations"][index] = _locate(text, quote, f"variants[{index}].quote", starts.pop())
     answer["notices"] = [i.wire() for i in notes.issues]
     answer["suggestions"] = {"basis": notes.basis, "aside": [a.wire() for a in notes.aside]}
     return answer
@@ -368,7 +417,7 @@ async def run(s, p, state, consent, turn):
         try:
             parsed = candidate(state, obj, compile_rule=flow.compile)
             if "proposal" not in parsed and turn.available_steps > reserve and not learn_inquiry.exploratory(state, turn):
-                raise agent.Repair("单问缺少可核对的候选。请先查阅未读材料或核对获准来源，列出可试算的具体解释。")
+                raise agent.Repair("question 缺少可核对的候选。请先查阅未读材料或核对获准来源，列出可试算的具体解释。")
             if parsed.get("proposal"):
                 flow.packet = obj
             return parsed

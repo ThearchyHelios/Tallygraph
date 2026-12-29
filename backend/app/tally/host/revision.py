@@ -51,10 +51,9 @@ async def fork(s, p, uid, body):
         row = (await records.load(s, p, body.analysis))[body.analysis]
         require(row.kind in {"analysis", "analysis_v2"} and row.release_id == uid,
                 "wrong_source", "请从同一发布的原件发起修订。")
-        prior = await probing.latest(s, p, row.id)
-        feedback = {"record": row.id, "probe": prior.id if prior else None}
-        if prior:
-            lead = prior.details["next"]
+        checked = await probing.latest(s, p, row.id)
+        feedback = {"record": row.id, "probe": checked.id if checked else None}
+        lead = checked.details["next"] if checked else None
     base = {"name": m.name, "unit": m.unit, "fact": program.fact.wire(), "roster": program.roster.wire() if program.roster else None,
             "types": {col: spec.kind for col, spec in program.domains.items()
                        if col not in (*program.fact.keys, program.fact.day)},

@@ -232,7 +232,7 @@ def learning_key(provider: Provider) -> str | None:
     return key or None
 
 
-def learning_options(kind: str, model: str, thinking: str, temperature: float) -> dict:
+def learning_options(kind: str, model: str, thinking: str, temperature: float, *, native_tools=False) -> dict:
     """Return only model-specific wire options, without SDK retry or fallback behavior."""
     options = {"temperature": temperature} if catalog.supports_sampling(model) else {}
     if kind == "anthropic":
@@ -241,7 +241,10 @@ def learning_options(kind: str, model: str, thinking: str, temperature: float) -
                 return {"thinking": {"type": "adaptive", "display": "omitted"}, "output_config": {"effort": "low"}}
             options["thinking"] = {"type": "disabled"}
         return options
-    hint = _openai_reasoning_hint(kind, model, ModelSpec(thinking=thinking))
+    # Qwen's MLX template emits XML in content for tool calls at effort=none.
+    # Keep the native function channel intact while bounding its reasoning.
+    effort = ("low" if native_tools else "none") if thinking == "off" and catalog._norm(model).startswith("qwen") else None
+    hint = _openai_reasoning_hint(kind, model, ModelSpec(thinking=thinking, effort=effort))
     return {**options, **hint.pop("extra_body", {}), **hint}
 
 
@@ -400,6 +403,7 @@ def _openai_reasoning_hint(provider_kind: str, model: str, spec: ModelSpec) -> d
     if spec.thinking == "off":
         if norm.startswith("qwen"):
             return {
+                "reasoning_effort": spec.effort or "low",
                 "extra_body": {
                     "enable_thinking": False,
                     "chat_template_kwargs": {"enable_thinking": False},

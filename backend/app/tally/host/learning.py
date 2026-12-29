@@ -163,7 +163,31 @@ def boolean(value):
     try:
         return predicates.normalize(value)
     except Refusal as exc:
-        raise agent.Repair(exc.message) from None
+        rule = {"logic_limit": "逻辑组合超过可核验范围，请拆分条件。",
+                "logic_op": "请使用可否定的原子条件运算。"}.get(
+                    exc.code, "请显式标明 all、any、not 或原子条件，all 和 any 须带非空条件数组。")
+        raise agent.Repair(rule) from None
+
+
+def _type_repair(index, item, code):
+    """Compiler errors may name physical inputs. Only return protocol paths and fixed constraints."""
+    prefix = f"variants[{index}]"
+    if code == "measure_type":
+        paths = "、".join(f"{prefix}.{role}.field" for role, term in item.inputs().items() if term.field)
+        return f"{paths} 求和必须使用数值列。十进制文本须经核对后在 types.* 声明 number。"
+    if code == "unordered_type":
+        return f"{prefix} 的 population 或 where 中，gt/ge/lt/le 仅适用于已确认的数值或日期列。"
+    rule = {
+        "unsafe_cast": "types.* 与列的物理类型不兼容。",
+        "physical_type": "types.* 需要可无损绑定的列类型。",
+        "binary_precision": "求和与比较须用精确数值。",
+        "clock_required": "核对 fact.day、fact.date_kind 和业务时区。",
+        "invalid_date": "日期常量必须是有效的 ISO 年月日。",
+        "boolean_type": "布尔常量须为 true/false 或经确认的整数 0/1。",
+        "text_type": "文本比较必须使用文本常量。",
+        "invalid_code": "身份和编码只接受整数或文本常量。",
+    }.get(code, "核对 types.* 与 population、where 中的值类型。")
+    return f"{prefix} {rule} 请保留全部业务条件。"
 
 
 def validate_proposal(obj, tables, text):
@@ -171,12 +195,15 @@ def validate_proposal(obj, tables, text):
     obj = deepcopy(obj)
     # Explicit quantifiers on the model wire, normalized DNF on the compiler wire.
     variants = obj.get("variants")
-    for variant in variants if isinstance(variants, list) else []:
+    for index, variant in enumerate(variants if isinstance(variants, list) else []):
         if isinstance(variant, dict):
-            for node, key in [(variant, "population"), (variant.get("left"), "where"),
-                              (variant.get("right"), "where")]:
+            for field, node, key in [("", variant, "population"), ("left.", variant.get("left"), "where"),
+                                     ("right.", variant.get("right"), "where")]:
                 if isinstance(node, dict):
-                    node[key] = boolean(node.get(key))
+                    try:
+                        node[key] = boolean(node.get(key))
+                    except agent.Repair as exc:
+                        raise agent.Repair(f"variants[{index}].{field}{key} {exc}") from None
     normalized = []
     for kind in ("fact", "roster"):
         link = obj.get(kind)
@@ -188,24 +215,33 @@ def validate_proposal(obj, tables, text):
 
 
 def _validate_rules(prop, catalog, text, normalized, *, calendar=None):
+    from . import learn_tasks
+
     locations = []
-    for link in (prop.fact, prop.roster):
+    for role, link in (("fact", prop.fact), ("roster", prop.roster)):
         if link:
-            if link.table not in catalog or not {link.day, *link.keys} <= catalog[link.table]["columns"].keys():
-                raise agent.Repair(f"映射 {link.wire()} 无效。table 只能填 {list(catalog)} 之一，day 和 keys 使用对应的原列名。")
-    for item in prop.variants:
-        extra = (item.columns() | prop.axes.keys()) - catalog[prop.fact.table]["columns"].keys()
-        if extra:
-            raise agent.Repair("未授权或不存在的事实列 " + str(sorted(extra)))
+            learn_tasks.check_link(role, link, catalog)
+    columns = catalog[prop.fact.table]["columns"]
+    learn_tasks.check_fields(prop.axes, prop.types, columns, prop.fact.day, prop.fact.keys)
+    for index, item in enumerate(prop.variants):
+        for role, term in item.inputs().items():
+            if term.field and term.field not in columns:
+                raise agent.Repair(f"variants[{index}].{role}.field 只能引用事实列，非比率必须 right=null。")
+        clauses = [("population", item.population), *((k + ".where", v.where) for k, v in item.inputs().items())]
+        for name, groups in clauses:
+            for i, group in enumerate(groups):
+                for j, atom in enumerate(group):
+                    if atom.field not in columns:
+                        raise agent.Repair(f"variants[{index}].{name}[{i}][{j}].field 只能引用事实列。")
         if item.population and any(term.where == item.population for term in item.inputs().values()):
-            raise agent.Repair("总体条件和输入条件完全重复。请按业务原文分别核对总体和每项局部计入资格。")
+            raise agent.Repair(f"variants[{index}].population 和输入 where 完全重复。请核对共同总体和局部条件。")
         try:
             graph.type_rule(prop, item, catalog, calendar=calendar)
         except Refusal as exc:
-            raise agent.Repair(exc.message + " 请核对类型和业务依据，不能丢弃条件。") from None
+            raise agent.Repair(_type_repair(index, item, exc.code)) from None
         at = text.find(item.quote)
         if at < 0:
-            raise agent.Repair("候选依据未在原文定位，请逐字引用连续原文。")
+            raise agent.Repair(f"variants[{index}].quote 候选依据未在原文定位，请逐字引用连续原文。")
         locations.append([at, at + len(item.quote)])
     return {"proposal": prop.wire(), "locations": locations, "question": prop.question,
             "factored_day": normalized}
