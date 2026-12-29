@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -20,7 +20,7 @@ from app.core.errors import explain, not_configured, raw
 from app.core.config import settings as app_settings
 from app.core.crypto import decrypt, encrypt, is_ciphertext, mask
 from app.data.draft_model import CATALOG_DRAFT_SETTING_KEY, setting_pair
-from app.db.base import get_session
+from app.db.base import get_session, new_id
 from app.db.models import Provider, Setting
 from app.engine.judge import JUDGE_DEFAULTS, MAX_TOKENS as JUDGE_MAX_TOKENS
 from app.engine.judge import SETTING_GROUP as JUDGE_GROUP, SETTING_LABEL as JUDGE_LABEL, SPEND_KEY as JUDGE_SPEND
@@ -51,6 +51,9 @@ router = APIRouter(prefix="/api", tags=["settings"])
 # --------------------------------------------------------------------------
 
 
+LearningFormat = Literal["openai_tools_strict", "json_schema"]
+
+
 class ProviderIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     kind: str = "anthropic"
@@ -60,6 +63,7 @@ class ProviderIn(BaseModel):
     default_model: str | None = None
     enabled: bool = True
     extra: dict[str, Any] = Field(default_factory=dict)
+    tally_learning_format: LearningFormat | None = None
 
 
 class ProviderPatch(BaseModel):
@@ -70,6 +74,7 @@ class ProviderPatch(BaseModel):
     default_model: str | None = None
     enabled: bool | None = None
     extra: dict[str, Any] | None = None
+    tally_learning_format: LearningFormat | None = None
 
 
 class ProviderOut(BaseModel):
@@ -155,6 +160,20 @@ def _set_last_check(row: Provider, last: dict[str, Any] | None) -> None:
     row.extra = {**_user_extra(row.extra), **({LAST_CHECK: last} if last else {})}
 
 
+def _declare_learning_output(row: Provider, mode: LearningFormat | None) -> None:
+    """Bind only an explicit choice. Editing another setting cannot rebind a stale capability."""
+    if mode is None:
+        return
+    from app.tally.host.learn_output import SETTING, VERSION, profile
+    if (row.kind not in ("openai_compatible", "openai") or not (row.default_model or "").strip()
+            or (row.kind == "openai_compatible" and not (row.base_url or "").strip())):
+        raise HTTPException(400, "请指定支持该结构化协议的接入及默认模型。")
+    if row.id is None:
+        row.id = new_id()
+    declaration = dict(version=VERSION, target=profile(row)["target"], format=mode)
+    row.extra = {**(row.extra or {}), SETTING: declaration}
+
+
 def _to_out(row: Provider) -> ProviderOut:
     extra = _user_extra(row.extra)
     return ProviderOut(
@@ -223,6 +242,7 @@ async def create_provider(
         enabled=payload.enabled,
         extra=clean_extra,
     )
+    _declare_learning_output(row, payload.tally_learning_format)
     # 表单里刚测过这份配置：保存下来就带着那次结果
     _set_last_check(row, health.draft_result(_connection(row)))
     session.add(row)
@@ -240,6 +260,7 @@ async def update_provider(
         raise HTTPException(404, "模型接入不存在，可能已被删除")
 
     data = payload.model_dump(exclude_unset=True)
+    learning_format = data.pop("tally_learning_format", None)
     before, last = _connection(row), (row.extra or {}).get(LAST_CHECK)
     host_changed = "base_url" in data and _url_origin(data.get("base_url")) != _url_origin(row.base_url)
     if "api_key" in data:
@@ -260,6 +281,7 @@ async def update_provider(
         data.pop("extra", None)
     for key, value in data.items():
         setattr(row, key, value)
+    _declare_learning_output(row, learning_format)
     after = _connection(row)
     if after != before:
         # 测过的已经不是这份配置了：旧结果作废，表单里测过这一份的话换成那一次
