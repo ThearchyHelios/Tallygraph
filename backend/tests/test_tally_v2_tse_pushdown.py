@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
@@ -27,6 +28,7 @@ from app.tally.v2_contracts import (
     AggregateNode, AlignNode, DefinitionGraph, ExecutionRequestV2, FilterNode, NumericPolicy,
     PlanExecutor as PlanProtocol, PredicateExpr, TypedParam,
 )
+from tests.tally_sqlite_writer import spilled_control
 
 FRIDAY = "2026-01-02"
 PERIOD = dict(start=FRIDAY, end="2026-01-03")
@@ -287,12 +289,69 @@ async def test_sqlite_descriptor_is_released_after_success_or_in_place_change(tm
             assert os.path.samestat(st, os.stat(sales.database))
             assert (await batch.conn.exec_driver_sql("SELECT count(*) FROM orders")).scalar_one() == len(FACTS)
             if changed:
-                with closing(sqlite3.connect(sales.database)) as writer, writer:
+                with closing(sqlite3.connect(sales.database, timeout=0)) as writer:
                     writer.execute("UPDATE totals SET n=99")
+                    with pytest.raises(sqlite3.OperationalError) as locked:
+                        writer.commit()
+                    assert locked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                    writer.rollback()
+                # A non-SQLite writer can still change the file in place.
+                with open(sales.database, "ab") as raw:
+                    raw.write(b"\x00")
                 with pytest.raises(engine.SnapshotTampered):
                     batch.checked_connection(sales.id, "sqlite")
     with pytest.raises(OSError):
         os.fstat(descriptor)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "MEMORY"])
+async def test_live_descriptor_refuses_spilled_control_pages(tmp_path, journal):
+    sales = source(tmp_path, rows=[FACTS[0]])
+    writer = tmp_path / "sales.db"
+    with closing(sqlite3.connect(writer)) as db:
+        db.executescript("CREATE TABLE padding(data BLOB); UPDATE totals SET n=99 WHERE n=1;")
+    if journal == "DELETE":
+        # The writer's rollback journal is invisible at the read alias.
+        alias = tmp_path / "reader.db"
+        alias.hardlink_to(writer)
+        sales.database = str(alias)
+    ex = executor(sales)
+    with spilled_control(writer, journal, "UPDATE totals SET n=1 WHERE n=99"):
+        assert not os.path.exists(sales.database + "-journal")
+        # Confirm that the dirty page actually reached disk before the read.
+        with closing(sqlite3.connect(writer.as_uri() + "?mode=ro&immutable=1", uri=True)) as bypass:
+            assert bypass.execute("SELECT n FROM totals WHERE d=?", (FRIDAY,)).fetchone() == (1,)
+        with pytest.raises(Refusal) as locked:
+            await ex.run(graph(), request(timeout_s=1))
+        assert locked.value.code in {"read_timeout", "read_unavailable"}
+    with closing(sqlite3.connect(writer)) as db:
+        assert db.execute("SELECT n FROM totals WHERE d=?", (FRIDAY,)).fetchone() == (99,)
+    with pytest.raises(Refusal) as mismatch:
+        await ex.run(graph(), request())
+    assert mismatch.value.code == "control_mismatch"
+
+
+async def test_only_hash_verified_upload_uses_immutable_descriptor(tmp_path, monkeypatch):
+    sales = source(tmp_path)
+    sales.immutable = True  # A manual source flag alone must never disable locking.
+    ref, roster = independent(tmp_path)
+    opened = {}
+    connect = tally_readonly._TallySQLiteConnection.__init__
+
+    def observe(connection, database, *args, **kwargs):
+        uri = urlsplit(database)
+        assert kwargs["uri"] is True and uri.path.startswith("/dev/fd/")
+        st = os.fstat(int(uri.path.split("/")[-1]))
+        opened[st.st_dev, st.st_ino] = parse_qs(uri.query)
+        connect(connection, database, *args, **kwargs)
+
+    monkeypatch.setattr(tally_readonly._TallySQLiteConnection, "__init__", observe)
+    result = await executor(sales, roster).run(graph(roster=ref), request(requested_assurance="L3"))
+    assert result.assurance.achieved_level == "L3"
+    assert opened == {
+        engine._fingerprint(sales.database)[:2]: {"mode": ["ro"]},
+        engine._fingerprint(roster.database)[:2]: {"mode": ["ro"], "immutable": ["1"]},
+    }
 
 
 async def test_descriptor_reads_refuse_wal_header_and_uncheckpointed_control_changes(tmp_path):

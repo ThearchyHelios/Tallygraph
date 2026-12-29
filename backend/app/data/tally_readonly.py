@@ -64,13 +64,18 @@ class _SQLiteFile:
     def identity(self):
         return self.fingerprint[:2]
 
-    @property
-    def url(self):
-        # Use the very descriptor we identified, even during sqlite3_open.
-        return f"sqlite+aiosqlite:///file:/dev/fd/{self.fd}?mode=ro&immutable=1&uri=true"
+    def url(self, verified_upload: engine.Fingerprint | None) -> str:
+        # Live files need SQLite's shared lock even when no journal is visible
+        # at this path. Only a hash-verified upload may bypass locking.
+        url = f"sqlite+aiosqlite:///file:/dev/fd/{self.fd}?mode=ro&uri=true"
+        if verified_upload is None:
+            return url
+        if self.fingerprint != verified_upload:
+            raise engine.SnapshotTampered
+        return url + "&immutable=1"
 
     def check(self):
-        # An immutable descriptor cannot follow journals by pathname. Refuse
+        # A descriptor URI cannot follow journals by source pathname. Refuse
         # WAL (including a temporarily missing sidecar), rollback journals
         # and any change to the pinned file or its registered path.
         st = os.fstat(self.fd)
@@ -189,16 +194,14 @@ async def connection(source: Any, seconds: float) -> AsyncIterator[AsyncConnecti
         pin = None
         if source.origin == "upload":
             sha = getattr(source, "expected_sha256", None)
-            if not (sha and getattr(source, "immutable", False) and getattr(source, "snapshot_id", None)):
+            if not (sha and getattr(source, "immutable", False) is True and getattr(source, "snapshot_id", None)):
                 raise ReadUnavailable
             pin = await engine._verify_snapshot(source, sha)
         url, options = engine.engine_args(source)
         opened = None
         if source.kind in LOCAL:
             opened = stack.enter_context(_SQLiteFile.open(url))
-            if pin and opened.fingerprint != pin:
-                raise engine.SnapshotTampered
-            url = opened.url
+            url = opened.url(verified_upload=pin)
             options["connect_args"]["factory"] = _TallySQLiteConnection
         db = create_async_engine(url, poolclass=NullPool, hide_parameters=True, **options)
         try:

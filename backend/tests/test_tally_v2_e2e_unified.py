@@ -27,6 +27,7 @@ from app.tally.host import access, actions, governance, learn_registration, lear
 from app.tally.tse import database, executor_v2, reader
 from app.tally.v2_contracts import DefinitionGraph, DisplaySpec, ExecutionRequestV2
 from tests import test_tally_m1_registration as fixtures
+from tests.tally_sqlite_writer import spilled_control
 
 
 BASE = Period(start="2026-01-01", end="2026-01-02")
@@ -571,6 +572,42 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Refusal) as independent:
             await service.execute_v2(self.s, self.actor, q, key=new_id())
         assert independent.exception.code == "control_mismatch"
+
+    async def check_spilled_control(self, journal):
+        begin, request, _, totals, alias, _ = await self.sales_studies()
+        control = await self.s.scalar(select(DataSource).where(DataSource.database == str(alias)))
+        control.options = {"query_timeout_s": 1}
+        await self.s.commit()
+        rel = await self.publish(await begin(), "L2")
+        q = ExecutionRequestV2(release_id=rel.row.id, period=BASE, timeout_s=2)
+        plan = await service.plan_v2(self.s, self.actor, q)
+        uid = (await begin())["id"]
+        with closing(sqlite3.connect(totals)) as db:
+            db.executescript("CREATE TABLE padding(data BLOB); UPDATE sales SET control_count=99;")
+        writer = totals if journal == "DELETE" else alias
+        with spilled_control(writer, journal, "UPDATE sales SET control_count=1"):
+            assert not os.path.exists(str(alias) + "-journal")
+            with closing(sqlite3.connect(alias.as_uri() + "?mode=ro&immutable=1", uri=True)) as bypass:
+                assert bypass.execute("SELECT control_count FROM sales").fetchone() == (1,)
+            with self.assertRaises(Refusal) as review:
+                await learn_registration.build_review_packet(self.s, self.actor, uid, request)
+            with self.assertRaises(Refusal) as execute:
+                await service.execute_v2(self.s, self.actor, q, plan_id=plan["plan_id"], key=new_id())
+        assert review.exception.code in {"invalid_control", "read_timeout"}
+        assert execute.exception.code in {"read_unavailable", "read_timeout"}
+        assert not await self.s.scalar(select(TallyRecord.id).where(
+            TallyRecord.kind == "analysis_v2", TallyRecord.release_id == q.release_id))
+        with closing(sqlite3.connect(alias)) as db:
+            assert db.execute("SELECT control_count FROM sales").fetchone() == (99,)
+        with self.assertRaises(Refusal) as mismatch:
+            await service.execute_v2(self.s, self.actor, q, key=new_id())
+        assert mismatch.exception.code == "control_mismatch"
+
+    async def test_hidden_rollback_journal_cannot_certify_an_uncommitted_control(self):
+        await self.check_spilled_control("DELETE")
+
+    async def test_memory_journal_cannot_certify_an_uncommitted_control(self):
+        await self.check_spilled_control("MEMORY")
 
     async def test_sqlite_control_swap_inside_sqlite_connect_cannot_certify_the_fact(self):
         begin, request, fact, totals, alias, point_to = await self.sales_studies()
