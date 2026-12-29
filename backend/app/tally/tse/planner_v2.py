@@ -90,6 +90,7 @@ def _schedules(graph, period, compiler):
                     and schedule.period == period and schedule.target_scope == scope,
                     "invalid_schedule", "规则时间切片与事实、期间或作用域不一致。")
             for window in schedule.slices:
+                validate_predicate(window.effective_predicate, graph.glossary)
                 start, end = window.period.start, window.period.end
                 active = set()
                 for layer in layers:
@@ -110,6 +111,21 @@ def _fixed_population(graph, fact, schedules):
     schedule = schedules.get("population")
     return [p for p in (graph.evaluation_scope.population, fact.population,
                         schedule.lowered_predicate if schedule else None) if p]
+
+
+def _piecewise(schedule):
+    return schedule if schedule and schedule.lowered_mode == "piecewise_slices" else None
+
+
+def filter_terms(predicate, schedule):
+    """A slice can be the only consumer of a day, measure or joined role."""
+    terms = predicate.referenced_terms() if predicate else set()
+    if schedule:
+        terms.add(schedule.day_term)
+        for window in schedule.slices:
+            if window.effective_predicate:
+                terms.update(window.effective_predicate.referenced_terms())
+    return terms
 
 
 def schedule_digests(schedules):
@@ -201,9 +217,9 @@ def _lower(graph, request, period, schedules, release_fingerprint, side):
         validate_grain(fact, binding)
         rules = schedules[fid]
         population = _conjunction(*_fixed_population(graph, fact, rules), request.scope_filters)
+        population_schedule = _piecewise(rules.get("population"))
         terms = {fact.day_term, *fact.grain_terms, *request.groups}
-        if population:
-            terms.update(population.referenced_terms())
+        terms.update(filter_terms(population, population_schedule))
         accumulators = []
         for op in operands:
             if op.fact_id != fid:
@@ -212,10 +228,10 @@ def _lower(graph, request, period, schedules, release_fingerprint, side):
             if op.measure_term:
                 terms.add(op.measure_term)
             condition = _conjunction(op.where, rules[oid].lowered_predicate if oid in rules else None)
-            if condition:
-                terms.update(condition.referenced_terms())
+            schedule = _piecewise(rules.get(oid))
+            terms.update(filter_terms(condition, schedule))
             accumulators.append(AggregateAccumulator(operand_id=oid, op=op.op, measure_term=op.measure_term,
-                                                     filter_expr=condition))
+                                                     filter_expr=condition, rule_schedule=schedule))
         require(accumulators, "unused_fact", "事实未参与任何计算。")
         # LogicalPlan has no purpose field. Qualify the scan ID so a serialized
         # plan keeps its authorized purpose through compile -> execute, too.
@@ -247,13 +263,12 @@ def _lower(graph, request, period, schedules, release_fingerprint, side):
             current = add(JoinNode(node_id=f"join_{len(nodes)}", left_id=current, right_id=right, edge_id=edge.edge_id))
             bound.update(used)
         require(terms <= bound, "unbound_term", "查询字段无法映射到全部事实。")
-        if population:
+        if population or population_schedule:
             current = add(FilterNode(node_id=f"population_{index}", input_id=current,
-                                     stage="population", predicate=population))
+                                     stage="population", predicate=population, rule_schedule=population_schedule))
         aggregate_id = f"aggregate_{index}"
         if rules:
-            # LogicalPlan has no schedule field. Seal slice/layer IDs, lowered
-            # predicates, MDD proof and the separate caller scope through its ID.
+            # Seal both schedule forms and the separate caller scope through the ID.
             scope = request.scope_filters.wire() if request.scope_filters else None
             aggregate_id += "." + digest([schedule_digests(rules), scope])
         aggregates.append(add(AggregateNode(node_id=aggregate_id, input_id=current,
@@ -282,6 +297,12 @@ def verified_dispatch(graph, logical, rule_compiler):
     first = paths[0]
     fact = graph.facts.get(first.scan.fact_id)
     require(fact, "invalid_plan", "计划引用了未知事实。")
+    for path in paths:
+        for node in (path.population, *path.aggregate.accumulators):
+            if node and node.rule_schedule is not None:
+                from ..tsm.rules import verify_schedule
+
+                verify_schedule(graph, node.rule_schedule)
     schedules = _schedules(graph, first.scan.period, rule_compiler)
     fixed = _fixed_population(graph, fact, schedules[fact.fact_id])
     predicate = first.population.predicate if first.population else None

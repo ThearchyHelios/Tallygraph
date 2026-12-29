@@ -199,6 +199,42 @@ def _slice(period: Period, layers: list[RuleLayer]) -> RuleWindowSlice:
                            effective_predicate=_combine("all", clauses) if clauses else None)
 
 
+def _compact(day, groups, window):
+    """Factor common conjuncts without replacing FALSE with UNKNOWN at NULL."""
+    branches, guarded = [], {}
+    # With exclusively negative decisions, collect the *rejections* and
+    # complement their union once. Gaps reject nothing. Inside the period
+    # exactly one date guard holds, and the decisions are already total.
+    rejecting = all(expr is None or expr.op == "not" for expr, _ in groups.values())
+    for key, (expr, dates) in groups.items():
+        if rejecting:
+            if expr is None:
+                continue
+            expr = expr.children[0]
+        if len(dates) == 1:
+            guard = _leaf(day, "eq", dates[0])
+        elif len(groups) > 1 and len(dates) > window.days // 2:
+            # The outer period guard makes the complement exact, even for
+            # years of identity days around a few one-day rules.
+            other = sorted(d for k, (_, days) in groups.items() if k != key for d in days)
+            guard = _combine("all", [_leaf(day, "not_in", *other[i:i+500]) for i in range(0, len(other), 500)])
+        else:
+            guard = _combine("any", [_leaf(day, "in", *dates[i:i+500]) for i in range(0, len(dates), 500)])
+        # (D1 AND present(x) AND P1) OR (D2 AND present(x) AND P2)
+        # distributes in three-valued logic too. Never pull a test through
+        # NOT (in particular an exclusion) or out of an applicability OR.
+        if expr and expr.op == "all" and len(expr.children) > 1:
+            first, *rest = expr.children
+            if first.leaf and first.leaf.op == "present":
+                guarded.setdefault(first.leaf.term_id, []).append(_combine("all", [guard, *rest]))
+                continue
+        branches.append(_combine("all", [guard, expr]) if expr else guard)
+    for term, alternatives in guarded.items():
+        branches.append(_combine("all", [_leaf(term, "present"), _combine("any", alternatives)]))
+    decision = _combine("any", branches)
+    return _combine("all", [_leaf(day, "present"), _window(day, window), _not(decision) if rejecting else decision])
+
+
 def _lower(day: Key, slices: list[RuleWindowSlice]) -> PredicateExpr:
     # Use exact half-open guards, including identity gaps. Coalesce adjacent
     # equal decisions without erasing any provenance from the slice list.
@@ -223,12 +259,17 @@ def _lower(day: Key, slices: list[RuleWindowSlice]) -> PredicateExpr:
         for key, expr, period in runs:
             _, dates = groups.setdefault(key, (expr, []))
             dates.extend((period.start + timedelta(days=i)).isoformat() for i in range(period.days))
-        branches = []
-        for expr, dates in groups.values():
-            guard = _combine("any", [_leaf(day, "in", *dates[i:i+500]) for i in range(0, len(dates), 500)])
-            branches.append(_combine("all", [guard, expr]) if expr else guard)
         window = Period(start=slices[0].period.start, end=slices[-1].period.end)
-        return _combine("all", [present, _window(day, window), _combine("any", branches)])
+        # Keep the two existing encodings first: already sealed schedules
+        # must recompile to byte-identical predicates and proof digests.
+        try:
+            branches = []
+            for expr, dates in groups.values():
+                guard = _combine("any", [_leaf(day, "in", *dates[i:i+500]) for i in range(0, len(dates), 500)])
+                branches.append(_combine("all", [guard, expr]) if expr else guard)
+            return _combine("all", [present, _window(day, window), _combine("any", branches)])
+        except ValidationError:
+            return _compact(day, groups, window)
 
 
 def compile_schedule(graph: DefinitionGraph, period: Period, *, fact_id: Key,
@@ -253,24 +294,34 @@ def compile_schedule(graph: DefinitionGraph, period: Period, *, fact_id: Key,
         for start, end in pairwise(edges):
             window = Period(start=start, end=end)
             slices.append(_slice(window, [r for r in layers if _intersects(r.effective, window)]))
+    except ValidationError:
+        raise Refusal("rule_schedule_overflow", "单一时间切片超过获准的谓词树大小或深度。") from None
+    mode = "single_predicate"
+    try:
         lowered = _lower(fact.day_term, slices) if layers else None
     except ValidationError:
-        raise Refusal("rule_schedule_overflow", "规则降阶后超过获准的谓词树大小或深度。") from None
-    proof = digest(["tsm.rules.mdd/1", target_scope, period.wire(), _proof_domain(graph, fact, layers),
-                    [s.wire() for s in slices],
-                    lowered.wire() if lowered else None])
+        # Only the combination may overflow. The partition and each individual
+        # effective predicate were independently validated above.
+        require(len(slices) >= 2, "rule_schedule_overflow", "规则降阶后超过获准的谓词树大小或深度。")
+        mode, lowered = "piecewise_slices", None
+    proof = ["tsm.rules.mdd/1", target_scope, period.wire(), _proof_domain(graph, fact, layers),
+             [s.wire() for s in slices], lowered.wire() if lowered else None]
+    if mode == "piecewise_slices":
+        proof.append(mode)
     return CompiledRuleSchedule(fact_id=fact_id, day_term=fact.day_term, target_scope=target_scope,
-                                period=period.model_copy(), slices=slices, lowered_predicate=lowered, mdd_proof_digest=proof)
+                                period=period.model_copy(), slices=slices, lowered_mode=mode,
+                                lowered_predicate=lowered, mdd_proof_digest=digest(proof))
 
 
 def verify_schedule(graph: DefinitionGraph, schedule: CompiledRuleSchedule) -> CompiledRuleSchedule:
     """Rebuild from authority. Compare wire types too (True and 1 are unequal literals)."""
     try:
-        CompiledRuleSchedule.model_validate(schedule.wire())
-    except ValidationError:
+        wire = schedule.wire()
+        checked = CompiledRuleSchedule.model_validate(wire)
+    except (AttributeError, ValidationError):
         raise Refusal("rule_schedule_mismatch", "规则计划的分区或谓词结构无效。") from None
-    expected = compile_schedule(graph, schedule.period, fact_id=schedule.fact_id, target_scope=schedule.target_scope)
-    require(digest(expected.wire()) == digest(schedule.wire()),
+    expected = compile_schedule(graph, checked.period, fact_id=checked.fact_id, target_scope=checked.target_scope)
+    require(digest(expected.wire()) == digest(wire),
             "rule_schedule_mismatch", "规则计划与获准定义重新编译的结果不一致。")
     return expected
 
