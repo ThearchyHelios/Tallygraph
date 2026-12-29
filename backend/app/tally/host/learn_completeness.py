@@ -5,7 +5,7 @@ from pydantic import Field
 from ..tsm.binding import DayBinding, TableRef
 from ..tsm import predicates
 
-from ..contracts import Contract, Member, digest, require
+from ..contracts import Contract, Member, Period, Refusal, digest, require
 from . import learn_registration
 
 
@@ -85,6 +85,24 @@ def batch_link(state):
     return link
 
 
+def _matched_control(state, observation, feedback, proof):
+    """A true flag alone cannot identify the daily control that was compared."""
+    try:
+        batch = batch_link(state)
+        if not batch:
+            return False
+        period = Period.model_validate(observation["period"])
+        control = proof["batch"]
+        return (feedback["period"] == observation["period"] and proof["complete"] is False
+                and bool(proof["observed_keys"]) and control["matched"] is True
+                and control["snapshot"] == batch.snapshot_id and control["table"] == batch.table
+                and control["day"] == batch.date_column and control["count"] == batch.fields["total"]
+                and type(control["days"]) is int and type(control["received"]) is int
+                and control["received"] == control["days"] == period.days and bool(control["control"]))
+    except (KeyError, TypeError, ValueError, AttributeError, Refusal):
+        return False
+
+
 def levels(task, report):
     """Ignore display flags. A superseded or partial receipt cannot be a control total."""
     state = task.state
@@ -99,10 +117,6 @@ def levels(task, report):
     observation = state.get("observation")
     if not observation or output != ["L1"] or not getattr(task, "observation_verified", False):
         return output
-    proof = results[0]["proof"]
-    batch = observation["decision"].get("batch")
-    if (batch and proof.get("batch", {}).get("matched") is True
-            and feedback["period"] == observation["period"] and proof["complete"] is False
-            and proof.get("observed_keys")):
+    if _matched_control(state, observation, feedback, results[0].get("proof")):
         return ["L2"]
     return output

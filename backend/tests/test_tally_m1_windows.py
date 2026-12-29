@@ -9,6 +9,7 @@ import pytest
 from app.data import engine, tally_readonly as ro
 from app.data.guard import QueryLimits, SqlRejected
 from app.tally.contracts import Period, Refusal, digest
+from app.tally.host import learn_completeness
 from app.tally.tse import calendar, database, qualified
 from app.tally.tse.projection import compile_bound
 from app.tally.tsm.binding import Calendar, FactBinding
@@ -39,6 +40,67 @@ def inputs(*, detail="business_date", control="business_date", physical="TEXT"):
 
 def full_clock(d):
     return calendar.resolve(Period(start=DAY["start"], end=DAY["end"]), d.binding.calendar)
+
+
+def _daily_proof():
+    # Exercise the physical binding and count comparison only. No study or
+    # registration is created and no authentication or signing is performed.
+    period = {"start": DAY["start"], "end": DAY["end"]}
+    observation = dict(period=period, decision=dict(batch=dict(table="control", day="dt", count="n")))
+    state = dict(proposal=dict(fact=dict(table="data")), observation=observation, tables={
+        "data": dict(source_id="detail", snapshot_id="a"),
+        "control": dict(source_id="independent", table="totals", snapshot_id="b",
+                        columns={"dt": "DATE", "n": "INTEGER"}),
+    })
+    link = learn_completeness.batch_link(state)
+    rows = [dict(row=dict(dt=DAY["start"], n=1))]
+    keys = [(DAY["start"], "one")]
+    control = qualified._control_total(link, rows, keys, DAY)
+    return state, dict(complete=False, observed_keys=digest(keys), batch=control)
+
+
+@pytest.mark.parametrize("field,wrong", [
+    ("snapshot", "old"), ("table", "alternative"), ("day", "other_date"),
+    ("count", "raw_count"), ("control", ""), ("matched", 1), ("received", True),
+    ("days", 2), ("received", 0),
+])
+def test_daily_count_must_belong_to_the_exact_control(field, wrong):
+    state, proof = _daily_proof()
+    obs = state["observation"]
+    feedback = dict(period=obs["period"])
+    assert learn_completeness._matched_control(state, obs, feedback, proof)
+    proof["batch"][field] = wrong
+    assert not learn_completeness._matched_control(state, obs, feedback, proof)
+
+
+def test_equal_daily_count_does_not_prove_member_identity_or_observation_authority():
+    state, proof = _daily_proof()
+    assert proof["batch"]["matched"] and not proof["complete"]
+    state["trial"] = dict(feedback=dict(period=state["observation"]["period"],
+                                        results=[dict(value="3", proof=proof, level="L3")]))
+    task = SimpleNamespace(state=state, learning_head="head", observation_verified=False)
+    assert learn_completeness.levels(task, {"ready": False}) == ["L1"]
+    task.in_flight = True
+    assert learn_completeness.levels(task, {"ready": False}) == []
+    d, raw = inputs()
+    raw["expected"][0]["row"]["key"] = "someone_else"
+    with pytest.raises(Refusal) as error:
+        qualified.qualify(d, raw, DAY)
+    assert error.value.code == "population_gap"
+
+
+def test_missing_day_cannot_be_inferred_from_matching_period_total():
+    state, _ = _daily_proof()
+    batch = learn_completeness.batch_link(state)
+    window = dict(DAY, end="2024-03-12", days=2)
+    records = [dict(row=dict(dt=DAY["start"], n=1))]
+    members = [(DAY["start"], "one")]
+    assert not qualified._control_total(batch, records, members, window)["matched"]
+    records.append(dict(row=dict(dt=DAY["end"], n=0)))
+    assert qualified._control_total(batch, records, members, window)["matched"]
+    with pytest.raises(Refusal) as error:
+        qualified._control_total(batch, [*records, records[0]], members, window)
+    assert error.value.code == "invalid_control"
 
 
 @pytest.mark.parametrize("physical", ["DATE", "TEXT"])
