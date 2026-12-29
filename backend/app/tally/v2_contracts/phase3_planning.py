@@ -160,7 +160,7 @@ def _needs_key_stream(g: DefinitionGraph, fid: str, dialect: str, fact_types: di
 
 
 def _active_fact_edges(g: DefinitionGraph, fid: str, period: Period, groups: list[str], scope_filters_raw: Any) -> list[Any]:
-    """Derive active joins for fact `fid` directly from graph & request terms (never trusting supplied proofs)."""
+    """Derive active joins per effective rule slice mirroring tsm/rules.py:176-199."""
     fact = g.facts[fid]
     terms: set[str] = {fact.day_term, *fact.grain_terms, *groups}
     if g.evaluation_scope.population is not None:
@@ -175,16 +175,41 @@ def _active_fact_edges(g: DefinitionGraph, fid: str, period: Period, groups: lis
                 terms.add(op.measure_term)
             if op.where is not None:
                 terms.update(op.where.referenced_terms())
+    scopes_by_id: dict[str, list[Any]] = {}
     for layer in g.rule_layers:
         if layer.target_scope == "population" or (
             layer.target_scope in g.operands and g.operands[layer.target_scope].fact_id == fid
         ):
-            eff = layer.effective
-            if eff is not None and (eff.end <= period.start or period.end <= eff.start):
-                continue
-            terms.update(layer.predicate.referenced_terms())
-            if layer.applies_to is not None:
-                terms.update(layer.applies_to.referenced_terms())
+            scopes_by_id.setdefault(layer.target_scope, []).append(layer)
+    for scope_layers in scopes_by_id.values():
+        points = {period.start, period.end}
+        for layer in scope_layers:
+            if layer.effective is not None:
+                if period.start < layer.effective.start < period.end:
+                    points.add(layer.effective.start)
+                if period.start < layer.effective.end < period.end:
+                    points.add(layer.effective.end)
+        cuts = sorted(points)
+        for s_start, s_end in zip(cuts, cuts[1:], strict=False):
+            window_layers = [
+                layer for layer in scope_layers
+                if layer.effective is None or not (layer.effective.end <= s_start or s_end <= layer.effective.start)
+            ]
+            decisions: dict[tuple[Any, ...], tuple[Any, list[Any], list[Any]]] = {}
+            for layer in window_layers:
+                children = [child for child in window_layers if layer.layer_id in child.overrides]
+                if any(child.applies_to is None for child in children):
+                    continue
+                key = (layer.effect == "exclude", digest(layer.predicate.wire()), tuple(c.layer_id for c in children))
+                decisions.setdefault(key, (layer, children, []))[2].append(layer.applies_to)
+            for layer, children, guards in decisions.values():
+                if None not in guards:
+                    for guard in guards:
+                        terms.update(guard.referenced_terms())
+                for child in children:
+                    if child.applies_to is not None:
+                        terms.update(child.applies_to.referenced_terms())
+                terms.update(layer.predicate.referenced_terms())
     return [e for _, e in sorted(g.binding.relations.items()) if e.from_fact == fid and terms & e.exposed_terms.keys()]
 
 
@@ -915,12 +940,18 @@ class CompositeExecutionResultV3(Contract):
 
                         f_qs = fact_queries[fid]
                         assurance_qs = [q for q in f_qs if q["nodes"] == ["assurance"]]
-                        lookup_qs = [q for q in f_qs if any(n.startswith("lookup_") for n in q["nodes"])]
-                        scan_qs = [q for q in f_qs if any(n.startswith("scan_") for n in q["nodes"])]
+                        lookup_qs = [q for q in f_qs if len(q["nodes"]) == 1 and q["nodes"][0].startswith("lookup_")]
+                        scan_qs = [
+                            q for q in f_qs
+                            if any(n.startswith("scan_") for n in q["nodes"])
+                            and not any(n.startswith("lookup_") or n == "assurance" for n in q["nodes"])
+                        ]
                         if not assurance_qs:
                             raise ValueError(f"发布 {rid} 事实 {fid} 缺少 assurance 核验读取记录。")
-                        if len(scan_qs) != 1:
-                            raise ValueError(f"发布 {rid} 事实 {fid} 必须恰好对应一条主扫描读取语句。")
+                        if len(scan_qs) != 1 or scan_qs[0]["source_id"] != fb.source_id:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 必须恰好对应一条指向事实来源的主扫描语句。")
+                        if f_qs != [*assurance_qs, *lookup_qs, scan_qs[0]]:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的 queries 读取分类或顺序非法（禁止将扫描折入关联读取）。")
                         expected_stmt_digests = [q["statement_digest"] for q in assurance_qs]
                         if lookup_qs:
                             expected_stmt_digests.append(scan_qs[0]["statement_digest"])
@@ -1036,16 +1067,78 @@ class CompositeExecutionResultV3(Contract):
                                     f"发布 {rid} 事实 {fid} 的有序核验读取来源或行数不符"
                                     f"（期望 {(exp_sid, exp_rows)}，实际 {(q_item['source_id'], q_item['rows'])}）。"
                                 )
+                        # Reconstruct and verify EVERY TemporalJoinProof & replay mirror per tse/assurance.py:416-428,750-806!
+                        if "join_proofs" in mat:
+                            jm = mat["join_proofs"]
+                            if not isinstance(jm, dict) or fid not in jm or digest(jm[fid]) != digest([jp.wire() for jp in fp.join_proofs]):
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的 replay_material.join_proofs 镜像与 fact_proof 不一致。")
                         if is_local_join:
                             for edge, jp, lq in zip(active_edges, fp.join_proofs, lookup_qs, strict=True):
-                                if lq["source_id"] != edge.to_source_id or jp.statement_digests != [scan_qs[0]["statement_digest"], lq["statement_digest"]]:
+                                exp_stmts = [scan_qs[0]["statement_digest"], lq["statement_digest"]]
+                                if lq["source_id"] != edge.to_source_id or jp.statement_digests != exp_stmts:
                                     raise ValueError(f"发布 {rid} 事实 {fid} 的关联证明 {edge.edge_id} 与扫描/查找读取不符。")
+                                matched = jp.input_fact_rows - jp.unmatched_rows
+                                if matched > 0 and lq["rows"] <= 0:
+                                    raise ValueError(f"发布 {rid} 事实 {fid} 空关联查询无法证明关联 {edge.edge_id} 命中。")
                         elif has_static_join:
                             assert validation_idx is not None
                             val_sd = assurance_qs[validation_idx]["statement_digest"]
                             for edge, jp in zip(active_edges, fp.join_proofs, strict=True):
                                 if jp.statement_digests != [val_sd]:
                                     raise ValueError(f"发布 {rid} 事实 {fid} 的静态关联证明 {edge.edge_id} 与校验读取摘要不符。")
+                        for idx_e, (edge, jp) in enumerate(zip(active_edges, fp.join_proofs, strict=True)):
+                            exp_as_of_utc = as_of_utc if edge.known_at_col else None
+                            jp_as_of_utc = jp.as_of_applied.astimezone(UTC) if jp.as_of_applied is not None else None
+                            if jp_as_of_utc != exp_as_of_utc:
+                                raise ValueError(f"发布 {rid} 事实 {fid} 关联证明 {edge.edge_id} 的 as_of_applied 与请求不一致。")
+                            exp_stmts = (
+                                [scan_qs[0]["statement_digest"], lookup_qs[idx_e]["statement_digest"]]
+                                if is_local_join
+                                else [assurance_qs[validation_idx]["statement_digest"]]  # type: ignore[index]
+                            )
+                            jp_data = {
+                                "fact_id": fid,
+                                "edge_id": edge.edge_id,
+                                "role": edge.role,
+                                "cardinality": edge.cardinality,
+                                "temporal_mode": edge.temporal_mode,
+                                "temporal_anchor": edge.temporal_anchor,
+                                "unmatched_policy": edge.unmatched_policy,
+                                "to_source_id": edge.to_source_id,
+                                "to_table": edge.to_table,
+                                "to_source_pin": pins[edge.to_source_id],
+                                "to_snapshot_id": edge.snapshot_id,
+                                "as_of_applied": jp.wire()["as_of_applied"] if edge.known_at_col else None,
+                                "input_fact_rows": fp.raw_row_count,
+                                "joined_rows": fp.raw_row_count,
+                                "max_matches_per_fact": int(fp.raw_row_count > jp.unmatched_rows),
+                                "unmatched_rows": jp.unmatched_rows,
+                                "overlap_violations": 0,
+                                "statement_digests": exp_stmts,
+                            }
+                            expected_jp_wire = {**jp_data, "proof_digest": digest(jp_data)}
+                            if digest(jp.wire()) != digest(expected_jp_wire):
+                                raise ValueError(
+                                    f"发布 {rid} 事实 {fid} 关联证明 {edge.edge_id} 的坐标、计数、快照或摘要校验失败。"
+                                )
+                            # Cross-check grouped partition support against matched count
+                            exposed_in_groups = edge.exposed_terms.keys() & set(p_groups)
+                            if exposed_in_groups and res.full_partitions:
+                                matched = fp.raw_row_count - jp.unmatched_rows
+                                non_null_support = 0
+                                for prow in res.full_partitions:
+                                    pg_map = prow.get("groups") if isinstance(prow, dict) else None
+                                    ps_map = prow.get("support") if isinstance(prow, dict) else None
+                                    if isinstance(pg_map, dict) and isinstance(ps_map, dict) and fid in ps_map:
+                                        if any(pg_map.get(t) not in (None, "__unknown__") for t in exposed_in_groups):
+                                            sup_v = ps_map[fid]
+                                            if type(sup_v) is not int or sup_v < 0:
+                                                raise ValueError(f"发布 {rid} 事实 {fid} 分区支持度非法。")
+                                            non_null_support += sup_v
+                                            if non_null_support > matched:
+                                                raise ValueError(
+                                                    f"发布 {rid} 事实 {fid} 关联 {edge.edge_id} 的分区支持度超过已命中事实数。"
+                                                )
 
                         f_sources = sorted({q["source_id"] for q in assurance_qs})
                         if fp.control_digest is not None:
