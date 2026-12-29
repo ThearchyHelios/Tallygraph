@@ -423,3 +423,141 @@ def test_registration_lifecycle_d3_and_llm_invariants():
         ModelResponseEnvelope(ok=True, diagnostic=ModelDecodeDiagnostic(category="transport_error"))
     with pytest.raises(ValidationError, match="uncertain_dispatch"):
         ModelDecodeDiagnostic(category="uncertain_dispatch", recoverable=True)
+
+
+def test_two_fact_plan_statement_pin_and_assurance_coverage():
+    """R1 Phase 0.3 P0: two-fact positive control + single-field mutations."""
+    period = Period(start=date(2026, 1, 1), end=date(2026, 2, 1))
+    base = _flagship_graph().wire()
+    # Build a valid two-fact graph: orders(order_id) + items(order_id, item_id)
+    base["glossary"]["terms"]["item_id"] = {
+        "term_id": "item_id", "display_name": "明细行号", "kind": "identity", "value_kind": "identity",
+    }
+    base["glossary"]["terms"]["qty"] = {
+        "term_id": "qty", "display_name": "件数", "kind": "measure", "value_kind": "number", "unit": "CNY",
+    }
+    base["facts"]["items"] = {
+        "fact_id": "items", "label": "订单明细", "grain_terms": ["order_id", "item_id"], "day_term": "biz_day",
+    }
+    base["operands"]["item_amt"] = {
+        "operand_id": "item_amt", "label": "明细金额", "fact_id": "items", "op": "sum",
+        "measure_term": "qty", "unit": "CNY",
+    }
+    base["formulas"]["result"] = {
+        "node_id": "result", "label": "占比", "op": "divide", "inputs": ["item_amt", "den"], "unit": "%",
+    }
+    base["operands"].pop("num")
+    base["policy"]["ratio"] = ["item_amt", "den"]
+    base["binding"]["facts"]["orders"]["snapshot_id"] = "snap_ord"
+    base["binding"]["facts"]["items"] = {
+        "fact_id": "items", "source_id": "pg_items", "table": "public.order_items", "snapshot_id": "snap_itm",
+        "day_column": "item_date",
+        "term_columns": {
+            "biz_day": "item_date", "order_id": "oid", "item_id": "iid", "status": "sts_cd", "qty": "qty_val",
+        },
+    }
+    roster_ord = RosterSourceRef(
+        fact_id="orders", source_id="roster_ord_src", table="r_ord", snapshot_id="snap_r_ord",
+        day_column="d", key_columns=["oid"], content_digest="1" * 32, independent_attested=True,
+    )
+    roster_itm = RosterSourceRef(
+        fact_id="items", source_id="roster_itm_src", table="r_itm", snapshot_id="snap_r_itm",
+        day_column="d", key_columns=["oid", "iid"], content_digest="2" * 32, independent_attested=True,
+    )
+    # Positive L3 two-fact control
+    l3_graph = DefinitionGraph.model_validate({
+        **base,
+        "assurance": {
+            "enterprise_floor": "L2", "minimum_publish_level": "L3",
+            "rosters": [roster_ord.wire(), roster_itm.wire()],
+        },
+    })
+    assert len(l3_graph.assurance.effective_rosters()) == 2
+
+    # Mutation 1: L3 with only 1 roster (missing items) MUST fail
+    with pytest.raises(ValidationError, match="缺少事实级独立应报清单"):
+        DefinitionGraph.model_validate({
+            **base,
+            "assurance": {"enterprise_floor": "L2", "minimum_publish_level": "L3", "rosters": [roster_ord.wire()]},
+        })
+
+    # Mutation 2: L3 with 1-key roster on 2-key items grain MUST fail
+    bad_grain = {**roster_itm.wire(), "key_columns": ["oid"]}
+    with pytest.raises(ValidationError, match="不兼容"):
+        DefinitionGraph.model_validate({
+            **base,
+            "assurance": {
+                "enterprise_floor": "L2", "minimum_publish_level": "L3",
+                "rosters": [roster_ord.wire(), bad_grain],
+            },
+        })
+
+    # Mutation 3: L3 published with independent_attested=False MUST fail
+    unattested = {**roster_ord.wire(), "independent_attested": False}
+    with pytest.raises(ValidationError, match="independent_attested"):
+        DefinitionGraph.model_validate({
+            **base,
+            "assurance": {
+                "enterprise_floor": "L2", "minimum_publish_level": "L3",
+                "rosters": [unattested, roster_itm.wire()],
+            },
+        })
+
+    # Mutation 4: L2 with roster on orders ONLY (no L2 control on items) MUST fail (no bypass!)
+    with pytest.raises(ValidationError, match="未覆盖事实"):
+        DefinitionGraph.model_validate({
+            **base,
+            "assurance": {
+                "enterprise_floor": "L2", "minimum_publish_level": "L2",
+                "rosters": [roster_ord.wire()], "batch_controls": [],
+            },
+        })
+
+    # Positive two-fact LogicalPlan & PhysicalPlan
+    plan = LogicalPlan(
+        release_id="rel_02", release_fingerprint="f" * 32, assurance_target="L2",
+        nodes={
+            "s_ord": ScanNode(node_id="s_ord", fact_id="orders", source_id="pg_erp", table="public.sales_orders", snapshot_id="snap_ord", period=period, projected_terms=["biz_day", "order_id", "amount"]),
+            "s_itm": ScanNode(node_id="s_itm", fact_id="items", source_id="pg_items", table="public.order_items", snapshot_id="snap_itm", period=period, projected_terms=["biz_day", "order_id", "item_id", "qty"]),
+            "a_ord": AggregateNode(node_id="a_ord", input_id="s_ord", accumulators=[AggregateAccumulator(operand_id="den", op="sum", measure_term="amount")]),
+            "a_itm": AggregateNode(node_id="a_itm", input_id="s_itm", accumulators=[AggregateAccumulator(operand_id="item_amt", op="sum", measure_term="qty")]),
+            "al": AlignNode(node_id="al", input_ids=["a_ord", "a_itm"]),
+            "ev": FormulaEvalNode(node_id="ev", input_ids=["al"], output_node="result"),
+            "ac": AssuranceCheckNode(node_id="ac", input_id="ev", target_level="L2"),
+        },
+        root_id="ac",
+    )
+    valid_phys = PhysicalPlan(
+        plan_id="plan_twofact_1", logical=plan, numeric_policy=l3_graph.numeric, actor_domain="tenant:a",
+        decision=PushdownDecision(engine="sql_pushdown", dialect="postgres", pushed_node_ids=["s_ord", "a_ord", "s_itm", "a_itm"], local_node_ids=["al", "ev", "ac"]),
+        source_pins={"pg_erp": "snap_ord", "pg_items": "snap_itm"},
+        statements=[
+            CompiledStatement(source_id="pg_erp", dialect="postgres", sql="SELECT SUM(amt_dbl) FROM public.sales_orders", statement_digest="a" * 32, node_ids=["s_ord", "a_ord"]),
+            CompiledStatement(source_id="pg_items", dialect="postgres", sql="SELECT SUM(qty_val) FROM public.order_items", statement_digest="b" * 32, node_ids=["s_itm", "a_itm"]),
+        ],
+    )
+    assert len(valid_phys.statements) == 2
+
+    # Mutation 5: swapping orders statement source_id to also-pinned pg_items MUST fail
+    with pytest.raises(ValidationError, match="不匹配"):
+        PhysicalPlan.model_validate({
+            **valid_phys.wire(),
+            "statements": [
+                {**valid_phys.statements[0].wire(), "source_id": "pg_items"},
+                valid_phys.statements[1].wire(),
+            ],
+        })
+
+    # Mutation 6: source_pins contradicting ScanNode.snapshot_id MUST fail
+    with pytest.raises(ValidationError, match="冲突"):
+        PhysicalPlan.model_validate({
+            **valid_phys.wire(),
+            "source_pins": {"pg_erp": "wrong_snap", "pg_items": "snap_itm"},
+        })
+
+    # Mutation 7: L1 AssuranceCheckNode inside L2 LogicalPlan MUST fail
+    with pytest.raises(ValidationError, match="低于计划要求"):
+        LogicalPlan.model_validate({
+            **plan.wire(),
+            "nodes": {**plan.wire()["nodes"], "ac": {**plan.wire()["nodes"]["ac"], "target_level": "L1"}},
+        })

@@ -48,8 +48,9 @@ class NumericPolicy(Contract):
 
 
 class RosterSourceRef(Contract):
-    """L3 independent pinned roster reference bound by snapshot & digest — never inline 50k rows."""
+    """Per-fact L3 independent pinned roster bound by snapshot, digest & ordered grain keys."""
 
+    fact_id: Key
     source_id: Member
     table: Member
     snapshot_id: Member
@@ -95,12 +96,21 @@ class AssurancePolicy(Contract):
     minimum_publish_level: PublishAssuranceLevel = "L2"
     allow_empty_days: StrictBool = True
     roster: RosterSourceRef | None = None
+    rosters: list[RosterSourceRef] = Field(default_factory=list, max_length=24)
     batch_controls: list[BatchControlRef] = Field(default_factory=list, max_length=24)
+
+    def effective_rosters(self) -> list[RosterSourceRef]:
+        return ([self.roster] if self.roster is not None else []) + list(self.rosters)
 
     @model_validator(mode="after")
     def check_floor(self) -> Self:
         if _ASSURANCE_RANK[self.minimum_publish_level] < _ASSURANCE_RANK[self.enterprise_floor]:
             raise ValueError("指标发布门槛不得低于企业安全底线。")
+        seen_facts: set[str] = set()
+        for r in self.effective_rosters():
+            if r.fact_id in seen_facts:
+                raise ValueError(f"事实 {r.fact_id} 存在重复的 L3 应报清单绑定。")
+            seen_facts.add(r.fact_id)
         return self
 
 
@@ -712,21 +722,35 @@ class DefinitionGraph(Contract):
             if ctrl.fact_id not in self.facts:
                 raise ValueError(f"L2 批次控制引用了未知事实 {ctrl.fact_id}。")
 
-        if self.assurance.roster:
-            for fb in self.binding.facts.values():
-                if self.assurance.roster.source_id == fb.source_id:
-                    raise ValueError("L3 独立应报清单必须使用独立于事实表的 source_id。")
-                if fb.snapshot_id and self.assurance.roster.snapshot_id == fb.snapshot_id:
-                    raise ValueError("L3 独立应报清单必须使用独立于事实表的 snapshot_id。")
+        rosters = self.assurance.effective_rosters()
+        l3_covered: set[str] = set()
+        for r in rosters:
+            if r.fact_id not in self.facts:
+                raise ValueError(f"L3 独立应报清单引用了未知事实 {r.fact_id}。")
+            fact = self.facts[r.fact_id]
+            if len(r.key_columns) != len(fact.grain_terms):
+                raise ValueError(
+                    f"事实 {r.fact_id} 的清单键数（{len(r.key_columns)}）与事实粒度键数（{len(fact.grain_terms)}）不兼容。"
+                )
+            fb = self.binding.facts[r.fact_id]
+            if r.source_id == fb.source_id:
+                raise ValueError(f"事实 {r.fact_id} 的 L3 应报清单必须使用独立于事实表的 source_id。")
+            if fb.snapshot_id and r.snapshot_id == fb.snapshot_id:
+                raise ValueError(f"事实 {r.fact_id} 的 L3 应报清单必须使用独立于事实表的 snapshot_id。")
+            if self.lifecycle == "published" and not r.independent_attested:
+                raise ValueError(f"已发布指标的事实 {r.fact_id} 清单必须具备 independent_attested=True。")
+            l3_covered.add(r.fact_id)
 
         if self.lifecycle == "published":
-            if self.assurance.minimum_publish_level == "L3" and self.assurance.roster is None:
-                raise ValueError("已发布 L3 指标必须绑定独立应报清单来源。")
-            if self.assurance.minimum_publish_level == "L2" and self.assurance.roster is None:
-                covered_facts = {ctrl.fact_id for ctrl in self.assurance.batch_controls}
-                uncovered = sorted(set(self.facts) - covered_facts)
+            if self.assurance.minimum_publish_level == "L3":
+                missing_l3 = sorted(set(self.facts) - l3_covered)
+                if missing_l3:
+                    raise ValueError(f"已发布 L3 指标缺少事实级独立应报清单覆盖：{missing_l3}。")
+            else:
+                l2_covered = {ctrl.fact_id for ctrl in self.assurance.batch_controls}
+                uncovered = sorted(set(self.facts) - l3_covered - l2_covered)
                 if uncovered:
-                    raise ValueError(f"已发布 L2 指标缺少事实级批次控制覆盖：{uncovered}。")
+                    raise ValueError(f"已发布 L2 指标缺少未覆盖事实的批次控制依据：{uncovered}。")
         return self
 
 

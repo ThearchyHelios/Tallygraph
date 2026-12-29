@@ -128,6 +128,8 @@ LogicalNode = Union[
     DisplayProjectNode,
 ]
 
+_ASSURANCE_RANK = {"L1": 1, "L2": 2, "L3": 3}
+
 _ALLOWED_PARENTS: dict[str, set[str]] = {
     "scan": set(),
     "join": {"scan", "join"},
@@ -182,6 +184,11 @@ class LogicalPlan(Contract):
                 return
             visiting.add(nid)
             node = self.nodes[nid]
+            if isinstance(node, AssuranceCheckNode):
+                if _ASSURANCE_RANK[node.target_level] < _ASSURANCE_RANK[self.assurance_target]:
+                    raise ValueError(
+                        f"完整性节点 {nid} 的级别 {node.target_level} 低于计划要求的 {self.assurance_target}。"
+                    )
             allowed = _ALLOWED_PARENTS[node.kind]
             for child_id in _node_inputs(node):
                 if child_id not in self.nodes:
@@ -283,9 +290,19 @@ class PhysicalPlan(Contract):
         if pushed_set & local_set:
             raise ValueError("同一节点不能同时列为下推与本地执行。")
 
-        scan_sources = {n.source_id for n in self.logical.nodes.values() if isinstance(n, ScanNode)}
-        if not scan_sources <= set(self.source_pins):
-            raise ValueError("source_pins 必须覆盖逻辑计划中全部 ScanNode 的数据源。")
+        for sid, pin in self.source_pins.items():
+            if not isinstance(pin, str) or not pin.strip():
+                raise ValueError(f"数据源 {sid} 的 source_pin 不能为空白。")
+
+        scan_nodes = {nid: n for nid, n in self.logical.nodes.items() if isinstance(n, ScanNode)}
+        for nid, scan in scan_nodes.items():
+            if scan.source_id not in self.source_pins:
+                raise ValueError(f"source_pins 缺少逻辑计划 ScanNode {nid} 的数据源 {scan.source_id}。")
+            if scan.snapshot_id and self.source_pins[scan.source_id] != scan.snapshot_id:
+                raise ValueError(
+                    f"数据源 {scan.source_id} 的 source_pin（{self.source_pins[scan.source_id]}）"
+                    f"与 ScanNode {nid} 的 snapshot_id（{scan.snapshot_id}）冲突。"
+                )
 
         if self.decision.engine == "sql_pushdown":
             if not self.statements or not pushed_set:
@@ -296,6 +313,12 @@ class PhysicalPlan(Contract):
                     raise ValueError(f"SQL 语句引用了未固定的数据源 {stmt.source_id}。")
                 if not set(stmt.node_ids) <= pushed_set:
                     raise ValueError(f"SQL 语句包含未声明下推的节点：{stmt.node_ids}。")
+                for nid in stmt.node_ids:
+                    if nid in scan_nodes and scan_nodes[nid].source_id != stmt.source_id:
+                        raise ValueError(
+                            f"SQL 语句数据源 {stmt.source_id} 与其下推的 ScanNode {nid} 数据源 "
+                            f"{scan_nodes[nid].source_id} 不匹配。"
+                        )
                 covered.update(stmt.node_ids)
             if covered != pushed_set:
                 raise ValueError("SQL 语句覆盖的节点集合必须与 pushed_node_ids 完全一致。")
