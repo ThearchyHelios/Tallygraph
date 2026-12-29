@@ -936,15 +936,29 @@ class CompositeExecutionResultV3(Contract):
                 raise ValueError(f"{label} 的布尔分组成员值非法（{val!r}）。")
             return (type(val).__name__, val)
 
-        def _operand_filter_sig(target_g: DefinitionGraph, oid: str, rule_scheds: Any) -> tuple[str, str, str]:
+        def _operand_filter_sig(target_g: DefinitionGraph, oid: str, rule_scheds: Any) -> tuple[str, str, tuple[tuple[str, str, str], ...]]:
             op = target_g.operands[oid]
             w_sig = digest(op.where.wire()) if op.where is not None else ""
-            rs_sig = ""
+            active_wins: list[tuple[str, str, str]] = []
             if isinstance(rule_scheds, dict):
                 f_sc = rule_scheds.get(op.fact_id)
-                if isinstance(f_sc, dict) and oid in f_sc:
-                    rs_sig = digest(f_sc[oid])
-            return (op.fact_id, w_sig, rs_sig)
+                if isinstance(f_sc, dict) and isinstance(f_sc.get(oid), dict):
+                    for sl in f_sc[oid].get("slices") or ():
+                        if not isinstance(sl, dict):
+                            continue
+                        pred = sl.get("effective_predicate")
+                        if pred is None:
+                            continue
+                        span = sl.get("period")
+                        if not isinstance(span, dict):
+                            continue
+                        p_sig = digest(pred)
+                        s_start, s_end = str(span.get("start", "")), str(span.get("end", ""))
+                        if active_wins and active_wins[-1][1] == s_start and active_wins[-1][2] == p_sig:
+                            active_wins[-1] = (active_wins[-1][0], s_end, p_sig)
+                        else:
+                            active_wins.append((s_start, s_end, p_sig))
+            return (op.fact_id, w_sig, tuple(active_wins))
 
         def _operand_is_unfiltered(target_g: DefinitionGraph, oid: str, rule_scheds: Any) -> bool:
             op = target_g.operands[oid]
@@ -1136,18 +1150,22 @@ class CompositeExecutionResultV3(Contract):
                 }
                 for row in parts
             ]
-            # Precompute exact per-filter-signature qualified counts from sibling COUNT operands or reduction_states.
-            exact_q_by_fsig: dict[tuple[str, str, str], tuple[int, list[int]]] = {}
+            # Precompute exact per-filter-signature qualified counts AND per-group sibling valid lower bounds.
+            exact_q_by_fsig: dict[tuple[str, str, tuple[tuple[str, str, str], ...]], tuple[int, list[int]]] = {}
+            valid_lb_by_fsig: dict[tuple[str, str, tuple[tuple[str, str, str], ...]], list[int]] = {}
             for oid_k, op_k in target_g.operands.items():
                 fsig_k = _operand_filter_sig(target_g, oid_k, rule_scheds)
-                if fsig_k in exact_q_by_fsig:
-                    continue
-                if op_k.op == "count" and (not op_k.measure_term or op_k.missing in {"zero", "reject"}):
+                if op_k.op == "count":
                     pv_k = parent_vals[oid_k]
                     gvs_k = [group_val_maps[i][oid_k] for i in range(len(parts))]
                     if pv_k.denominator == 1 and pv_k >= 0 and all(gv.denominator == 1 and gv >= 0 for gv in gvs_k):
-                        exact_q_by_fsig[fsig_k] = (int(pv_k), [int(gv) for gv in gvs_k])
-                        continue
+                        g_ints = [int(gv) for gv in gvs_k]
+                        if not op_k.measure_term or op_k.missing in {"zero", "reject"}:
+                            exact_q_by_fsig.setdefault(fsig_k, (int(pv_k), g_ints))
+                        cur_lb = valid_lb_by_fsig.get(fsig_k)
+                        valid_lb_by_fsig[fsig_k] = (
+                            g_ints if cur_lb is None else [max(a, b) for a, b in zip(cur_lb, g_ints, strict=True)]
+                        )
                 if isinstance(red_states, dict) and isinstance(red_states.get(oid_k), dict):
                     st_k = red_states[oid_k]
                     pst_k, gsts_k = st_k.get("parent"), st_k.get("groups")
@@ -1158,7 +1176,13 @@ class CompositeExecutionResultV3(Contract):
                         and len(gsts_k) == len(parts)
                         and all(isinstance(gs, dict) and type(gs.get("qualified")) is int for gs in gsts_k)
                     ):
-                        exact_q_by_fsig[fsig_k] = (pst_k["qualified"], [gs["qualified"] for gs in gsts_k])
+                        exact_q_by_fsig.setdefault(fsig_k, (pst_k["qualified"], [gs["qualified"] for gs in gsts_k]))
+                        if all(type(gs.get("valid")) is int for gs in gsts_k):
+                            gv_ints = [gs["valid"] for gs in gsts_k]
+                            cur_lb = valid_lb_by_fsig.get(fsig_k)
+                            valid_lb_by_fsig[fsig_k] = (
+                                gv_ints if cur_lb is None else [max(a, b) for a, b in zip(cur_lb, gv_ints, strict=True)]
+                            )
             # Reserved "__unknown__" cannot appear on any group term directly bound on a positive-support fact.
             for idx, row in enumerate(parts):
                 row_groups = row.get("groups") if isinstance(row.get("groups"), dict) else {}
@@ -1403,6 +1427,13 @@ class CompositeExecutionResultV3(Contract):
                                 else:
                                     ex_p_q, ex_g_qs = 0, []
                                     has_exact_q = False
+                                sibling_lb = valid_lb_by_fsig.get(fsig_cur)
+                                group_q_lo = [
+                                    ex_g_qs[i]
+                                    if has_exact_q
+                                    else max(int(part_vals[i]), sibling_lb[i] if sibling_lb is not None else 0)
+                                    for i in range(len(parts))
+                                ]
                                 u_sup_active = (
                                     sum(ex_g_qs[idx] for idx in unknown_indices if part_vals[idx] >= 1)
                                     if has_exact_q
@@ -1413,16 +1444,12 @@ class CompositeExecutionResultV3(Contract):
                                     )
                                 )
                                 has_u_upper = has_exact_q or has_all_sups
-                                q_lower = ex_p_q if has_exact_q else sum(int(pv_j) for pv_j in part_vals)
-                                u_q_lower = (
-                                    sum(ex_g_qs[idx] for idx in unknown_indices)
-                                    if has_exact_q
-                                    else sum(int(part_vals[idx]) for idx in unknown_indices)
-                                )
+                                q_lower = ex_p_q if has_exact_q else sum(group_q_lo)
+                                u_q_lower = sum(group_q_lo[idx] for idx in unknown_indices)
                                 non_u_q_lower = (
                                     ex_p_q - u_q_lower
                                     if has_exact_q
-                                    else sum(int(part_vals[j]) for j in range(len(parts)) if j not in set(unknown_indices))
+                                    else sum(group_q_lo[j] for j in range(len(parts)) if j not in set(unknown_indices))
                                 )
                                 feasible = False
                                 for has_lit in (False, True):

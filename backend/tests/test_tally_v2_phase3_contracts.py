@@ -3031,3 +3031,150 @@ async def test_phase3_hybrid_root_closure_and_complex_grouped_reconciliation(tmp
             child_results={rel_f4.release_id: res_f4.model_copy(update={"parent_total": "6", "parent_operands": {"od": "2", "oc": "4"}})},
             watermark_closure=cl_f4_6,
         )
+
+    # 12. R1b Phase 3.0.33 regressions:
+    # (a) Filtered COUNT(amount, missing=skip) sibling valid lower bounds (supports 2/2/2, valid 2/2/1, U=2 -> 8->7 MUST FAIL!)
+    # (b) Identical operand-specific RuleLayers on DISTINCT(dept) and COUNT(*) match by effective predicate window!
+    from app.tally.v2_contracts import RuleLayer
+    con9 = sqlite3.connect(db)
+    con9.execute("CREATE TABLE f_staff6 (d DATE, sid TEXT, reg TEXT, amt NUMERIC, wm TEXT)")
+    con9.executemany(
+        "INSERT INTO f_staff6 VALUES (?,?,?,?,?)",
+        [
+            ("2026-01-01", "s11", "east", 10, "2026-01-04 09:00:00"),
+            ("2026-01-01", "s14", "east", 20, "2026-01-04 09:00:00"),
+            ("2026-01-02", "s12", "east", 30, "2026-01-04 09:00:00"),
+            ("2026-01-02", "s15", "east", 40, "2026-01-04 09:00:00"),
+            ("2026-01-03", "s13", "east", 50, "2026-01-04 09:00:00"),
+            ("2026-01-03", "s16", "east", None, "2026-01-04 09:00:00"),
+        ],
+    )
+    con9.execute("INSERT INTO dim_dept_null VALUES ('s15', NULL)")
+    con9.commit()
+    con9.close()
+    gloss_f6 = BusinessGlossary(terms={
+        **gloss_f4.terms,
+        "amt": GlossaryTerm(term_id="amt", display_name="数值", kind="measure", value_kind="number", unit=""),
+    })
+    g_f6 = DefinitionGraph(
+        lifecycle="published", object_id="c_f6_skip", name="过滤去重加跳过计数", owner="o", unit="",
+        glossary=gloss_f6,
+        facts={"fc": FactSpec(fact_id="fc", label="员工事实", day_term="day", grain_terms=["sid"])},
+        operands={
+            "od": OperandSpec(operand_id="od", label="去重", fact_id="fc", op="distinct", measure_term="dept", missing="zero", where=flt_reg),
+            "oc": OperandSpec(operand_id="oc", label="有效计数", fact_id="fc", op="count", measure_term="amt", missing="skip", where=flt_reg),
+        },
+        formulas={"out": FormulaNode(node_id="out", label="合计", op="add", inputs=["od", "oc"])},
+        output="out",
+        assurance=AssurancePolicy(batch_controls=[BatchControlRef(source_id="src1", fact_id="fc", table="f_staff6", watermark_column="wm")]),
+        binding=PhysicalBindingV2(
+            calendar=cal,
+            facts={"fc": FactBindingV2(fact_id="fc", source_id="src1", table="f_staff6", day_column="d", term_columns={"day": "d", "sid": "sid", "reg": "reg", "amt": "amt"})},
+            relations={
+                "e_dept": EntityRelation(
+                    edge_id="e_dept", from_fact="fc", role="dept", to_source_id="src1", to_table="dim_dept_null",
+                    join_keys=[("sid", "sid")], cardinality="N:1", temporal_mode="static",
+                    unmatched_policy="unknown_member", exposed_terms={"dept": "dept_txt"},
+                )
+            },
+        ),
+    )
+    rel_f6 = ReleaseWrapperV2(release_id="rel_f6", space_id="workspace", version=1, definition=g_f6, fingerprint=digest(g_f6.wire()))
+    pg_f6 = DefinitionGraph(
+        lifecycle="published", object_id="p_f6_skip", name="父过滤跳过", owner="o", unit="",
+        glossary=gloss_f6, facts={}, operands={},
+        formulas={"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_f6.release_id, object_id="c_f6_skip", version=1, fingerprint=rel_f6.fingerprint))},
+        output="c", binding=PhysicalBindingV2(calendar=cal),
+    )
+    rel_p_f6 = ReleaseWrapperV2(release_id="rel_p_f6", space_id="workspace", version=1, definition=pg_f6, fingerprint=digest(pg_f6.wire()))
+    dag_f6 = MetricDagBundle(parent_release=rel_p_f6, resolved_releases={rel_f6.release_id: rel_f6}, topological_releases=[rel_f6.release_id], dependency_digest=_metric_dag_digest(rel_p_f6, {rel_f6.release_id: rel_f6}, [rel_f6.release_id]))
+    res_f6 = await exe.run(
+        g_f6,
+        ExecutionRequestV2(release_id=rel_f6.release_id, purpose="explore", period=period_m3, groups=["day", "dept"], requested_assurance="L2"),
+        release_fingerprint=rel_f6.fingerprint,
+    )
+    assert res_f6.parent_total == "8"
+    dep_f6 = MetricDependencyPin(
+        release_id=rel_f6.release_id, object_id="c_f6_skip", version=1,
+        release_fingerprint=rel_f6.fingerprint, graph_fingerprint=digest(g_f6.wire()),
+        referenced_nodes=[f"{rel_p_f6.release_id}:c"], unit="", achieved_level="L2",
+        source_pins=res_f6.replay_material["source_pins"], latest_closed_watermark=wm_m3, parent_total="8",
+    )
+    cl_f6 = CommonWatermarkClosure(
+        parent_release_id=rel_p_f6.release_id, parent_fingerprint=rel_p_f6.fingerprint, period=period_m3, calendar=cal,
+        dependencies=[dep_f6], common_watermark=wm_m3, minimum_achieved_level="L2",
+    )
+    pr_f6 = ExecutionResultV2(
+        plan_id="p" * 32, parent_total="8",
+        full_partitions=[{"groups": r["groups"], "members": r["members"], "value": r["value"]} for r in res_f6.full_partitions],
+        assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+        replay_material={
+            "release_id": rel_p_f6.release_id, "release_fingerprint": rel_p_f6.fingerprint,
+            "graph_fingerprint": digest(pg_f6.wire()), "period": period_m3.wire(),
+            "actor_domain": res_f6.replay_material["actor_domain"], "groups": ["day", "dept"],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": res_f6.replay_material["source_pins"], "metric_ref_values": {"c": "8"},
+        },
+    )
+    assert CompositeExecutionResultV3(dag=dag_f6, parent_result=pr_f6, child_results={rel_f6.release_id: res_f6}, watermark_closure=cl_f6).parent_result.parent_total == "8"
+    pr_f6_7 = pr_f6.model_copy(update={"parent_total": "7", "replay_material": {**pr_f6.replay_material, "metric_ref_values": {"c": "7"}}})
+    cl_f6_7 = cl_f6.model_copy(update={"dependencies": [dep_f6.model_copy(update={"parent_total": "7"})]})
+    with pytest.raises(ValidationError, match="关联证明可行范围"):
+        CompositeExecutionResultV3(
+            dag=dag_f6, parent_result=pr_f6_7,
+            child_results={rel_f6.release_id: res_f6.model_copy(update={"parent_total": "7", "parent_operands": {"od": "2", "oc": "5"}})},
+            watermark_closure=cl_f6_7,
+        )
+
+    # (b) Moving the identical filter into separate operand-specific RuleLayers MUST still match and reject 7->6!
+    g_f4_rl = g_f4.model_copy(update={
+        "object_id": "c_f4_rl",
+        "operands": {
+            "od": g_f4.operands["od"].model_copy(update={"where": None}),
+            "oc": g_f4.operands["oc"].model_copy(update={"where": None}),
+        },
+        "rule_layers": [
+            RuleLayer(layer_id="rl_od", target_scope="od", provenance_ref="doc_od", predicate=flt_reg),
+            RuleLayer(layer_id="rl_oc", target_scope="oc", provenance_ref="doc_oc", predicate=flt_reg),
+        ],
+    })
+    rel_f4_rl = ReleaseWrapperV2(release_id="rel_f4_rl", space_id="workspace", version=1, definition=g_f4_rl, fingerprint=digest(g_f4_rl.wire()))
+    pg_f4_rl = pg_f4.model_copy(update={
+        "object_id": "p_f4_rl",
+        "formulas": {"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_f4_rl.release_id, object_id="c_f4_rl", version=1, fingerprint=rel_f4_rl.fingerprint))},
+    })
+    rel_p_f4_rl = ReleaseWrapperV2(release_id="rel_p_f4_rl", space_id="workspace", version=1, definition=pg_f4_rl, fingerprint=digest(pg_f4_rl.wire()))
+    dag_f4_rl = MetricDagBundle(parent_release=rel_p_f4_rl, resolved_releases={rel_f4_rl.release_id: rel_f4_rl}, topological_releases=[rel_f4_rl.release_id], dependency_digest=_metric_dag_digest(rel_p_f4_rl, {rel_f4_rl.release_id: rel_f4_rl}, [rel_f4_rl.release_id]))
+    res_f4_rl = await exe.run(
+        g_f4_rl,
+        ExecutionRequestV2(release_id=rel_f4_rl.release_id, purpose="explore", period=period_m3, groups=["day", "dept"], requested_assurance="L2"),
+        release_fingerprint=rel_f4_rl.fingerprint,
+    )
+    dep_f4_rl = MetricDependencyPin(
+        release_id=rel_f4_rl.release_id, object_id="c_f4_rl", version=1,
+        release_fingerprint=rel_f4_rl.fingerprint, graph_fingerprint=digest(g_f4_rl.wire()),
+        referenced_nodes=[f"{rel_p_f4_rl.release_id}:c"], unit="", achieved_level="L2",
+        source_pins=res_f4_rl.replay_material["source_pins"], latest_closed_watermark=wm_m3, parent_total="6",
+    )
+    cl_f4_rl = CommonWatermarkClosure(
+        parent_release_id=rel_p_f4_rl.release_id, parent_fingerprint=rel_p_f4_rl.fingerprint, period=period_m3, calendar=cal,
+        dependencies=[dep_f4_rl], common_watermark=wm_m3, minimum_achieved_level="L2",
+    )
+    pr_f4_rl = ExecutionResultV2(
+        plan_id="p" * 32, parent_total="6",
+        full_partitions=[{"groups": r["groups"], "members": r["members"], "value": r["value"]} for r in res_f4_rl.full_partitions],
+        assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+        replay_material={
+            "release_id": rel_p_f4_rl.release_id, "release_fingerprint": rel_p_f4_rl.fingerprint,
+            "graph_fingerprint": digest(pg_f4_rl.wire()), "period": period_m3.wire(),
+            "actor_domain": res_f4_rl.replay_material["actor_domain"], "groups": ["day", "dept"],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": res_f4_rl.replay_material["source_pins"], "metric_ref_values": {"c": "6"},
+        },
+    )
+    with pytest.raises(ValidationError, match="关联证明可行范围"):
+        CompositeExecutionResultV3(
+            dag=dag_f4_rl, parent_result=pr_f4_rl,
+            child_results={rel_f4_rl.release_id: res_f4_rl.model_copy(update={"parent_total": "6", "parent_operands": {"od": "2", "oc": "4"}})},
+            watermark_closure=cl_f4_rl,
+        )
