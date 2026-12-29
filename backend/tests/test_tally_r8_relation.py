@@ -220,6 +220,17 @@ async def test_counterevidence_is_specific_to_the_endpoints(study, case, grounde
         assert any(d["path"].startswith("roster") for d in checks["differences"])
     else:
         check_result(saved, members, amounts)
+        # Independent expectations for the synthetic declaration itself. Reversing
+        # a counterexample cannot restore a missing affirmative declaration.
+        x, y = plan["fact"]["keys"][-1], plan["roster"]["keys"][-1]
+        forward = f"T1 {x} 对应 T2 {y}。"
+        reverse = f"T2 {y} 对应 T1 {x}。"
+        assert saved["materials"].count(forward) == int(case not in {"no_link", "reversed_link"})
+        assert saved["materials"].count(reverse) == int(case == "reversed_link")
+        if case in {"unrelated", "reversed_link", "no_link"}:
+            assert f"T2 {x} 不对应 T1 {y}。" in saved["materials"]
+        if case == "reversed_counter":
+            assert f"T1 {y} 不对应 T2 {x}。" in saved["materials"]
     if grounded:
         assert bool(checks["differences"]) is (case == "wrong_ref")
         if case == "wrong_ref":
