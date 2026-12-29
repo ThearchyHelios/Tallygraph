@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field, StrictBool, StrictInt, model_validator
+from pydantic import Field, StrictBool, StrictInt, StringConstraints, model_validator
 from sqlalchemy import select, update
 
 from app.data.engine import masked_columns
@@ -14,7 +14,7 @@ from app.db.models_tally import TallyEvent, TallyStudy
 
 from ..contracts import Contract, Json, Member, Refusal, digest, require
 from ..tse import reader
-from ..tsm.binding import Calendar, FactBinding, Table, TableRef
+from ..tsm.binding import FactBinding, Table, TableRef
 from ..tsm.knowledge import Proposal
 from ..tsm import graph, predicates
 from . import agent, learn_completeness, learn_eligibility, learn_registration, learn_signing, learning_turn
@@ -36,7 +36,7 @@ class Permission(Contract):
 
 class Begin(Permission):
     observed_only: StrictBool = False
-    materials: str = Field(min_length=5, max_length=24000)
+    materials: Annotated[str, StringConstraints(strip_whitespace=False, min_length=5, max_length=24000)]
     zone: str = Field(min_length=1, max_length=80)
     sources: list[Source] = Field(min_length=1, max_length=12)
 
@@ -435,11 +435,10 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
 
 
 async def begin(s, p, request: Begin):
+    from . import learn_preflight
+
     manager(p)
-    try:
-        calendar = Calendar(zone=request.zone)
-    except ValueError:
-        raise Refusal("unknown_zone", "请选择业务日历使用的 IANA 时区。") from None
+    calendar = learn_preflight.start(request)
     state = {"object": "m_" + new_id(), "tables": await tables(s, request.sources, p),
              "zone": calendar.zone, "materials": request.materials}
     if request.observed_only:

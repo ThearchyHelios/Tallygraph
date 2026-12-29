@@ -31,6 +31,12 @@ from agentlab_harness.agent import structured
 from app.tally.host import learning, learn_eligibility, learn_signing, learning_turn, trials
 from app.api import tally
 from app.data.engine import build_url
+from app.tally.host import learn_preflight
+for disabled in (True, False):
+    result = learn_preflight.inspect(learn_preflight.Request(version=learn_preflight.VERSION,
+                                    materials="source text", zone="UTC"), disable_hints=disabled)
+    assert result["qualifications"] == dict(submit=None, publish=None)
+    assert result["usage"] == dict(model_requests=0, source_reads=0, writes=0)
 assert Path(structured.__file__).resolve().is_relative_to(root / "packages" / "harness" / "src")
 for module in (learning, learn_eligibility, learn_signing, learning_turn, trials, tally):
     assert Path(module.__file__).resolve().is_relative_to(root / "backend" / "app")

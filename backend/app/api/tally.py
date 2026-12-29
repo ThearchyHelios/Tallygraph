@@ -18,7 +18,7 @@ from app.db.models_tally import (
 from app.tally.contracts import (
     AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, require,
 )
-from app.tally.host import learn_library
+from app.tally.host import learn_library, learn_preflight
 from app.tally.host import (
     actions, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
 )
@@ -455,6 +455,13 @@ async def learning_index(s: Session, p: Actor) -> Json:
                         "revision": task.revision})
     return {"providers": await agent.choices(s), "tasks": visible,
             "actions": await learning.learning_turn.actions(s, p)}
+
+
+@router.post("/learning/preflight")
+async def preflight_learning(body: learn_preflight.Request, p: Actor) -> Json:
+    """Inspect supplied inputs only. Never load a task or change its state."""
+    manager(p)
+    return learn_preflight.inspect(body)
 
 
 @router.post("/learning")

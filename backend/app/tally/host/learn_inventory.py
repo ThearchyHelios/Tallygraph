@@ -7,10 +7,13 @@ from ..contracts import Refusal, digest, require
 from . import learn_coverage
 
 
+def original(text):
+    return dict(kind="text", source_id="original", version=digest(text), complete=True,
+                shape=[len(text)], text=text)
+
+
 def _sources(state):
-    text = state["materials"]
-    yield dict(kind="text", source_id="original", version=digest(text), complete=True,
-               shape=[len(text)], text=text)
+    yield original(state["materials"])
     for answer in state.get("answers", []):
         text = answer["response"]
         yield dict(kind="text", source_id="answer-" + answer["action"], version=digest(answer),
