@@ -24,6 +24,9 @@ single_dispatch = ContextVar("provider_single_dispatch", default=False)
 # exact, private instance. Generic callers keep the ordinary name resolver.
 model_resolver = ContextVar("provider_model_resolver", default=None)
 
+# The SDK requires a constructor value even for a connection configured without authentication.
+SDK_KEY_PLACEHOLDER = "not-needed"
+
 
 class ModelSpec(BaseModel):
     """节点上对模型的请求。省略的字段会回退到 provider 默认值。"""
@@ -375,12 +378,17 @@ def build_chat_model(provider: Provider, spec: ModelSpec, *, binding=None) -> Ba
         raise ProviderNotConfigured(f"模型接入「{provider.name}」需要填写 Base URL",
                                     "请在「设置 → 模型接入」中填写", code="missing_base_url")
     # 很多本地服务（Ollama、vLLM）不校验 key，但 SDK 要求非空
-    kwargs["api_key"] = api_key or "not-needed"
+    kwargs["api_key"] = api_key or SDK_KEY_PLACEHOLDER
     if base_url:
         kwargs["base_url"] = base_url
     if extra.get("headers"):
         kwargs["default_headers"] = extra["headers"]
     if binding is not None:
+        if provider.kind == "openai_compatible" and not api_key:
+            if provider.api_key:
+                raise ProviderNotConfigured("未能读取已配置的模型凭据，不能改用无密钥接入。",
+                                            "请检查接入设置", code="unavailable_api_key")
+            binding.keyless = True
         kwargs.update(http_async_client=binding.client, openai_proxy=None)
     # 流式调用要服务方在流尾补一块用量（stream_options.include_usage）。ChatOpenAI 只在没填 base_url 时默认开，
     # 兼容接口都填了 base_url，于是一次运行上百次调用记成 0 token、0 美元——llm.end 读的 usage_metadata

@@ -99,6 +99,7 @@ class Binding:
         self.output = dict(turn.usage["learning_output"])
         self.stage = self.contract = self.expected = self.returned = None
         self.native = None
+        self.keyless = False
 
     def prepare(self, stage, prompt, tools=(), *, revision=None):
         """Only the host can select a stage and enumerate its permitted actions."""
@@ -178,6 +179,15 @@ class Binding:
             item = self.item
             require(item is not None and item["dispatched"] is False and factory.single_dispatch.get(),
                     "consent", _CONSENT)
+            if self.keyless:
+                # A constructor placeholder is not an authorization to transmit a bearer header.
+                # Reject unexpected credentials instead of falling back after an HTTP error.
+                headers = request.headers
+                require(headers.get_list("authorization") in ([], ["Bearer " + factory.SDK_KEY_PLACEHOLDER])
+                        and not any(k in headers for k in ("cookie", "x-api-key", "api-key", "proxy-authorization",
+                                                           "openai-organization", "openai-project")),
+                        "consent", _CONSENT)
+                headers.pop("authorization", None)
             try:
                 payload = json.loads(request.content, object_pairs_hook=learn_output._unique,
                                      parse_constant=learn_output._invalid_constant)
