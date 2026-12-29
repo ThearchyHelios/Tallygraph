@@ -369,7 +369,7 @@ class MetricRef(Contract):
 
     release_id: Member
     object_id: Key
-    version: int = Field(ge=1)
+    version: StrictInt = Field(ge=1)
     fingerprint: str = Field(min_length=16, max_length=128)
 
 
@@ -581,10 +581,20 @@ class DefinitionGraph(Contract):
                 continue
             fnode = self.formulas[nid]
             if fnode.op in ("add", "subtract"):
+                has_deferred_ref = any(
+                    c in self.formulas and self.formulas[c].op == "metric_ref" and not units[c]
+                    for c in fnode.inputs
+                )
                 child_units = {units[c] for c in fnode.inputs}
-                if len(child_units) > 1:
-                    raise ValueError(f"公式 {nid} 不能直接加减不同单位（{sorted(child_units)}）。")
-                inferred = next(iter(child_units))
+                if has_deferred_ref:
+                    declared = {u for u in child_units if u}
+                    if len(declared) > 1:
+                        raise ValueError(f"公式 {nid} 不能直接加减不同单位（{sorted(declared)}）。")
+                    inferred = next(iter(declared), "")
+                else:
+                    if len(child_units) > 1:
+                        raise ValueError(f"公式 {nid} 不能直接加减不同单位（{sorted(child_units)}）。")
+                    inferred = next(iter(child_units))
                 if fnode.unit and inferred and fnode.unit != inferred:
                     raise ValueError(f"公式 {nid} 声明单位 {fnode.unit} 与输入推导单位 {inferred} 不一致。")
                 units[nid] = fnode.unit or inferred
@@ -644,6 +654,10 @@ class DefinitionGraph(Contract):
                 raise ValueError("纯跨指标组合定义不得挂载局部 rule_layers，规则层须保留在子指标中。")
             if self.binding.facts or self.binding.relations:
                 raise ValueError("纯跨指标组合定义不得包含未使用的物理事实或关系绑定。")
+            if self.binding.workflow is not None:
+                raise ValueError("纯跨指标组合定义不得绑定工作流 WorkflowBindingV2。")
+            if self.evaluation_scope.population is not None:
+                raise ValueError("纯跨指标组合定义不得挂载局部总体筛选 evaluation_scope.population。")
 
         # 1. Exact dict key == embedded id checks
         for fid, fact in self.facts.items():
@@ -867,7 +881,7 @@ class ReleaseWrapperV2(Contract):
 
     release_id: Member
     space_id: str = Field(min_length=1, max_length=96)
-    version: int = Field(ge=1)
+    version: StrictInt = Field(ge=1)
     definition: DefinitionGraph
     fingerprint: str = Field(min_length=16, max_length=128)
     legacy_format: Literal["tallygraph/1", "tallygraph/scoped-2"] | None = None

@@ -58,15 +58,15 @@ PYTHONPATH="$PWD/packages/harness/src:$PWD/backend" /Users/yilunjiang/llmplaygro
   - `docs/tallygraph/tsm2/*`
 - **Codex-P3-W1 (Cross-Metric DAG Compiler + Linked Shapley + Goal-Driven TAE Planner + Axis/Multi-Dim Discovery)**:
   - Create: `backend/app/tally/tsm/metrics.py`, `backend/app/tally/tae/planner.py`
-  - Own: `backend/app/tally/tsm/{evaluation.py, capabilities.py, identity.py, glossary.py, ir.py}`, `backend/app/tally/tae/{formula.py, axes.py, search.py, analysis.py, requirements.py, contributions.py}`
+  - Own: `backend/app/tally/tsm/{evaluation.py, capabilities.py, identity.py, glossary.py, ir.py}`, `backend/app/tally/tae/{formula.py, axes.py, search.py, analysis.py, requirements.py, contributions.py, version.py}`
   - Tests: `backend/tests/test_tally_p3_metrics_planner_discovery.py`
 - **Codex-P3-W2 (TSE Cross-Metric Composite Execution + Common Watermark Closure + Complex States 3-DB Parity + Batched Pushdown)**:
   - Create: `backend/app/tally/tse/composite.py`
-  - Own: `backend/app/tally/tse/{planner_v2.py, pushdown.py, executor_v2.py, assurance.py, aggregate.py, database.py, facts.py, planning.py, projection.py, reader.py}`
+  - Own: `backend/app/tally/tse/{planner_v2.py, pushdown.py, executor_v2.py, assurance.py, aggregate.py, database.py, facts.py, planning.py, projection.py, reader.py, rollup.py}`
   - Tests: `backend/tests/test_tally_p3_tse_composite_complex.py`
 - **Codex-P3-W3 (Active Learning 2.3 — Composite MetricRef Proposals & Blind Verification)**:
-  - Own: `backend/app/tally/tsm/knowledge.py`, `backend/app/tally/host/{learn_tasks.py, learn_native.py, learn_output.py, active_learning.py, learn_inquiry.py, learn_reextract.py, learning_checks.py, learn_preflight.py, learn_protocol.py}`
+  - Own: `backend/app/tally/tsm/knowledge.py`, `backend/app/tally/host/{learning.py, learning_turn.py, learn_tasks.py, learn_native.py, learn_output.py, active_learning.py, learn_inquiry.py, learn_reextract.py, learning_checks.py, learn_preflight.py, learn_protocol.py, learn_inventory.py, learn_guard_reads.py, learn_coverage.py}`
   - Tests: `backend/tests/test_tally_p3_active_learning_composite.py`
-- **Codex-P3-W4 (Host Governance/Service/API for Composite, Planning & Discovery + SDK & Frontend UI)**:
-  - Own: `backend/app/tally/host/{governance.py, service.py, records.py, actions.py, access.py, learn_registration.py, learn_signing.py, trials.py, versions.py}`, `backend/app/api/tally.py`, `packages/sdk-ts/src/tally.ts`, `frontend/src/pages/tally/*`
+- **Codex-P3-W4 (Host Governance/Service/API for Composite, Planning & Discovery + Snapshot Retention + SDK & Frontend UI)**:
+  - Own: `backend/app/tally/host/{governance.py, service.py, records.py, actions.py, access.py, learn_registration.py, learn_signing.py, learn_completeness.py, learn_eligibility.py, trials.py, versions.py, revision.py}`, `backend/app/data/table_versions.py`, `backend/app/api/tally.py`, `packages/sdk-ts/src/tally.ts`, `frontend/src/pages/tally/*`
   - Tests: `backend/tests/test_tally_p3_host_api_ui.py`
