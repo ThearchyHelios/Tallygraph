@@ -236,10 +236,30 @@ def _distinct_key(kind, raw):
     if kind == "boolean":
         return False if raw is None else boolean_value(raw)
     # The missing sentinel for text is distinct from the literal string "0".
-    return type(raw), raw
+    return ("null_zero", 0) if raw is None else (type(raw).__name__, raw)
 
 
-def _check_distinct(graph, op, groups, rows, column, supports, weights, state):
+def _unknown_distinct_keys(value, missing, cell, has_unmatched_supply):
+    """A matched NULL and an unmatched literal share one display group."""
+    if cell is not None:
+        literal = cell["valid"] > 0
+        require(not literal or has_unmatched_supply, "partition_gap", "未知分组无未匹配关联行却存在非空计数。")
+        null_zero = cell["valid"] < cell["qualified"] and missing == "zero"
+    elif has_unmatched_supply:
+        # Pre-state receipts can prove both keys only with cardinality two.
+        literal = value >= 1
+        null_zero = value == 2 and missing == "zero"
+    else:
+        literal = False
+        null_zero = value == 1 and missing != "skip"
+    require(value == int(literal) + int(null_zero), "partition_gap", "未知分组的去重基数与有效行数冲突。")
+    if literal:
+        yield "str", UNKNOWN_MEMBER
+    if null_zero:
+        yield "null_zero", 0
+
+
+def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *, join_proofs=None):
     total, *parts = column
     limits = weights if weights is not None else supports
     require(all(v.denominator == 1 and 0 <= v <= n and (weights is None or bool(v) == bool(n))
@@ -252,19 +272,26 @@ def _check_distinct(graph, op, groups, rows, column, supports, weights, state):
     if op.measure_term in groups:
         kind = graph.glossary.terms[op.measure_term].value_kind
         is_lookup_term = op.measure_term not in graph.binding.facts[op.fact_id].term_columns
-        supplied_unknown_literal = is_lookup_term and kind in {"text", "identity", "code"} and any(
-            edge.from_fact == op.fact_id and op.measure_term in edge.exposed_terms
-            and edge.unmatched_policy == "unknown_member" for edge in graph.binding.relations.values()
+        unknown_member_edges = {
+            edge.edge_id for edge in graph.binding.relations.values()
+            if edge.from_fact == op.fact_id and op.measure_term in edge.exposed_terms
+            and edge.unmatched_policy == "unknown_member"
+        } if is_lookup_term and kind in {"text", "identity", "code"} else set()
+        has_unmatched_supply = not join_proofs or any(
+            jp.edge_id in unknown_member_edges and jp.unmatched_rows > 0 for jp in join_proofs
         )
         keys = set()
         for idx, (row, value) in enumerate(zip(rows, parts, strict=True)):
             raw = row["groups"][op.measure_term]
+            cell = state["groups"][idx] if state is not None else None
+            if unknown_member_edges and raw == UNKNOWN_MEMBER:
+                keys.update(_unknown_distinct_keys(value, op.missing, cell, has_unmatched_supply))
+                continue
             # Undo the display label only for the lookup's missing operand.
             # Its zero can coincide with a real 0 or False in another group.
-            if is_lookup_term and not supplied_unknown_literal and raw == UNKNOWN_MEMBER:
+            if is_lookup_term and raw == UNKNOWN_MEMBER:
                 raw = None
-            if state is not None:
-                cell = state["groups"][idx]
+            if cell is not None:
                 if raw is None:
                     require(cell["valid"] == 0, "partition_gap", "缺失分组的 valid 计数必须为 0。")
                 else:
@@ -278,7 +305,8 @@ def _check_distinct(graph, op, groups, rows, column, supports, weights, state):
         require(total == len(keys), "partition_gap", "父去重基数与可见有效分组成员去重数不一致。")
 
 
-def verify_reductions(graph, groups, parent, supports, rows, states, *, period=None, rule_schedules=None):
+def verify_reductions(graph, groups, parent, supports, rows, states, *, period=None, rule_schedules=None,
+                      fact_proofs=None):
     """Cross-check independent parent and unmasked cells, including pre-state receipts."""
     required = {oid for oid, op in graph.operands.items() if op.op not in {"sum", "count"}}
     if states is not None:
@@ -313,8 +341,9 @@ def verify_reductions(graph, groups, parent, supports, rows, states, *, period=N
             if op.op == "distinct":
                 # An all-null skip reduction would have been refused. If valid
                 # is unavailable, qualified still bounds the cardinality.
+                proof = fact_proofs.get(fid) if fact_proofs else None
                 _check_distinct(graph, op, groups, rows, column, sizes, weights or qualified,
-                                states[oid] if states else None)
+                                states[oid] if states else None, join_proofs=proof.join_proofs if proof else None)
                 continue
             if op.op in {"min", "max", "avg", "latest"} and weights is not None:
                 require(all(n > 0 for n in weights), "partition_gap", f"{oid} 缺少有效计入行。")
@@ -335,7 +364,8 @@ def verify_reductions(graph, groups, parent, supports, rows, states, *, period=N
                 _check_latest(graph, op, groups, rows, total, parts, states[oid] if states else None, period)
 
 
-def align_v2(graph, facts, groups, raw_counts, *, reduction_states=None, period=None, rule_schedules=None):
+def align_v2(graph, facts, groups, raw_counts, *, reduction_states=None, period=None, rule_schedules=None,
+             fact_proofs=None):
     """Outer-align only aggregate states and prove the full partition before D."""
     from .aggregate import evaluate_v2
 
@@ -385,7 +415,7 @@ def align_v2(graph, facts, groups, raw_counts, *, reduction_states=None, period=
             row["contribution"] = row["value"]
         rows.append(row)
     verify_reductions(graph, groups, parent, supports, rows, reduction_states,
-                      period=period, rule_schedules=rule_schedules)
+                      period=period, rule_schedules=rule_schedules, fact_proofs=fact_proofs)
     return exact(total), {k: exact(v) for k, v in parent.items()}, rows, supports
 
 

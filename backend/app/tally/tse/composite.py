@@ -403,6 +403,7 @@ def _verify_cells(graph, request, result):
         reduction_states=states,
         period=request.reference_period if material["side"] == "reference" else request.period,
         rule_schedules=material["rule_schedules"],
+        fact_proofs=result.assurance.fact_proofs,
     )
     shown, hidden = rollup.display_v2(graph, rows, request.display)
     require(

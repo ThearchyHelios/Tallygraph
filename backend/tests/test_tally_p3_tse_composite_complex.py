@@ -556,18 +556,16 @@ async def test_distinct_grouped_by_measure_counts_only_unique_qualified_visible_
     assert result.parent_total == "1"
 
 
-async def _static_distinct_lookup(db, cross, kind, policy):
+async def _static_distinct_lookup(db, cross, kind, policy, *, missing="zero"):
     await db.execute(
         "DELETE FROM {departments} WHERE dept <> 'new'",
         "ALTER TABLE {departments} ADD rank_n INTEGER",
         "UPDATE {departments} SET rank_n=0",
         "UPDATE {orders} SET staff=12 WHERE k=2",
     )
-    # Only a text-like unknown_member policy supplies an actual operand value.
-    supplied = policy == "unknown_member"
     data = _definition(
         db,
-        _op("distinct", "dept", missing="reject" if supplied else "zero"),
+        _op("distinct", "dept", missing=missing),
         roles=[("dept", "static")],
         cross=cross,
         unmatched=policy,
@@ -592,7 +590,8 @@ async def _static_distinct_lookup(db, cross, kind, policy):
 )
 async def test_distinct_static_lookup_keeps_display_groups_and_replays_typed_keys(db, cross, kind, policy, monkeypatch):
     supplied = policy == "unknown_member"
-    child = _release("staff", await _static_distinct_lookup(db, cross, kind, policy))
+    definition = await _static_distinct_lookup(db, cross, kind, policy, missing="reject" if supplied else "zero")
+    child = _release("staff", definition)
     dag = _bundle(_parent("root", {"level": child}), child)
     ex = await db.executor(cross=cross)
     q = request(release_id="root", groups=["dept"])
@@ -628,11 +627,95 @@ async def test_distinct_static_lookup_keeps_display_groups_and_replays_typed_key
         verify_composite_replay(CompositeExecutionResultV3.model_validate(result.wire()), q)
 
 
+@pytest.mark.parametrize("cross", [False, True], ids=["same-source", "cross-source"])
+@pytest.mark.parametrize("kind", ["text", "code", "identity"])
+@pytest.mark.parametrize("reference", [False, True], ids=["native", "reference"])
+async def test_unknown_member_matched_sql_null_binds_join_proof(db, cross, kind, reference, monkeypatch):
+    definition = await _static_distinct_lookup(db, cross, kind, "unknown_member")
+    await db.execute(
+        "UPDATE {departments} SET dept='HQ'",
+        "INSERT INTO {departments} (emp, dept) VALUES (12, NULL)",
+    )
+    child = _release("staff", definition)
+    dag = _bundle(_parent("root", {"level": child}), child)
+    q = request(release_id="root", groups=["dept"])
+    child_q = q.model_copy(update={"release_id": "staff"})
+    ex = await db.executor(cross=cross)
+    composite = await execute_composite(dag, q, executor=ex, force_reference_engine=reference)
+    result = composite.child_results["staff"]
+    assert result.replay_material["decision"]["engine"] == ("python_exact_ref" if reference else "hybrid_streaming")
+    assert result.assurance.fact_proofs["orders"].join_proofs[0].unmatched_rows == 0
+    for receipt in (result, composite.parent_result):
+        assert receipt.parent_total == "2"
+        assert {r["groups"]["dept"]: r["value"] for r in receipt.displayed_rows} == {"HQ": "1", "__unknown__": "1"}
+    index = next(i for i, row in enumerate(result.full_partitions) if row["dept"] == "__unknown__")
+    state = result.replay_material["reduction_states"]["distinct"]
+    assert state["parent"] == {"qualified": 3, "valid": 2}
+    assert state["groups"][index] == {"qualified": 1, "valid": 0}
+
+    _offline(monkeypatch)
+    for receipt in (result, _without_reductions(result, legacy=True)):
+        verify_replay_proofs(child.definition, child_q, receipt, release_fingerprint=child.fingerprint)
+    verify_composite_replay(CompositeExecutionResultV3.model_validate(composite.wire()), q)
+
+    # Counts still conserve and the distinct totals stay unchanged, but no join supplied a literal.
+    state["groups"][index]["valid"] = 1
+    state["parent"]["valid"] += 1
+    _reseal(result)
+    with pytest.raises(Refusal, match="无未匹配关联行"):
+        verify_replay_proofs(child.definition, child_q, result, release_fingerprint=child.fingerprint)
+    with pytest.raises(Refusal):
+        verify_composite_replay(composite, q)
+
+
+@pytest.mark.parametrize("missing, cardinality", [("zero", "2"), ("skip", "1")])
+async def test_unknown_member_matched_null_and_unmatched_literal_share_a_group(db, missing, cardinality):
+    definition = await _static_distinct_lookup(db, False, "code", "unknown_member", missing=missing)
+    await db.execute(
+        "INSERT INTO {departments} (emp, dept) VALUES (12, NULL)",
+        "UPDATE {orders} SET staff=13 WHERE k=3",
+    )
+    q = request(groups=["dept"])
+    result = await _parity(db, definition, q, decision="hybrid_streaming")
+    assert result.assurance.fact_proofs["orders"].join_proofs[0].unmatched_rows == 1
+    assert result.parent_total == str(1 + int(cardinality))
+    index = next(i for i, row in enumerate(result.full_partitions) if row["dept"] == "__unknown__")
+    assert result.full_partitions[index]["value"] == cardinality
+    state = result.replay_material["reduction_states"]["distinct"]
+    assert state["groups"][index] == {"qualified": 2, "valid": 1}
+    verify_replay_proofs(definition, q, _without_reductions(result, legacy=True))
+    if missing == "zero":
+        # Both rows claimed as literal would explain only one of the two keys.
+        state["groups"][index]["valid"] = 2
+        state["parent"]["valid"] += 1
+        _reseal(result)
+        with pytest.raises(Refusal, match="基数与有效行数冲突"):
+            verify_replay_proofs(definition, q, result)
+
+
 def _relabel_group(result, groups, index, term, label):
     for row in (result.full_partitions[index], result.displayed_rows[index]):
         row["members"][groups.index(term)] = row["groups"][term] = row[term] = label
     result.replay_material.update(parent_digest=_parent_digest(result), partition_digest=digest(result.full_partitions))
     _reseal(result)
+
+
+@pytest.mark.parametrize("missing, claimed", [("skip", "1"), ("zero", "2")])
+async def test_legacy_unknown_member_without_unmatched_rows_can_only_be_null(db, missing, claimed):
+    definition = await _static_distinct_lookup(db, False, "text", "unknown_member", missing=missing)
+    await db.execute("INSERT INTO {departments} (emp, dept) VALUES (12, 'other')")
+    q = request(groups=["dept"])
+    result = await _parity(db, definition, q, decision="hybrid_streaming")
+    assert result.assurance.fact_proofs["orders"].join_proofs[0].unmatched_rows == 0
+    verify_replay_proofs(definition, q, _without_reductions(result, legacy=True))
+    # The two facts in this group can support the claimed count, but the join cannot supply a literal.
+    index = next(i for i, row in enumerate(result.full_partitions) if row["dept"] == "new")
+    for row in (result.full_partitions[index], result.displayed_rows[index]):
+        row["operands"]["distinct"] = row["distinct"] = row["value"] = claimed
+    result.parent_total = result.parent_operands["distinct"] = str(1 + int(claimed))
+    _relabel_group(result, q.groups, index, "dept", "__unknown__")
+    with pytest.raises(Refusal, match="基数与有效行数冲突"):
+        verify_replay_proofs(definition, q, _without_reductions(result, legacy=True))
 
 
 @pytest.mark.parametrize("cross", [False, True], ids=["same-source", "cross-source"])

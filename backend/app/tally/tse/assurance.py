@@ -19,7 +19,7 @@ from . import aggregate, database, facts, rollup
 from .calendar import cut, instant_key, native_boundary, native_instant, native_key
 from .planner_v2 import branches, lower_dispatch, schedule_digests, validate_grain
 from .projection import boolean_encoding
-from .pushdown import FactSQL, SQL, choose, func, lower_verified_plan, validate_pins
+from .pushdown import SQL, FactSQL, choose, func, lower_verified_plan, validate_pins
 
 
 def trust_label(level):
@@ -874,7 +874,7 @@ def _verify_latest_days(op, state, daily):
         require(ends[day] <= count and remaining >= 0, "replay_proof", "最新时点与逐日实收计数不符。")
 
 
-def _verify_reductions(graph, groups, result, schedules, period):
+def _verify_reductions(graph, groups, result, schedules, period, *, fact_proofs=None):
     replay = result.replay_material
     legacy = _legacy_reductions(replay)
     if "reduction_version" in replay:
@@ -888,7 +888,8 @@ def _verify_reductions(graph, groups, result, schedules, period):
     try:
         require(result.parent_operands.keys() == graph.operands.keys(), "replay_proof", "父操作数范围不符。")
         rollup.verify_reductions(graph, groups, result.parent_operands, replay["parent_support"],
-                                 result.full_partitions, states, period=period, rule_schedules=replay["rule_schedules"])
+                                 result.full_partitions, states, period=period, rule_schedules=replay["rule_schedules"],
+                                 fact_proofs=fact_proofs)
         operands = {oid: number(result.parent_operands[oid]) for oid in graph.operands}
         for oid, op in graph.operands.items():
             value = operands[oid]
@@ -945,7 +946,8 @@ def verify_replay_proofs(graph, request, result, *, side="target", release_finge
             data.extend(inputs)
             aggregate_rows += rows
         read_counts = _verify_reads(reads, checks + data)
-        _verify_reductions(graph, request.groups, result, schedules, builders[0].branch.scan.period)
+        _verify_reductions(graph, request.groups, result, schedules, builders[0].branch.scan.period,
+                           fact_proofs=proofs)
         _verify_join_counts(graph, proofs, request.groups, result.full_partitions, read_counts)
         controls = {fid: proof.control_digest for fid, proof in proofs.items()}
         minimum = min(p.achieved_level for p in proofs.values())
