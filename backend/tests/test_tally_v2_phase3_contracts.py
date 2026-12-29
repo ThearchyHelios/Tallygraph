@@ -3557,3 +3557,71 @@ async def test_phase3_hybrid_root_closure_and_complex_grouped_reconciliation(tmp
                 child_results={rel_b.release_id: res_b.model_copy(update={"parent_total": bad_tot, "parent_operands": {"od": bad_od, "os": "30", "oa": "5"}})},
                 watermark_closure=cl_b_bad,
             )
+
+    # 16. R1b Phase 3.0.37 standalone contract regression: day1 HQ 10,-10 (zero avg, sup=2), day2 unmatched 20,-20 + filtered matched NULL (sup=3, U=2),
+    #     day3 matched NULL 30,0 (sup=2), SUM=30, AVG=5 (Q=6), N-U=5 => min_l_req=1 forces has_lit=True so DISTINCT 3->2 (38->37) MUST FAIL!
+    con13 = sqlite3.connect(db)
+    con13.execute("CREATE TABLE f_box_hq0 (d DATE, sid TEXT, reg TEXT, amt NUMERIC, wm TEXT)")
+    con13.executemany(
+        "INSERT INTO f_box_hq0 VALUES (?,?,?,?,?)",
+        [
+            ("2026-01-01", "s11", "east", 10, "2026-01-04 09:00:00"),
+            ("2026-01-01", "s14", "east", -10, "2026-01-04 09:00:00"),
+            ("2026-01-02", "s13", "east", 20, "2026-01-04 09:00:00"),
+            ("2026-01-02", "s16", "east", -20, "2026-01-04 09:00:00"),
+            ("2026-01-02", "s12", None, 99, "2026-01-04 09:00:00"),
+            ("2026-01-03", "s12", "east", 30, "2026-01-04 09:00:00"),
+            ("2026-01-03", "s15", "east", 0, "2026-01-04 09:00:00"),
+        ],
+    )
+    con13.commit()
+    con13.close()
+    g_hq0 = g_c3.model_copy(update={
+        "object_id": "c_box_hq0",
+        "operands": {
+            "od": g_c3.operands["od"],
+            "os": g_c3.operands["os"].model_copy(update={"domain": "signed"}),
+            "oa": g_c3.operands["oa"].model_copy(update={"domain": "signed"}),
+        },
+        "assurance": AssurancePolicy(batch_controls=[BatchControlRef(source_id="src1", fact_id="fc", table="f_box_hq0", watermark_column="wm")]),
+        "binding": g_c3.binding.model_copy(update={
+            "facts": {"fc": FactBindingV2(fact_id="fc", source_id="src1", table="f_box_hq0", day_column="d", term_columns={"day": "d", "sid": "sid", "reg": "reg", "amt": "amt"})}
+        }),
+    })
+    rel_hq0 = ReleaseWrapperV2(release_id="rel_box_hq0", space_id="workspace", version=1, definition=g_hq0, fingerprint=digest(g_hq0.wire()))
+    pg_hq0 = pg_c3.model_copy(update={
+        "object_id": "p_box_hq0",
+        "formulas": {"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_hq0.release_id, object_id="c_box_hq0", version=1, fingerprint=rel_hq0.fingerprint))},
+    })
+    rel_p_hq0 = ReleaseWrapperV2(release_id="rel_p_box_hq0", space_id="workspace", version=1, definition=pg_hq0, fingerprint=digest(pg_hq0.wire()))
+    dag_hq0 = MetricDagBundle(parent_release=rel_p_hq0, resolved_releases={rel_hq0.release_id: rel_hq0}, topological_releases=[rel_hq0.release_id], dependency_digest=_metric_dag_digest(rel_p_hq0, {rel_hq0.release_id: rel_hq0}, [rel_hq0.release_id]))
+    res_hq0 = await exe.run(g_hq0, ExecutionRequestV2(release_id=rel_hq0.release_id, purpose="explore", period=period_m3, groups=["day", "dept"], requested_assurance="L2"), release_fingerprint=rel_hq0.fingerprint)
+    assert res_hq0.parent_total == "38"
+    dep_hq0 = MetricDependencyPin(
+        release_id=rel_hq0.release_id, object_id="c_box_hq0", version=1,
+        release_fingerprint=rel_hq0.fingerprint, graph_fingerprint=digest(g_hq0.wire()),
+        referenced_nodes=[f"{rel_p_hq0.release_id}:c"], unit="", achieved_level="L2",
+        source_pins=res_hq0.replay_material["source_pins"], latest_closed_watermark=wm_m3, parent_total="38",
+    )
+    cl_hq0 = CommonWatermarkClosure(parent_release_id=rel_p_hq0.release_id, parent_fingerprint=rel_p_hq0.fingerprint, period=period_m3, calendar=cal, dependencies=[dep_hq0], common_watermark=wm_m3, minimum_achieved_level="L2")
+    pr_hq0 = ExecutionResultV2(
+        plan_id="p" * 32, parent_total="38",
+        full_partitions=[{"groups": r["groups"], "members": r["members"], "value": r["value"]} for r in res_hq0.full_partitions],
+        assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+        replay_material={
+            "release_id": rel_p_hq0.release_id, "release_fingerprint": rel_p_hq0.fingerprint,
+            "graph_fingerprint": digest(pg_hq0.wire()), "period": period_m3.wire(),
+            "actor_domain": res_hq0.replay_material["actor_domain"], "groups": ["day", "dept"],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": res_hq0.replay_material["source_pins"], "metric_ref_values": {"c": "38"},
+        },
+    )
+    assert CompositeExecutionResultV3(dag=dag_hq0, parent_result=pr_hq0, child_results={rel_hq0.release_id: res_hq0}, watermark_closure=cl_hq0).parent_result.parent_total == "38"
+    pr_hq0_37 = pr_hq0.model_copy(update={"parent_total": "37", "replay_material": {**pr_hq0.replay_material, "metric_ref_values": {"c": "37"}}})
+    cl_hq0_37 = cl_hq0.model_copy(update={"dependencies": [dep_hq0.model_copy(update={"parent_total": "37"})]})
+    with pytest.raises(ValidationError, match="关联证明可行范围"):
+        CompositeExecutionResultV3(
+            dag=dag_hq0, parent_result=pr_hq0_37,
+            child_results={rel_hq0.release_id: res_hq0.model_copy(update={"parent_total": "37", "parent_operands": {"od": "2", "os": "30", "oa": "5"}})},
+            watermark_closure=cl_hq0_37,
+        )

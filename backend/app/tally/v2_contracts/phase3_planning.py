@@ -1792,9 +1792,10 @@ class CompositeExecutionResultV3(Contract):
                                             if m_cap < 0:
                                                 ok_jp = False
                                                 break
+                                            min_l_req = max(0, q_lower - (n_in - u_unm))
                                             q_u_req = max(0, q_lower - non_u_q_upper) if non_u_hi_bounded else 0
                                             q_u_cap = (ex_p_q_opt - non_u_q_lower) if ex_p_q_opt is not None else None
-                                            if u_unm + m_cap < q_u_req or (q_u_cap is not None and q_u_cap < q_u_req):
+                                            if min_l_req > u_unm or u_unm + m_cap < q_u_req or (q_u_cap is not None and q_u_cap < q_u_req):
                                                 ok_jp = False
                                                 break
                                             # Exact assignment DP enforcing ALL of:
@@ -1830,6 +1831,7 @@ class CompositeExecutionResultV3(Contract):
                                                 if not (
                                                     saw_l0 == has_lit
                                                     and (op.missing == "skip" or saw_n0 == has_null)
+                                                    and att_l >= min_l_req
                                                     and att_q >= q_u_req
                                                 ):
                                                     ok_jp = False
@@ -1857,8 +1859,9 @@ class CompositeExecutionResultV3(Contract):
                                                     break
                                                 lo_a = max(0, tot_a - rem_m)
                                                 hi_a = rem_u
+                                                # min(u_unm, fl_hi0 + sum_b) >= min_l_req AND
                                                 # min(u_unm, fl_hi0 + sum_b) + min(m_cap, fm_hi0 + tot_b - sum_b) >= q_u_req
-                                                lo_b = max(0, q_u_req - m_cap - fl_hi0)
+                                                lo_b = max(0, min_l_req - fl_hi0, q_u_req - m_cap - fl_hi0)
                                                 hi_b = u_unm + fm_hi0 + tot_b - q_u_req
                                                 if lo_a > hi_a or lo_b > hi_b:
                                                     ok_jp = False
@@ -1957,7 +1960,10 @@ class CompositeExecutionResultV3(Contract):
                                                 if not any(
                                                     fl == has_lit
                                                     and (op.missing == "skip" or fn == has_null)
-                                                    and any(min(nlh + nmh, nqh) >= q_u_req for _, _, _, nlh, nmh, nqh in st_set)
+                                                    and any(
+                                                        nlh >= min_l_req and min(nlh + nmh, nqh) >= q_u_req
+                                                        for _, _, _, nlh, nmh, nqh in st_set
+                                                    )
                                                     for (fl, fn), st_set in gdp.items()
                                                 ):
                                                     ok_jp = False
