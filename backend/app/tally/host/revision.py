@@ -4,7 +4,7 @@ from __future__ import annotations
 from ..contracts import Contract, Member, digest, require
 from ..tse.request import Request
 from ..tsm.graph import Scoped
-from . import learning, probing, records, service
+from . import execution_view, learning, probing, records, service
 from .access import authorize, identity, manager
 
 
@@ -38,7 +38,9 @@ async def fork(s, p, uid, body):
                                 if c["name"] in asset["columns"]}
         asset["column_order"] = list(asset["columns"])
         tables[code] = asset
-    material = f"已发布的业务定义（版本 {rel.row.version}）：{m.name}，单位 {m.unit}。{program.rule.meaning}\n依据：{program.rule.quote}"
+    prefix = (f"已发布的业务定义（版本 {rel.row.version}）：{m.name}，单位 {m.unit}。"
+              f"{execution_view.describe(rel.d)[0]}\n原说明（仅供对照）：{program.rule.meaning}\n依据：")
+    material = prefix + program.rule.quote
     feedback = lead = None
     if body.analysis:
         row = (await records.load(s, p, body.analysis))[body.analysis]
@@ -55,9 +57,9 @@ async def fork(s, p, uid, body):
              "readers": d.binding.readers, "feedback": feedback, "lead": lead,
              "question": "请说明要纠正的业务决定，未涉及的规则沿用原版本。"}
     if body.refresh:
-        from app.ledger.docdraft import verify_quote
-        location = verify_quote(material, program.rule.quote)
-        require(location, "quotation", "未能还原批准的口径依据。")
+        # A repeated string in the displayed description is not the source quote.
+        location = (len(prefix), len(material))
+        require(program.rule.quote.strip(), "quotation", "未能还原批准的口径依据。")
         state.update(proposal={**{k: v for k, v in base.items() if k != "rule"},
                                "variants": [base["rule"]], "unresolved": [], "question": ""},
                      locations=[list(location)], probes=[], audit={"inherited": uid},
@@ -94,7 +96,7 @@ async def restate(s, p, uid, body):
               "fixed_groups": q.groups, "same_batch": old.sources == new.sources}
     if not body.plan_id:
         return {"plan": records.public_plan(planned.plan, builder=p.at_least("builder")), "origin": origin,
-                "before": old.rule.meaning, "after": new.rule.meaning}
+                "before": execution_view.describe(prior.d)[0], "after": execution_view.describe(rel.d)[0]}
     require(body.key, "no_key", "重述需要唯一的操作编号。")
     result = await service.execute(s, p, q, plan_id=body.plan_id, key=body.key, purpose="restate", origin=origin)
     return await records.present(s, p, result)

@@ -17,6 +17,7 @@ from ..tse.reader import domain
 from ..tsm.binding import Definition
 from ..tsm import graph
 from ..tsm.capabilities import restriction
+from . import execution_view
 
 
 def identity(p: Principal) -> str:
@@ -121,10 +122,11 @@ async def current_sources(s: AsyncSession, p: Principal, vector: Json) -> None:
 def descriptor(release: Release, p: Principal) -> Json:
     d, row, head = release.d, release.row, release.head
     m, b = d.model, d.binding
+    description, population = execution_view.describe(d)
     item = {**release.context, "learned": isinstance(d, graph.Scoped),
             "needs_types": isinstance(d, graph.Scoped) and not d.program.domains, "active": head.release_id == row.id, "paused": head.paused, "space_id": row.space_id,
             "object_id": m.object_id, "binding_key": b.key, "name": m.name, "aliases": m.aliases,
-            "description": m.description, "population": m.population, "owner": m.owner, "unit": m.unit,
+            "description": description, "population": population, "owner": m.owner, "unit": m.unit,
             "format": m.format, "digits": m.digits, "output": m.output, "basis": m.basis,
             "dimensions": {k: dim.wire() for k, dim in m.dimensions.items()},
             "calendar": b.calendar.wire(), "created_at": row.created_at.isoformat(), "uses": b.uses,

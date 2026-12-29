@@ -13,7 +13,7 @@ from ..tse.planning import bind
 from ..tae.requirements import contribution
 from ..tsm.graph import Scoped
 from ..tsm.predicates import conjunction
-from . import agent, intent_confirmation as confirmations, records
+from . import agent, execution_view, intent_confirmation as confirmations, records
 from .access import authorize, identity
 
 
@@ -246,11 +246,11 @@ def _explain(q, model):
     return explain(q, model)
 
 
-def title(q, model):
+def title(q, model, *, description=None):
     def period(w):
         return f"{w.start} 至 {w.end}（不含）"
 
-    lines = [model.name, model.description, "本期 " + period(q.period)]
+    lines = [model.name, model.description if description is None else description, "本期 " + period(q.period)]
     if q.reference:
         lines.append("对照 " + period(q.reference.period or q.period.previous()))
     lines.append("各期、各输入共同限定　" + _explain(q, model))
@@ -284,7 +284,7 @@ def _meaning(c, model):
             "replace": "替换前次整组条件", "connective": "无执行作用，须核对这里是否遗漏限定、否定或目标"}[c.use]
 
 
-def _preview(text, reading, q, rel, previous, prior, day, plan):
+def _preview(text, reading, q, rel, previous, prior, day, plan, *, legacy=False):
     model = rel.d.model
     routes = destinations(reading, q, model)
     segments, offset = [], 0
@@ -313,8 +313,11 @@ def _preview(text, reading, q, rel, previous, prior, day, plan):
                 inheritance.append("前次整组筛选")
     goal = "explain" if contribution(model) in q.operations else "compare" if q.reference else "value"
     scope = "所列筛选共同作用于每个实际期间及全部计算输入，不单独改写任一分量。"
-    summary = title(q, model)
-    summary.extend(["总体　" + model.population, scope])
+    visible = isinstance(rel.d, Scoped) and not legacy
+    description, population = (execution_view.describe(rel.d) if visible
+                               else (model.description, model.population))
+    summary = title(q, model, description=description)
+    summary.extend(["总体　" + population, scope])
     if model.unit:
         summary.append("单位　" + model.unit)
     for side, window in plan["windows"].items():
@@ -335,7 +338,7 @@ def _preview(text, reading, q, rel, previous, prior, day, plan):
     if inheritance:
         summary.append("沿用　" + "、".join(inheritance))
     summary.append("请核对所有未执行的片段、否定与限定范围。分段完整不能证明理解完整。")
-    execution = dict(metric=model.name, unit=model.unit, population=model.population,
+    execution = dict(metric=model.name, unit=model.unit, population=population,
                      windows=plan["windows"], clock=plan["clock"], comparison=comparison,
                      previous_scope=previous_scope, goal=goal, period=q.period.wire(),
                      reference=q.reference.wire() if q.reference else None,
@@ -344,6 +347,7 @@ def _preview(text, reading, q, rel, previous, prior, day, plan):
                      logic=_logic(q), scope=scope, operations=plan["required"], sources=plan["sources"],
                      path=plan["path"], inheritance=inheritance)
     return dict(schema=4, text=text, release_id=q.release_id, version=rel.row.version,
+                **({"execution_view": execution_view.VERSION} if visible else {}),
                 learned=isinstance(rel.d, Scoped), zone=rel.d.binding.calendar.zone, today=day,
                 previous=previous, segments=segments, summary=summary, execution=execution)
 
@@ -365,7 +369,8 @@ def _restore(trace, rel, sources):
     preview = trace["preview"]
     body = SimpleNamespace(text=preview["text"], source_ids=sources)
     q = assemble(reading, body, rel, old)
-    expected = _preview(body.text, reading, q, rel, trace["previous"], old, preview["today"], trace["binding"])
+    expected = _preview(body.text, reading, q, rel, trace["previous"], old, preview["today"], trace["binding"],
+                        legacy="execution_view" not in preview)
     require(expected == preview and trace["manifest"] == rel.row.fingerprint
             and trace["request_hash"] == digest(q.wire()) and trace["summary"] == expected["summary"]
             and trace["routes"] == destinations(reading, q, rel.d.model),
@@ -423,6 +428,8 @@ async def _resolve(s, p, body):
         return {"rejected": True}
     trace = row.details["proposal"]
     rel = await authorize(s, p, trace["preview"]["release_id"], purpose="explore")
+    require(not isinstance(rel.d, Scoped) or trace["preview"].get("execution_view") == execution_view.VERSION,
+            "stale_confirmation", "执行条件的展示已更新，请重新生成预览。", status=409)
     try:
         q = _restore(trace, rel, body.source_ids)
     except (agent.Repair, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
@@ -447,7 +454,7 @@ async def understand(s, p, body):
     context = {"原话": body.text,
                "可执行目标": "value 本期，compare 两期原值与变化，explain 还包含变化贡献。限定条件适用于全部实际期间及计算输入。",
                "目录": {
-                   k: [r.d.model.name, r.d.model.description, [v.label for v in r.d.model.dimensions.values()],
+                   k: [r.d.model.name, execution_view.describe(r.d)[0], [v.label for v in r.d.model.dimensions.values()],
                        {"业务时区": r.d.binding.calendar.zone, "今天": day,
                         "定义": "学习" if isinstance(r.d, Scoped) else "手工"}]
                    for k, (r, day, _) in options.items()}}
@@ -455,7 +462,7 @@ async def understand(s, p, body):
         prior_definition = next(iter(options.values()))[0].d
         if isinstance(prior_definition, Scoped):
             tree(previous)
-        context["前次"] = title(previous, prior_definition.model)
+        context["前次"] = title(previous, prior_definition.model, description=execution_view.describe(prior_definition)[0])
 
     async def interpret(obj):
         if isinstance(obj, dict) and set(obj) == {"question"} and isinstance(obj["question"], str) and obj["question"].strip():

@@ -217,7 +217,10 @@ export function ResultView({ result, builder, onDone, onRefresh, askRefresh }: {
     {result.version_analysis && <VersionResult result={result} />}
     {result.report && <Report result={result} enabled={enabled} />}
     {r.learned && <section className="tg-panel tg-stack"><h2>问题与证据范围</h2>
+      <p>本版执行结构　{r.description}</p>
       {result.request?.question && <p style={{ whiteSpace: 'pre-wrap' }}>原话　{result.request.question}</p>}
+      {(result.plan as Data)?.context?.intent?.summary && !(result.plan as Data)?.context?.intent?.preview?.execution_view &&
+        <p className="tg-warn">下列为当时保存的旧问数说明。旧版可能将文字说明列为总体，请另核原发布的执行条件。</p>}
       {(result.plan as Data)?.context?.intent?.summary?.map((s: string, i: number) => <p key={i}>{s}</p>)}
       {points.map((ep: Data) => {
         const proof = ep.coverage?.base?.obligation
