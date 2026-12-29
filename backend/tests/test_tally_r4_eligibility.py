@@ -5,7 +5,7 @@ import json
 import pytest
 
 from app.tally.contracts import Refusal, digest
-from app.tally.host import learn_eligibility as gate
+from app.tally.host import learn_dispositions, learn_eligibility as gate
 from app.tally.host import learn_registration as registry, learn_signing, learning, trials
 from app.tally.host.active_learning import without_hints
 from tests.m6_evidence import damaged, endpoints, invalid, run, source
@@ -32,7 +32,22 @@ def pair():
 
 
 async def opened(flow):
-    first = await start(flow, TEXT, program(), pair())
+    first = await run(flow, TEXT, program(), groups=[[table] for table in pair()])
+    assert (await reload_study(flow, first.view)).events == first.events
+    # Exercise the offer gate with both sides actually addressable, before tampering.
+    # No authority is fabricated. An offer is not registration or submission eligibility.
+    assert registry.eligible_offer(first.state, first.state["mandate"])
+    assert not first.offer["actions"]
+    sides = list(first.state["tables"].values())
+    receipts = first.state["trial"]["receipts"]
+    assert len(receipts) == len(sides) == 2
+    assert len({r["source_id"] for r in receipts}) == len({r["snapshot"] for r in receipts}) == 2
+    assert {(r["source_id"], r["snapshot"], r["domain"]) for r in receipts} == {
+        (t["source_id"], t["snapshot_id"], t["domain"]) for t in sides}
+    for key in ("source_id", "snapshot_id"):
+        mirror = deepcopy(first.state)
+        mirror["tables"]["T2"][key] = mirror["tables"]["T1"][key]
+        assert not registry.eligible_offer(mirror, mirror["mandate"])
     value, = first.results
     assert value["proof"]["complete"] and value["value"] == "2"
     assert first.view["progress"]["verification"]["trial_basis"]
@@ -147,6 +162,11 @@ def position(role, link, table):
 async def test_swapped_sources_wrong_key_order_and_indistinguishable_mirrors(interview, mistake):
     # Identical members and names do not establish independent roles.
     before = await opened(interview)
+    if mistake == "duplicate":
+        common = await start(interview, TEXT, program(), pair())
+        assert common.results[0]["value"] == before.results[0]["value"]
+        assert len(common.state["trial"]["receipts"]) == 1
+        assert not registry.eligible_offer(common.state, common.state["mandate"])
     typed = {a["label"]: a for a in before.options[0]["items"]}
     fact, roster = typed["correspondence"]["value"]
     assert [fact, roster] == [typed[x]["value"] for x in ("fact", "roster")]
@@ -271,6 +291,10 @@ async def test_old_observations_do_not_validate_a_changed_pair(interview):
 
 async def test_no_skipped_review_for_a_new_independent_obligation(interview):
     before = await opened(interview)
+    original = learn_dispositions.checklist(before.state, before.options[0])
+    assert not original["missing"] and not original["differences"]
+    initial, = original["paragraphs"]
+    assert initial["source"] == "original" and initial["text"] == TEXT
     request = interview.request(before, "另有一个尚待核实的应报范围", kind="need_evidence", scope="roster")
     interview.script(interview.plan)
     async with interview.sessions() as s:
@@ -279,6 +303,18 @@ async def test_no_skipped_review_for_a_new_independent_obligation(interview):
     after = await reload_study(interview, view)
     assert before.offer["issue_id"] != after.offer["issue_id"]
     assert after.state["inventory"]["version"] != before.state["inventory"]["version"]
+    current = learn_dispositions.checklist(after.state, after.options[0])
+    assert current["version"] != original["version"] and not current["missing"]
+    same, extra = current["paragraphs"]
+    assert same["text"] == TEXT and same["source"] == initial["source"]
+    answer, = after.state["answers"]
+    assert answer["issue_id"] == before.offer["issue_id"] and answer["prior_head"] == before.event["head"]
+    assert answer["answer_kind"] == "need_evidence" and answer["scope"] == "roster"
+    assert extra["source"] == "answer-" + answer["action"] and answer["action"] == after.event["action_id"]
+    assert extra["position"] == {"start": 0, "end": len(request.response)} and extra["text"] == request.response
+    pending, = current["differences"]
+    assert (pending["path"], pending["kind"]) == ("answers[0]", "unavailable")
+    assert pending["first"] is None and pending["second"] is None
     assert any(g["reason"] == "current_independent_basis_required" for g in after.state["inquiry"]["gaps"])
     assert registry.coverage(after.state) is None and not after.view["progress"]["can_submit"]
 
@@ -321,13 +357,18 @@ async def test_a_repair_requires_the_actual_refuted_prefix_and_authorized_extens
     for side in ("fact", "roster"):
         plan[side]["keys"] = ["rack"]
     probes = [dict(tool="check_identity", args=dict(table=t, keys=["rack"], day="stamp")) for t in ("T1", "T2")]
-    prior = await run(interview, text, plan, groups=[pair()], tools=probes)
+    prior = await run(interview, text, plan, groups=[[table] for table in pair()], tools=probes)
+    assert registry.eligible_offer(prior.state, prior.state["mandate"])
+    assert len(prior.state["trial"]["receipts"]) == 2
     assert prior.results[0]["issue"]["code"] == "population_gap"
     assert len(prior.view["probes"]) == 2
     for probe in prior.view["probes"]:
         assert probe["summary"]["uniqueness"] == "counterexample"
         assert probe["summary"]["duplicate_examples"] == [[DAY, "A"]]
     current = await run(interview, text, program())
+    assert registry.eligible_offer(current.state, current.state["mandate"])
+    assert current.state["tables"] == prior.state["tables"]
+    assert len(current.state["trial"]["receipts"]) == 2
     assert current.results[0]["value"] == "2" and current.results[0]["proof"]["complete"]
     assert prior.state["trial"]["rule"] != current.state["trial"]["rule"]
     # Check all prior coordinates, even when both new endpoints return the same members.

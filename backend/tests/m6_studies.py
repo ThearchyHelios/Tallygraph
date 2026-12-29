@@ -19,7 +19,7 @@ PERIOD = {"start": DAY, "end": "2037-03-12"}
 
 
 async def snapshot(flow, tables):
-    """Correspondence probes require both projections to belong to the same snapshot."""
+    """Materialize one synthetic upload. Separate calls produce separate source and snapshot IDs."""
     source_id, pin = new_id(), new_id()
     path = flow.folder / f"{pin}.sqlite"
     catalog = {}
@@ -70,7 +70,11 @@ async def reload_study(flow, view, kind="propose"):
             assert learn_eligibility.receipts_match(trial)
             assert trial["binding"] == trials._binding(row, trial)
             assert trial["rule"] == digest(view["proposal"])
-            assert {r["snapshot"] for r in trial["receipts"]} == {view["tables"]["T1"]["snapshot_id"]}
+            linked = [view["tables"][proposal["table"]]
+                      for role in ("fact", "roster") if (proposal := view["proposal"].get(role))]
+            assert linked
+            assert {(r["source_id"], r["snapshot"]) for r in trial["receipts"]} == {
+                (item["source_id"], item["snapshot_id"]) for item in linked}
         return Revision(view, row.state["learning_events"])
 
 
