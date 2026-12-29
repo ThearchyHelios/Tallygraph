@@ -13,6 +13,7 @@ invocation_decision: ContextVar[Callable | None] = ContextVar("structured_invoca
 # only the last two diagnostic entries. This does not expose model responses.
 invocation_trace: ContextVar[list | None] = ContextVar("structured_invocation_trace", default=None)
 accept_named_calls: ContextVar[bool] = ContextVar("structured_accept_named_calls", default=False)
+native_actions: ContextVar[bool] = ContextVar("structured_native_actions", default=False)
 
 
 class Repair(ValueError):

@@ -303,7 +303,8 @@ async def _investigate(state, turn, context, tools, finish, audit):
 
 async def run(s, p, state, consent, turn):
     from langchain_core.tools import tool
-    from agentlab_harness.dispatch import accept_named_calls, invocation_meter, invocation_trace
+    from agentlab_harness.dispatch import accept_named_calls, invocation_meter, invocation_trace, native_actions
+    from . import learn_output
     from .learning_turn import Turn
 
     # Never ask the provider or attempt a diagnostic read on an unreserved caller's behalf.
@@ -390,10 +391,14 @@ async def run(s, p, state, consent, turn):
     trace = []
     token = invocation_trace.set(trace)
     protocol = accept_named_calls.set(True)
+    native = turn.binding.output["format"] == learn_output.TOOLS
+    calls = native_actions.set(native)
     try:
         if steps <= 0:
             raise Refusal("agent_incomplete", "本任务模型步骤已用尽。")
         available = [tool(book.retrieve), *tools]
+        if native and not context["未展示起点"] and context["列[表，名称，物理类型]"]["下一列"] is None:
+            available = available[1:]
         if turn.binding.output["format"] == "json_schema" and not turn.share_values:
             available = available[:1]
         prompt = turn.binding.prepare("proposal", PROMPT, available)
@@ -419,6 +424,7 @@ async def run(s, p, state, consent, turn):
                      question="", progress=dict(status="error", reason="未取得完整的结构化提议。",
                                                 resume="核实剩余额度和接入后补充材料。"))
     finally:
+        native_actions.reset(calls)
         accept_named_calls.reset(protocol)
         invocation_trace.reset(token)
     state["retrievals"] = book.calls

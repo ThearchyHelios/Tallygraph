@@ -81,7 +81,8 @@ def account(item, message):
     stop = metadata.get("finish_reason") or metadata.get("stop_reason") or metadata.get("status")
     item["truncated"] = stop in ("length", "max_tokens", "incomplete", "model_context_window_exceeded")
     require(not item.get("truncated"), "model_truncated", "模型回复被截断，不能作为完整结果使用。")
-    require(stop in (None, "end_turn", "stop", "stop_sequence", "completed"),
+    require(stop in (None, "end_turn", "stop", "stop_sequence", "completed")
+            or (stop == "tool_calls" and item.get("format") == learn_output.TOOLS),
             "model_incomplete", "模型未返回可采用的完整结果。")
     require(not any(n is None for n in item.get("raw_usage", {}).values())
             and all(usage.get(k) is None or token_count(usage[k]) is not None for k in ("input_tokens", "output_tokens")),
@@ -97,10 +98,18 @@ class Binding:
         self.model = self.client = self.item = self.blocked = None
         self.output = dict(turn.usage["learning_output"])
         self.stage = self.contract = self.expected = self.returned = None
+        self.native = None
 
     def prepare(self, stage, prompt, tools=()):
         """Only the host can select a stage and enumerate its permitted actions."""
         self.stage = stage
+        if self.output["format"] == learn_output.TOOLS:
+            from .learn_native import Menu
+            self.native = Menu(self.turn, stage, tools)
+            if stage in ("independent", "inquiry"):
+                return prompt
+            return prompt + ("\n以当前原生函数菜单为准。每步调用一项，不写正文，也不单独返回 JSON。"
+                             "完整候选用 submit_proposal，映射用 key、value 对象数组，默认日期类型为 business_date。")
         if self.output["format"] != "json_schema":
             return prompt
         self.contract = learn_output.schema(stage, tools)
@@ -164,18 +173,30 @@ class Binding:
             item = self.item
             require(item is not None and item["dispatched"] is False and factory.single_dispatch.get(),
                     "consent", _CONSENT)
-            payload = json.loads(request.content)
+            try:
+                payload = json.loads(request.content, object_pairs_hook=learn_output._unique,
+                                     parse_constant=learn_output._invalid_constant)
+            except (TypeError, ValueError, RecursionError):
+                raise Refusal("consent", _CONSENT) from None
             paths = ["/v1/messages"] if self.anthropic else ["/chat/completions", "/responses"]
             require(request.method == "POST" and str(request.url) in [self.base_url + p for p in paths]
                     and request.headers.get("host") == request.url.netloc.decode("ascii")
                     and isinstance(payload, dict)
+                    and (self.native is not None) == (self.output["format"] == learn_output.TOOLS)
                     and digest(payload.get("response_format")) == self.expected
                     and (payload.get("response_format") is None or str(request.url) == self.base_url + "/chat/completions")
-                    and not {"tools", "tool_choice", "functions", "function_call"}.intersection(payload)
+                    and not {"functions", "function_call"}.intersection(payload)
+                    and (self.native is not None
+                         or not {"tools", "tool_choice", "parallel_tool_calls"}.intersection(payload))
                     and payload.get("model") == self.name and not payload.get("stream") and payload.get("n", 1) == 1
                     and [payload[k] for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")
                          if k in payload] == [3200], "consent", _CONSENT)
-            if self.output["status"] in ("declared", "syntax_only"):
+            if self.native:
+                require(self.output["format"] == learn_output.TOOLS and self.stage == self.native.stage
+                        and str(request.url) == self.base_url + "/chat/completions"
+                        and "cookie" not in request.headers, "consent", _CONSENT)
+                self.native.check(payload, item)
+            elif self.output["status"] in ("declared", "syntax_only"):
                 messages = payload.get("messages")
                 require(isinstance(messages, list) and messages
                         and all(type(m) is dict and m.keys() == {"role", "content"} for m in messages)
@@ -205,8 +226,9 @@ class Binding:
         await response.aread()
         item["returned"] = True
         try:
-            data = response.json()
-        except (ValueError, UnicodeError):
+            data = (json.loads(response.content, object_pairs_hook=learn_output._unique,
+                               parse_constant=learn_output._invalid_constant) if self.native else response.json())
+        except (ValueError, UnicodeError, RecursionError):
             data = {}
         if not isinstance(data, dict):
             data = {}
@@ -221,7 +243,10 @@ class Binding:
             if response.status_code >= 300:
                 error = data.get("error")
                 param = error.get("param") if isinstance(error, dict) else None
-                item["format_status"] = ("format_rejected" if param == "response_format" else "http_error")
+                rejected = ("tools", "tool_choice", "parallel_tool_calls") if self.native else ("response_format",)
+                item["format_status"] = ("format_rejected" if param in rejected else "http_error")
+            elif self.native:
+                self.returned = data
             elif self.stage == "independent" and (self.anthropic or str(response.request.url).endswith("/responses")):
                 from .learn_reextract import response_text
                 self.returned = response_text(data, self.anthropic)
@@ -244,7 +269,10 @@ class Binding:
             mode = self.output["format"]
             item.update(format=mode, stage=self.stage)
             options = {}
-            if mode == "json_schema":
+            if mode == learn_output.TOOLS:
+                require(self.native and self.native.stage == self.stage, "model_protocol_missing", "缺少本步函数菜单。")
+                options = self.native.prepare(item, messages)
+            elif mode == "json_schema":
                 require(self.contract and self.stage, "model_protocol_missing", "缺少本轮输出协议。")
                 spec = dict(name="learning_" + self.stage, strict=True, schema=self.contract)
                 options["response_format"] = dict(type=mode, json_schema=spec)
@@ -269,6 +297,14 @@ class Binding:
                 raise self.blocked from None
 
     def decode(self, message, item):
+        if self.native:
+            try:
+                return self.native.decode(self.returned, message, item)
+            except Refusal as exc:
+                item["format_status"] = exc.code
+                raise
+            finally:
+                self.returned = None
         if self.stage != "independent" and self.output["status"] not in ("declared", "syntax_only"):
             return message
         if item.get("format_status") == "refused":

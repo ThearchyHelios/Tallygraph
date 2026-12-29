@@ -7,6 +7,7 @@ from ..contracts import Refusal, digest
 
 VERSION = "tally.learning.output/1"
 SETTING = "tally_learning_output"
+TOOLS = "openai_tools_strict"
 
 
 def profile(row, *, retry=False):
@@ -20,12 +21,13 @@ def profile(row, *, retry=False):
     else:
         spec = extra[SETTING]
         mode = spec.get("format") if type(spec) is dict else None
-        if (mode not in ("json_schema", "json_object", "prompt")
+        if (mode not in ("json_schema", "json_object", "prompt", TOOLS)
                 or spec != dict(version=VERSION, target=target, format=mode)
                 or (mode != "prompt" and not compatible)):
             mode, status = "unsupported", "unsupported"
         else:
-            status = {"json_schema": "declared", "json_object": "syntax_only", "prompt": "prompt_only"}[mode]
+            status = {"json_schema": "declared", TOOLS: "declared",
+                      "json_object": "syntax_only", "prompt": "prompt_only"}[mode]
     return dict(version=VERSION, target=target, format=mode, status=status)
 
 
