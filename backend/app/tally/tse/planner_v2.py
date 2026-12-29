@@ -107,14 +107,21 @@ def _schedules(graph, period, compiler):
     return schedules
 
 
-def _fixed_population(graph, fact, schedules):
-    schedule = schedules.get("population")
-    return [p for p in (graph.evaluation_scope.population, fact.population,
-                        schedule.lowered_predicate if schedule else None) if p]
+def _fixed_population(graph, fact):
+    return [p for p in (graph.evaluation_scope.population, fact.population) if p]
 
 
-def _piecewise(schedule):
-    return schedule if schedule and schedule.lowered_mode == "piecewise_slices" else None
+def _compose_filter(schedule, *fixed, scope=None):
+    # Preserve the sealed order (fixed, rule, caller) whenever it fits.
+    if schedule and schedule.lowered_mode == "single_predicate":
+        try:
+            return _conjunction(*fixed, schedule.lowered_predicate, scope), None
+        except Refusal as exc:
+            if exc.code != "predicate_budget":
+                raise
+    # Only the schedule has a separate slot. The other filters must still
+    # fit in one bounded predicate, including when the schedule is piecewise.
+    return _conjunction(*fixed, scope), schedule
 
 
 def filter_terms(predicate, schedule):
@@ -216,8 +223,8 @@ def _lower(graph, request, period, schedules, release_fingerprint, side):
         binding = graph.binding.facts[fid]
         validate_grain(fact, binding)
         rules = schedules[fid]
-        population = _conjunction(*_fixed_population(graph, fact, rules), request.scope_filters)
-        population_schedule = _piecewise(rules.get("population"))
+        population, population_schedule = _compose_filter(
+            rules.get("population"), *_fixed_population(graph, fact), scope=request.scope_filters)
         terms = {fact.day_term, *fact.grain_terms, *request.groups}
         terms.update(filter_terms(population, population_schedule))
         accumulators = []
@@ -227,8 +234,7 @@ def _lower(graph, request, period, schedules, release_fingerprint, side):
             oid = op.operand_id
             if op.measure_term:
                 terms.add(op.measure_term)
-            condition = _conjunction(op.where, rules[oid].lowered_predicate if oid in rules else None)
-            schedule = _piecewise(rules.get(oid))
+            condition, schedule = _compose_filter(rules.get(oid), op.where)
             terms.update(filter_terms(condition, schedule))
             accumulators.append(AggregateAccumulator(operand_id=oid, op=op.op, measure_term=op.measure_term,
                                                      filter_expr=condition, rule_schedule=schedule))
@@ -304,12 +310,16 @@ def verified_dispatch(graph, logical, rule_compiler):
 
                 verify_schedule(graph, node.rule_schedule)
     schedules = _schedules(graph, first.scan.period, rule_compiler)
-    fixed = _fixed_population(graph, fact, schedules[fact.fact_id])
+    fixed = _fixed_population(graph, fact)
+    schedule = schedules[fact.fact_id].get("population")
+    if first.population and first.population.rule_schedule is None and schedule and schedule.lowered_predicate:
+        fixed.append(schedule.lowered_predicate)
     predicate = first.population.predicate if first.population else None
     scope = None
     if not fixed:
         scope = predicate
-    elif predicate and predicate.op == "all" and predicate.children[:-1] == fixed:
+    elif (predicate and predicate.op == "all"
+          and [digest(p.wire()) for p in predicate.children[:-1]] == [digest(p.wire()) for p in fixed]):
         scope = predicate.children[-1]
     root = logical.nodes[logical.root_id]
     purpose = first.scan.node_id.partition(".")[2] or "explore"
@@ -320,7 +330,10 @@ def verified_dispatch(graph, logical, rule_compiler):
                                  display=root.display if isinstance(root, DisplayProjectNode) else None,
                                  purpose=purpose,
                                  requested_assurance=logical.assurance_target)
-    _validate_request(graph, request)
-    require(logical == _lower(graph, request, first.scan.period, schedules, logical.release_fingerprint, logical.side),
+    # Check the sealed caller scope and fixed predicates before interpreting
+    # recovered literals. Python model equality equates True with 1 and False with 0.
+    rebuilt = _lower(graph, request, first.scan.period, schedules, logical.release_fingerprint, logical.side)
+    require(digest(logical.wire()) == digest(rebuilt.wire()),
             "invalid_plan", "逻辑计划与当前发布定义不一致。")
+    _validate_request(graph, request)
     return request, schedules
