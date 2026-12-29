@@ -655,6 +655,7 @@ async def test_real_tse_sqlite_cross_source_scd2_lookup_accepted_by_composite_co
     )
     parent_res = ExecutionResultV2(
         plan_id="p" * 32, parent_total="100",
+        full_partitions=[{"dept": "D1", "groups": {"dept": "D1"}, "members": ["D1"], "value": "100"}],
         assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
         replay_material={
             "release_id": parent.release_id, "release_fingerprint": parent.fingerprint,
@@ -662,6 +663,7 @@ async def test_real_tse_sqlite_cross_source_scd2_lookup_accepted_by_composite_co
             "actor_domain": real_child.replay_material["actor_domain"], "groups": ["dept"],
             "side": "target", "purpose": "explore", "scope_filters": None,
             "source_pins": live_pins,
+            "metric_ref_values": {"r": "100"},
         },
     )
     comp = CompositeExecutionResultV3(
@@ -1190,7 +1192,21 @@ async def test_phase3_0_17_authoritative_tse_parity_conflicts_budget_sametable_a
             dag_d = MetricDagBundle(parent_release=p_d, resolved_releases={rel_same.release_id: rel_same}, topological_releases=[rel_same.release_id], dependency_digest=_metric_dag_digest(p_d, {rel_same.release_id: rel_same}, [rel_same.release_id]))
             dep_d = dep_same.model_copy(update={"referenced_nodes": [f"{p_d.release_id}:c"]})
             cl_d = cl_same.model_copy(update={"parent_release_id": p_d.release_id, "parent_fingerprint": p_d.fingerprint, "dependencies": [dep_d]})
-            pr_d = pr_same.model_copy(update={"replay_material": {**pr_same.replay_material, "release_id": p_d.release_id, "release_fingerprint": p_d.fingerprint, "graph_fingerprint": digest(pg_d.wire()), "groups": grps}})
+            pr_d_parts = (
+                [
+                    {"eid": "a1", "groups": {"eid": "a1"}, "members": ["a1"], "value": "40"},
+                    {"eid": "a2", "groups": {"eid": "a2"}, "members": ["a2"], "value": "80"},
+                ]
+                if grps
+                else []
+            )
+            pr_d_mat = {
+                **pr_same.replay_material,
+                "release_id": p_d.release_id, "release_fingerprint": p_d.fingerprint,
+                "graph_fingerprint": digest(pg_d.wire()), "groups": grps,
+                **({"metric_ref_values": {"c": "120"}} if grps else {}),
+            }
+            pr_d = pr_same.model_copy(update={"full_partitions": pr_d_parts, "replay_material": pr_d_mat})
             ok_d = CompositeExecutionResultV3(
                 dag=dag_d, parent_result=pr_d, child_results={rel_same.release_id: res_d},
                 watermark_closure=cl_d, replay_displays={rel_same.release_id: disp},
@@ -1219,6 +1235,10 @@ async def test_phase3_0_17_authoritative_tse_parity_conflicts_budget_sametable_a
         loc_ht_res = await exe.run(loc_ht_g, ExecutionRequestV2(release_id=hyb_tot.release_id, purpose="explore", period=period, groups=["eid"], requested_assurance="L2"), release_fingerprint=digest(loc_ht_g.wire()), force_reference_engine=force_ref)
         ht_parent_res = ExecutionResultV2(
             plan_id=loc_ht_res.plan_id, parent_total="180", parent_operands=loc_ht_res.parent_operands,
+            full_partitions=[
+                {"eid": "a1", "groups": {"eid": "a1"}, "members": ["a1"], "operands": {"total": "20"}, "value": "60"},
+                {"eid": "a2", "groups": {"eid": "a2"}, "members": ["a2"], "operands": {"total": "40"}, "value": "120"},
+            ],
             assurance=loc_ht_res.assurance,
             replay_material={
                 "release_id": hyb_tot.release_id, "release_fingerprint": hyb_tot.fingerprint,
@@ -1226,6 +1246,7 @@ async def test_phase3_0_17_authoritative_tse_parity_conflicts_budget_sametable_a
                 "actor_domain": loc_ht_res.replay_material["actor_domain"], "groups": ["eid"],
                 "side": "target", "purpose": "explore", "scope_filters": None,
                 "source_pins": loc_ht_res.replay_material["source_pins"],
+                "metric_ref_values": {"c": "120"},
             },
         )
         dep_ht = dep_same.model_copy(update={"referenced_nodes": [f"{hyb_tot.release_id}:c"]})
@@ -1351,6 +1372,32 @@ async def test_phase3_0_17_authoritative_tse_parity_conflicts_budget_sametable_a
     })
     with pytest.raises(ValidationError, match="未请求分组"):
         CompositeExecutionResultV3(dag=dag_same, parent_result=bad_ungrped, child_results={rel_same.release_id: res_same}, watermark_closure=cl_same)
+    # R1 5ab93eaf: empty parent full_partitions despite aligned child groups MUST FAIL!
+    empty_pg = pr_pg.model_copy(update={"full_partitions": []})
+    with pytest.raises(ValidationError, match="不得遗漏"):
+        CompositeExecutionResultV3(dag=dag_pg, parent_result=empty_pg, child_results={rel_same.release_id: res_child_grp}, watermark_closure=cl_pg)
+    # R1 5ab93eaf: resealing leaf partition value to 999 with unchanged 20+20 operands MUST FAIL!
+    bad_leaf_parts = [{**res_child_grp.full_partitions[0], "value": "999"}, *res_child_grp.full_partitions[1:]]
+    bad_leaf_mat = {**res_child_grp.replay_material, "partition_digest": digest(bad_leaf_parts)}
+    bad_leaf_mat.pop("proof_digest", None)
+    bad_leaf_mat["proof_digest"] = digest([res_child_grp.plan_id, bad_leaf_mat, res_child_grp.assurance.wire()])
+    bad_leaf_999 = res_child_grp.model_copy(update={"full_partitions": bad_leaf_parts, "replay_material": bad_leaf_mat})
+    bad_pr_999 = pr_pg.model_copy(update={"full_partitions": [
+        {"eid": "a1", "groups": {"eid": "a1"}, "members": ["a1"], "value": "999"},
+        {"eid": "a2", "groups": {"eid": "a2"}, "members": ["a2"], "value": "80"},
+    ]})
+    with pytest.raises(ValidationError, match="分区操作数精确公式重算结果不一致"):
+        CompositeExecutionResultV3(dag=dag_pg, parent_result=bad_pr_999, child_results={rel_same.release_id: bad_leaf_999}, watermark_closure=cl_pg)
+    # R1 5ab93eaf: hybrid row operands mismatching local proof MUST FAIL!
+    bad_hyb_ops = ht_parent_res.model_copy(update={"full_partitions": [
+        {"eid": "a1", "groups": {"eid": "a1"}, "members": ["a1"], "operands": {"total": "99"}, "value": "60"},
+        {"eid": "a2", "groups": {"eid": "a2"}, "members": ["a2"], "operands": {"total": "40"}, "value": "120"},
+    ]})
+    with pytest.raises(ValidationError, match="与局部回执分区证明不一致"):
+        CompositeExecutionResultV3(
+            dag=dag_ht, parent_result=bad_hyb_ops, child_results={rel_same.release_id: res_child_g},
+            watermark_closure=cl_ht, hybrid_local_results={hyb_tot.release_id: loc_ht_res},
+        )
 
 
 def test_multidim_whitespace_truncation_duplicates_and_coverage():

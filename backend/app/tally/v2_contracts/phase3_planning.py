@@ -779,6 +779,61 @@ class CompositeExecutionResultV3(Contract):
                 sig_parts.append((type(v).__name__, v))
             return tuple(sig_parts)
 
+        def _check_typed_members(prow: dict[str, Any], label: str) -> None:
+            if "members" in prow:
+                mem = prow["members"]
+                if (
+                    not isinstance(mem, list)
+                    or len(mem) != len(p_groups)
+                    or any(
+                        type(m) is not type(prow["groups"][t]) or m != prow["groups"][t]
+                        for m, t in zip(mem, p_groups, strict=True)
+                    )
+                ):
+                    raise ValueError(f"{label} 的分区行 members 与 groups 类型或值不一致。")
+
+        def _eval_group_formula(
+            target_g: DefinitionGraph,
+            local_ops: dict[str, Fraction],
+            gsig: tuple[tuple[str, Any], ...],
+            label: str,
+        ) -> Fraction | None:
+            row_vals: dict[str, Fraction | None] = {}
+            for oid, op in target_g.operands.items():
+                ov = local_ops[oid]
+                if (op.domain == "nonnegative" and ov < 0) or (op.domain == "positive" and ov <= 0):
+                    row_vals[oid] = None
+                else:
+                    row_vals[oid] = ov
+            for nid in target_g.topological_order():
+                if nid in row_vals:
+                    continue
+                fn = target_g.formulas[nid]
+                if fn.op == "metric_ref":
+                    assert fn.metric_ref is not None
+                    row_vals[nid] = verified_group_values[fn.metric_ref.release_id][gsig]
+                elif fn.op == "constant":
+                    row_vals[nid] = _safe_number(fn.constant_value, f"{label}.{nid}")
+                else:
+                    terms_opt = [row_vals[c] for c in fn.inputs]
+                    if any(tv is None for tv in terms_opt):
+                        row_vals[nid] = None
+                    else:
+                        terms = [tv for tv in terms_opt if tv is not None]
+                        if fn.op == "add":
+                            out = sum(terms, Fraction())
+                        elif fn.op == "subtract":
+                            out = terms[0] - terms[1]
+                        elif fn.op == "multiply":
+                            out = prod(terms, start=Fraction(1))
+                        elif fn.op == "divide":
+                            legal = terms[1] > 0 if fn.denominator == "positive" else terms[1] != 0
+                            out = (terms[0] / terms[1]) if legal else None
+                        else:
+                            raise ValueError(f"未知公式算子 {fn.op}。")
+                        row_vals[nid] = None if out is None else _safe_number(out, f"{label}.{nid}")
+            return row_vals[target_g.output]
+
         def _verify_fact_backed_tse(
             target_rid: str,
             target_g: DefinitionGraph,
@@ -1084,11 +1139,21 @@ class CompositeExecutionResultV3(Contract):
                         gsig = _group_sig(prow["groups"], f"发布 {rid}")
                         if gsig in rel_group_vals:
                             raise ValueError(f"发布 {rid} 的分区行存在重复的分组成员键。")
-                        if "members" in prow and prow["members"] != [prow["groups"][t] for t in p_groups]:
-                            raise ValueError(f"发布 {rid} 的分区行 members 与 groups 不一致。")
-                        pval = prow.get("value")
-                        rel_group_vals[gsig] = None if pval is None else _safe_number(pval, f"{rid}.part.value")
-                elif res.full_partitions:
+                        _check_typed_members(prow, f"发布 {rid}")
+                        pops = prow.get("operands")
+                        if not isinstance(pops, dict) or set(pops) != set(g.operands):
+                            raise ValueError(f"发布 {rid} 的分区行操作数键集与定义图不一致。")
+                        leaf_ops = {oid: _safe_number(pops[oid], f"{rid}.part.{oid}") for oid in sorted(g.operands)}
+                        exp_leaf_val = _eval_group_formula(g, leaf_ops, gsig, f"{rid}.part")
+                        got_leaf_val = prow.get("value")
+                        if exp_leaf_val is None:
+                            if got_leaf_val is not None:
+                                raise ValueError(f"发布 {rid} 分区行无合法求值结果但给出了非空 value。")
+                        else:
+                            if got_leaf_val is None or exact(_safe_number(got_leaf_val, f"{rid}.part.value")) != exact(exp_leaf_val):
+                                raise ValueError(f"发布 {rid} 的分区行 value 与分区操作数精确公式重算结果不一致。")
+                        rel_group_vals[gsig] = exp_leaf_val
+                else:
                     local_part_ops: dict[tuple[tuple[str, Any], ...], dict[str, Fraction]] = {}
                     if g.facts:
                         for lrow in self.hybrid_local_results[rid].full_partitions:
@@ -1097,6 +1162,7 @@ class CompositeExecutionResultV3(Contract):
                             lsig = _group_sig(lrow["groups"], f"混合发布 {rid} 局部回执")
                             if lsig in local_part_ops:
                                 raise ValueError(f"混合复合发布 {rid} 的局部回执分区行存在重复成员键。")
+                            _check_typed_members(lrow, f"混合发布 {rid} 局部回执")
                             local_part_ops[lsig] = {
                                 oid: _safe_number(lrow["operands"][oid], f"{rid}.local.part.{oid}")
                                 for oid in sorted(g.operands)
@@ -1111,46 +1177,20 @@ class CompositeExecutionResultV3(Contract):
                         gsig = _group_sig(prow["groups"], f"复合发布 {rid}")
                         if gsig in rel_group_vals:
                             raise ValueError(f"复合发布 {rid} 的分区行存在重复的分组成员键。")
-                        if "members" in prow and prow["members"] != [prow["groups"][t] for t in p_groups]:
-                            raise ValueError(f"复合发布 {rid} 的分区行 members 与 groups 不一致。")
+                        _check_typed_members(prow, f"复合发布 {rid}")
                         if gsig not in expected_common_gsigs:
                             raise ValueError(f"复合发布 {rid} 的分区行引用了不存在于全部依赖子分区中的幽灵成员。")
-                        row_vals: dict[str, Fraction | None] = {}
-                        if g.facts:
-                            for oid, op in g.operands.items():
-                                ov = local_part_ops[gsig][oid]
-                                if (op.domain == "nonnegative" and ov < 0) or (op.domain == "positive" and ov <= 0):
-                                    row_vals[oid] = None
-                                else:
-                                    row_vals[oid] = ov
-                        for nid in g.topological_order():
-                            if nid in row_vals:
-                                continue
-                            fn = g.formulas[nid]
-                            if fn.op == "metric_ref":
-                                assert fn.metric_ref is not None
-                                row_vals[nid] = verified_group_values[fn.metric_ref.release_id][gsig]
-                            elif fn.op == "constant":
-                                row_vals[nid] = _safe_number(fn.constant_value, f"{rid}.part.{nid}")
-                            else:
-                                terms_opt = [row_vals[c] for c in fn.inputs]
-                                if any(tv is None for tv in terms_opt):
-                                    row_vals[nid] = None
-                                else:
-                                    terms = [tv for tv in terms_opt if tv is not None]
-                                    if fn.op == "add":
-                                        out = sum(terms, Fraction())
-                                    elif fn.op == "subtract":
-                                        out = terms[0] - terms[1]
-                                    elif fn.op == "multiply":
-                                        out = prod(terms, start=Fraction(1))
-                                    elif fn.op == "divide":
-                                        legal = terms[1] > 0 if fn.denominator == "positive" else terms[1] != 0
-                                        out = (terms[0] / terms[1]) if legal else None
-                                    else:
-                                        raise ValueError(f"未知公式算子 {fn.op}。")
-                                    row_vals[nid] = None if out is None else _safe_number(out, f"{rid}.part.{nid}")
-                        exp_row_val = row_vals[g.output]
+                        if "operands" in prow:
+                            hops = prow["operands"]
+                            if g.facts:
+                                if not isinstance(hops, dict) or set(hops) != set(g.operands):
+                                    raise ValueError(f"混合复合发布 {rid} 的分区行 operands 键集与局部操作数不一致。")
+                                for oid in sorted(g.operands):
+                                    if exact(_safe_number(hops[oid], f"{rid}.part.op.{oid}")) != exact(local_part_ops[gsig][oid]):
+                                        raise ValueError(f"混合复合发布 {rid} 的分区行 operands.{oid} 与局部回执分区证明不一致。")
+                            elif hops != {}:
+                                raise ValueError(f"纯复合发布 {rid} 的分区行不得携带非空 operands。")
+                        exp_row_val = _eval_group_formula(g, local_part_ops[gsig] if g.facts else {}, gsig, f"{rid}.part")
                         got_raw_val = prow.get("value")
                         if exp_row_val is None:
                             if got_raw_val is not None:
