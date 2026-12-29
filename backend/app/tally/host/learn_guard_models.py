@@ -18,6 +18,8 @@ from . import learn_output
 
 _DEFAULTS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com"}
 _CONSENT = "模型实例或实际请求目的地与授权不符，请重新核对接入。"
+_USAGE_KEYS = ("prompt_tokens", "completion_tokens", "input_tokens", "output_tokens",
+               "total_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
 
 def endpoint(row):
@@ -55,9 +57,20 @@ def _raw_usage(data):
     usage = data.get("usage")
     if not isinstance(usage, dict):
         return {}
-    return {k: token_count(usage[k]) for k in (
-        "prompt_tokens", "completion_tokens", "input_tokens", "output_tokens",
-        "total_tokens", "cache_read_input_tokens", "cache_creation_input_tokens") if usage.get(k) is not None}
+    return {k: token_count(usage[k]) for k in _USAGE_KEYS if usage.get(k) is not None}
+
+
+def _rejected_receipt(error, anthropic):
+    """Only read budget evidence from a rejected envelope, never assistant content."""
+    usage = {}
+    for key in _USAGE_KEYS:
+        counts = [n for n in error.values("usage", key) if token_count(n) is not None]
+        if counts:
+            usage[key] = max(counts)
+    stops = error.values("stop_reason") if anthropic else error.values("choices", ..., "finish_reason")
+    reasons = [s for s in stops if isinstance(s, str)]
+    stop = next((s for s in reasons if learn_output.truncated(s)), reasons[0] if reasons else None)
+    return usage, stop
 
 
 def _compact(data):
@@ -112,10 +125,10 @@ def _request(spec, kind):
     return payload
 
 
-def _failed(category, field, *, usage=None, detail="", recoverable=False):
+def _failed(category, field, *, usage=None, finish_reason=None):
     counts, _ = learn_output.usage_counts(usage or {})
-    diagnostic = ModelDecodeDiagnostic(category=category, field_path=field, detail=detail,
-                                       recoverable=recoverable, **counts)
+    diagnostic = ModelDecodeDiagnostic(category=category, field_path=field, recoverable=False,
+                                       finish_reason=finish_reason[:80] if finish_reason is not None else None, **counts)
     return ModelResponseEnvelope(ok=False, diagnostic=diagnostic)
 
 
@@ -161,6 +174,8 @@ class LearningModelClient:
         return client
 
     async def invoke(self, spec: ModelCallSpec) -> ModelResponseEnvelope:
+        from agentlab_harness.dispatch import RejectedJSON
+
         require(spec.destination_model == self.model and spec.endpoint_url == self.base_url
                 and spec.keyless == self.keyless, "consent", _CONSENT)
         anthropic = self.kind == "anthropic"
@@ -194,23 +209,33 @@ class LearningModelClient:
         except (httpx2.HTTPError, OSError, TimeoutError):
             # Nothing after the dispatch checkpoint can prove non-delivery.
             return _failed("uncertain_dispatch" if dispatched else "transport_error", "request")
+        stop = None
         try:
             data = learn_output.strict_json(response.content)
-        except (ValueError, TypeError, RecursionError):
+        except RejectedJSON as exc:
             data = None
-        usage = _raw_usage(data) if isinstance(data, dict) else {}
+            usage, stop = _rejected_receipt(exc, anthropic)
+        except (ValueError, TypeError, RecursionError):
+            data, usage = None, {}
+        else:
+            usage = _raw_usage(data) if isinstance(data, dict) else {}
         if self.received:
             self.received(response.status_code, usage)
+        if not isinstance(data, dict):
+            # The model can repair its arguments only inside a valid HTTP envelope.
+            counts, _ = learn_output.usage_counts(usage)
+            if learn_output.truncated(stop) or (counts["output_tokens"] or 0) > spec.max_tokens:
+                return _failed("budget_exhausted", "max_tokens", usage=usage, finish_reason=stop)
+            category = "json_syntax" if 200 <= response.status_code < 300 else "transport_error"
+            return _failed(category, "response", usage=usage, finish_reason=stop)
         if not 200 <= response.status_code < 300:
-            error = data.get("error") if isinstance(data, dict) else None
+            error = data.get("error")
             if isinstance(error, dict) and learn_output.truncated(error.get("code")):
                 return _failed("budget_exhausted", "max_tokens", usage=usage)
             param = error.get("param") if isinstance(error, dict) else None
             rejected = ("tools", "tool_choice", "parallel_tool_calls") if spec.mode in learn_output.NATIVE else (
                 "response_format",)
             return _failed("transport_error", param if param in rejected else "http", usage=usage)
-        if not isinstance(data, dict):
-            return _failed("json_syntax", "response", recoverable=True)
         if anthropic:
             from .learn_reextract import response_text
 

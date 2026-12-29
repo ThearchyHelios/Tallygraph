@@ -16,26 +16,56 @@ def unique_pairs(pairs):
     return result
 
 
-def _invalid_number(_):
-    raise ValueError("Non-finite JSON number")
+class RejectedJSON(json.JSONDecodeError):
+    """An invalid document can still carry metering evidence. Never return it as a result."""
 
+    def __init__(self, root):
+        super().__init__("Ambiguous or non-finite JSON", "", 0)
+        self._root = root
 
-def _finite_number(token):
-    value = float(token)
-    if not math.isfinite(value):
-        _invalid_number(token)
-    return value
+    def values(self, *path):
+        """Read all occurrences of a receipt field, including duplicates and array members."""
+        nodes = [self._root]
+        for key in path:
+            if key is ...:
+                nodes = [item for node in nodes if isinstance(node, list) for item in node]
+            else:
+                nodes = [value for node in nodes if isinstance(node, (dict, tuple))
+                         for name, value in (node.items() if isinstance(node, dict) else node) if name == key]
+        return nodes
 
 
 def strict_json(text: str | bytes) -> Any:
     """One wire decoder for envelopes, arguments, tagged parameters and replay."""
+    invalid = False
+
+    def reject_number(_):
+        nonlocal invalid
+        invalid = True
+
+    def finite_number(token):
+        value = float(token)
+        return value if math.isfinite(value) else reject_number(token)
+
+    def checked_pairs(pairs):
+        nonlocal invalid
+        try:
+            return unique_pairs(pairs)
+        except ValueError:
+            # Preserve every occurrence for accounting, never first/last-key wins.
+            invalid = True
+            return tuple(pairs)
+
     try:
-        return json.loads(text, object_pairs_hook=unique_pairs, parse_constant=_invalid_number,
-                          parse_float=_finite_number)
+        data = json.loads(text, object_pairs_hook=checked_pairs, parse_constant=reject_number,
+                          parse_float=finite_number)
     except json.JSONDecodeError:
         raise
     except (ValueError, RecursionError) as exc:
         raise json.JSONDecodeError("Invalid, ambiguous or non-finite JSON", "", 0) from exc
+    if invalid:
+        raise RejectedJSON(data)
+    return data
 
 
 @dataclass(frozen=True)

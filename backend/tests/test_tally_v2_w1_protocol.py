@@ -463,6 +463,67 @@ async def test_http_truncation_is_terminal_even_with_malformed_content(task, wir
     await op.abort(refused.value)
 
 
+@pytest.mark.parametrize("damage", ['"index":0,"index":0', '"index":0,"logprobs":-1e999'])
+@pytest.mark.parametrize(("stop", "tokens", "category"), [
+    ("tool_calls", 13, "json_syntax"),
+    ("length", 13, "budget_exhausted"),
+    ("tool_calls", 3300, "budget_exhausted"),
+])
+async def test_invalid_outer_json_never_retries_or_loses_budget_receipts(task, wire, damage, stop, tokens, category):
+    await setup_model(task)
+    answer = call("profile", dict(table="T1", columns=["seq"]))
+    answer["choices"][0]["finish_reason"] = stop
+    answer["usage"] = reply(outgoing=tokens)["usage"]
+    body = json.dumps(answer, separators=(",", ":")).replace('"index":0', damage, 1)
+
+    async def invalid(request):
+        return httpx2.Response(200, request=request, content=body)
+
+    wire.responses.extend([invalid, submit(task)])
+    op = turn(task, share_values=True)
+    await op.reserve()
+    with op.model_scope(), pytest.raises(Refusal) as refused:
+        await active_learning.run(op.s, op.p, op.state, op.consent, op)
+    attempt, = op.usage["models"]
+    diagnostic = ModelDecodeDiagnostic.model_validate(attempt["diagnostic"])
+    assert len(wire.requests) == 1 and not op.usage["reads"] and not attempt["adopted"]
+    assert attempt["status"] == "refused" and attempt["decision"] == "refused"
+    assert attempt["returned"] and attempt["http_status"] == 200 and attempt["raw_usage"] == answer["usage"]
+    assert diagnostic.category == category and diagnostic.recoverable is False
+    assert diagnostic.finish_reason == stop and attempt["truncated"] is (stop == "length")
+    assert diagnostic.output_tokens == op.resources["used"]["output_tokens"] == tokens
+    assert diagnostic.input_tokens == 71 and refused.value.details["diagnostic"] == attempt["diagnostic"]
+    await op.abort(refused.value)
+
+
+@pytest.mark.parametrize(("body", "tokens"), [
+    (b'{"choices":', None),
+    (b'[]', None),
+    (b'{"choices":[{"finish_reason":"length","finish_reason":"stop"}],'
+     b'"usage":{"completion_tokens":3300,"completion_tokens":0}}', 3300),
+])
+async def test_invalid_envelopes_charge_unknown_or_highest_reported_usage(task, wire, body, tokens):
+    async def invalid(request):
+        return httpx2.Response(200, request=request, content=body)
+
+    wire.responses.extend([invalid, reply()])
+    op = turn(task)
+    await op.reserve()
+    with pytest.raises(Refusal) as refused:
+        await ask(op)
+    attempt, = op.usage["models"]
+    diagnostic = ModelDecodeDiagnostic.model_validate(attempt["diagnostic"])
+    assert len(wire.requests) == 1 and not diagnostic.recoverable and not attempt["adopted"]
+    assert diagnostic.output_tokens == tokens
+    if tokens is not None:
+        assert diagnostic.category == "budget_exhausted" and diagnostic.finish_reason == "length"
+        assert op.resources["used"]["output_tokens"] == tokens
+    else:
+        assert diagnostic.category == "json_syntax"
+        assert op.resources["used"]["output_unknown"] == 1
+    await op.abort(refused.value)
+
+
 @pytest.mark.parametrize(("ok", "tokens", "stop"), [
     (False, 3201, "stop"), (True, 3201, "stop"), (True, 13, "length"),
     (False, 13, "model_context_window_exceeded"),
@@ -511,7 +572,7 @@ async def test_tagged_parameter_json_is_strict_before_real_probe_or_replay(isola
     assert all(m["role"] != "assistant" for m in json.loads(wire.requests[1].content)["messages"])
 
 
-@pytest.mark.parametrize("invalid", ['{"a":[1e999]}', '{"a":{"b":1,"b":2}}', '{"a":NaN}'])
+@pytest.mark.parametrize("invalid", ['{"a":[1e999]}', '{"a":{"b":1,"b":2}}', '{"a":NaN}', '{"a":'])
 async def test_invalid_native_numbers_and_duplicate_keys_never_reach_replay(isolated, wire, invalid):
     t = isolated
     await setup_model(t)
@@ -521,6 +582,7 @@ async def test_invalid_native_numbers_and_duplicate_keys_never_reach_replay(isol
     _, event, usage = await begin(t, share_values=True)
     first, retry, _ = usage["models"]
     assert first["diagnostic"]["category"] == "json_syntax" and first["diagnostic"]["tool_name"] == "profile"
+    assert first["diagnostic"]["recoverable"] and first["decision"] == "repair" and len(wire.requests) == 3
     assert not first["adopted"] and retry["correction"] and learn_reextract.verify(event, usage)
     assert all("tool_calls" not in m for m in json.loads(wire.requests[1].content)["messages"])
     assert [r["kind"] for r in usage["reads"]] == ["trial"]

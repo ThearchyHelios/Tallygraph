@@ -39,7 +39,7 @@ _ANSWER = {"action", "actor", "kind", "prior_head", "revision", "response", "ans
 _DRAFT_KEY = re.compile(
     r"""["'](?:proposal|variants|grounding|claims|tool_calls|tool|mandate|trial|action_id|"""
     r"""population|filter|where|field|op|values|left|right|fact|roster|axes|types|"""
-    r"""meaning|question|unresolved|name|basis|quote|aside|issues|all|any|not)["']\s*:""",
+    r"""meaning|question|unresolved|name|unit|basis|quote|aside|issues|all|any|not)["']\s*:""",
     re.IGNORECASE,
 )
 
@@ -60,13 +60,14 @@ def _raw_answer(entry):
 def _draft_fragments(value, key=""):
     """Find generated labels and nonempty serialized subtrees, including bare filter arrays."""
     if isinstance(value, str):
-        if key in ("name", "meaning", "question", "unresolved", "impact", "reason") and value.strip():
+        if key in ("name", "unit", "axes", "meaning", "question", "unresolved", "impact", "reason") and value.strip():
             yield _text(value.strip())
     elif isinstance(value, (dict, list)) and value:
         yield _text(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
         if isinstance(value, dict):
             for field, child in value.items():
-                yield from _draft_fragments(child, field)
+                # Axis keys are source columns. Only their values are generated labels.
+                yield from _draft_fragments(child, "axes" if key == "axes" else field)
         else:
             for child in value:
                 yield from _draft_fragments(child, key)
