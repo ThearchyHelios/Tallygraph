@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from itertools import combinations
 from types import SimpleNamespace
 
-from pydantic import AwareDatetime, Field, StrictBool
+from pydantic import Field, StrictBool
 
 from app.db.base import new_id, utcnow
 from ..contracts import Contract, Label, Member, Period, Refusal, digest, display, number, require
@@ -16,7 +16,7 @@ from ..v2_contracts import ConsequenceContrast, ExecutionRequestV2, ExecutionRes
 from ..tsm.binding import Calendar
 from ..tsm.graph import compile_rule
 from . import access, governance, learn_completeness, learn_eligibility, learn_omissions, learn_registration, learning
-from .access import authorize, validate_actor
+from .access import KnowledgeInstant, authorize, validate_actor
 from .learning_checks import read_projection
 from .learn_completeness import Observation
 
@@ -27,7 +27,7 @@ class Trial(Contract):
     reported: learn_omissions.Reference | None = None
     observation: Observation | None = None
     period: Period | None = None
-    as_of: AwareDatetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    as_of: KnowledgeInstant | None = Field(default=None, exclude_if=lambda v: v is None)
     request_id: str = Field(default="", max_length=128)
     acknowledge_action: str = Field(default="", max_length=32)
 

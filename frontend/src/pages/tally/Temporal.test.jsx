@@ -80,6 +80,9 @@ test('the SDK sends signed controls and temporal coordinates unchanged', async (
   expect((await client.executeV2({ ...options, release_id: 'new' }, 'plan', 'key'))[1].request.as_of).toBe(options.as_of)
   const command = packetCommand(item, packet, signature)
   expect((await client.registerV2(command))[1].fact_controls).toEqual(command.fact_controls)
+  const linked = { release_id: 'new', as_of_after: request.as_of_after }
+  expect(await client.restateRecordBitemporal('prior', linked)).toEqual(['/api/tally/records/prior/restate', linked])
+  expect((await client.verifyV2('version'))[0]).toBe('/api/tally/v2/records/version/verify')
 })
 
 test('grouped formula analysis shows only the masked member rows and server-supplied net', () => {
@@ -102,4 +105,45 @@ test('a temporal catalog entry exposes both the query and same-release restateme
   }
   const page = renderToStaticMarkup(<QueryForm releases={[release]} />)
   for (const text of ['按知识时点查询', 'datetime-local', '双时间重述', '查看查询计划', '期末部门']) expect(page).toContain(text)
+})
+const comparison = { label: '实际变化', base: '25', current: '45', value: '20', unit: '元', note: '两个完整业务日' }
+
+function renderQuery(analysis, patch = {}) {
+  const release = { name: '核算指标', unit: '元', digits: 2, format: 'number' }
+  const value = {
+    analysis: { status: 'complete', views: {}, checks: [], missing: [], edition: 'tae.graph/2.0.0', ...analysis },
+    assurance: { achieved_level: 'L2', claim_limits: [] }, parent_total: '45', displayed_rows: [], hidden_net: null, ...patch,
+  }
+  return renderToStaticMarkup(<GraphResult value={value} release={release} />)
+}
+
+test('C04 shows the signed comparison, levels and note or the precise calendar violation', () => {
+  const good = renderQuery({ comparison })
+  for (const text of ['分析完成', '实际变化', '+20元', '25元', '45元', '两个完整业务日']) expect(good).toContain(text)
+  const failed = renderQuery({ status: 'partial', comparison: null, missing: ['C04'], checks: [
+    { operation: 'C04', state: 'violated', code: 'calendar_mismatch', message: '两个业务期相同', claim_limit: '不得出具本项结论' },
+  ] })
+  for (const text of ['分析部分完成', 'C04', 'calendar_mismatch', '两个业务期相同', '不得出具本项结论', '45元']) expect(failed).toContain(text)
+  expect(failed).not.toContain('+20元')
+})
+
+test('grouped partial analysis preserves the valid comparison and every failed operation', () => {
+  const panel = renderQuery({ comparison, status: 'partial', missing: ['C05', 'C08'], checks: [
+    { operation: 'C05', state: 'violated', code: 'unproved_absence', message: '缺组未经核实', limit: '不得将缺组当作零值' },
+    { operation: 'C08', state: 'violated', code: 'comparison_required', message: '联合分区不可比' },
+  ] }, { displayed_rows: [{ members: ['东部'], value: '45' }] })
+  for (const text of ['分析部分完成', 'C05', 'C08', 'unproved_absence', '缺组未经核实', '不得将缺组当作零值',
+    'comparison_required', '联合分区不可比', '+20元', '东部']) expect(panel).toContain(text)
+})
+
+test('percent levels are distinct from percentage-point changes and hidden contributions retain their unit', () => {
+  const panel = renderToStaticMarkup(<RestatementPanel value={{ ...attribution, unit: '个百分点',
+    original_reported: '100/3', current_restated: '140/3', total_delta: '40/3',
+    data_revision_delta: '10', qualification_and_rule_delta: '10/3' }} />)
+  expect(panel).toContain('33.33%')
+  expect(panel).toContain('46.67%')
+  expect(panel).toContain('+13.3333个百分点')
+  expect(panel).not.toContain('33.33个百分点')
+  expect(renderQuery({ comparison }, { hidden_net: '25' })).toContain('+25元')
+  expect(renderQuery({ comparison: null }, { hidden_net: { contribution: '25', masked_members: 3 } })).toContain('+25元')
 })

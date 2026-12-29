@@ -75,14 +75,17 @@ async def scoped_authority(session, p, state, control=None):
     prop = state.get("proposal") or {}
     control = control or state.get("control")
     tags = []
-    extended = bool(prop and (control and control.get("by_fact") or Proposal.model_validate(prop).extended()))
+    extended = bool(control and control.get("by_fact") or prop and Proposal.model_validate(prop).extended())
     if extended:
-        if control and control.get("by_fact"):
-            original = state["mandate"]["original"]
-            prop = dict(original, variants=[original["variants"][control["variant"]]], roster=control.get("roster"),
-                        question="", unresolved=[])
         bindings = (control or {}).get("fact_controls", {})
-        projection = semantic_projection(prop, fact_controls=bindings)
+        try:
+            projection = semantic_projection(prop, fact_controls=bindings)
+            if control and control.get("by_fact"):
+                expected, _ = registry.selected(state["mandate"], {"index": control["variant"]}, control)
+                if projection != semantic_projection(expected, fact_controls=bindings):
+                    return None
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
         policy.extend([projection.wire(), control])
         tags = sorted(registry.bound_tags(prop, control if control and control.get("by_fact") else None))
         if control and not control.get("by_fact"):

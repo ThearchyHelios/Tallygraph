@@ -4,7 +4,10 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import Any
+from datetime import UTC, datetime
+from typing import Annotated, Any
+
+from pydantic import AfterValidator, AwareDatetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,6 +29,20 @@ from ..tsm.capabilities import restriction
 from ..v2_contracts.tsm_ir import BusinessGlossary, DefinitionGraph, GlossaryTerm, PredicateExpr
 
 GLOSSARY_VERSION = "tally.business-glossary/2"
+
+
+def checked_instant(value: datetime) -> datetime:
+    """Preserve the signed offset, but require a UTC coordinate that can be serialized."""
+    try:
+        if value.utcoffset() is None:
+            raise ValueError("知识时点必须携带时区。")
+        value.astimezone(UTC)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("知识时点必须带时区并能转换为有效的 UTC 时间。") from exc
+    return value
+
+
+KnowledgeInstant = Annotated[AwareDatetime, AfterValidator(checked_instant)]
 
 
 def logical_id(column):
@@ -617,13 +634,23 @@ def _graph_descriptor(release):
                     b.known_at_column for b in g.binding.facts.values()))
 
 
+def _public_fact_proof(proof):
+    # FactAssuranceProof and TemporalJoinProof are the only physical schemas
+    # on public observation receipts. Logical IDs in their maps are user data.
+    hidden = {"to_table", "to_source_id", "to_source_pin", "to_snapshot_id"}
+    result = {k: v for k, v in proof.items() if k != "source_pin"}
+    result["join_proofs"] = [{k: v for k, v in join.items() if k not in hidden}
+                             for join in proof["join_proofs"]]
+    return result
+
+
 def public_observation(value):
-    """Never return physical fact or dimension coordinates in nested claim receipts."""
+    """Redact AssuranceReceipt fields in claims, operation receipts and failure details."""
     if isinstance(value, list):
         return [public_observation(v) for v in value]
     if not isinstance(value, dict):
         return value
-    private = {"to_table", "to_source_id", "to_source_pin", "to_snapshot_id", "source_pin", "source_pins",
-               "join_keys", "valid_from_col", "valid_to_col", "known_at_col", "revision_col", "cancelled_col",
-               "known_at_column", "revision_column", "cancelled_column", "physical_types", "exposed_terms"}
-    return {k: public_observation(v) for k, v in value.items() if k not in private}
+    if isinstance(value.get("achieved_level"), str) and isinstance(value.get("fact_proofs"), dict):
+        return {**value, "fact_proofs": {fid: _public_fact_proof(proof)
+                                         for fid, proof in value["fact_proofs"].items()}}
+    return {k: public_observation(v) for k, v in value.items()}

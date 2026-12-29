@@ -260,6 +260,7 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
                     fingerprint=row.fingerprint, notices=changes)
     if row.kind == "version" and data.get("bitemporal"):
         return dict(id=uid, kind=row.kind, request=data["request"], version_analysis=data["version_analysis"],
+                    parents=row.parents, origin=data.get("origin"),
                     action_id=row.action_id, release=descriptor(rel, p), notices=changes, fingerprint=row.fingerprint,
                     replay={"available": True, "edition": data["method_manifest"]["edition"]})
     out = {"id": uid, "kind": row.kind, "created_at": row.created_at.isoformat(), "actor": row.actor,

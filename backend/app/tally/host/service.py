@@ -132,7 +132,19 @@ async def _v2_sources(s, p, rel):
 
 
 def _source_pins(vector):
+    # A live connection ID binds access and routing only. It is never proof of
+    # repeatable content across independently opened transactions.
     return {sid: v["snapshot"] or v["source"] for sid, v in vector.items()}
+
+
+def _check_as_of(value):
+    if value is None:
+        return
+    try:
+        access.checked_instant(value)
+    except ValueError as exc:
+        raise Refusal("invalid_cutoff", str(exc)) from exc
+    require(value <= utcnow(), "future_cutoff", "不能使用未来的知识时点。")
 
 
 async def _prepare_v2(s, p, rel, q, *, force_reference_engine=False, anchor=None) -> PlannedV2:
@@ -147,8 +159,7 @@ async def _prepare_v2(s, p, rel, q, *, force_reference_engine=False, anchor=None
     if q.purpose == "restate":
         ops.add("C10")
     check_enabled(rel, ops)
-    require(not q.as_of or q.as_of.utcoffset() is not None and q.as_of <= utcnow(),
-            "future_cutoff", "知识时点必须带时区且不能晚于当前时刻。")
+    _check_as_of(q.as_of)
     require(set(q.groups) <= dimensions(graph), "different_grain", "分组必须使用已批准的业务维度。")
     previous = await _previous(s, p, rel, q, anchor=anchor)
     if previous and q.reference_period:
@@ -370,7 +381,7 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
         require(trace.get("schema") == 4 and trace["manifest"] == rel.row.fingerprint,
                 "intent_drift", "请核对本版问题的条件、期间和执行范围。")
         context["intent"] = trace
-    require(not q.as_of or q.as_of <= utcnow(), "future_cutoff", "不能使用未来的知识时点。")
+    _check_as_of(q.as_of)
     bound = _bind_context(planning.bind(d, q, purpose), context)
     needs = demands(bound)
     if trace := context.get("intent"):

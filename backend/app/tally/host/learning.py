@@ -574,10 +574,18 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
             state["interview_open"] = False
             if choice.action == "withdraw" and getattr(row.registration, "re_review_required", False):
                 state["mandate"]["re_review_required"] = True
+            control = verified["control"] if verified else None
+            authority_state = state
+            if control and control.get("by_fact"):
+                # During registration state still contains the prior offer. Pass
+                # the actual pending selection to the same check used at replay.
+                selected, _ = learn_registration.selected(
+                    state["mandate"], {"index": choice.registration.variant_index}, control)
+                authority_state = dict(state, proposal=selected)
             learn_registration.apply_selection(
                 state, request.issue_id, choice, task_id=turn.uid, revision=turn.revision,
                 action_id=turn.action_id, actor=identity(p), verified=verified,
-                authority=await learn_signing.authority(s, p, state, verified["control"] if verified else None))
+                authority=await learn_signing.authority(s, p, authority_state, control))
         else:
             from . import active_learning
             if row is not None:

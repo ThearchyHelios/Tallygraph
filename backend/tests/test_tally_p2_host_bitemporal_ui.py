@@ -1,6 +1,7 @@
 """Phase 2 through the production host, real managed SQLite reads and offline proofs."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import unittest
@@ -14,10 +15,10 @@ from app.core.config import settings
 from app.data import table_versions, tally_readonly
 from app.db.base import new_id
 from app.db.models import DataSource, User
-from app.db.models_tally import TallyRecord, TallyRegistration
+from app.db.models_tally import TallyRecord, TallyRegistration, TallyStudy
 from app.tally.contracts import Period, Refusal
-from app.tally.host import access, governance, learn_registration, learning, revision, service, trials, versions
-from app.tally.tse import assurance
+from app.tally.host import access, governance, learn_registration, learn_signing, learning, revision, service, trials, versions
+from app.tally.tse import assurance, executor_v2
 from app.tally.tsm.knowledge import semantic_projection
 from app.tally.v2_contracts import ExecutionRequestV2
 from tests import test_tally_m1_registration as fixtures, test_tally_v2_e2e_unified as unified
@@ -57,18 +58,33 @@ class PhaseTwo(unittest.IsolatedAsyncioTestCase):
     api_client = unified.UnifiedPipeline.api_client
 
     async def database(self, script, names):
-        path = settings.data_dir / (new_id() + ".sqlite")
+        path = (settings.uploads_dir if self.immutable else settings.data_dir) / (new_id() + ".sqlite")
+        path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path)) as db, db:
             db.executescript(script)
             schema = {name: {"columns": [dict(name=r[1], type=r[2]) for r in db.execute(
                 f"PRAGMA table_info({name})")]} for name in names}
-        source = DataSource(id=new_id(), name=new_id(), kind="sqlite", origin="manual", readonly=True,
-                            database=str(path), schema_cache={"tables": schema})
-        self.s.add(source)
-        await self.s.commit()
+        source = DataSource(id=new_id(), name=new_id(), kind="sqlite", readonly=True,
+                            origin="upload" if self.immutable else "manual")
+        if self.immutable:
+            async def catalog(view, info):
+                return {"tables": schema}
+
+            raw = path.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()
+            await table_versions.publish_build(
+                self.s, source, tmp_db=path, build_id=table_versions.build_id(source.id, sha, {}),
+                build_options={}, engine_ver=table_versions.ENGINE_VER, report={}, raw=raw, raw_sha=sha,
+                file_name=path.name, file_size=len(raw), schema_cache_for=catalog, import_fields={})
+            await self.s.refresh(source)
+        else:
+            source.database, source.schema_cache = str(path), {"tables": schema}
+            self.s.add(source)
+            await self.s.commit()
         return [learning.Source(source_id=source.id, table=name) for name in names]
 
-    async def setup_sources(self):
+    async def setup_sources(self, *, immutable=False, late_dimension=False):
+        self.immutable = immutable
         self.choices = await self.database("""
             CREATE TABLE private_sales(private_day DATE, private_key INTEGER, private_staff INTEGER,
                 private_region TEXT, private_amount INTEGER, private_status INTEGER,
@@ -78,25 +94,29 @@ class PhaseTwo(unittest.IsolatedAsyncioTestCase):
                 ('2026-01-01',1,42,'East',25,1,2,'2026-01-04 01:00:00Z',0),
                 ('2026-01-02',2,42,'East',40,0,1,'2026-01-03 01:00:00Z',0),
                 ('2026-01-02',2,42,'East',45,0,2,'2026-01-04 01:00:00Z',0);
+        """, ["private_sales"])
+        self.choices += await self.database("""
             CREATE TABLE private_counts(ctl_d DATE,ctl_n INTEGER);
             INSERT INTO private_counts VALUES ('2026-01-01',1),('2026-01-02',1);
-        """, ["private_sales", "private_counts"])
+        """, ["private_counts"])
         self.choices += await self.database("""
             CREATE TABLE private_org(private_emp INTEGER,private_dept TEXT,private_since DATE,private_until DATE,
                 private_seen TEXT,private_drev INTEGER,private_dvoid INTEGER);
             INSERT INTO private_org VALUES
                 (42,'West','2025-10-01','2026-01-02','2026-01-03 01:00:00Z',1,0),
                 (42,'East','2026-01-02',NULL,'2026-01-03 01:00:00Z',1,0);
-        """, ["private_org"])
+        """.replace("2026-01-03", "2026-01-04" if late_dimension else "2026-01-03"), ["private_org"])
         self.choices += await self.database("""
             CREATE TABLE private_plan(private_day DATE, private_key INTEGER, private_region TEXT, private_goal INTEGER,
                 private_known TEXT);
             INSERT INTO private_plan VALUES
                 ('2026-01-01',1,'East',50,'2026-01-03 01:00:00Z'),
                 ('2026-01-02',2,'East',100,'2026-01-03 01:00:00Z');
+        """, ["private_plan"])
+        self.choices += await self.database("""
             CREATE TABLE private_targets(ctl_d DATE,ctl_n INTEGER);
             INSERT INTO private_targets VALUES ('2026-01-01',1),('2026-01-02',1);
-        """, ["private_plan", "private_targets"])
+        """, ["private_targets"])
 
     async def study(self, prop, previous=None):
         request = learning.ManualStudy(sources=self.choices, materials=MATERIAL, proposal=prop, zone="UTC")
@@ -131,11 +151,11 @@ class PhaseTwo(unittest.IsolatedAsyncioTestCase):
         return await governance.publish(self.s, self.actor, draft.id)
 
     async def test_roles_and_pure_data(self):
-        await self.setup_sources()
+        await self.setup_sources(immutable=True)
         rel = await self.publish(proposal())
         q = ExecutionRequestV2(release_id=rel.row.id, period=WINDOW, as_of=AFTER, groups=["ordered", "current"])
         plan = await service.plan_v2(self.s, self.actor, q)
-        assert set(plan["source_pins"]) == {self.choices[i].source_id for i in (0, 2)}
+        assert set(plan["source_pins"]) == {self.choices[i].source_id for i in (0, 1, 2)}
         result = await service.execute_v2(self.s, self.actor, q, key=new_id(), plan_id=plan["plan_id"])
         assert result["parent_total"] == "70" and "private_" not in json.dumps(result)
         assert len(result["assurance"]["fact_proofs"]["sales"]["join_proofs"]) == 2
@@ -185,7 +205,7 @@ class PhaseTwo(unittest.IsolatedAsyncioTestCase):
         assert changed.exception.code == "registration_changed"
 
     async def test_combined_and_rule_only_across_different_source_sets(self):
-        await self.setup_sources()
+        await self.setup_sources(immutable=True)
         before = await self.publish(proposal(roles=False))
         after = await self.publish(proposal(rule=True), before)
         for mode, split in [("ordered_data_first", ("20", "-45")), ("ordered_rule_first", ("15", "-40")),
@@ -221,7 +241,7 @@ class PhaseTwo(unittest.IsolatedAsyncioTestCase):
                 dict(study, proposal=changed), WINDOW.wire(), "test")
 
     async def test_reader_masking_and_insufficient_history(self):
-        await self.setup_sources()
+        await self.setup_sources(immutable=True)
         user = User(username="temporal-reader", role="user", kind="person")
         self.s.add(user)
         await self.s.commit()
@@ -286,7 +306,7 @@ class PhaseTwo(unittest.IsolatedAsyncioTestCase):
         assert response.json()["progress"]["can_submit"]
 
     async def test_temporal_exploration_then_refresh_keeps_full_definition(self):
-        await self.setup_sources()
+        await self.setup_sources(immutable=True)
         prop = proposal()
         study = await self.study(prop)
         reg = study["progress"]["registration"]
@@ -307,6 +327,17 @@ class PhaseTwo(unittest.IsolatedAsyncioTestCase):
         result = await revision.restate(self.s, self.actor, original["id"], revision.Restatement(
             release_id=rel.row.id, as_of_after=AFTER, mode="ordered_rule_first"))
         assert result["data_revision_delta"] == "20" and result["qualification_and_rule_delta"] == "0"
+        child = await self.s.scalar(select(TallyRecord).where(TallyRecord.kind == "version"))
+        assert child.parents == [original["id"]]
+        assert child.body["origin"] == {"id": original["id"], "fingerprint": original["fingerprint"]}
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("replay reopened business DB")):
+            assert (await service.verify_v2(self.s, self.actor, child.id))["scope"] == "bitemporal"
+        # The child cannot silently keep verifying when its parent seal is no longer authentic.
+        await self.s.execute(update(TallyRecord).where(TallyRecord.id == original["id"]).values(fingerprint="0" * 64))
+        await self.s.commit()
+        with self.assertRaises(Refusal) as invalid:
+            await service.verify_v2(self.s, self.actor, child.id)
+        assert invalid.exception.code == "record_mismatch"
 
     async def test_review_measures_temporal_role_and_changed_partitions(self):
         await self.setup_sources()
@@ -320,3 +351,97 @@ class PhaseTwo(unittest.IsolatedAsyncioTestCase):
         assert primary.affected_row_count == 1
         assert any("发生日" in item.summary for item in others)
         assert any("期末" in item.summary for item in others)
+
+    async def test_record_restatement_refuses_backdated_baseline(self):
+        await self.setup_sources()
+        rel = await self.publish(proposal())
+        original = await service.execute_v2(self.s, self.actor, ExecutionRequestV2(
+            release_id=rel.row.id, period=WINDOW, as_of=BEFORE, groups=["ordered"]), key=new_id())
+        assert original["parent_total"] == "50"
+        source = await self.s.get(DataSource, self.choices[0].source_id)
+        with closing(sqlite3.connect(source.database)) as db, db:
+            db.execute("UPDATE private_sales SET private_amount = 19 WHERE private_amount = 10")
+        fresh = await service.execute_v2(self.s, self.actor, ExecutionRequestV2(
+            release_id=rel.row.id, period=WINDOW, as_of=BEFORE, groups=["ordered"]), key=new_id())
+        assert fresh["parent_total"] == "59"
+        _, client = await self.api_client(self.actor)
+        for at in (AFTER, BEFORE):
+            request = dict(release_id=rel.row.id, as_of_after=at, mode="symmetric", key=new_id())
+            response = await client.post(f"records/{original['id']}/restate", json=request)
+            data = response.raise_for_status().json()
+            assert data["status"] == "insufficient_evidence" and any("原报" in x for x in data["uncertain_items"])
+            assert data["original_reported"] != "59"
+            assert all(data[k] is None for k in ("total_delta", "data_revision_delta", "qualification_and_rule_delta"))
+        assert not await self.s.scalar(select(TallyRecord).where(TallyRecord.kind == "version"))
+
+    async def test_no_mixed_live_reads_for_pure_rule_change(self):
+        await self.setup_sources()
+        before = await self.publish(proposal(roles=False))
+        after = await self.publish(proposal(rule=True), before)
+        source = await self.s.get(DataSource, self.choices[0].source_id)
+        path = source.database
+        calls, run = [], executor_v2.PlanExecutor.run
+
+        async def change_after_first_read(executor, graph, request, **kwargs):
+            cell = await run(executor, graph, request, **kwargs)
+            calls.append(cell.parent_total)
+            if len(calls) == 1:
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("UPDATE private_sales SET private_amount = 34 WHERE private_amount = 25")
+            return cell
+
+        q = versions.BiTemporalRequest(original_release_id=before.row.id, current_release_id=after.row.id,
+            period=WINDOW, as_of_before=AFTER, as_of_after="2026-01-05T20:00:00+08:00", mode="symmetric")
+        with patch.object(executor_v2.PlanExecutor, "run", change_after_first_read):
+            result = await versions.restate_bitemporal(self.s, self.actor, q)
+        assert result.status == "insufficient_evidence", (calls, result)
+        assert result.qualification_and_rule_delta is None and any("快照" in x for x in result.uncertain_items)
+        assert not calls
+
+    async def test_dimension_known_too_late_is_missing_history(self):
+        await self.setup_sources(immutable=True, late_dimension=True)
+        rel = await self.publish(proposal())
+        _, client = await self.api_client(self.actor)
+        request = dict(original_release_id=rel.row.id, current_release_id=rel.row.id, period=WINDOW.wire(),
+                       groups=["ordered"], as_of_before=BEFORE, as_of_after=AFTER, mode="symmetric")
+        response = await client.post("v2/restate", json=request)
+        result = response.raise_for_status().json()
+        assert result["status"] == "insufficient_evidence"
+        assert any("unmatched_relation" in item for item in result["uncertain_items"])
+        assert result["data_revision_delta"] is result["qualification_and_rule_delta"] is None
+
+    async def test_unrepresentable_utc_at_every_ingress(self):
+        _, client = await self.api_client(self.actor)
+        for extreme in ("0001-01-01T00:00:00+08:00", "9999-12-31T23:59:59-08:00"):
+            query = dict(release_id="id", period=WINDOW.wire(), as_of=extreme)
+            restate = dict(original_release_id="id", current_release_id="id", period=WINDOW.wire(),
+                           as_of_before=BEFORE, as_of_after=AFTER)
+            for path, body in (
+                ("v2/plan", query), ("v2/execute", dict(request=query, key="once")),
+                ("v2/restate", dict(restate, as_of_before=extreme)), ("v2/restate", dict(restate, as_of_after=extreme)),
+                ("records/id/restate", dict(release_id="id", as_of_after=extreme)),
+                ("learning/id/trial", dict(revision=1, as_of=extreme)),
+                ("learning/id/review-packet", dict(revision=1, period=WINDOW.wire(), variant_index=0, as_of=extreme)),
+            ):
+                response = await client.post(path, json=body)
+                assert response.status_code == 422, (path, response.text)
+
+    async def test_collision_preserves_proofs_and_authority_requires_actual_selection(self):
+        await self.setup_sources()
+        prop = proposal()
+        prop["fact"]["fact_id"] = "source_pins"
+        rel = await self.publish(prop)
+        result = await service.execute_v2(self.s, self.actor, ExecutionRequestV2(
+            release_id=rel.row.id, period=WINDOW, as_of=AFTER, groups=["ordered"]), key=new_id())
+        assert "private_" not in json.dumps(result)
+        for receipt in (result["assurance"], result["claims"][0]["payload"]["assurance"]["target"],
+                        result["analysis"]["receipts"]["C01"]["observed"]["target"]["assurance"]):
+            proof = receipt["fact_proofs"]["source_pins"]
+            assert proof["fact_id"] == "source_pins" and "source_pin" not in proof
+            assert proof["join_proofs"] and "to_table" not in proof["join_proofs"][0]
+        task = await self.s.get(TallyStudy, rel.d.provenance["study"])
+        state = deepcopy(task.state)
+        grant = await learn_signing.scoped_authority(self.s, self.actor, state)
+        assert grant and grant.digest == state["mandate"]["signed"]["authority"]
+        state["proposal"]["relations"][0]["temporal_anchor"] = "period_end"
+        assert await learn_signing.scoped_authority(self.s, self.actor, state) is None

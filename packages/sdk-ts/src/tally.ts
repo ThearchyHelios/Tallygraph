@@ -166,7 +166,15 @@ export interface TallyResultV2 {
   aggregate_rows: number
   parent_total: string
   parent_operands: Record<string, string>
-  analysis: Omit<NonNullable<TallyResult['analysis']>, 'claims'> & {
+  analysis: Omit<NonNullable<TallyResult['analysis']>, 'claims' | 'checks'> & {
+    checks: {
+      operation: TallyOperation
+      state: 'satisfied' | 'unknown' | 'violated'
+      code: string
+      message: string
+      claim_limit?: string
+      limit?: string
+    }[]
     edition: string
     status: 'complete' | 'partial'
     claims: TallyClaimV2[]
@@ -180,7 +188,7 @@ export interface TallyResultV2 {
   notices: Json[]
 }
 
-export interface TallyVerificationV2 {
+export interface TallyExecutionVerificationV2 {
   id: string
   verified: boolean
   scope: 'sealed_execution_results'
@@ -189,6 +197,16 @@ export interface TallyVerificationV2 {
   checks: string[]
   notices: Json[]
 }
+
+export interface TallyBiTemporalVerificationV2 {
+  id: string
+  verified: boolean
+  scope: 'bitemporal'
+  edition: TallyBiTemporalAttributionResult['method']
+  checks: ('identity' | 'source_pins' | 'fact_proofs' | 'as_of' | 'attribution' | 'original_record')[]
+}
+
+export type TallyVerificationV2 = TallyExecutionVerificationV2 | TallyBiTemporalVerificationV2
 
 export interface TallyPlan extends Json {
   plan_id: string
@@ -343,6 +361,9 @@ export function createTallyClient(requestJson: <T>(path: string, init?: RequestI
       post<TallyResultV2>('/v2/execute', { request, plan_id: planId, key }),
     restateBitemporal: (request: TallyBiTemporalRequest) =>
       post<TallyBiTemporalAttributionResult>('/v2/restate', request),
+    restateRecordBitemporal: (id: string, request: {
+      release_id: string; as_of_before?: string; as_of_after: string; mode?: TallyBiTemporalMode; key?: string
+    }) => post<TallyBiTemporalAttributionResult>(record(id) + '/restate', request),
     verifyV2: (id: string) => post<TallyVerificationV2>('/v2' + record(id) + '/verify', {}),
     execute: (request: TallyRequest, planId: string, key: string, allowPartial = false) =>
       post<TallyResult>('/execute', { request, plan_id: planId, key, allow_partial: allowPartial }),

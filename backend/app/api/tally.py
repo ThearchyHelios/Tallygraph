@@ -27,7 +27,7 @@ from app.tally.host import (
 from app.tally.host import agent, intent, learning, probing, revision, trials
 from app.tally.v2_contracts.tsm_ir import DefinitionGraph
 from app.tally.v2_contracts.tse_plan import ExecutionRequestV2
-from app.tally.host.access import authorize, describe, descriptor, event, identity, manager
+from app.tally.host.access import KnowledgeInstant, authorize, describe, descriptor, event, identity, manager
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
 from app.tally.tse.request import Request
@@ -74,8 +74,28 @@ class Reanalyze(Contract):
     key: Member
 
 
+class QueryV2(ExecutionRequestV2):
+    as_of: KnowledgeInstant | None = None
+
+
+class QueryInput(Request):
+    as_of: KnowledgeInstant | None = None
+
+
+class QueryExecution(gateway.Execute):
+    request: QueryInput
+
+
+class WatchRule(monitor.Rule):
+    request: QueryInput
+
+
+class WatchRegistration(monitor.Registration):
+    rule: WatchRule
+
+
 class ExecuteV2(Contract):
-    request: ExecutionRequestV2
+    request: QueryV2
     key: Member
     plan_id: Member | None = None
 
@@ -251,7 +271,7 @@ async def resolve_question(body: questions.Question, s: Session, p: Actor) -> Js
 
 
 @router.post("/v2/plan", tags=["TallyGraph 2.0"])
-async def plan_v2(body: ExecutionRequestV2, s: Session, p: Actor) -> Json:
+async def plan_v2(body: QueryV2, s: Session, p: Actor) -> Json:
     return await service.plan_v2(s, p, body)
 
 
@@ -272,13 +292,13 @@ async def verify_v2(uid: str, s: Session, p: Actor) -> Json:
 
 
 @router.post("/plan")
-async def plan(body: Request, s: Session, p: Actor) -> Json:
+async def plan(body: QueryInput, s: Session, p: Actor) -> Json:
     planned = await service.prepare(s, p, body)
     return records.public_plan(planned.plan, builder=p.at_least("builder"), definition=planned.release.d)
 
 
 @router.post("/execute")
-async def execute(body: gateway.Execute, s: Session, p: Actor) -> Json:
+async def execute(body: QueryExecution, s: Session, p: Actor) -> Json:
     return await gateway.execute(s, p, body)
 
 
@@ -437,12 +457,12 @@ async def settle(uid: str, body: Annotation, s: Session, p: Actor) -> Json:
 
 
 @router.post("/watches/preview")
-async def monitor_preview(body: monitor.Rule, s: Session, p: Actor) -> Json:
+async def monitor_preview(body: WatchRule, s: Session, p: Actor) -> Json:
     return await monitor.preview(s, p, body)
 
 
 @router.post("/watches")
-async def register_watch(body: monitor.Registration, s: Session, p: Actor) -> Json:
+async def register_watch(body: WatchRegistration, s: Session, p: Actor) -> Json:
     return await monitor.register(s, p, body)
 
 

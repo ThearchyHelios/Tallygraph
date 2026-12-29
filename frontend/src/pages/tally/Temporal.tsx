@@ -3,7 +3,7 @@ import type {
   TallyBiTemporalAttributionResult, TallyBiTemporalMode, TallyBiTemporalRequest,
   TallyPlanV2, TallyRequestV2, TallyResultV2,
 } from '@agentlab/sdk'
-import { actionKey, change, fmt, metric, offset, periodText, send, useJob, useRemote,
+import { actionKey, change, fmt, metric, offset, operations, periodText, send, useJob, useRemote,
   type Catalog, type Data, type Period, type Release } from './api'
 import { Definition, ErrorLine, Field, Table } from './common'
 
@@ -21,7 +21,12 @@ export function TrustBadge({ label }: { label?: string }) {
   </span>
 }
 
+// The attribution engine scales both levels to percent before allocating
+// percentage-point changes. Query comparison levels are still raw fractions.
+const levelUnit = (delta: string) => delta.replace(/^个百分点(?=\/|$)/, '%')
+
 export function RestatementPanel({ value: v }: { value: TallyBiTemporalAttributionResult }) {
+  const unit = levelUnit(v.unit)
   return <section className="tg-panel tg-stack" aria-label="双时间重述结果" aria-live="polite">
     <div className="tg-line"><h2>双时间重述</h2>
       <span className="tg-meta">{modes[v.method.split('.')[1].split('/')[0] as TallyBiTemporalMode]}</span></div>
@@ -32,8 +37,8 @@ export function RestatementPanel({ value: v }: { value: TallyBiTemporalAttributi
       <ul>{v.uncertain_items.map((text, i) => <li key={i}>{text}</li>)}</ul>
     </div> : <>
       <div className="tg-line">
-        <span>原报值　<b>{fmt(v.original_reported, v.unit)}</b></span>
-        <span>重述值　<b>{fmt(v.current_restated, v.unit)}</b></span>
+        <span>原报值　<b>{fmt(v.original_reported, unit)}</b></span>
+        <span>重述值　<b>{fmt(v.current_restated, unit)}</b></span>
       </div>
       <dl className="tg-grid-list tg-note">
         <dt>数据修订差额</dt><dd title={v.data_revision_delta}>{change(v.data_revision_delta, v.unit)}</dd>
@@ -53,17 +58,53 @@ export function HiddenNet({ value, unit = '', count }: { value: TallyResultV2['h
     {typeof net === 'string' && <> · 净贡献 <strong>{change(net, suffix)}</strong></>}，已计入总值。</p>
 }
 
+function AnalysisStatus({ analysis, release }: { analysis: TallyResultV2['analysis']; release?: Release }) {
+  const { comparison, status, checks = [], missing = [] } = analysis
+  const issues = checks.filter(c => c.state === 'violated' || c.state === 'unknown')
+  const partial = status === 'partial'
+  const comparisonFailed = missing.includes('C04') || issues.some(c => c.operation === 'C04')
+  const op = (key: string) => [key, operations[key]].filter(Boolean).join(' ')
+  const level = (v: string) => {
+    const unit = comparison!.unit
+    const percent = release?.format === 'percent' || unit.startsWith('个百分点')
+    const suffix = release ? release.unit + (unit.endsWith('/天') ? '/天' : '') : levelUnit(unit)
+    return fmt(v, suffix, false, release?.digits ?? 2, percent)
+  }
+  return <>
+    <div className="tg-line">
+      <span className={'tg-pill ' + (partial ? 'caution' : 'good')} data-status={status}>
+        {partial ? '分析部分完成' : '分析完成'}
+      </span>
+      {!!missing.length && <strong className="tg-warn">未完成　{missing.map(op).join('、')}</strong>}
+    </div>
+    {issues.length > 0 && <div className="tg-warn tg-stack" role="status">
+      {issues.map((c, i) => <div key={i}>
+        <b>{op(c.operation)} · {c.code}</b>
+        <p>{c.message}</p>
+        {(c.claim_limit || c.limit) && <p>{c.claim_limit || c.limit}</p>}
+      </div>)}
+    </div>}
+    {comparisonFailed ? <p className="tg-warn">本期值可查，两期比较未成立，无法出具差额。</p> :
+      comparison && <div className="tg-note tg-stack" aria-label="两期比较">
+        <h3>{comparison.label}　{change(comparison.value, comparison.unit)}</h3>
+        <div className="tg-line"><span>参照值　{level(comparison.base)}</span><span>本期值　{level(comparison.current)}</span></div>
+        {typeof comparison.note === 'string' && comparison.note && <p>{comparison.note}</p>}
+      </div>}
+  </>
+}
+
 export function GraphResult({ value, release }: { value: TallyResultV2; release?: Release }) {
-  const { views } = value.analysis
+  const { views, comparison } = value.analysis
   const drilldown = views.C07?.drilldown as Data | undefined
   const view = views.C06 || views.C05 || drilldown
-  const unit = typeof view?.unit === 'string' ? view.unit : ''
+  const unit = (typeof view?.unit === 'string' && view.unit) || comparison?.unit || release?.unit || ''
   const rows = value.displayed_rows
   const contributions = rows.some(r => r.net != null)
   return <section className="tg-panel tg-stack" aria-label="统一定义查询结果" aria-live="polite">
     <div className="tg-line"><h2>{release?.name || '查询结果'}</h2><TrustBadge label={value.assurance.achieved_level} /></div>
     <p className="tg-meta">{value.trust_label}</p>
-    <h3>总值　{release ? metric(value.parent_total, release) : value.parent_total}</h3>
+    <h3>本期总值　{release ? metric(value.parent_total, release) : value.parent_total}</h3>
+    <AnalysisStatus analysis={value.analysis} release={release} />
     {rows.length > 0 && <Table title="已展示分组" headers={['分组', contributions ? '净贡献' : '本期值']}>
       {rows.map((r, i) => <tr key={i}><th scope="row">{r.members.map(x => x ?? '未匹配').join(' · ') || '总体'}</th>
         <td>{r.net != null ? change(r.net, unit) : release ? metric(r.value ?? null, release) : r.value ?? '—'}</td></tr>)}
@@ -72,8 +113,8 @@ export function GraphResult({ value, release }: { value: TallyResultV2; release?
     {Array.isArray(drilldown?.rows) && <details className="tg-details">
       <summary>按分组查看公式贡献</summary>
       <Table title="公式分解" headers={['分组', '净贡献']}>{drilldown.rows.map((row: Data, i: number) =>
-        <tr key={i}><th scope="row">{row.members.join(' · ')}</th><td>{change(row.net, drilldown.unit)}</td></tr>)}</Table>
-      <HiddenNet value={drilldown.hidden_net} unit={drilldown.unit} count={drilldown.hidden_count} />
+        <tr key={i}><th scope="row">{row.members.join(' · ')}</th><td>{change(row.net, drilldown.unit || unit)}</td></tr>)}</Table>
+      <HiddenNet value={drilldown.hidden_net} unit={drilldown.unit || unit} count={drilldown.hidden_count} />
     </details>}
     {value.assurance.claim_limits.map((line, i) => <p className="tg-meta" key={i}>{line}</p>)}
     <p className="tg-meta">分析方法　{value.analysis.edition}</p>

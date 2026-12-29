@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import UTC
 from typing import Literal
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import Field, model_validator
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +23,7 @@ from ..tse.aggregate import aggregate
 from ..tse.planning import scope
 from ..tsm.binding import Tables
 from . import access, actions, records, service
-from .access import Release, authorize, identity
+from .access import KnowledgeInstant, Release, authorize, identity
 from .service import check_enabled
 
 
@@ -118,8 +118,8 @@ class BiTemporalRequest(Contract):
     original_release_id: Member
     current_release_id: Member
     period: Period
-    as_of_before: AwareDatetime
-    as_of_after: AwareDatetime
+    as_of_before: KnowledgeInstant
+    as_of_after: KnowledgeInstant
     mode: BiTemporalMode = "ordered_data_first"
     groups: list[Key] = Field(default_factory=list, max_length=8)
     scope_filters: PredicateExpr | None = None
@@ -180,8 +180,60 @@ async def _union(s, p, pair):
     return union
 
 
-def _attribution(q, releases, results, vector, domain):
+async def _original(s, p, q, uid):
+    if not uid:
+        return None
+    row = (await records.load(s, p, uid))[uid]
+    require(row.kind == "analysis_v2" and row.actor_id == identity(p) and row.release_id == q.original_release_id,
+            "wrong_anchor", "原报来源须为本人的同一发布分析。")
+    await service.verify_v2(s, p, uid)
+    original = ExecutionRequestV2.model_validate(row.body["request"])
+    require(original.as_of == q.as_of_before and original.period == q.period
+            and original.groups == q.groups and original.scope_filters == q.scope_filters,
+            "wrong_anchor", "期间、分组、筛选或原报知识时点与原件不符。")
+    return row
+
+
+def _origin(original):
+    return {"id": original.id, "fingerprint": original.fingerprint} if original else None
+
+
+def _intent(q, origin):
+    return digest([q.wire(), origin]) if origin else digest(q.wire())
+
+
+def _repeatable(requests, vector):
+    # Only the version store supplies both a fixed snapshot and its verified
+    # content hash. A manual connection can be read once, never across cells.
+    return len(requests) == 1 or all(v["snapshot"] and v["sha"] for v in vector.values())
+
+
+def _verify_baseline(original, cell, vector):
+    """Compare unmasked target observations. Purpose, plan IDs and display may legitimately differ."""
+    target = ExecutionResultV2.model_validate(original.body["results"]["target"])
+    old_vector = original.body["vector"]
+    keys = ("source", "snapshot", "sha", "domain", "kind")
+    source_match = all(sid in vector and all(entry[k] == vector[sid][k] for k in keys)
+                       for sid, entry in old_vector.items())
+
+    def observation(result):
+        material = result.replay_material
+        coordinates = {k: material[k] for k in ("side", "period", "groups", "scope_filters", "source_pins",
+                                                "release_id", "release_fingerprint", "graph_fingerprint",
+                                                "parent_support", "raw_counts")}
+        return digest([coordinates, result.parent_total, result.parent_operands, result.full_partitions,
+                       result.assurance.achieved_level, result.assurance.control_digest])
+
+    require(source_match and observation(target) == observation(cell),
+            "reported_baseline_drift", "历史重算与封存原报的总值、基础量、分组或来源证据不一致，无法复现原报。")
+
+
+_LIVE_GAP = "实时连接只有连接标识，跨次读取没有统一的不可变内容快照，无法核实差额。"
+
+
+def _attribution(q, releases, results, vector, domain, *, original=None):
     requests, aliases = _coordinates(q)
+    require(_repeatable(requests, vector), "unrepeatable_live_source", _LIVE_GAP)
     pins = service._source_pins(vector)
     require(results.keys() == requests.keys() and pins.keys() == set().union(
         *(planning.v2_source_requirements(r.definition) for r in releases)),
@@ -196,6 +248,8 @@ def _attribution(q, releases, results, vector, domain):
                 "different_scope", "重述输入快照、授权或事实完整度不一致。")
         assurance.verify_replay_proofs(graph, request, cell, release_fingerprint=release.fingerprint)
         require(cell.parent_total is not None, "no_value", "重述缺少经核实的母体值。")
+        if original and key == "00":
+            _verify_baseline(original, cell, vector)
         # TSE replay binds the exact per-rule plan. TAE's input axis covers
         # both authorized source sets. Never mutate the original TSE seal.
         checked[key] = cell.model_copy(update={"replay_material": dict(mat, source_pins=pins)})
@@ -206,12 +260,14 @@ def _attribution(q, releases, results, vector, domain):
     return version.restate_bitemporal(evidence)
 
 
-async def restate_bitemporal(s, p, q: BiTemporalRequest, *, key=None):
+async def restate_bitemporal(s, p, q: BiTemporalRequest, *, key=None, anchor_id=None):
     require(q.as_of_after <= utcnow(), "future_cutoff", "不能使用未来的知识时点。")
     pair, releases = await _authorizations(s, p, q)
     require(not key or not q.key or key == q.key, "request_conflict", "重述操作标识不一致。")
     key = key or q.key or new_id()
-    intent = digest(q.wire())
+    original = await _original(s, p, q, anchor_id)
+    origin = _origin(original)
+    intent = _intent(q, origin)
     if prior := await actions.existing(s, p, "bitemporal", key, intent):
         row = (await records.load(s, p, prior))[prior]
         await verify_bitemporal(s, p, row)
@@ -220,6 +276,10 @@ async def restate_bitemporal(s, p, q: BiTemporalRequest, *, key=None):
         return _insufficient(q, "unsupported_as_of（缺少事实知识时点列，无法核实历史版本）")
     try:
         vector = await _union(s, p, pair)
+        requests, _ = _coordinates(q)
+        repeatable = _repeatable(requests, vector)
+        if not repeatable and not original:
+            return _insufficient(q, f"unrepeatable_live_source（{_LIVE_GAP}）")
         generation = await access.grant_generation(s, p)
         domain = digest([identity(p), generation, p.key_id, p.mode, vector])
         budget = dict(queries=256, timeout_s=240, grant_generation=generation, scope=domain, vector_hash=digest(vector),
@@ -228,28 +288,43 @@ async def restate_bitemporal(s, p, q: BiTemporalRequest, *, key=None):
                                        vector=vector, budget=budget)
         async with actions.dispatch(s, p, action) as work:
             results = {}
-            for slot, request in _coordinates(q)[0].items():
+            for slot, request in requests.items():
                 await work.guard()
                 release = releases[int(slot[0])]
                 graph = release.definition
                 pins = {sid: service._source_pins(vector)[sid] for sid in planning.v2_source_requirements(graph)}
                 executor = await executor_v2.PlanExecutor.from_session(
                     s, p, graph, source_pins=pins, actor_domain=domain, meter=work, query_budget=request.query_budget)
-                results[slot] = await executor.run(graph, request, release_fingerprint=release.fingerprint)
+                try:
+                    results[slot] = await executor.run(graph, request, release_fingerprint=release.fingerprint)
+                except Refusal as exc:
+                    if exc.code == "unmatched_relation" and slot[1] == "0":
+                        raise Refusal("missing_history", "unmatched_relation（原报知识时点缺少有效的维度归属。）") from exc
+                    raise
+                if not repeatable:
+                    # An anchored live request may diagnose a changed baseline
+                    # with one transaction. Never open a second live cell.
+                    _verify_baseline(original, results["00"], vector)
+                    raise Refusal("unrepeatable_live_source", _LIVE_GAP)
             live, approved = await _authorizations(s, p, q)
             require(approved == releases and await _union(s, p, live) == vector,
                     "binding_drift", "重述期间来源或发布已变更。", status=409)
-            result = _attribution(q, releases, results, vector, domain)
-            body = dict(request=q.wire(), bitemporal=True, vector=vector, actor_domain=domain,
+            if original:
+                require(_origin(await records.original(s, original.id)) == origin,
+                        "wrong_anchor", "重述期间原报凭据已变化。")
+            result = _attribution(q, releases, results, vector, domain, original=original)
+            body = dict(request=q.wire(), bitemporal=True, vector=vector, actor_domain=domain, origin=origin,
                         results={slot: cell.wire() for slot, cell in results.items()}, version_analysis=result.wire())
-            row = actions.seal(s, p, pair[1], action, kind="version", body=body, parents=[])
+            row = actions.seal(s, p, pair[1], action, kind="version", body=body,
+                               parents=[original.id] if original else [])
             if q.original_release_id != q.current_release_id:
                 from .learn_registration import edge
                 edge(s, "release", q.original_release_id, "record", row.id)
             work.finish(row, **service._cost_v2(results))
         return result
     except Refusal as exc:
-        if exc.code in {"unsupported_as_of", "no_common_domain", "no_value", "population_gap", "control_mismatch",
+        if exc.code in {"reported_baseline_drift", "unrepeatable_live_source",
+                        "unsupported_as_of", "no_common_domain", "no_value", "population_gap", "control_mismatch",
                         "missing_history", "snapshot_expired", "snapshot_lost", "insufficient_assurance"}:
             return _insufficient(q, f"{exc.code}（{exc.message}）")
         if not p.at_least("builder"):
@@ -262,18 +337,24 @@ async def verify_bitemporal(s, p, row):
     actions.check_graph_method(data)
     try:
         q = BiTemporalRequest.model_validate(data["request"])
+        require(len(row.parents) <= 1, "wrong_anchor", "重述只能引用一份原报。")
+        original = await _original(s, p, q, row.parents[0]) if row.parents else None
+        origin = _origin(original)
+        require(data.get("origin") == origin and row.parents == ([original.id] if original else []),
+                "wrong_anchor", "重述原报的身份或指纹与原件不符。")
         _, releases = await _authorizations(s, p, q, replay=True)
         action = await s.get(TallyAction, row.action_id, populate_existing=True)
         results = {k: ExecutionResultV2.model_validate(v) for k, v in data["results"].items()}
         require(q.current_release_id == row.release_id == action.release_id and row.purpose == action.purpose == "restate"
-                and action.kind == "bitemporal" and action.result_id == row.id and action.intent == digest(q.wire())
-                and action.reserved["scope"] == data["actor_domain"] and not row.parents
+                and action.kind == "bitemporal" and action.result_id == row.id and action.intent == _intent(q, origin)
+                and action.reserved["scope"] == data["actor_domain"]
                 and action.reserved["vector_hash"] == digest(data["vector"]),
                 "action_mismatch", "重述操作与原始凭据不符。")
         await actions.verify_execution(s, action, data["results"], service._cost_v2(results))
-        result = _attribution(q, releases, results, data["vector"], data["actor_domain"])
+        result = _attribution(q, releases, results, data["vector"], data["actor_domain"], original=original)
         require(result.wire() == data["version_analysis"], "changed_result", "重述结果无法还原。")
     except (ValueError, TypeError, AttributeError, KeyError, IndexError):
         raise Refusal("contract_drift", "重述缺少可核实的原始回执。") from None
     return dict(id=row.id, verified=True, edition=result.method, scope="bitemporal",
-                checks=["identity", "source_pins", "fact_proofs", "as_of", "attribution"])
+                checks=["identity", "source_pins", "fact_proofs", "as_of", "attribution",
+                        *(["original_record"] if original else [])])

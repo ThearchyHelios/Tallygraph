@@ -1,14 +1,12 @@
 """Recover an approved rule without relying on a private modeling transcript."""
 from __future__ import annotations
 
-from pydantic import AwareDatetime
-
 from ..contracts import Contract, Member, digest, require
 from ..tse.request import Request
 from ..v2_contracts import BiTemporalMode, DefinitionGraph, ExecutionRequestV2
 from ..tsm.graph import Scoped
 from . import access, learning, probing, records, service
-from .access import authorize, identity, manager
+from .access import KnowledgeInstant, authorize, identity, manager
 
 
 class Revise(Contract):
@@ -20,8 +18,8 @@ class Restatement(Contract):
     release_id: Member
     plan_id: Member | None = None
     key: Member | None = None
-    as_of_before: AwareDatetime | None = None
-    as_of_after: AwareDatetime | None = None
+    as_of_before: KnowledgeInstant | None = None
+    as_of_after: KnowledgeInstant | None = None
     mode: BiTemporalMode = "ordered_data_first"
 
 
@@ -93,7 +91,6 @@ async def restate(s, p, uid, body):
     if body.as_of_before or body.as_of_after:
         from . import versions
         require(row.kind == "analysis_v2" and body.as_of_after, "wrong_anchor", "请使用带知识时点的统一图原件。")
-        await service.verify_v2(s, p, uid)
         original = ExecutionRequestV2.model_validate(row.body["request"])
         require(original.as_of and (not body.as_of_before or original.as_of == body.as_of_before),
                 "wrong_anchor", "重述须沿用原件的原报知识时点。")
@@ -101,7 +98,7 @@ async def restate(s, p, uid, body):
             original_release_id=prior.row.id, current_release_id=rel.row.id, period=original.period,
             as_of_before=original.as_of, as_of_after=body.as_of_after, mode=body.mode,
             groups=original.groups, scope_filters=original.scope_filters, key=body.key)
-        return (await versions.restate_bitemporal(s, p, request)).wire()
+        return (await versions.restate_bitemporal(s, p, request, anchor_id=uid)).wire()
     require(isinstance(prior.d, (Scoped, DefinitionGraph)) and isinstance(rel.d, (Scoped, DefinitionGraph))
             and prior.row.family == rel.row.family and prior.row.id != rel.row.id and rel.head.release_id == rel.row.id,
             "wrong_lineage", "只能沿同一个已修订定义，按当前有效版本独立重述。")

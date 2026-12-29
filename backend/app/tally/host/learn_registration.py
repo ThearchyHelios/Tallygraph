@@ -5,7 +5,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 from typing import Literal
 
-from pydantic import AwareDatetime, Field, StrictBool, StrictInt, model_validator
+from pydantic import Field, StrictBool, StrictInt, model_validator
 from sqlalchemy import select
 
 from app.db.base import new_id, utcnow
@@ -19,6 +19,7 @@ from ..v2_contracts.host_storage import (
 from ..v2_contracts.tsm_ir import BatchControlRef
 from ..tsm.knowledge import Proposal, Relation, semantic_projection
 from ..v2_contracts import RuleConflictWitness, SemanticProjectionDigest
+from .access import KnowledgeInstant
 from . import learn_obligation_core as core
 from . import learn_dispositions
 
@@ -31,7 +32,7 @@ class BatchSelection(Contract):
 
 class ReviewPacketV2(ReviewPacket):
     fact_controls: dict[Key, RosterBinding] = Field(default_factory=dict, exclude_if=lambda v: not v)
-    as_of: AwareDatetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    as_of: KnowledgeInstant | None = Field(default=None, exclude_if=lambda v: v is None)
     semantic_projection: SemanticProjectionDigest | None = Field(default=None, exclude_if=lambda v: v is None)
     rule_conflicts: list[RuleConflictWitness] = Field(default_factory=list, exclude_if=lambda v: not v)
 
@@ -40,7 +41,7 @@ class PacketRequest(Contract):
     revision: StrictInt = Field(ge=1)
     variant_index: StrictInt = Field(ge=0)
     period: Period
-    as_of: AwareDatetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    as_of: KnowledgeInstant | None = Field(default=None, exclude_if=lambda v: v is None)
     fact_controls: dict[Key, BatchSelection | Relation] = Field(default_factory=dict, max_length=24, exclude_if=lambda v: not v)
     effective_view_proofs: dict[Key, Label] = Field(default_factory=dict, max_length=24, exclude_if=lambda v: not v)
     roster: Relation | None = None
