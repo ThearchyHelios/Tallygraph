@@ -565,8 +565,17 @@ def test_rule_schedule_bitemporal_restatement_and_probe_hardened_guards():
         table="T1", dimension_table="T2", role="order_time_org",
         join_keys=[JoinKeyPair(fact_col="emp_id", dim_col="emp_id")],
         temporal_mode="scd2_interval", valid_from_col="valid_from", valid_to_col="valid_to", fact_day_col="order_day",
+        dim_revision_col="dim_rev", dim_cancelled_col="dim_cancelled",
+        fact_known_at_col="known_at", fact_key_cols=["oid"], fact_revision_mode="latest",
+        fact_revision_col="rev_no", fact_cancelled_col="is_cancelled",
     )
-    assert rp.table == "T1"
+    assert rp.table == "T1" and rp.dim_revision_col == "dim_rev" and rp.fact_known_at_col == "known_at"
+    with pytest.raises(ValidationError):
+        RelationProbeSpec(
+            table="T1", dimension_table="T2", role="org",
+            join_keys=[JoinKeyPair(fact_col="emp_id", dim_col="emp_id")],
+            fact_revision_mode="latest",
+        )
     with pytest.raises(ValidationError):
         RelationProbeSpec(
             table="public.orders", dimension_table="T2", role="org",
@@ -578,7 +587,11 @@ def test_rule_schedule_bitemporal_restatement_and_probe_hardened_guards():
     )
     assert tp.require_continuous_increments is True
     summary = ProbeContrastSummary(probe_kind="relation_cardinality", table="T1", input_rows=10, matched_rows=10)
-    assert summary.fanout_keys_count == 0
+    assert summary.fanout_keys_count == 0 and summary.diagnostic_mode == "closed"
+    raw_summary = ProbeContrastSummary(
+        probe_kind="relation_cardinality", table="T1", diagnostic_mode="raw_only", input_rows=10, matched_rows=10
+    )
+    assert raw_summary.wire()["diagnostic_mode"] == "raw_only"
 
     ctrl_l2 = RosterBinding(mode="L2_batch_control", source_id="erp_pg")
     ctrl_l1 = RosterBinding(mode="L1_explore_only")
