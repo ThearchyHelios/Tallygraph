@@ -735,17 +735,32 @@ async def test_mixed_lookup_union_replays_current_and_legacy(db, groups, cross, 
                 verify(_without_reductions(bad, legacy=True))
 
 
-@pytest.mark.parametrize("term, missing", [(None, "reject"), ("amount", "zero"), ("amount", "reject")])
-@pytest.mark.parametrize("reference", [False, True], ids=["native", "reference"])
-async def test_legacy_mixed_lookup_uses_filtered_sibling_count(db, term, missing, reference, monkeypatch):
+async def _filtered_mixed_lookup(db, rows):
     data = (await _mixed_lookup(db, False, "code")).wire()
     await db.execute(
         "INSERT INTO {departments} (emp, dept) VALUES (14, 'HQ')",
         "INSERT INTO {orders} (d, k, staff, region, amount) VALUES ('2026-01-01', 4, 14, 'A', 40)",
         "UPDATE {orders_n} SET n=2 WHERE d='2026-01-01'",
     )
-    where = leaf("region", "present")
-    data["operands"]["distinct"]["where"] = where
+    if rows == 6:
+        await db.execute(
+            "INSERT INTO {departments} (emp, dept) VALUES (15, NULL)",
+            "INSERT INTO {orders} (d, k, staff, region, amount) VALUES "
+            "('2026-01-02', 5, 15, 'A', 50), ('2026-01-03', 6, 16, 'B', NULL)",
+            "UPDATE {orders_n} SET n=2",
+        )
+    data["operands"]["distinct"]["where"] = leaf("region", "present")
+    return data
+
+
+@pytest.mark.parametrize(
+    "term, missing, rows",
+    [(None, "reject", 4), ("amount", "zero", 4), ("amount", "reject", 4), ("amount", "skip", 4), ("amount", "skip", 6)],
+)
+@pytest.mark.parametrize("reference", [False, True], ids=["native", "reference"])
+async def test_legacy_mixed_lookup_uses_filtered_sibling_count(db, term, missing, rows, reference, monkeypatch):
+    data = await _filtered_mixed_lookup(db, rows)
+    where = data["operands"]["distinct"]["where"]
     data["operands"]["count"] = _op("count", term, missing=missing, where=where)
     data.update(formulas={"total": _formula("total", "add", "distinct", "count")}, output="total")
     definition = DefinitionGraph.model_validate(data)
@@ -753,19 +768,41 @@ async def test_legacy_mixed_lookup_uses_filtered_sibling_count(db, term, missing
     ex = await db.executor()
     result = await ex.run(definition, q, force_reference_engine=reference)
     proof = result.assurance.fact_proofs["orders"].join_proofs[0]
-    assert (proof.input_fact_rows, proof.unmatched_rows) == (4, 1)
-    assert result.parent_total == "7" and result.parent_operands == {"distinct": "3", "count": "4"}
+    assert (proof.input_fact_rows, proof.unmatched_rows) == (rows, 1 if rows == 4 else 2)
+    assert [r["support"]["orders"] for r in result.full_partitions] == ([2, 1, 1] if rows == 4 else [2, 2, 2])
+    assert result.parent_total == ("7" if rows == 4 else "8")
+    assert result.parent_operands == {"distinct": "3", "count": "4" if rows == 4 else "5"}
     assert [(r["dept"], r["count"], r["distinct"]) for r in result.full_partitions] == [
         ("HQ", "2", "1"),
-        ("__unknown__", "1", "1"),
+        ("__unknown__", "1" if rows == 4 else "2", "1"),
         ("__unknown__", "1", "1"),
     ]
     _offline(monkeypatch)
     legacy = _without_reductions(result, legacy=True)
     verify_replay_proofs(definition, q, legacy)
-    # COUNT proves all four rows qualified, so exactly one of the unknowns is a literal.
+    # The sibling counts force both a matched NULL and an unmatched literal to contribute.
     legacy.parent_operands["distinct"] = "2"
-    legacy.parent_total = "6"
+    legacy.parent_total = "6" if rows == 4 else "7"
+    with pytest.raises(Refusal, match="关联证明可行范围"):
+        verify_replay_proofs(definition, q, legacy)
+
+
+async def test_legacy_mixed_lookup_combines_skip_counts_per_group(db):
+    data = await _filtered_mixed_lookup(db, 6)
+    await db.execute("UPDATE {orders} SET amount=NULL, channel='store' WHERE k=4")
+    for term in ("amount", "channel"):
+        data["operands"][term] = _op("count", term, operand_id=term, missing="skip", where=leaf("region", "present"))
+    data.update(formulas={"total": _formula("total", "add", "distinct", "amount", "channel")}, output="total")
+    definition = DefinitionGraph.model_validate(data)
+    q = request(groups=["day", "dept"])
+    result = await _parity(db, definition, q, decision="hybrid_streaming")
+    # Neither COUNT alone proves five qualifying rows. The per-group maxima do.
+    assert [(r["amount"], r["channel"]) for r in result.full_partitions] == [("1", "2"), ("2", "1"), ("1", "1")]
+    assert result.parent_total == "11"
+    legacy = _without_reductions(result, legacy=True)
+    verify_replay_proofs(definition, q, legacy)
+    legacy.parent_operands["distinct"] = "2"
+    legacy.parent_total = "10"
     with pytest.raises(Refusal, match="关联证明可行范围"):
         verify_replay_proofs(definition, q, legacy)
 

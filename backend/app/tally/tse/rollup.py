@@ -261,7 +261,7 @@ def _unknown_distinct_keys(parts, unknown, missing, state, joins):
     return keys
 
 
-def _legacy_unknown_union(delta, parts, unknown, supports, missing, proven_qualified, joins):
+def _legacy_unknown_union(delta, parts, unknown, supports, missing, proven_qualified, valid_lb, joins):
     """Check the union without assigning a literal or a matched NULL to each singleton."""
     zero = missing == "zero"
     active = [i for i in unknown if parts[i]]
@@ -273,15 +273,16 @@ def _legacy_unknown_union(delta, parts, unknown, supports, missing, proven_quali
     if delta == 2 and not pairs and len(active) < 2:
         return False
 
-    # A sibling with the same filter can prove exact counts even on legacy
-    # receipts. Otherwise cardinality and raw support bound qualifying rows.
+    # Same-filter COUNT(skip) proves a lower bound only. Raw support still
+    # bounds the qualifying rows from above unless their exact count is known.
     if proven_qualified is not None:
         qualified_min = proven_qualified[0]
         unknown_min = sum(proven_qualified[i + 1] for i in unknown)
         active_support = sum(proven_qualified[i + 1] for i in active)
     else:
-        qualified_min = sum(map(int, parts))
-        unknown_min = sum(int(parts[i]) for i in unknown)
+        group_q_lo = [max(int(value), valid_lb[i + 1] if valid_lb else 0) for i, value in enumerate(parts)]
+        qualified_min = sum(group_q_lo)
+        unknown_min = sum(group_q_lo[i] for i in unknown)
         active_support = sum(supports[i + 1] for i in active)
     known_min = qualified_min - unknown_min
     # Each two-key group needs its own matched NULL and its own unmatched
@@ -307,7 +308,8 @@ def _legacy_unknown_union(delta, parts, unknown, supports, missing, proven_quali
                for null_zero in ((False, True) if zero else (False,)))
 
 
-def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *, proven_qualified, join_proofs=None):
+def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *, proven_qualified, valid_lb,
+                    join_proofs=None):
     total, *parts = column
     limits = weights if weights is not None else supports
     require(all(v.denominator == 1 and 0 <= v <= n and (weights is None or bool(v) == bool(n))
@@ -352,7 +354,7 @@ def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *
             joins = [jp for jp in join_proofs or () if jp.edge_id in unknown_member_edges]
             if state is None:
                 feasible = _legacy_unknown_union(total - len(keys), parts, unknown, supports, op.missing,
-                                                 proven_qualified, joins)
+                                                 proven_qualified, valid_lb, joins)
             else:
                 keys.update(_unknown_distinct_keys(parts, unknown, op.missing, state, joins))
                 feasible = total == len(keys)
@@ -390,6 +392,9 @@ def verify_reductions(graph, groups, parent, supports, rows, states, *, period=N
                                   *(number(row["operands"][op.operand_id]) for row in rows)) for op in ops}
         unfiltered = not where and not windows
         qualified, valid = _shared_counts(ops, values, sizes, unfiltered, states, groups, period)
+        valid_lb = ()
+        if qualified is None and valid:
+            valid_lb = tuple(int(max(cell)) for cell in zip(*valid.values(), strict=True))
         _check_measure_values(ops, values, sizes, qualified, valid)
         for op in ops:
             oid = op.operand_id
@@ -400,7 +405,7 @@ def verify_reductions(graph, groups, parent, supports, rows, states, *, period=N
                 # is unavailable, qualified still bounds the cardinality.
                 proof = fact_proofs.get(fid) if fact_proofs else None
                 _check_distinct(graph, op, groups, rows, column, sizes, weights or qualified,
-                                states[oid] if states else None, proven_qualified=qualified,
+                                states[oid] if states else None, proven_qualified=qualified, valid_lb=valid_lb,
                                 join_proofs=proof.join_proofs if proof else None)
                 continue
             if op.op in {"min", "max", "avg", "latest"} and weights is not None:
