@@ -17,7 +17,7 @@ from pydantic import Field, StrictBool, StrictInt, field_validator, model_valida
 from ..contracts import Contract, Json, Key, Label, Member, Operation, Period, Refusal, digest, exact, number
 from ..tsm.binding import Calendar
 from .tse_plan import ExecutionResultV2
-from .tsm_ir import _ASSURANCE_RANK, AssuranceLevel, DefinitionGraph, LiteralStr, ReleaseWrapperV2
+from .tsm_ir import _ASSURANCE_RANK, AssuranceLevel, DefinitionGraph, LiteralStr, PredicateExpr, ReleaseWrapperV2
 
 EDITION_V3 = "tae.graph/3.0.0"
 AnalysisGoalKind = Literal["read", "compare", "locate_drivers", "formula_decompose", "multi_dim_discover", "restate"]
@@ -111,12 +111,20 @@ def _is_native_instant(dialect: str, sql_type: str) -> bool:
     return False
 
 
-_INT_TYPE_RE = re.compile(r"^(?:INT[248]?|INTEGER|SMALLINT|BIGINT|TINYINT|MEDIUMINT)(?:\(\d+\))?(?: UNSIGNED)?$")
-_TEXT_TYPE_RE = re.compile(r"^(?:TEXT|CLOB|UUID|(?:N?VAR)?CHAR(?:\(\d+(?: CHAR| BYTE)?\))?|BPCHAR(?:\(\d+\))?|CHARACTER(?: VARYING)?(?:\(\d+\))?)$")
+_INT_TYPE_RE = re.compile(r"^(?:INT[248]?|INTEGER|SMALLINT|BIGINT|TINYINT|MEDIUMINT)(?:\([0-9]+\))?(?: UNSIGNED)?$")
+_TEXT_TYPE_RE = re.compile(
+    r"^(?:TEXT|LONGTEXT|MEDIUMTEXT|TINYTEXT|VARCHAR2?|STRING|CHAR|NCHAR|NVARCHAR2?|"
+    r"BPCHAR|CHARACTER(?: VARYING)?)(?:\([0-9]+(?: CHAR| BYTE)?\))?$"
+)
+_TIME_TYPE_RE = re.compile(r"^TIME(?:\([0-6]\))?(?: WITH(?:OUT)? TIME ZONE)?$")
+
+
+def _is_text_storage(spec: str) -> bool:
+    return bool(_TEXT_TYPE_RE.fullmatch(spec)) or spec == "UUID" or bool(_TIME_TYPE_RE.fullmatch(spec))
 
 
 def _needs_key_stream(g: DefinitionGraph, fid: str, dialect: str, fact_types: dict[str, Any]) -> bool:
-    """Mirror tse/pushdown.py:FactSQL.needs_key_stream exactly."""
+    """Mirror tse/database.py:validate_term_types + tse/pushdown.py:FactSQL.needs_key_stream exactly."""
     if dialect == "sqlite":
         return False
     fact = g.facts[fid]
@@ -124,19 +132,60 @@ def _needs_key_stream(g: DefinitionGraph, fid: str, dialect: str, fact_types: di
     for term in fact.grain_terms:
         kind = g.glossary.terms[term].value_kind
         col = fb.term_columns[term]
-        physical = str(fact_types.get(col) or fb.physical_types.get(col) or "")
+        declared = fb.physical_types.get(col, "")
+        live = str(fact_types.get(col, ""))
+        live_spec = " ".join(live.upper().split())
+        if declared:
+            physical = declared
+        elif kind == "number" and (_is_text_storage(live_spec) or live_spec == "MONEY"):
+            physical = live
+        else:
+            physical = ""
         spec = " ".join(physical.upper().split())
         if kind == "boolean":
-            is_bool_enc = spec in {"BOOLEAN", "BOOL"} or bool(_INT_TYPE_RE.fullmatch(spec)) or (bool(_TEXT_TYPE_RE.fullmatch(spec)) and spec != "UUID")
+            is_bool_enc = (
+                spec in {"BOOLEAN", "BOOL"}
+                or bool(_INT_TYPE_RE.fullmatch(spec))
+                or (bool(_TEXT_TYPE_RE.fullmatch(spec)) and spec != "UUID" and not spec.startswith("TIME"))
+            )
             if not is_bool_enc:
                 return True
         elif kind == "number":
             if g.numeric.mode == "bounded_decimal":
                 if not _INT_TYPE_RE.fullmatch(spec):
                     return True
-            elif spec and _TEXT_TYPE_RE.fullmatch(spec):
+            elif spec and _is_text_storage(spec):
                 return True
     return False
+
+
+def _active_fact_edges(g: DefinitionGraph, fid: str, period: Period, groups: list[str], scope_filters_raw: Any) -> list[Any]:
+    """Derive active joins for fact `fid` directly from graph & request terms (never trusting supplied proofs)."""
+    fact = g.facts[fid]
+    terms: set[str] = {fact.day_term, *fact.grain_terms, *groups}
+    if g.evaluation_scope.population is not None:
+        terms.update(g.evaluation_scope.population.referenced_terms())
+    if fact.population is not None:
+        terms.update(fact.population.referenced_terms())
+    if scope_filters_raw is not None:
+        terms.update(PredicateExpr.model_validate(scope_filters_raw).referenced_terms())
+    for op in g.operands.values():
+        if op.fact_id == fid:
+            if op.measure_term:
+                terms.add(op.measure_term)
+            if op.where is not None:
+                terms.update(op.where.referenced_terms())
+    for layer in g.rule_layers:
+        if layer.target_scope == "population" or (
+            layer.target_scope in g.operands and g.operands[layer.target_scope].fact_id == fid
+        ):
+            eff = layer.effective
+            if eff is not None and (eff.end <= period.start or period.end <= eff.start):
+                continue
+            terms.update(layer.predicate.referenced_terms())
+            if layer.applies_to is not None:
+                terms.update(layer.applies_to.referenced_terms())
+    return [e for _, e in sorted(g.binding.relations.items()) if e.from_fact == fid and terms & e.exposed_terms.keys()]
 
 
 def _parse_control_instant_ns(
@@ -922,6 +971,27 @@ class CompositeExecutionResultV3(Contract):
                         if rec_idx != len(controls_list):
                             raise ValueError(f"发布 {rid} 事实 {fid} 的 proof_inputs.controls 包含多余或未登记控制记录。")
 
+                        # Derive active joins independently from graph + request terms!
+                        active_edges = _active_fact_edges(g, fid, closure.period, p_groups, mat.get("scope_filters"))
+                        is_local_join = any(
+                            e.to_source_id != fb.source_id
+                            or e.temporal_mode != "static"
+                            or e.revision_col
+                            or e.cancelled_col
+                            or e.known_at_col
+                            or e.unmatched_policy == "unknown_member"
+                            for e in active_edges
+                        )
+                        if [jp.edge_id for jp in fp.join_proofs] != [e.edge_id for e in active_edges]:
+                            raise ValueError(
+                                f"发布 {rid} 事实 {fid} 的 join_proofs 与请求实际激活的关联边不完全一致。"
+                            )
+                        if is_local_join:
+                            if len(lookup_qs) != len(active_edges):
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的关联 lookup 读取次数与激活边数不一致。")
+                        elif lookup_qs:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 不应包含多余的 lookup 读取语句。")
+
                         # Reconstruct exact ordered assurance read sequence mirroring tse/assurance.py:254-262,658-696!
                         fact_spec = g.facts[fid]
                         dialects_map = mat.get("source_dialects") if isinstance(mat.get("source_dialects"), dict) else {}
@@ -944,8 +1014,10 @@ class CompositeExecutionResultV3(Contract):
                             expected_assurance.append((fb.source_id, fp.raw_row_count))
                         else:
                             expected_assurance.append((fb.source_id, sum(1 for n in daily.values() if n > 0)))
-                        has_static_join = any(len(jp.statement_digests) == 1 for jp in fp.join_proofs)
+                        has_static_join = bool(active_edges) and not is_local_join
+                        validation_idx: int | None = None
                         if roster is not None or stream_keys or has_static_join:
+                            validation_idx = len(expected_assurance)
                             expected_assurance.append((fb.source_id, 1))
                         for ctrl in fact_ctrls:
                             if ctrl.control_table:
@@ -964,6 +1036,16 @@ class CompositeExecutionResultV3(Contract):
                                     f"发布 {rid} 事实 {fid} 的有序核验读取来源或行数不符"
                                     f"（期望 {(exp_sid, exp_rows)}，实际 {(q_item['source_id'], q_item['rows'])}）。"
                                 )
+                        if is_local_join:
+                            for edge, jp, lq in zip(active_edges, fp.join_proofs, lookup_qs, strict=True):
+                                if lq["source_id"] != edge.to_source_id or jp.statement_digests != [scan_qs[0]["statement_digest"], lq["statement_digest"]]:
+                                    raise ValueError(f"发布 {rid} 事实 {fid} 的关联证明 {edge.edge_id} 与扫描/查找读取不符。")
+                        elif has_static_join:
+                            assert validation_idx is not None
+                            val_sd = assurance_qs[validation_idx]["statement_digest"]
+                            for edge, jp in zip(active_edges, fp.join_proofs, strict=True):
+                                if jp.statement_digests != [val_sd]:
+                                    raise ValueError(f"发布 {rid} 事实 {fid} 的静态关联证明 {edge.edge_id} 与校验读取摘要不符。")
 
                         f_sources = sorted({q["source_id"] for q in assurance_qs})
                         if fp.control_digest is not None:

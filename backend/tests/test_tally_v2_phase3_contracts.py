@@ -776,6 +776,40 @@ async def test_real_tse_sqlite_l3_two_row_roster_and_l1_draft_accepted(tmp_path)
         )
 
 
+def test_needs_key_stream_pg_mysql_parity_and_deleted_join_proof_rejected():
+    from app.tally.v2_contracts.phase3_planning import _needs_key_stream
+    from app.tally.v2_contracts import NumericPolicy
+
+    def _g(kind: str, mode: str = "strict_exact", declared: dict[str, str] | None = None):
+        return DefinitionGraph(
+            lifecycle="draft_explore", object_id="ks", name="ks", owner="o",
+            numeric=NumericPolicy(mode=mode, decimal_scale=2 if mode == "bounded_decimal" else None),
+            glossary=BusinessGlossary(terms={
+                "day": GlossaryTerm(term_id="day", display_name="日期", kind="date", value_kind="date"),
+                "k": GlossaryTerm(term_id="k", display_name="键", kind="identity", value_kind=kind),
+                "amt": GlossaryTerm(term_id="amt", display_name="金额", kind="measure", value_kind="number"),
+            }),
+            facts={"f1": FactSpec(fact_id="f1", label="f", grain_terms=["k"], day_term="day")},
+            operands={"m1": OperandSpec(operand_id="m1", label="m", fact_id="f1", op="sum", measure_term="amt")},
+            formulas={}, output="m1",
+            binding=PhysicalBindingV2(facts={"f1": FactBindingV2(
+                fact_id="f1", source_id="s1", table="t1", day_column="d",
+                term_columns={"day": "d", "k": "k", "amt": "amt"},
+                physical_types=declared or {},
+            )}),
+        )
+
+    # Undeclared BOOLEAN on PG/MySQL -> True (matches FactSQL.needs_key_stream!)
+    assert _needs_key_stream(_g("boolean"), "f1", "postgres", {"k": "BOOLEAN"}) is True
+    assert _needs_key_stream(_g("boolean", declared={"k": "BOOLEAN"}), "f1", "postgres", {"k": "BOOLEAN"}) is False
+    # Undeclared bounded_decimal INTEGER -> True; declared INTEGER -> False!
+    assert _needs_key_stream(_g("number", mode="bounded_decimal"), "f1", "mysql", {"k": "INTEGER"}) is True
+    assert _needs_key_stream(_g("number", mode="bounded_decimal", declared={"k": "INTEGER"}), "f1", "mysql", {"k": "INTEGER"}) is False
+    # Declared LONGTEXT number -> True!
+    assert _needs_key_stream(_g("number", declared={"k": "LONGTEXT"}), "f1", "mysql", {"k": "LONGTEXT"}) is True
+    assert _needs_key_stream(_g("number"), "f1", "mysql", {"k": "LONGTEXT"}) is True
+
+
 def test_multidim_whitespace_truncation_duplicates_and_coverage():
     cells = [
         CertifiedJointCell(members=[" E ", "online"], support=[5, 6], net="50"),
