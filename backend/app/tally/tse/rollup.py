@@ -1,6 +1,7 @@
 """C03. Merge group states within one business window, then evaluate the original graph."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date
 from fractions import Fraction
@@ -249,6 +250,22 @@ def _merge_counts(left, right):
     return tuple(a if a is not None else b for a, b in zip(left, right, strict=True))
 
 
+def _tighten_qualified(lower, upper):
+    """Intersect each count with the parent minus all other partitions."""
+    while True:
+        group_min, group_max = sum(lower[1:]), sum(upper[1:])
+        lower[0], upper[0] = max(lower[0], group_min), min(upper[0], group_max)
+        require(lower[0] <= upper[0], "partition_gap", "父级计入数与分组计入数范围冲突。")
+        changed = False
+        for i in range(1, len(lower)):
+            lo, hi = lower[i], upper[i]
+            lower[i] = max(lo, lower[0] - (group_max - hi))
+            upper[i] = min(hi, upper[0] - (group_min - lo))
+            changed |= lo != lower[i] or hi != upper[i]
+        if not changed:
+            return
+
+
 def _legacy_counts(ops, values, supports, qualified, valid, implied, distinct):
     """Retain partial denominators without treating an unknown count as zero."""
     valid = valid.copy()
@@ -278,11 +295,13 @@ def _legacy_counts(ops, values, supports, qualified, valid, implied, distinct):
     bounds = [*valid.values(), *(column for policies in distinct.values() for column in policies.values())]
     lower, upper = [], []
     for i, support in enumerate(supports):
+        # Keep each exact SUM/AVG denominator even if other means were zero.
         q = qualified[i] if qualified is not None else None
         lo = max((int(vec[i]) for vec in bounds if vec[i] is not None), default=0)
         lower.append(max(floor[i], lo, q or 0))
         upper.append(support if q is None else q)
         require(lower[-1] <= upper[-1] <= support, "partition_gap", "同条件操作数超出可计入行数。")
+    _tighten_qualified(lower, upper)
     return _LegacyCounts(tuple(lower), tuple(upper), valid, distinct)
 
 
@@ -336,136 +355,125 @@ def _unknown_distinct_keys(parts, unknown, missing, state, joins):
 
 
 def _unknown_memberships(columns, index, known=0):
-    """The skip count sees a literal, the zero count can also see one NULL key."""
+    """If only skip is visible, matched NULLs are optional and add no key."""
     for literal in (False, True):
         nonnull = known + int(literal)
         if "skip" in columns and columns["skip"][index] != nonnull:
             continue
-        for null in (False, True):
-            if "zero" in columns and columns["zero"][index] != nonnull + int(null):
-                continue
-            if "reject" in columns and (null or columns["reject"][index] != nonnull):
-                continue
-            yield literal, null
+        if "reject" in columns:
+            if columns["reject"][index] == nonnull and ("zero" not in columns or columns["zero"][index] == nonnull):
+                yield literal, False
+        elif "zero" in columns:
+            delta = columns["zero"][index] - nonnull
+            if delta in (0, 1):
+                yield literal, bool(delta)
+        else:
+            yield literal, None
 
 
 @dataclass(frozen=True, slots=True)
 class _UnknownMode:
-    """Minimum row costs and upper bounds for one choice of group keys."""
-    literals: int
-    nulls: int
-    capacity: int
-    max_literals: int
+    """Joint bounds for unmatched literals, matched NULLs and their sum."""
+    l_lo: int
+    m_lo: int
+    q_lo: int
+    l_hi: int
+    m_hi: int
+    q_hi: int
 
-    def include(self, seen):
-        return seen[0] or self.literals > 0, seen[1] or self.nulls > 0
+    def __add__(self, other):
+        return _UnknownMode(self.l_lo + other.l_lo, self.m_lo + other.m_lo, self.q_lo + other.q_lo,
+                            self.l_hi + other.l_hi, self.m_hi + other.m_hi, self.q_hi + other.q_hi)
 
 
 def _unknown_modes(columns, index, lo, hi, valid):
     for literal, null in _unknown_memberships(columns, index):
         if valid is not None and bool(valid) != literal:
             continue
-        # In an unknown group the valid count is exactly the literal count.
-        literals = int(literal) if valid is None else valid
-        if not null:
-            # All qualifying rows must supply the literal, or this group is empty.
-            capacity = hi if literal and valid is None else literals
-            if max(lo, literals) <= capacity:
-                yield _UnknownMode(max(lo, literals), 0, capacity, capacity)
-        else:
-            # With both keys present the remaining rows may be of either kind,
-            # unless a sibling fixes the number of non-null rows.
-            nulls = max(1, lo - literals) if not literal or valid is not None else 1
-            if literals + nulls <= hi:
-                max_literals = hi - nulls if literal and valid is None else literals
-                yield _UnknownMode(literals, nulls, hi, max_literals)
+        # All valid rows here are unmatched literals. With skip alone a NULL
+        # may contribute to Q without changing the observed cardinality.
+        l_lo = int(literal) if valid is None else valid
+        l_hi = hi if literal and valid is None else l_lo
+        m_lo, m_hi = int(null is True), 0 if null is False else hi
+        q_lo, q_hi = max(lo, l_lo + m_lo), min(hi, l_hi + m_hi)
+        if q_lo <= q_hi:
+            yield _UnknownMode(max(l_lo, q_lo - m_hi), max(m_lo, q_lo - l_hi), q_lo,
+                               min(l_hi, q_hi - m_lo), min(m_hi, q_hi - l_lo), q_hi)
 
 
-def _reachable_bitset(groups, seen, target, literal_cap, null_cap):
-    """Bit L is reachable if these groups can consume L unmatched rows."""
-    total = sum(modes[0].literals + modes[0].nulls for modes in groups)
-    low = max(0, total - null_cap)
-    if low > literal_cap:
+def _reachable_pairs(pairs, a_lo, a_hi, b_lo, b_hi):
+    """Choose the same literal groups for both the minimum and maximum row sums."""
+    if a_lo > a_hi or b_lo > b_hi:
         return False
-    mask = (1 << (literal_cap + 1)) - 1
-    reachable = {seen: 1}
-    for modes in groups:
-        following = {}
-        for flags, bits in reachable.items():
-            for mode in modes:
-                if mode.literals <= literal_cap:
-                    shifted = (bits << mode.literals) & mask
-                    if shifted:
-                        key = mode.include(flags)
-                        following[key] = following.get(key, 0) | shifted
-        if not following:
+    if a_lo == b_lo == 0:
+        return True
+    if a_hi <= 50_000 and all(a == b for a, b in pairs):
+        # Exact group sizes collapse the two coordinates into one bitset.
+        low, high = max(a_lo, b_lo), min(a_hi, b_hi)
+        if low > high:
             return False
-        reachable = following
-    return bool(reachable.get(target, 0) >> low)
+        mask = (1 << (high + 1)) - 1
+        bits = 1
+        for weight, _ in pairs:
+            if weight <= high:
+                bits |= (bits << weight) & mask
+        return bool(bits >> low)
+
+    # Leaving a group on the matched side preserves a state. Assigning it to
+    # unmatched rows increases both coordinates by the endpoints of its range.
+    reachable = {(0, 0)}
+    for (a, b), count in Counter(pairs).items():
+        # Equal ranges are interchangeable. Binary batches still allow every
+        # multiplicity from zero through count without scanning one group at a time.
+        batch = 1
+        while count:
+            take = min(batch, count)
+            dx, dy = take * a, take * b
+            added = {(x + dx, y + dy) for x, y in reachable if x + dx <= a_hi and y + dy <= b_hi}
+            if any(x >= a_lo and y >= b_lo for x, y in added):
+                return True
+            reachable.update(added)
+            count -= take
+            batch *= 2
+    return False
 
 
-def _reachable_pareto(groups, seen, target, literal_cap, null_cap):
-    """For each union and literal count retain only the least costly NULL count."""
-    reachable = {(seen, 0): 0}
+def _fits_unknown_groups(target, groups, joins, known_min, known_max, parent_lo, parent_hi):
+    fixed = _UnknownMode(0, 0, 0, 0, 0, 0)
+    pairs = []
     for modes in groups:
-        following = {}
-        for (flags, literals), nulls in reachable.items():
-            for mode in modes:
-                new_l, new_m = literals + mode.literals, nulls + mode.nulls
-                if new_l <= literal_cap and new_m <= null_cap:
-                    key = mode.include(flags), new_l
-                    following[key] = min(following.get(key, new_m), new_m)
-        if not following:
-            return False
-        reachable = following
-    return any(flags == target for flags, _ in reachable)
-
-
-def _fits_unknown_groups(target, groups, joins, known_min, known_max, qualified_min):
-    # Consume unambiguous groups once. Only the remaining choices need a search.
-    fixed_l = fixed_m = max_literals = 0
-    capacity = max_matched = known_max
-    ambiguous = []
-    for modes in groups:
-        allowed = [m for m in modes if m.include(target) == target]
+        allowed = [m for m in modes if (target[0] or not m.l_lo) and (target[1] is not False or not m.m_lo)]
         if not allowed:
             return False
-        capacity += max(m.capacity for m in allowed)
-        max_literals += max(m.max_literals for m in allowed)
-        max_matched += max(m.capacity - m.literals if m.nulls else 0 for m in allowed)
         if len(allowed) == 1:
-            fixed_l += allowed[0].literals
-            fixed_m += allowed[0].nulls
+            fixed += allowed[0]
         else:
-            ambiguous.append(allowed)
-    if capacity < qualified_min:
-        return False
-    seen = (fixed_l > 0, fixed_m > 0)
-    if not joins:
-        flags = {seen}
-        for modes in ambiguous:
-            flags = {m.include(f) for f in flags for m in modes}
-        return target in flags
+            # The only remaining ambiguity is a zero-policy singleton key.
+            # Its entire [a, b] range goes to either literals or matched NULLs.
+            pairs.append((allowed[0].q_lo, allowed[0].q_hi))
 
-    constant = all(len({m.literals + m.nulls for m in modes}) == 1 for modes in ambiguous)
-    for join in joins:
-        # A parent SUM/AVG can prove more rows qualified than the sum of the
-        # group minima. Both sides of the join must still accommodate them.
-        matched = join.input_fact_rows - join.unmatched_rows
-        if min(max_matched, matched) + min(max_literals, join.unmatched_rows) < qualified_min:
-            return False
-        literal_cap = join.unmatched_rows - fixed_l
-        null_cap = matched - known_min - fixed_m
-        if min(literal_cap, null_cap) < 0:
-            return False
-        if not ambiguous:
-            if seen != target:
-                return False
-            continue
-        reachable = _reachable_bitset if constant and literal_cap <= 50_000 else _reachable_pareto
-        if not reachable(ambiguous, seen, target, literal_cap, null_cap):
-            return False
-    return True
+    # A and B are the sums of the minima and maxima across the ambiguous groups.
+    # If literal groups take (x, y), the matched groups take (A - x, B - y).
+    total_lo = sum(a for a, _ in pairs)
+    total_hi = sum(b for _, b in pairs)
+    required = max(parent_lo, known_min + fixed.q_lo + total_lo)
+    if required > min(parent_hi, known_max + fixed.q_hi + total_hi):
+        return False
+
+    # Ordinary keys always consume matched rows. Include them in both the
+    # matched and total bounds so capacity is tested on one assignment.
+    unmatched = min((j.unmatched_rows for j in joins), default=parent_hi)
+    matched = min((j.input_fact_rows - j.unmatched_rows for j in joins), default=parent_hi)
+    if required > unmatched + matched:
+        return False
+
+    # Minimum costs must fit each side and both requested keys need witnesses.
+    x_lo = max(int(target[0] and not fixed.l_lo), known_min + fixed.m_lo + total_lo - matched)
+    x_hi = min(total_lo - int(target[1] is True and not fixed.m_lo), unmatched - fixed.l_lo)
+    # The sum of the two capped maxima must reach the required total.
+    y_lo = max(0, required - matched - fixed.l_hi)
+    y_hi = min(total_hi, unmatched + known_max + fixed.m_hi + total_hi - required)
+    return _reachable_pairs(pairs, x_lo, x_hi, y_lo, y_hi)
 
 
 def _legacy_unknown_union(known_keys, unknown, term, counts, joins):
@@ -477,11 +485,9 @@ def _legacy_unknown_union(known_keys, unknown, term, counts, joins):
     indices = [i + 1 for i in unknown]
     groups = [tuple(_unknown_modes(columns, i, lower[i], upper[i], valid[i] if valid is not None else None))
               for i in indices]
-    group_min = sum(lower[1:])
-    known_min = group_min - sum(lower[i] for i in indices)
+    known_min = sum(lower[1:]) - sum(lower[i] for i in indices)
     known_max = sum(upper[1:]) - sum(upper[i] for i in indices)
-    qualified_min = max(lower[0], group_min)
-    return any(_fits_unknown_groups(target, groups, joins, known_min, known_max, qualified_min)
+    return any(_fits_unknown_groups(target, groups, joins, known_min, known_max, lower[0], upper[0])
                for target in _unknown_memberships(columns, 0, known_keys))
 
 

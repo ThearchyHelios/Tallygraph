@@ -982,6 +982,100 @@ async def test_legacy_lookup_indivisible_unknown_groups(db, reference, monkeypat
         verify_replay_proofs(definition, q, legacy)
 
 
+@pytest.mark.parametrize("reference", [False, True], ids=["native", "reference"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+async def test_legacy_lookup_joint_capacity_with_two_zero_averages(db, reverse, reference, monkeypatch):
+    data = (await _mixed_lookup(db, False, "code")).wire()
+    await db.execute(
+        "INSERT INTO {departments} (emp, dept) VALUES (15, NULL), (17, NULL)",
+        "UPDATE {orders} SET amount=30 WHERE k=1",
+        "UPDATE {orders} SET staff=12 WHERE k=3",
+        "INSERT INTO {orders} (d,k,staff,region,amount) VALUES "
+        "('2026-01-02',4,15,'A',-20), ('2026-01-02',5,13,NULL,99), "
+        "('2026-01-03',6,15,'A',-30), ('2026-01-03',7,17,'A',0)",
+        "UPDATE {orders_n} SET n=3 WHERE d>'2026-01-01'",
+    )
+    if reverse:
+        # The two qualifying rows are unmatched. The filtered row has a matched NULL.
+        await db.execute(
+            "UPDATE {orders} SET staff=CASE k WHEN 2 THEN 13 WHEN 4 THEN 16 ELSE 12 END WHERE d='2026-01-02'"
+        )
+    where = leaf("region", "present")
+    data["operands"]["distinct"]["where"] = where
+    for name in ("sum", "avg"):
+        data["operands"][name] = _op(name, missing="zero", where=where)
+    data.update(formulas={"total": _formula("total", "add", "distinct", "sum", "avg")}, output="total")
+    definition = DefinitionGraph.model_validate(data)
+    q = request(groups=["day", "dept"])
+    ex = await db.executor()
+    result = await ex.run(definition, q, force_reference_engine=reference)
+    proof = result.assurance.fact_proofs["orders"].join_proofs[0]
+    assert (proof.input_fact_rows, proof.unmatched_rows) == (7, 2 if reverse else 1)
+    assert [(r["support"]["orders"], r["sum"], r["avg"], r["distinct"]) for r in result.full_partitions] == [
+        (1, "30", "30", "1"),
+        (3, "0", "0", "1"),
+        (3, "0", "0", "1"),
+    ]
+    assert result.parent_operands == {"distinct": "3" if reverse else "2", "sum": "30", "avg": "5"}
+    assert result.parent_total == ("38" if reverse else "37")
+    _offline(monkeypatch)
+    verify_replay_proofs(definition, q, result)
+    legacy = _without_reductions(result, legacy=True)
+    verify_replay_proofs(definition, q, legacy)
+
+    # Six rows qualified, leaving five in two groups of at most three.
+    # In each group at least two rows must supply the same key.
+    legacy.parent_operands["distinct"] = "2" if reverse else "3"
+    legacy.parent_total = "37" if reverse else "38"
+    with pytest.raises(Refusal, match="关联证明可行范围"):
+        verify_replay_proofs(definition, q, legacy)
+
+
+def test_legacy_lookup_minimum_and_maximum_need_the_same_assignment():
+    db = SimpleNamespace(tables={name: name for name in ("orders", "orders_n", "departments")})
+    where = leaf("region", "present")
+    definition = _definition(
+        db,
+        _op("distinct", "dept", missing="zero", where=where),
+        _op("sum", missing="zero", where=where),
+        _op("avg", missing="zero", where=where),
+        roles=[("dept", "static")],
+        unmatched="unknown_member",
+    )
+    rows = []
+    for i, support in enumerate([2, 2, 7, 7], 1):
+        keys = {"day": f"2026-01-0{i}", "dept": "HQ" if i == 1 else "__unknown__"}
+        amount = "16" if i == 1 else "0"
+        rows.append(
+            {
+                "groups": keys,
+                "members": list(keys.values()),
+                "operands": {"distinct": "1", "sum": amount, "avg": amount},
+                "support": {"orders": support},
+            }
+        )
+
+    def check(unmatched):
+        join = SimpleNamespace(edge_id="dept_edge", input_fact_rows=18, unmatched_rows=unmatched)
+        verify_reductions(
+            definition,
+            ["day", "dept"],
+            {"distinct": "3", "sum": "16", "avg": "1"},
+            {"orders": 18},
+            rows,
+            None,
+            fact_proofs={"orders": SimpleNamespace(join_proofs=[join])},
+        )
+
+    # Only one of the two HQ rows qualified. The three unknown groups need
+    # 15 rows in ranges [1, 2], [6, 7], [6, 7], each wholly matched or unmatched.
+    for unmatched in (4, 6, 11, 13):
+        check(unmatched)
+    for unmatched in (5, 12):
+        with pytest.raises(Refusal, match="关联证明可行范围"):
+            check(unmatched)
+
+
 def test_legacy_lookup_exact_membership_across_bitset_limit():
     db = SimpleNamespace(tables={name: name for name in ("orders", "orders_n", "departments")})
     definition = _definition(
