@@ -1055,10 +1055,147 @@ async def test_phase3_0_17_authoritative_tse_parity_conflicts_budget_sametable_a
         watermark_closure=cl_hyb, hybrid_local_results={hyb_p.release_id: local_res},
     )
     assert ok_hyb.parent_result.parent_total == "180"
+    assert "replay_displays" not in ok_hyb.wire()
     with pytest.raises(ValidationError, match="hybrid_local_results"):
         CompositeExecutionResultV3(
             dag=dag_hyb, parent_result=hyb_parent_res, child_results={rel_same.release_id: res_same}, watermark_closure=cl_hyb,
         )
+
+    # 7. R1 5af369f1 P0 #1: mirrored operand tampering (oa=90, total=210) while local_res.parent_total=60 MUST FAIL!
+    tampered_local = local_res.model_copy(update={"parent_operands": {"oa": "90"}})
+    tampered_hyb_parent = hyb_parent_res.model_copy(update={"parent_operands": {"oa": "90"}, "parent_total": "210"})
+    with pytest.raises(ValidationError, match="局部操作数精确汇总不一致"):
+        CompositeExecutionResultV3(
+            dag=dag_hyb, parent_result=tampered_hyb_parent, child_results={rel_same.release_id: res_same},
+            watermark_closure=cl_hyb, hybrid_local_results={hyb_p.release_id: tampered_local},
+        )
+    # Extra mirrored operand MUST FAIL!
+    extra_local = local_res.model_copy(update={"parent_operands": {"oa": "60", "extra": "1"}})
+    extra_hyb_parent = hyb_parent_res.model_copy(update={"parent_operands": {"oa": "60", "extra": "1"}})
+    with pytest.raises(ValidationError, match="键集与图定义局部操作数不一致"):
+        CompositeExecutionResultV3(
+            dag=dag_hyb, parent_result=extra_hyb_parent, child_results={rel_same.release_id: res_same},
+            watermark_closure=cl_hyb, hybrid_local_results={hyb_p.release_id: extra_local},
+        )
+
+    # 8. R1 5af369f1 P0 #2: nested hybrid with dated local count ONLY (no local watermark) MUST NOT inherit child watermark!
+    con_c = sqlite3.connect(db)
+    con_c.execute("CREATE TABLE ctrl_fa (d DATE, cnt INTEGER)")
+    con_c.execute("INSERT INTO ctrl_fa VALUES ('2026-01-01', 2)")
+    con_c.commit()
+    con_c.close()
+    hyb_dated_g = hyb_g.model_copy(update={
+        "object_id": "hyb_dated",
+        "assurance": AssurancePolicy(batch_controls=[
+            BatchControlRef(source_id="src1", fact_id="fa", control_table="ctrl_fa", control_day_column="d", control_count_column="cnt")
+        ]),
+    })
+    hyb_dated = ReleaseWrapperV2(release_id="rel_hyb_dated", space_id="workspace", version=1, definition=hyb_dated_g, fingerprint=digest(hyb_dated_g.wire()))
+    top_g = DefinitionGraph(
+        lifecycle="published", object_id="top_pure", name="顶层纯组合", owner="owner", unit="CNY",
+        glossary=BusinessGlossary(terms={}), facts={}, operands={},
+        formulas={"h": FormulaNode(node_id="h", label="h", op="metric_ref", metric_ref=MetricRef(release_id=hyb_dated.release_id, object_id="hyb_dated", version=1, fingerprint=hyb_dated.fingerprint))},
+        output="h", binding=PhysicalBindingV2(),
+    )
+    top_p = ReleaseWrapperV2(release_id="rel_top_p", space_id="workspace", version=1, definition=top_g, fingerprint=digest(top_g.wire()))
+    dag_top = MetricDagBundle(
+        parent_release=top_p,
+        resolved_releases={rel_same.release_id: rel_same, hyb_dated.release_id: hyb_dated},
+        topological_releases=[rel_same.release_id, hyb_dated.release_id],
+        dependency_digest=_metric_dag_digest(top_p, {rel_same.release_id: rel_same, hyb_dated.release_id: hyb_dated}, [rel_same.release_id, hyb_dated.release_id]),
+    )
+    local_dated_g = local_fact_subgraph(hyb_dated_g)
+    local_dated_res = await exe.run(local_dated_g, ExecutionRequestV2(release_id=hyb_dated.release_id, purpose="explore", period=period, requested_assurance="L2"), release_fingerprint=digest(local_dated_g.wire()))
+    hyb_dated_res = ExecutionResultV2(
+        plan_id=local_dated_res.plan_id, parent_total="180", parent_operands=local_dated_res.parent_operands,
+        assurance=local_dated_res.assurance,
+        replay_material={
+            "release_id": hyb_dated.release_id, "release_fingerprint": hyb_dated.fingerprint,
+            "graph_fingerprint": digest(hyb_dated_g.wire()), "period": period.wire(),
+            "actor_domain": local_dated_res.replay_material["actor_domain"], "groups": [],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": local_dated_res.replay_material["source_pins"],
+        },
+    )
+    top_res = ExecutionResultV2(
+        plan_id="p" * 32, parent_total="180",
+        assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+        replay_material={
+            "release_id": top_p.release_id, "release_fingerprint": top_p.fingerprint,
+            "graph_fingerprint": digest(top_g.wire()), "period": period.wire(),
+            "actor_domain": local_dated_res.replay_material["actor_domain"], "groups": [],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": local_dated_res.replay_material["source_pins"],
+        },
+    )
+    dep_same_t = dep_same.model_copy(update={"referenced_nodes": [f"{hyb_dated.release_id}:c"]})
+    dep_hyb_none = MetricDependencyPin(
+        release_id=hyb_dated.release_id, object_id="hyb_dated", version=1,
+        release_fingerprint=hyb_dated.fingerprint, graph_fingerprint=digest(hyb_dated_g.wire()),
+        referenced_nodes=[f"{top_p.release_id}:h"], unit="CNY", achieved_level="L2",
+        source_pins=local_dated_res.replay_material["source_pins"], latest_closed_watermark=None, parent_total="180",
+    )
+    cl_top_ok = CommonWatermarkClosure(
+        parent_release_id=top_p.release_id, parent_fingerprint=top_p.fingerprint, period=period,
+        calendar=Calendar(zone="Asia/Shanghai"), dependencies=[dep_same_t, dep_hyb_none],
+        common_watermark=None, minimum_achieved_level="L2", incomplete_watermarks=[hyb_dated.release_id],
+    )
+    assert CompositeExecutionResultV3(
+        dag=dag_top, parent_result=top_res,
+        child_results={rel_same.release_id: res_same, hyb_dated.release_id: hyb_dated_res},
+        watermark_closure=cl_top_ok, hybrid_local_results={hyb_dated.release_id: local_dated_res},
+    ).watermark_closure.incomplete_watermarks == [hyb_dated.release_id]
+    # Falsely inheriting rel_same's Feb 1 watermark onto hyb_dated MUST FAIL!
+    cl_top_bad = CommonWatermarkClosure(
+        parent_release_id=top_p.release_id, parent_fingerprint=top_p.fingerprint, period=period,
+        calendar=Calendar(zone="Asia/Shanghai"),
+        dependencies=[dep_same_t, dep_hyb_none.model_copy(update={"latest_closed_watermark": wm_utc})],
+        common_watermark=wm_utc, minimum_achieved_level="L2",
+    )
+    with pytest.raises(ValidationError, match="缺少完整控制水位证明"):
+        CompositeExecutionResultV3(
+            dag=dag_top, parent_result=top_res,
+            child_results={rel_same.release_id: res_same, hyb_dated.release_id: hyb_dated_res},
+            watermark_closure=cl_top_bad, hybrid_local_results={hyb_dated.release_id: local_dated_res},
+        )
+
+    # 9. R1 5af369f1 P0 #3: 34 local operands (mixed units + large 10^18 values) build shallow depth<=2 local_fact_subgraph without overflow!
+    many_ops = {
+        f"op_{i:02d}": OperandSpec(operand_id=f"op_{i:02d}", label=f"量{i}", fact_id="fa", op="sum", measure_term="amt", unit="CNY" if i % 2 == 0 else "kg")
+        for i in range(34)
+    }
+    g_many = hyb_g.model_copy(update={
+        "operands": many_ops,
+        "formulas": {
+            "c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_same.release_id, object_id="same_tbl", version=1, fingerprint=rel_same.fingerprint)),
+            "s0": FormulaNode(node_id="s0", label="s0", op="multiply", inputs=["op_00", "op_01"]),
+            "out": FormulaNode(node_id="out", label="out", op="multiply", inputs=["s0", "c"]),
+        },
+        "output": "out",
+        "unit": "",
+    })
+    sub_many = local_fact_subgraph(g_many)
+    assert len(sub_many.operands) == 34
+    assert len(sub_many.formulas) == 4  # 3 chunks (12+12+10) + 1 root -> depth 2!
+
+    # 10. R1 5af369f1 P1 #4: DisplaySpec(limit=1) preserved via replay_displays on SQL & reference (groups=[] & groups=["eid"])!
+    from app.tally.v2_contracts import DisplaySpec
+    disp = DisplaySpec(limit=1)
+    for grps in ([], ["eid"]):
+        for force_ref in (False, True):
+            req_d = ExecutionRequestV2(release_id=rel_same.release_id, purpose="explore", period=period, groups=grps, display=disp, requested_assurance="L2")
+            res_d = await exe.run(g_same, req_d, release_fingerprint=rel_same.fingerprint, force_reference_engine=force_ref)
+            pg_d = pg_same.model_copy(update={"glossary": g_same.glossary if grps else BusinessGlossary(terms={})})
+            p_d = ReleaseWrapperV2(release_id="rel_same_pd", space_id="workspace", version=1, definition=pg_d, fingerprint=digest(pg_d.wire()))
+            dag_d = MetricDagBundle(parent_release=p_d, resolved_releases={rel_same.release_id: rel_same}, topological_releases=[rel_same.release_id], dependency_digest=_metric_dag_digest(p_d, {rel_same.release_id: rel_same}, [rel_same.release_id]))
+            dep_d = dep_same.model_copy(update={"referenced_nodes": [f"{p_d.release_id}:c"]})
+            cl_d = cl_same.model_copy(update={"parent_release_id": p_d.release_id, "parent_fingerprint": p_d.fingerprint, "dependencies": [dep_d]})
+            pr_d = pr_same.model_copy(update={"replay_material": {**pr_same.replay_material, "release_id": p_d.release_id, "release_fingerprint": p_d.fingerprint, "graph_fingerprint": digest(pg_d.wire()), "groups": grps}})
+            ok_d = CompositeExecutionResultV3(
+                dag=dag_d, parent_result=pr_d, child_results={rel_same.release_id: res_d},
+                watermark_closure=cl_d, replay_displays={rel_same.release_id: disp},
+            )
+            assert ok_d.parent_result.parent_total == "120"
 
 
 def test_multidim_whitespace_truncation_duplicates_and_coverage():

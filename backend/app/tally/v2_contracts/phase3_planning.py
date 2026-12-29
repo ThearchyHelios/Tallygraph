@@ -21,7 +21,9 @@ from .tse_plan import ExecutionRequestV2, ExecutionResultV2, PushdownDecision
 from .tsm_ir import (
     _ASSURANCE_RANK,
     AssuranceLevel,
+    BusinessGlossary,
     DefinitionGraph,
+    DisplaySpec,
     FormulaNode,
     LiteralStr,
     PredicateExpr,
@@ -122,46 +124,61 @@ def _is_native_instant(dialect: str, sql_type: str) -> bool:
 
 
 def local_fact_subgraph(graph: DefinitionGraph) -> DefinitionGraph:
-    """Derive the canonical pure-local fact subgraph for a hybrid (local-fact + metric_ref) release."""
+    """Derive a bounded, shallow (depth <= 2), dimensionless pure-local fact subgraph for hybrid releases."""
     if not graph.facts:
         raise ValueError("纯复合或纯标量定义图不包含局部事实，无法构建 local_fact_subgraph。")
     oids = sorted(graph.operands)
     if not oids:
         raise ValueError("包含局部事实的定义图必须至少包含一个局部操作数。")
+    dimless_terms = {
+        tid: term.model_copy(update={"unit": ""})
+        for tid, term in graph.glossary.terms.items()
+    }
+    dimless_operands = {
+        oid: op.model_copy(update={"unit": ""})
+        for oid, op in graph.operands.items()
+    }
     formulas: dict[str, FormulaNode] = {}
     if len(oids) == 1:
         output = oids[0]
-        unit = graph.operands[oids[0]].unit
     else:
         used = set(oids)
         prefix = "local_agg"
         while any(n.startswith(prefix) for n in used):
             prefix += "x"
-        prev = oids[0]
-        for idx, oid in enumerate(oids[1:]):
-            nid = f"{prefix}_{idx}"
-            formulas[nid] = FormulaNode(
-                node_id=nid,
-                label="局部操作数集合",
-                op="multiply",
-                inputs=[prev, oid],
-                unit="",
-            )
-            prev = nid
-        output = prev
-        unit = ""
+        level_nodes = list(oids)
+        counter = 0
+        while len(level_nodes) > 1:
+            next_level: list[str] = []
+            for idx in range(0, len(level_nodes), 12):
+                chunk = level_nodes[idx : idx + 12]
+                if len(chunk) == 1:
+                    next_level.append(chunk[0])
+                else:
+                    nid = f"{prefix}_{counter}"
+                    counter += 1
+                    formulas[nid] = FormulaNode(
+                        node_id=nid,
+                        label="局部操作数汇总",
+                        op="add",
+                        inputs=chunk,
+                        unit="",
+                    )
+                    next_level.append(nid)
+            level_nodes = next_level
+        output = level_nodes[0]
     return DefinitionGraph(
         lifecycle=graph.lifecycle,
         object_id=graph.object_id,
         space_id=graph.space_id,
         name=graph.name,
         owner=graph.owner,
-        unit=unit,
+        unit="",
         display_format="number",
-        glossary=graph.glossary,
+        glossary=BusinessGlossary(version=graph.glossary.version, terms=dimless_terms),
         evaluation_scope=graph.evaluation_scope,
         facts=graph.facts,
-        operands=graph.operands,
+        operands=dimless_operands,
         formulas=formulas,
         output=output,
         rule_layers=graph.rule_layers,
@@ -660,6 +677,9 @@ class CompositeExecutionResultV3(Contract):
     hybrid_local_results: dict[Member, ExecutionResultV2] = Field(
         default_factory=dict, max_length=_MAX_METRIC_RELEASES, exclude_if=lambda v: not v
     )
+    replay_displays: dict[Member, DisplaySpec] = Field(
+        default_factory=dict, max_length=_MAX_METRIC_RELEASES, exclude_if=lambda v: not v
+    )
 
     @model_validator(mode="after")
     def validate_composite_result(self) -> Self:
@@ -740,6 +760,7 @@ class CompositeExecutionResultV3(Contract):
         verified_pins: dict[str, dict[str, str]] = {}
         verified_watermarks: dict[str, datetime | None] = {}
         expected_hybrid_rids: set[str] = set()
+        fact_backed_rids: set[str] = set()
         tse_assurance = None
 
         def _verify_fact_backed_tse(
@@ -796,6 +817,7 @@ class CompositeExecutionResultV3(Contract):
                     as_of=target_as_of,
                     groups=p_groups,
                     scope_filters=scope_expr_obj,
+                    display=self.replay_displays.get(target_rid),
                     requested_assurance=target_res.assurance.requested_level,
                 )
                 tse_assurance.verify_replay_proofs(
@@ -880,6 +902,7 @@ class CompositeExecutionResultV3(Contract):
             has_metric_ref = any(fn.op == "metric_ref" for fn in g.formulas.values())
             proof_mat = mat
             if g.facts:
+                fact_backed_rids.add(rid)
                 if has_metric_ref:
                     expected_hybrid_rids.add(rid)
                     if rid not in self.hybrid_local_results:
@@ -914,8 +937,31 @@ class CompositeExecutionResultV3(Contract):
                         raise ValueError(f"混合复合发布 {rid} 的实际完整度不得高于其局部事实回执完整度。")
                     if local_res.assurance.fact_proofs != res.assurance.fact_proofs:
                         raise ValueError(f"混合复合发布 {rid} 的 fact_proofs 与局部事实回执不一致。")
+                    if set(local_res.parent_operands) != set(g.operands):
+                        raise ValueError(f"混合复合发布 {rid} 的局部回执 parent_operands 键集与图定义局部操作数不一致。")
                     if local_res.parent_operands != res.parent_operands:
                         raise ValueError(f"混合复合发布 {rid} 的 parent_operands 与局部事实回执不一致。")
+                    if local_res.parent_total is None:
+                        raise ValueError(f"混合复合发布 {rid} 的局部回执缺少已证 parent_total。")
+                    local_total_val = _safe_number(local_res.parent_total, f"{rid}.local.parent_total")
+                    expected_local_sum = sum(
+                        (_safe_number(local_res.parent_operands[oid], f"{rid}.local.{oid}") for oid in sorted(g.operands)),
+                        Fraction(),
+                    )
+                    if exact(local_total_val) != exact(expected_local_sum):
+                        raise ValueError(f"混合复合发布 {rid} 的局部回执 parent_total 与局部操作数精确汇总不一致。")
+                    if local_res.full_partitions:
+                        for lrow in local_res.full_partitions:
+                            lops = lrow.get("operands") if isinstance(lrow, dict) else None
+                            ltot = lrow.get("total") if isinstance(lrow, dict) else None
+                            if not isinstance(lops, dict) or set(lops) != set(g.operands) or ltot is None:
+                                raise ValueError(f"混合复合发布 {rid} 的局部回执分区行操作数或总计不完整。")
+                            lrow_sum = sum(
+                                (_safe_number(lops[oid], f"{rid}.local.part.{oid}") for oid in sorted(g.operands)),
+                                Fraction(),
+                            )
+                            if exact(_safe_number(ltot, f"{rid}.local.part.total")) != exact(lrow_sum):
+                                raise ValueError(f"混合复合发布 {rid} 的局部回执分区行总计与操作数汇总不一致。")
                     local_pins = local_mat.get("source_pins")
                     if not isinstance(local_pins, dict) or any(pins.get(sid) != pin for sid, pin in local_pins.items()):
                         raise ValueError(f"混合复合发布 {rid} 的局部回执 source_pins 与合并来源向量冲突。")
@@ -926,6 +972,8 @@ class CompositeExecutionResultV3(Contract):
 
             # Bottom-up bounded domain-checked arithmetic for EVERY non-scalar release!
             if not g.scalar_only:
+                if set(res.parent_operands) != set(g.operands):
+                    raise ValueError(f"发布 {rid} 的 parent_operands 键集与定义图操作数集合不一致。")
                 vals: dict[str, Fraction] = {}
                 for oid, op in g.operands.items():
                     if oid not in res.parent_operands:
@@ -993,7 +1041,10 @@ class CompositeExecutionResultV3(Contract):
                     for ctrl in g.assurance.batch_controls:
                         if ctrl.watermark_column:
                             wm_ctrls_by_fact.setdefault(ctrl.fact_id, []).append(ctrl)
-                has_missing_wm = any(verified_watermarks[c] is None for c in direct_children[rid])
+                has_missing_wm = (
+                    any(verified_watermarks[c] is None for c in direct_children[rid])
+                    or any(fid not in wm_ctrls_by_fact for fid in g.facts)
+                )
                 if wm_ctrls_by_fact:
                     proof_inputs = proof_mat.get("proof_inputs")
                     dialects = proof_mat.get("source_dialects")
@@ -1087,6 +1138,8 @@ class CompositeExecutionResultV3(Contract):
 
         if set(self.hybrid_local_results) != expected_hybrid_rids:
             raise ValueError("hybrid_local_results 的键集必须精确等于 DAG 中包含局部事实的混合复合发布集合。")
+        if not set(self.replay_displays) <= fact_backed_rids:
+            raise ValueError("replay_displays 只能指向 DAG 中已包含事实执行的发布。")
         assert exact(verified_totals[parent_rel.release_id]) == exact(parent_total_val)
         return self
 
