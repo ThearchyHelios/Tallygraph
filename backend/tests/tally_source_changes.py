@@ -5,17 +5,20 @@ from app.tally.host import learn_dispositions, learn_registration, learning
 from tests.m6_interviews import _projection
 
 
-async def open_pair(flow, text, tables, *, day, key, quote):
+async def open_pair(flow, text, tables, *, day, key, quote, metric=None):
     assert not flow.sources
     matching = dict(day=day, keys=[key])
+    measure = dict(op="sum", field=metric) if metric else dict(op="count")
     plan = dict(fact=dict(table="T1", **matching), roster=dict(table="T2", **matching),
-                name="记录数", unit="份", axes={},
-                variants=[dict(meaning="按日计数", quote=quote, left=dict(op="count"))])
+                name="合计" if metric else "记录数", unit="个" if metric else "份", axes={},
+                variants=[dict(meaning=quote, quote=quote, left=measure)])
     flow.plan = deepcopy(plan)
     async with flow.sessions() as session:
-        for alias in tables:
-            src, snap, choice = _projection(flow.folder / f"{alias}.sqlite", alias,
-                                            {day: ["2033-07-09"] * 2, key: ["x", "y"]})
+        for index, alias in enumerate(tables):
+            data = {day: ["2033-07-09"] * 2, key: ["x", "y"]}
+            if index == 0 and metric:
+                data[metric] = [3, 5]
+            src, snap, choice = _projection(flow.folder / f"{alias}.sqlite", alias, data)
             session.add_all((src, snap))
             flow.sources.append(choice)
         await session.commit()
@@ -24,14 +27,14 @@ async def open_pair(flow, text, tables, *, day, key, quote):
         view = await learning.begin(session, flow.actor, flow.body)
     before = await flow.reload(view)
     assert [v["table"] for v in before.state["tables"].values()] == list(tables)
-    assert before.results[0]["value"] == "2"
+    assert before.results[0]["value"] == ("8" if metric else "2")
     assert len({t["source_id"] for t in before.state["tables"].values()}) == len(tables)
     return before
 
 
-async def supplement(flow, prior, body, *, proposal=None):
+async def supplement(flow, prior, body, *, proposal=None, scope="roster"):
     previous = learn_dispositions.checklist(prior.state, prior.options[0])
-    current = await flow.answer(prior, body, plan=proposal, kind="correction", scope="roster")
+    current = await flow.answer(prior, body, plan=proposal, kind="correction", scope=scope)
     assert current.state["answers"][-1]["response"] == body
     assert current.offer["confirmed_option"] is None
     assert learn_registration.coverage(current.state) is None

@@ -3,9 +3,11 @@ from copy import deepcopy
 
 import pytest
 
-from app.tally.host import learn_evidence as evidence
-from app.tally.host.learn_review import anchors
-from app.tally.host.learn_sources import Sources
+from app.tally.contracts import digest
+from app.tally.host import agent, learn_registration, learning_checks
+from app.tally.tsm import predicates
+from tests.tally_logic_samples import Example, differences
+from tests.tally_source_controls import anchor, audit, coordinates, propose, role_check, span
 
 
 def asset(name, **columns):
@@ -22,43 +24,57 @@ def study(text):
     return dict(materials=text, proposal=prop, tables={"X1": asset("detail"), "X2": asset("scheduled")})
 
 
-def bind(state):
-    book = Sources(state)
-    return evidence.source_binding(book, state["proposal"], lambda p: not p.background and not p.choice,
-                                   needs=anchors(book))
+def pair(state, *, fact="X1 是本次实报明细", roster="X2 是独立应报登记表"):
+    return [anchor(state["materials"], role, table, clause)
+            for role, table, clause in (("fact", "X1", fact), ("roster", "X2", roster)) if clause]
+
+
+def bind(state, *, pending=(), refs=None, quote=None):
+    return propose(state, refs or pair(state), pending=pending, quote=quote or state["materials"])
 
 
 ACTIVE = "X1 是本次实报明细。X2 是独立应报登记表。"
 
 
 @pytest.mark.parametrize("other", [
-    "上批 X3 是独立应报清单。", "当前抽样观察 X3 作为应报清单。",
-    "假设 X3 是独立应报清单。", "旧版 X3 是独立应报清单。", "X3 是另一份独立应报清单。",
+    Example("上批 X3 是独立应报清单。", "history"), Example("当前抽样观察 X3 作为应报清单。", "observation"),
+    Example("假设 X3 是独立应报清单。", "hypothesis"), Example("旧版 X3 是独立应报清单。", "history"),
+    Example("X3 是另一份独立应报清单。", "assignment"),
 ])
 def test_competing_role_must_have_applicable_authority(other):
     state = study(ACTIVE + other)
     state["tables"]["X3"] = asset("confounder")
-    error, proof = bind(state)
-    if other.startswith("X3"):
-        assert error and not proof
-    else:
-        assert not error
-        assert all("X3" not in Sources(state).read(p) for p in proof["references"])
+    pending = [str(other)] if other.expression == "assignment" else []
+    candidate = bind(state, pending=pending)
+    assert candidate["proposal"]["unresolved"] == pending
+    assert coordinates(candidate)["roster"]["value"]["table"] == "X2"
+    assert {ref["table"] for ref in candidate["grounding"]["claims"]} == {"X1", "X2"}
+    evidence = role_check(state["materials"], [("spare", other.expression, True, str(other))],
+                          [span(state["materials"], str(other))], demanded="assignment")
+    assert bool(evidence["proofs"][0]["evidence"]) == bool(pending)
     state["proposal"]["roster"]["table"] = "X3"
-    assert bind(state)[0]
+    with pytest.raises(agent.Repair, match="来源绑定"):
+        bind(state)
 
 
 @pytest.mark.parametrize("text", [
-    ACTIVE, "X2 为独立应报名册，X1 为实收记录。", "旧版 X2 仅供参考，现行 X2 是独立应报登记表。X1 是实际记录。",
+    Example(ACTIVE, ("X1 是本次实报明细", "X2 是独立应报登记表")),
+    Example("X2 为独立应报名册，X1 为实收记录。", ("X1 为实收记录", "X2 为独立应报名册")),
+    Example("旧版 X2 仅供参考，现行 X2 是独立应报登记表。X1 是实际记录。", ("X1 是实际记录", "现行 X2 是独立应报登记表")),
 ])
 def test_positive_role_evidence_is_local_and_order_independent(text):
-    state = study(text)
-    error, proof = bind(state)
-    assert not error and proof["pair"] == evidence.identity(state["proposal"])
-    refs = [Sources(state).read(p) for p in proof["references"]]
-    assert any("X1" in s for s in refs) and any("X2" in s and "旧版" not in s for s in refs)
+    state = study(str(text))
+    fact, roster = text.expression
+    refs = pair(state, fact=fact, roster=roster)
+    current = bind(state, refs=refs)
+    assert [claim["quote"] for claim in current["grounding"]["claims"]] == [fact, roster]
+    first = coordinates(current)
+    assert [r["table"] for r in first["correspondence"]["value"]] == ["X1", "X2"]
+    swapped = bind(state, refs=list(reversed(refs)))
+    assert first == coordinates(swapped) and not differences(current, swapped)
     state["proposal"]["fact"], state["proposal"]["roster"] = state["proposal"]["roster"], state["proposal"]["fact"]
-    assert bind(state)[0]
+    with pytest.raises(agent.Repair, match="来源绑定"):
+        bind(state, refs=refs)
 
 
 @pytest.mark.parametrize("text", [
@@ -76,14 +92,22 @@ def test_positive_role_evidence_is_local_and_order_independent(text):
 ])
 def test_shape_cannot_supply_independence_or_an_unassigned_control(text):
     state = study(text)
-    error, detail = bind(state)
-    assert error and not detail
+    role = text.split("。")[0]
+    pending = text[len(role)+1:]
+    proposal = bind(state, refs=pair(state, fact=role, roster=None), pending=[pending])
+    assert not learn_registration.eligible_offer(proposal, proposal["mandate"])
+    assert proposal["proposal"]["unresolved"] == [pending]
+    assert {ref["slot"] for ref in proposal["grounding"]["claims"]} == {"fact"}
+    assert coordinates(proposal)["roster"]["value"]["table"] == "X2"
+    assert not role_check(text, [("shape", "catalog", True, pending)],
+                          [span(text, pending)], demanded="independence")["proofs"][0]["evidence"]
 
 
 @pytest.mark.parametrize("change", ["version", "source", "projection", "copied"])
 def test_positive_document_does_not_cancel_projection_or_snapshot_conflicts(change):
     state = study(ACTIVE)
-    assert not bind(state)[0]
+    original = bind(state)
+    assert not learn_registration.eligible_offer(original, original["mandate"])
     roster = state["tables"]["X2"]
     if change == "version":
         roster["snapshot_id"] = "other"
@@ -93,7 +117,14 @@ def test_positive_document_does_not_cancel_projection_or_snapshot_conflicts(chan
         state["tables"]["X1"]["columns"].pop("serial")
     if change == "copied":
         state["materials"] += "X2 是由 X1 复制出的派生表。"
-    assert bind(state)[0]
+    if change == "projection":
+        with pytest.raises(agent.Repair, match="映射"):
+            bind(state)
+        return
+    changed = bind(state, pending=["重新核实副本归属"] if change == "copied" else [])
+    assert changed["mandate"]["version"] != original["mandate"]["version"]
+    assert not learn_registration.eligible_offer(changed, changed["mandate"])
+    assert changed["inventory"]["version"] != original["inventory"]["version"]
 
 
 @pytest.mark.parametrize("relation,expected", [
@@ -109,12 +140,27 @@ def test_alias_joins_require_an_ordered_independent_mapping(relation, expected):
     state = study(ACTIVE + relation)
     state["tables"]["X2"]["columns"] = dict(stamp="DATE", person="TEXT", trip="TEXT")
     state["proposal"]["roster"].update(day="stamp", keys=["person", "trip"])
-    error, proof = bind(state)
-    assert (not error) is expected, error
-    if expected:
-        assert any("对应" in Sources(state).read(p) for p in proof["references"])
-        state["proposal"]["roster"]["keys"].reverse()
-        assert bind(state)[0]
+    current = bind(state, pending=[] if expected else [relation])
+    items = coordinates(current)
+    assert (not current["proposal"]["unresolved"]) is expected
+    assert [items[f"roster.keys[{i}]"]["value"] for i in range(2)] == ["person", "trip"]
+    assert items["roster.day"]["value"] == "stamp"
+    assert audit(state["materials"], (span(state["materials"], relation), relation))["partial"]
+    # In both versions data can refute a bad mapping; it cannot establish business authority.
+    def index(names, row):
+        cols = {name: predicates.domain("TEXT", "identity") for name in names}
+        return learning_checks._index([dict(row=row)], names, cols)
+
+    left = index(["code", "serial"], dict(code="A", serial="B"))
+    row = dict(person="A", trip="B")
+    good = index(["person", "trip"], row)
+    wrong = index(["trip", "person"], row)
+    assert learning_checks._correspondence(left, good, True)["one_to_one"] == "no_counterexample"
+    assert learning_checks._correspondence(left, wrong, True)["one_to_one"] == "counterexample"
+    state["proposal"]["roster"]["keys"].reverse()
+    switched = bind(state, pending=[] if expected else [relation])
+    assert {d["path"] for d in differences(current, switched)} == {"roster"} | (set() if expected else {"unresolved"})
+    assert coordinates(switched)["correspondence"] != items["correspondence"]
 
 
 GRAIN = "业务日 biz。联合身份 code 与 serial。"
@@ -136,53 +182,56 @@ def test_independent_uploaded_sources_require_their_own_roles_pins_and_grain(cha
         state["materials"] = "X2 为独立应报清单。" + GRAIN
     elif change == "no_grain":
         state["materials"] = ACTIVE
-    book = Sources(state)
-    assert not list(evidence.control_hypotheses(book, state["proposal"]["fact"], lambda part: True))
-    error, proof = bind(state)
-    if change in ("none", "same_table_name"):
-        assert not error and not proof["pending"]
-        assert set(proof["sources"]) == {"X1", "X2"}
-        assert {item["role"] for item in proof["roles"]} == {"fact", "roster"}
-        assert proof["control_projection"] == ["biz", "code", "serial"]
-    else:
-        assert error and not proof
+    refs = pair(state) if change != "no_fact" else pair(state, fact=None, roster="X2 为独立应报清单")
+    pending = [change] if change in ("no_fact", "no_grain", "wrong_grain") else []
+    draft = bind(state, refs=refs, pending=pending)
+    assert learn_registration.eligible_offer(draft, draft["mandate"]) is (change in ("none", "same_table_name"))
+    assert coordinates(draft)["fact"]["value"]["keys"] == state["proposal"]["fact"]["keys"]
+    assert set(draft["tables"]) == {"X1", "X2"}
+    assert not learn_registration.confirmed(draft)
 
 
 def test_only_an_explicit_pair_entitles_a_formal_claim_after_a_provisional_trial():
-    from types import SimpleNamespace
-
-    from app.tally.host.learn_claim_evidence import project_evidence
-    from app.tally.host.learn_knowledge import Knowledge
-    from app.tally.host.learn_review import Review
-
     for text, missing in [("X2 为独立应报清单。", True), (ACTIVE, False)]:
-        state = dict(study(text + GRAIN), object="supply")
-        book = Sources(state)
-        memory = Knowledge(state, SimpleNamespace(uid="local", actor="user", revision=1, incoming={}), book)
-        review = Review(book, memory)
-        gap, relation = bind(state)
-        assert not gap and bool(relation["pending"]) == missing
-        memory.ledger["relation"] = relation
-        project_evidence(memory, state, review)
-        assert any(g["kind"] == "relation" for g in review.gaps) == missing
+        state = study(text + GRAIN)
+        refs = pair(state, fact=None, roster="X2 为独立应报清单") if missing else pair(state)
+        sample = bind(state, refs=refs, pending=["缺实际来源"] if missing else [])
+        assert len(sample["grounding"]["claims"]) == (1 if missing else 2)
+        assert not learn_registration.eligible_offer(sample, sample["mandate"])
+        split = deepcopy(state)
+        split["tables"]["X2"].update(source_id="independent", snapshot_id="separate")
+        repinned = bind(split, refs=refs, pending=sample["proposal"]["unresolved"])
+        assert learn_registration.eligible_offer(repinned, repinned["mandate"]) is not missing
+        assert learn_registration.coverage(repinned) is None
+
+
+ADD = ("2037-11-18", "add", "W8", "北区")
+REMOVE = ("2037-11-18", "remove", "E6", "南区")
 
 
 @pytest.mark.parametrize("claim,valid", [
-    ("本批新增 W8 北区，移除 E6 南区，是否反映？", True),
-    ("本批新增 北区 W8，移除 E6 南区，是否反映？", False),
-    ("上批新增 W8 北区，是否反映？", False),
-    ("本批新增 W8 北区，新增 W8 北区，是否反映？", False),
-    ("本批 2037-11-18 已新增 W8 北区？", True),
-    ("本批新增 W8 南区，是否反映？", False),
+    (Example("本批新增 W8 北区，移除 E6 南区，是否反映？", [ADD, REMOVE]), True),
+    (Example("本批新增 北区 W8，移除 E6 南区，是否反映？", [(*ADD[:2], "北区", "W8"), REMOVE]), False),
+    (Example("上批新增 W8 北区，是否反映？", [("2037-11-17", *ADD[1:])]), False),
+    (Example("本批新增 W8 北区，新增 W8 北区，是否反映？", [ADD, ADD]), False),
+    (Example("本批 2037-11-18 已新增 W8 北区？", [ADD]), True),
+    (Example("本批新增 W8 南区，是否反映？", [(*ADD[:3], "南区")]), False),
 ])
 def test_notice_question_cannot_switch_component_order_operation_or_batch(claim, valid):
-    from app.tally.host import active_learning as host
-
     notice = "已签署清单调整，新增 2037-11-18 W8 北区，移除同日 E6 南区。"
-    observations = [dict(key=["2037-11-18", "W8", "北区"], present=True),
-                    dict(key=["2037-11-18", "E6", "南区"], present=False)]
-    assert evidence.matches_notice(claim, notice, observations, host._MOVES, host._DAY_INDEX,
-                                   host._NEGATED_ACTION) is valid
+
+    def coordinate(item):
+        day, action, code, area = item
+        return dict(period=day, purpose=action, atom=digest([code, area]))
+
+    # A question may address a proper subset. It cannot use one operation as two.
+    bound = []
+    for candidate, expected in zip(claim.expression, [ADD, REMOVE]):
+        check = role_check(notice, [("notice", "literal", True, notice)], [span(notice, notice)],
+                           demanded="literal", positions=coordinate(expected), candidate=coordinate(candidate))
+        bound.append(check["proofs"][0]["state"] == "proven")
+    assert all(bound) is valid
+    assert audit(str(claim), (span(str(claim), str(claim)), str(claim)))["registry"] is None
 
 
 @pytest.mark.parametrize("alias", [True, False])
@@ -218,12 +267,32 @@ def test_uploaded_relations_require_joint_proof_of_named_purpose_measure_and_gra
     prop["variants"][0]["left"].update(op="sum", field="mass")
     if change == "other_owner":
         prop["fact"], prop["roster"] = prop["roster"], prop["fact"]
-    book = Sources(state)
-    error, proof = bind(state)
-    if change == "none":
-        assert not error and not proof["pending"], (error, proof)
-        assert evidence.source_roles(book, lambda p: True)[:2] == ({"X1"}, {"X2"})
-        assert not evidence.coverage_basis(state)
-        assert any("对应" in book.read(p) for p in proof["references"])
-    else:
-        assert error and not proof
+    refs = pair(state, fact=base or None, roster=roster)
+    refs.append(dict(kind="measure", slot="left", field="mass", op="sum", table="X1", quote="mass"))
+    if change == "other_owner":
+        with pytest.raises(agent.Repair):
+            bind(state, refs=refs, quote=rule)
+        return
+    # A typed grain declaration survives even if both projected key columns have
+    # the same physical type. Reject the foreign column on the original side.
+    refs.append(dict(kind="identity", slot="identity", field="code", table="X1", quote="code"))
+    if change == "other_grain":
+        with pytest.raises(agent.Repair, match="身份"):
+            bind(state, refs=refs, quote=rule)
+        return
+    why = {
+        "none": [], "unassigned": ["未标明实报角色"], "unknown_assignment": ["键序不明"],
+        "inactive_measure": ["度量版本不明"], "derived": ["核实是否由事实生成"],
+        "no_independence": ["需核实独立性"], "duplicate": ["同名度量的归属不明"],
+    }[change]
+    ctx = bind(state, refs=refs, quote=rule, pending=why)
+    items = coordinates(ctx)
+    assert items["left"]["value"] == {"op": "sum", "field": "mass"}
+    assert items["roster.keys[0]"]["value"] == ("canal" if alias else "code")
+    assert items["fact.keys[0]"]["value"] == "code"
+    assert learn_registration.eligible_offer(ctx, ctx["mandate"]) is (change == "none")
+    assert learn_registration.coverage(ctx) is None
+    other = deepcopy(state)
+    other["proposal"]["variants"][0]["left"].update(op="count", field=None)
+    with pytest.raises(agent.Repair, match="分量"):
+        bind(other, refs=refs, quote=rule)
