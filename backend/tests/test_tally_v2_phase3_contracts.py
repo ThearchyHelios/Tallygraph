@@ -157,10 +157,10 @@ def _sealed_result(
             for s_idx, sid in enumerate(f_sources):
                 sd = digest([rel.release_id, fid, sid, s_idx])
                 stmt_digests.append(sd)
-                queries.append({"statement_digest": sd, "source_id": sid})
+                queries.append({"fact_id": fid, "statement_digest": sd, "source_id": sid, "nodes": ["assurance"]})
             c_digest = digest([fid, {sid: pins[sid] for sid in f_sources}, f_in["controls"], f_in["daily_counts"]]) if level != "L1" else None
             fact_proofs[fid] = FactAssuranceProof(
-                fact_id=fid, achieved_level=level, raw_row_count=1,
+                fact_id=fid, achieved_level=level, raw_row_count=sum(f_in["daily_counts"].values()),
                 control_digest=c_digest, source_pin=pins[fb.source_id], statement_digests=stmt_digests,
             )
     outer_digest = digest({fid: p.control_digest for fid, p in fact_proofs.items()}) if fact_proofs and level != "L1" else ("f" * 32 if level != "L1" else None)
@@ -333,7 +333,7 @@ def test_composite_proof_validation_sqlite_9digit_pg_timestamptz_seals_and_floor
             "knowledge_cutoff": "2026-02-02T00:00:00Z",
         }},
     )
-    with pytest.raises(ValidationError, match="不一一对应"):
+    with pytest.raises(ValidationError, match="多余或未登记控制记录"):
         CompositeExecutionResultV3(
             dag=dag, parent_result=res_parent,
             child_results={"rel_rev": res_rev, "rel_cost": dup_ctrl_cost},
@@ -373,6 +373,23 @@ def test_composite_proof_validation_sqlite_9digit_pg_timestamptz_seals_and_floor
         CompositeExecutionResultV3(
             dag=dag, parent_result=res_parent,
             child_results={"rel_rev": res_rev, "rel_cost": empty_wt},
+            watermark_closure=closure,
+        )
+
+    # TIMESTAMP_GARBAGE rejected by exact type family!
+    garbage_wt = _sealed_result(
+        cost, period, "60", {"src2": "snap_cost"}, operands={"m1": "60"},
+        dialects={"src2": "postgres"},
+        proof_inputs={"f1": {
+            "controls": [[ctrl_cost.wire(), "2026-01-31T18:00:00Z", "2026-01-31T18:00:00Z"]],
+            "watermark_types": [{"wm": "TIMESTAMP_GARBAGE"}],
+            "knowledge_cutoff": "2026-02-02T00:00:00Z",
+        }},
+    )
+    with pytest.raises(ValidationError, match="类型族"):
+        CompositeExecutionResultV3(
+            dag=dag, parent_result=res_parent,
+            child_results={"rel_rev": res_rev, "rel_cost": garbage_wt},
             watermark_closure=closure,
         )
 
@@ -478,6 +495,105 @@ async def test_real_tse_sqlite_tg_closure_result_accepted_by_composite_contract(
         dag=dag, parent_result=parent_res, child_results={rev.release_id: real_child}, watermark_closure=closure,
     )
     assert comp.parent_result.parent_total == "200"
+
+
+async def test_real_tse_sqlite_cross_source_scd2_lookup_accepted_by_composite_contract(tmp_path):
+    """Genuine cross-source SCD-2 lookup appends scan+lookup digests after assurance and MUST pass."""
+    from types import SimpleNamespace
+    from app.tally.tse import assurance as tse_assurance
+    from app.tally.tse.executor_v2 import PlanExecutor
+    from app.tally.v2_contracts import EntityRelation
+
+    fact_db = tmp_path / "fact.sqlite"
+    con = sqlite3.connect(fact_db)
+    con.execute("CREATE TABLE orders (d DATE, eid TEXT, staff TEXT, amt INTEGER, wm TEXT)")
+    con.execute("INSERT INTO orders VALUES ('2026-01-01', 'e1', 'u1', 100, '2026-02-01T00:00:00Z')")
+    con.commit()
+    con.close()
+
+    dim_db = tmp_path / "dim.sqlite"
+    con2 = sqlite3.connect(dim_db)
+    con2.execute("CREATE TABLE staff_dim (staff TEXT, dept TEXT, vf DATE, vt DATE)")
+    con2.execute("INSERT INTO staff_dim VALUES ('u1', 'D1', '2025-01-01', '2027-01-01')")
+    con2.commit()
+    con2.close()
+
+    rev_g = DefinitionGraph(
+        lifecycle="published", object_id="rev_xsrc", name="跨源收入", owner="owner", unit="CNY",
+        glossary=BusinessGlossary(terms={
+            "day": GlossaryTerm(term_id="day", display_name="日期", kind="date", value_kind="date"),
+            "eid": GlossaryTerm(term_id="eid", display_name="编号", kind="identity", value_kind="identity"),
+            "amt": GlossaryTerm(term_id="amt", display_name="金额", kind="measure", value_kind="number", unit="CNY"),
+            "dept": GlossaryTerm(term_id="dept", display_name="部门", kind="dimension", value_kind="code"),
+        }),
+        facts={"f1": FactSpec(fact_id="f1", label="订单", grain_terms=["eid"], day_term="day")},
+        operands={"m1": OperandSpec(operand_id="m1", label="金额", fact_id="f1", op="sum", measure_term="amt", unit="CNY")},
+        formulas={}, output="m1",
+        assurance=AssurancePolicy(batch_controls=[BatchControlRef(source_id="src_f", fact_id="f1", watermark_column="wm")]),
+        binding=PhysicalBindingV2(
+            facts={"f1": FactBindingV2(fact_id="f1", source_id="src_f", table="orders", day_column="d", term_columns={"day": "d", "eid": "eid", "amt": "amt"})},
+            relations={"e_dept": EntityRelation(
+                edge_id="e_dept", from_fact="f1", to_table="staff_dim", to_source_id="src_d",
+                role="dept_role", join_keys=[("staff", "staff")], cardinality="N:1",
+                temporal_mode="scd2_interval", valid_from_col="vf", valid_to_col="vt",
+                exposed_terms={"dept": "dept"},
+            )},
+        ),
+    )
+    rev = ReleaseWrapperV2(release_id="rel_xsrc", space_id="workspace", version=1, definition=rev_g, fingerprint=digest(rev_g.wire()))
+    p_g = DefinitionGraph(
+        lifecycle="published", object_id="rev_xsrc_p", name="跨源组合", owner="owner", unit="CNY",
+        glossary=BusinessGlossary(terms={"dept": GlossaryTerm(term_id="dept", display_name="部门", kind="dimension", value_kind="code")}),
+        facts={}, operands={},
+        formulas={"r": FormulaNode(node_id="r", label="r", op="metric_ref", metric_ref=MetricRef(release_id=rev.release_id, object_id="rev_xsrc", version=1, fingerprint=rev.fingerprint))},
+        output="r", binding=PhysicalBindingV2(),
+    )
+    parent = ReleaseWrapperV2(release_id="rel_xsrc_p", space_id="workspace", version=1, definition=p_g, fingerprint=digest(p_g.wire()))
+    dag = MetricDagBundle(
+        parent_release=parent, resolved_releases={rev.release_id: rev}, topological_releases=[rev.release_id],
+        dependency_digest=_metric_dag_digest(parent, {rev.release_id: rev}, [rev.release_id]),
+    )
+    period = Period(start="2026-01-01", end="2026-01-02")
+    req = ExecutionRequestV2(release_id=rev.release_id, purpose="explore", period=period, groups=["dept"], requested_assurance="L2")
+    srcs = {
+        "src_f": SimpleNamespace(id="src_f", name="f", kind="sqlite", enabled=True, readonly=True, origin="manual", options={}, host=None, port=None, username=None, password=None, database=str(fact_db), schema_cache=None),
+        "src_d": SimpleNamespace(id="src_d", name="d", kind="sqlite", enabled=True, readonly=True, origin="manual", options={}, host=None, port=None, username=None, password=None, database=str(dim_db), schema_cache=None),
+    }
+    principal = SimpleNamespace(username="tester", user_id="u1", key_id="k1", mode="user", role="admin", groups=())
+    exe = PlanExecutor(srcs, principal=principal)
+    logical = exe.build_logical_plan(rev.definition, req, release_fingerprint=rev.fingerprint)
+    physical = exe.compile_physical_plan(rev.definition, logical, dialect="sqlite", source_pins=exe.source_pins, actor_domain=exe.actor_domain)
+    real_child = await exe.execute(rev.definition, physical)
+    tse_assurance.verify_replay_proofs(rev.definition, req, real_child, side="target", release_fingerprint=rev.fingerprint)
+
+    wm_utc = datetime(2026, 2, 1, 0, 0, tzinfo=UTC)
+    live_pins = real_child.replay_material["source_pins"]
+    dep = MetricDependencyPin(
+        release_id=rev.release_id, object_id="rev_xsrc", version=1,
+        release_fingerprint=rev.fingerprint, graph_fingerprint=digest(rev.definition.wire()),
+        referenced_nodes=[f"{parent.release_id}:r"], unit="CNY", achieved_level="L2",
+        source_pins=live_pins, latest_closed_watermark=wm_utc, parent_total=real_child.parent_total,
+    )
+    closure = CommonWatermarkClosure(
+        parent_release_id=parent.release_id, parent_fingerprint=parent.fingerprint, period=period,
+        calendar=Calendar(zone="Asia/Shanghai"), dependencies=[dep],
+        common_watermark=wm_utc, minimum_achieved_level="L2",
+    )
+    parent_res = ExecutionResultV2(
+        plan_id="p" * 32, parent_total="100",
+        assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+        replay_material={
+            "release_id": parent.release_id, "release_fingerprint": parent.fingerprint,
+            "graph_fingerprint": digest(parent.definition.wire()), "period": period.wire(),
+            "actor_domain": real_child.replay_material["actor_domain"], "groups": ["dept"],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": live_pins,
+        },
+    )
+    comp = CompositeExecutionResultV3(
+        dag=dag, parent_result=parent_res, child_results={rev.release_id: real_child}, watermark_closure=closure,
+    )
+    assert comp.parent_result.parent_total == "100"
 
 
 def test_multidim_whitespace_truncation_duplicates_and_coverage():
