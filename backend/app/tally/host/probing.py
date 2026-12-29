@@ -24,7 +24,7 @@ from ..tsm.identity import predicate
 from ..tae.requirements import contribution
 from ..tae import probes
 from ..tsm.graph import Scoped
-from . import agent, execution_view, learning, probe_replay, records, service
+from . import access, agent, learning, probe_replay, records, service
 from .access import authorize, current_sources, event, identity, manager
 
 
@@ -195,14 +195,15 @@ async def inspect(s, p, uid, *, writing=False):
     return (await open_chain(s, p, uid, writing=writing))[:2]
 
 
-def context(state, rel, asset, notes, *, legacy=False):
+def context(state, rel, asset, notes, *, legacy=False, archived=False):
+    render = access.archived_description if archived else access.describe
     focus = state["focus"]
     previous = state.get("hypotheses")
     aliases = {f"H{i+1}": text for i, text in enumerate(previous or [])}
     confirmed = probes.confirmed(state.get("propositions", {}), state.get("history", []))
     goal = {"线索": {k: focus[k] for k in ("axis", "member", "keys", "subject", "local", "unit")},
             "本期": [focus["window"][k] for k in ("start", "end")],
-            "正式定义": rel.d.model.description if legacy else execution_view.describe(rel.d)[0], "证据说明": notes,
+            "正式定义": rel.d.model.description if legacy else render(rel.d)[0], "证据说明": notes,
             "T1": {"name": asset["table"], "columns": asset["columns"]},
             "既有命题": list(confirmed.values()), "此前解释": aliases,
             "此前核查": [[v["text"], v["status"], v["pending"]] for v in state.get("verdict", [])]}
@@ -284,9 +285,12 @@ def proposed(proposal, state, rel, source, dependencies, fixed):
                 and data["vector"] == fixed and data["binding"] == source["binding"],
                 "proposal_changed", "原提案、方法或取证范围已变化，请重新提议。")
         plan = agenda(data["raw"], state.get("hypotheses"), state["focus"], source["asset"], source["materials"])
-        require("execution_view" not in data or data["execution_view"] == execution_view.VERSION,
+        versions = {k: data[k] for k in ("glossary_version", "execution_view") if k in data}
+        require(versions in ({}, {"glossary_version": access.GLOSSARY_VERSION},
+                             {"execution_view": access.ARCHIVED_VIEW}),
                 "proposal_changed", "无法核对原提议的执行条件展示版本。")
-        prompt, goal = context(state, rel, source["asset"], source["materials"], legacy="execution_view" not in data)
+        prompt, goal = context(state, rel, source["asset"], source["materials"], legacy=not versions,
+                               archived="execution_view" in versions)
         require(digest(plan.wire()) == digest(data["plan"])
                 and matches_call(data["call"], data["audit"], data["raw"], prompt, goal, PLAN),
                 "proposal_changed", "预测、材料或调查范围已变，请重新核对。")
@@ -333,7 +337,8 @@ async def run(s, p, uid, body):
     source["binding"] = bound(source, focus, rel)
     if body.proposal:
         proposal = await s.get(TallyEvent, body.proposal)
-        require(not body.preview and owned(proposal, "probe_proposal", uid, p),
+        require(not body.preview and owned(proposal, "probe_proposal", uid, p)
+                and proposal.details.get("glossary_version") == access.GLOSSARY_VERSION,
                 "proposal_changed", "预测、材料或调查范围已变，请重新核对。")
         plan = proposed(proposal, state, rel, source, dependencies, fixed)
     else:
@@ -344,7 +349,7 @@ async def run(s, p, uid, body):
         (plan, raw), audit = await agent.ask(s, p, body.consent, prompt, goal, accept, **PLAN)
         proposal = sealed(p, uid, "probe_proposal", binding=source["binding"], plan=plan.wire(), raw=raw,
                           audit=audit, call=call(prompt, goal, body.consent, PLAN, audit, raw),
-                          dependencies=dependencies, vector=fixed, execution_view=execution_view.VERSION)
+                          dependencies=dependencies, vector=fixed, glossary_version=access.GLOSSARY_VERSION)
         s.add(proposal)
         await s.commit()
     if body.preview:
@@ -398,6 +403,11 @@ async def run(s, p, uid, body):
         prior = state.get("history", [])
         probe_replay.verify_reads(prior, history[len(prior):], (auth if body.links else proposal).created_at, row.created_at)
         s.add(row)
+        from .learn_registration import edge
+        edge(s, "release", rel.row.id, "investigation", row.id)
+        edge(s, "source", asset["source_id"], "investigation", row.id, "reads")
+        if asset.get("snapshot_id"):
+            edge(s, "snapshot", asset["snapshot_id"], "investigation", row.id, "reads")
         await s.commit()
         return {"id": row.id, **row.details}
 

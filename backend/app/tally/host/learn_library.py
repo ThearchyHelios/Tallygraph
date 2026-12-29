@@ -20,10 +20,10 @@ class Reuse(Contract):
 
 async def resolve(session, actor, task_id, registration_id, revision=None):
     """A reuse source is an anchored root, never an arbitrary client object or another copy."""
-    manager(actor, admin=True)
+    manager(actor)
     source = await session.scalar(select(TallyStudy).where(
         TallyStudy.id == task_id, TallyStudy.actor_id == identity(actor)
-    ).execution_options(populate_existing=True).with_for_update())
+    ).execution_options(populate_existing=True))
     require(source and source.state.get("based_on") is None,
             "registration_missing", "请选择可访问的原登记。", status=409)
     require(revision is None or revision == source.revision,

@@ -210,10 +210,19 @@ def public_endpoint(ep: Json) -> Json:
     return {**ep, "parent": public_cell(ep["parent"]), "cells": [public_cell(c) for c in ep["cells"]]}
 
 
-def public_plan(data: Json, *, builder: bool) -> Json:
+def public_plan(data: Json, *, builder: bool, definition=None) -> Json:
     if builder:
         return data
     choices = [{k: v for k, v in choice.items() if k not in ("source", "inputs")} for choice in data["choices"]]
+    # Keep the sealed plan intact for verification. Raw predicates, domains,
+    # role mappings and inputs are execution coordinates visible only to builders.
+    if obligations := (data.get("context") or {}).get("obligations"):
+        public = {k: obligations[k] for k in ("release", "period", "reference", "operations", "preferred",
+                                               "groups", "roster", "trust_label") if k in obligations}
+        if definition is not None:
+            from .access import describe
+            public["rendered_definition"], public["rendered_population"] = describe(definition)
+        data = {**data, "context": {**data["context"], "obligations": public}}
     ref = data.get("reference")
     return {**data, "choices": choices, "reference": {
         k: ref[k] for k in ("id", "kind", "label", "revision", "period", "unit", "value")} if ref else None}
@@ -231,6 +240,8 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
            "expires_at": row.expires_at.isoformat(), "parents": row.parents, "purpose": row.purpose,
            "fingerprint": row.fingerprint, "release": descriptor(rel, p), "action_id": row.action_id,
            "owned": row.actor_id == identity(p), "notices": changes, "run_id": row.run_id}
+    if rel.row.manifest.get("trust_label"):
+        out["trust_label"] = rel.row.manifest["trust_label"]
     if excluded and out["owned"]:
         out["excluded_corrections"] = excluded
     method = data.get("method_manifest") or {}
@@ -245,7 +256,7 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
     if hasattr(rel.d, "program") and rel.head.release_id != rel.row.id:
         out["superseded"] = {"current": rel.head.release_id, "reason": "业务定义已有新版本，原件仅代表当时的计算依据。"}
     if "plan" in data:
-        out["plan"] = public_plan(data["plan"], builder=builder)
+        out["plan"] = public_plan(data["plan"], builder=builder, definition=rel.d)
     if row.kind == "report":
         # A fixed report never grants access to drill-down receipts, free-text
         # questions, personal annotations, raw events or underlying records.

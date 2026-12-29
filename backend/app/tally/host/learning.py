@@ -11,6 +11,7 @@ from app.data.engine import masked_columns
 from app.db.base import new_id
 from app.db.models import DataSource
 from app.db.models_tally import TallyEvent, TallyStudy
+from app.db.portable import json_eq
 
 from ..contracts import Contract, Json, Member, Refusal, digest, require
 from ..tse import reader
@@ -41,6 +42,14 @@ class Begin(Permission):
     sources: list[Source] = Field(min_length=1, max_length=12)
 
 
+class ManualStudy(Contract):
+    """Author an executable proposal without sending materials to a model."""
+    materials: Annotated[str, StringConstraints(strip_whitespace=False, min_length=5, max_length=24000)]
+    zone: str = Field(min_length=1, max_length=80)
+    sources: list[Source] = Field(min_length=1, max_length=12)
+    proposal: Proposal
+
+
 class Continue(Permission):
     retry_format: StrictBool = False
     revision: StrictInt = Field(ge=1)
@@ -68,17 +77,28 @@ class Continue(Permission):
 
 class TrialMeter:
     """Local to one bounded modeling turn. Results do not enter the observation ledger."""
-    def __init__(self, s, p):
-        self.session, self.actor = s, p
+    def __init__(self, s, p, turn=None):
+        self.session, self.actor, self.turn = s, p, turn
         self.receipts = []
 
     async def begin(self, coordinate: str, **kw):
         await validate_actor(self.session, self.actor)
         self.receipts.append({"query_id": coordinate, **kw})
+        if self.turn:
+            read = self.turn.usage["reads"][-1]
+            read.update(dispatched=True, trial_queries=self.receipts)
+            await self.turn.persist()
+            await self.turn.check()
 
     async def received(self, coordinate: str, **kw):
         require(self.receipts[-1]["query_id"] == coordinate, "trial_receipt", "试算回执与请求不匹配。")
         self.receipts[-1].update(kw)
+        if self.turn:
+            read = self.turn.usage["reads"][-1]
+            read.update(rows=sum(q["rows"] for q in self.receipts), receipts=len(self.receipts),
+                        truncated=kw["evidence"]["truncated"])
+            await self.turn.persist()
+            await self.turn.check()
 
 
 async def tables(s, choices: list[Source], p) -> Json:
@@ -95,6 +115,10 @@ async def tables(s, choices: list[Source], p) -> Json:
         result[f"T{i+1}"] = dict(**choice.wire(), name=src.name, columns=columns, column_order=list(columns),
                                  snapshot_id=src.current_snapshot_id, source=reader.source_identity(src),
                                  domain=reader.domain(src, p))
+        labels = {c["name"]: {key: c[key] for key in ("display_name", "codebook") if c.get(key)}
+                  for c in meta["columns"] if c["name"] in columns and (c.get("display_name") or c.get("codebook"))}
+        if labels:
+            result[f"T{i+1}"]["labels"] = labels
         roles = [c["name"] for c in meta.get("columns", ()) if c["name"] in columns
                  and c.get("semantic_role") in ("status", "category")]
         if roles:
@@ -109,11 +133,27 @@ def projection(asset: Json, names: list[str]) -> FactBinding:
                        fields={f"c{i}": n for i, n in enumerate(names)})
 
 
-async def read_trial(s, p, links):
-    meter = TrialMeter(s, p)
-    meta = await reader.describe_sources(s, links, p)
-    raw, receipts = await reader.read(s, links, meta["vector"], p, periods=[], row_budget=50000,
-                                      timeout=25, action=new_id(), attempt=1, meter=meter)
+async def read_trial(s, p, links, *, period=None, turn=None):
+    """Read the authorized projections once, bounded to the requested business window."""
+    from app.data.engine import SnapshotTampered
+    from app.data.table_versions import SnapshotMissing
+    from sqlalchemy.exc import SQLAlchemyError
+    meter = TrialMeter(s, p, turn)
+    meta = await reader.describe_sources(s, links, p, windowed=bool(period))
+    try:
+        raw, receipts = await reader.read(
+            s, links, meta["vector"], p, periods=[period] if period else [], row_budget=250000,
+            timeout=25, action=turn.action_id if turn else new_id(), attempt=turn.usage["attempt"] if turn else 1,
+            meter=meter)
+    except (SnapshotMissing, SnapshotTampered):
+        raise Refusal("snapshot_expired", "无法核对已选快照，请重新选择来源批次。", status=409) from None
+    except (OSError, ValueError, SQLAlchemyError):
+        raise Refusal("trial_read_failed", "读取未完成，请核对来源和访问权限。") from None
+    require(len(receipts) == len(meter.receipts) == len(meta["vector"]) and all(
+        r["query_id"] == q["query_id"] and r["row_count"] == q["rows"]
+        and r["snapshot"] == q["evidence"]["snapshot"] and not r["truncated"]
+        and r["statement_hash"] == q["evidence"]["statement_hash"]
+        for r, q in zip(receipts, meter.receipts)), "trial_receipt", "查询与原始回执不一致。")
     return raw, receipts, meta["vector"]
 
 
@@ -144,7 +184,10 @@ def validate_proposal(obj, tables, text):
             # Day is always in the composite identity. Idempotently factor it out.
             link["keys"] = [col for col in link["keys"] if col != link["day"]]
             normalized.append(kind)
-    prop = Proposal.model_validate(obj)
+    return _validate_rules(Proposal.model_validate(obj), catalog, text, normalized)
+
+
+def _validate_rules(prop, catalog, text, normalized):
     locations = []
     for link in (prop.fact, prop.roster):
         if link:
@@ -201,6 +244,10 @@ async def study(s, p, uid, revision=None):
     require(revision is None or row.revision == revision, "stale_study", "任务已有更新，请刷新。", status=409)
     await learning_turn.scope(s, p, row.state)
     await _refresh(s, row, p)
+    if row.journal:
+        from sqlalchemy.orm.attributes import set_committed_value
+        from .learning_events import StudyState
+        set_committed_value(row, "state", StudyState(row.state, row.journal))
     return row
 
 
@@ -257,6 +304,13 @@ def view(row):
         enabled = bool(not row.in_flight and row.registration_grant)
         registration = learn_registration.present(current["current"], current, enabled)
         if registration:
+            if active := getattr(row, "registration", None):
+                registration.update(lifecycle=active.status, assurance_level=active.assurance_level,
+                                    sealed_trial_id=active.sealed_trial_id, re_review_required=active.re_review_required)
+                result["trust_label"] = learn_completeness.label(active.assurance_level if submit else "L1")
+                if active.re_review_required:
+                    progress.update(reason="本次试算出现了新的差异。", resume="请重新生成审核包，核对差异后再登记。",
+                                    trial_readonly=True)
             pending = learn_completeness.observation_scope(facts)
             progress.update(registration=registration, issue_id=registration["issue_id"],
                             observation_allowed=bool(enabled and pending is not None and not facts.get("question")),
@@ -357,15 +411,35 @@ async def save(s, p, row, state, *, turn=None, reuse_id=None):
         s.add(row)
     else:
         from .access import event
-        await learn_signing.seal(s, p, state, row.id, row.revision + 1, turn)
-        s.add(event(p, row.id, "study_revision", delta=prior_delta(row.state, state), revision=row.revision))
-        res = await s.execute(update(TallyStudy).where(TallyStudy.id == row.id, TallyStudy.revision == row.revision)
-                              .values(state=state, revision=row.revision+1))
+        require(row.revision + 1 == turn.revision and row.learning_head == row.state.get("review_basis"),
+                "stale_study", "任务已有更新，请刷新。", status=409)
+        state["review_basis"] = row.learning_head
+        with s.no_autoflush:
+            if turn.kind == "trial":
+                await learn_registration.stage_trial(s, row, state, turn)
+            last = await learn_signing.seal(s, p, state, row.id, row.revision + 1, turn)
+            res = await s.execute(update(TallyStudy).where(
+                TallyStudy.id == row.id, TallyStudy.actor_id == identity(p), TallyStudy.revision == row.revision,
+                json_eq(TallyStudy.state, "review_basis", row.learning_head),
+            ).values(state=state, revision=row.revision+1).execution_options(synchronize_session=False))
         require(res.rowcount == 1, "stale_study", "任务已有更新，请刷新。", status=409)
+        if last["kind"] != "trial":
+            await learn_registration.persist(s, row, state, last)
+        s.add(event(p, row.id, "study_revision", delta=prior_delta(row.state, state), revision=row.revision))
     await s.commit()
     await s.refresh(row)
     await _refresh(s, row, p)
     return view(row)
+
+
+def _trial_response(result):
+    # The observation and its revocation have committed. Do not send a completed
+    # turn back through abort(), which rolls back and releases failed requests.
+    failure = (result.get("trial") or {}).get("review_failure")
+    if failure and failure["code"] not in ("exception_coverage", "exception_limit"):
+        raise Refusal(**failure, revision=result["revision"], action=result["resources"]["action"],
+                      re_review_required=True)
+    return result
 
 
 async def _advance(s, p, row, state, request, *, evaluate=None):
@@ -375,23 +449,27 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
     # Refuse fresh work on a broken head before allocating a revision slot.
     if row is not None and row.revision == request.revision:
         _require_current(row)
+    if row is not None and not evaluate and not request.selection:
+        # The model receives only a transient consent index and the current facts.
+        state["learning_events"] = row.journal
     kind = "trial" if evaluate else ("begin" if row is None else "answer")
     turn = learning_turn.Turn(s, p, state, row, request, kind)
     async with learn_eligibility.reservation(row.id if row is not None else None):
         replay = await turn.reserve()
     if replay:
-        return replay
+        return _trial_response(replay) if evaluate else replay
     token = invocation_meter.set(turn.invoke)
     try:
         if row is not None:
             _require_current(row)
         choice = getattr(request, "selection", None)
         if evaluate:
-            require(state.get("proposal") and bool(state["proposal"].get("roster")) != bool(request.observation),
+            require(state.get("proposal") and bool(state.get("control") or state["proposal"].get("roster")) != bool(request.observation),
                     "no_proposal", "需提供应报来源，或在无应报来源时单独确认探索范围。")
             if request.observation:
                 from .learn_completeness import record
-                record(state, turn, request, await learn_signing.authority(s, p, state))
+                control = {"tag": request.observation.batch.table} if request.observation.batch else None
+                record(state, turn, request, await learn_signing.authority(s, p, state, control))
                 require(state["observation"]["authority"] == await learn_signing.authority(s, p, state),
                         "batch_scope", "批次控制依据与数据来源重复或不可核实。")
             signed = learn_registration.confirmed(state)
@@ -408,21 +486,36 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
                 from ..contracts import Period
                 require(signed["authority"] == await learn_signing.authority(s, p, state),
                         "grant_changed", "原登记授权已失效，请重新登记。", status=403)
+                require(not getattr(row.registration, "re_review_required", False), "exception_coverage",
+                        "试算发现新的差异，请重新生成审核包并处理。")
                 registered = Period.model_validate(signed["agreement"]["period"])
                 require(period is None or period == registered, "period_changed", "期间变更需要重新登记。")
                 period = registered
             state["trial"] = await evaluate(s, p, state, turn, period)
-            from .learn_inquiry import inspect
-            report = await inspect(state, turn)
-            state["inquiry"] = {k: v for k, v in report.items() if k != "actions"}
+            if signed:
+                # The approved option resolves earlier contrasts. Re-running the model's
+                # diagnostic inquiry would look up its pre-registration cache key.
+                from .learn_consequences import compare
+                decisions = compare(state["mandate"]["original"]["variants"], scope=state["mandate"]["scope"],
+                                    fingerprint=state["trial"]["binding"], feedback=None)
+                for item in decisions:
+                    item.update(status="eliminated", reason="verified_registration", evidence=signed["registration_id"])
+                state["inquiry"] = dict(ask=False, decisions=decisions)
+            else:
+                from .learn_inquiry import inspect
+                report = await inspect(state, turn)
+                state["inquiry"] = {k: v for k, v in report.items() if k != "actions"}
         elif choice:
-            if choice.action in ("register", "restore"):
-                await learn_signing._independent_receipt(s, row, state)
+            verified = (await learn_registration.verify_packet(s, p, row, choice.registration)
+                        if choice.action == "register" else None)
             state.pop("inquiry", None)
             state["interview_open"] = False
+            if choice.action == "withdraw" and getattr(row.registration, "re_review_required", False):
+                state["mandate"]["re_review_required"] = True
             learn_registration.apply_selection(
                 state, request.issue_id, choice, task_id=turn.uid, revision=turn.revision,
-                action_id=turn.action_id, actor=identity(p), authority=await learn_signing.authority(s, p, state))
+                action_id=turn.action_id, actor=identity(p), verified=verified,
+                authority=await learn_signing.authority(s, p, state, verified["control"] if verified else None))
         else:
             from . import active_learning
             if row is not None:
@@ -437,7 +530,7 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
                     turn.attach_answer(state, prior)
             from .learn_inventory import pin
             # These inputs belong to the last proposal, not to the raw materials.
-            for field in ("additional_status", "reported", "reconciliation"):
+            for field in ("additional_status", "reported", "reconciliation", "control"):
                 state.pop(field, None)
             pin(turn.uid, state)
             with turn.model_scope():
@@ -447,12 +540,28 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
             from .learn_omissions import discrepancy
             state["reconciliation"] = discrepancy(state["reported"], state["trial"], state["proposal"]["unit"])
         state = await turn.finish(state)
-        return await save(s, p, row, state, turn=turn)
+        result = await save(s, p, row, state, turn=turn)
     except BaseException as exc:
         await turn.abort(exc)
         raise
     finally:
         invocation_meter.reset(token)
+    return _trial_response(result) if evaluate else result
+
+
+async def begin_manual(s, p, request: ManualStudy):
+    """Manual authors use the same packet, sealed trial and two reviews as other studies."""
+    from . import learn_preflight
+    manager(p)
+    calendar = learn_preflight.start(request)
+    catalog = await tables(s, request.sources, p)
+    try:
+        rules = _validate_rules(request.proposal, catalog, request.materials, [])
+    except agent.Repair as exc:
+        raise Refusal("invalid_mapping", str(exc)) from None
+    state = dict(object="m_" + new_id(), tables=catalog, zone=calendar.zone, materials=request.materials,
+                 authorship="manual", **rules)
+    return await save(s, p, None, state)
 
 
 async def begin(s, p, request: Begin):

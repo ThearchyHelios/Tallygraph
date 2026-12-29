@@ -89,7 +89,8 @@ async def invoke(s: AsyncSession, p: Principal, command: str, data: Json) -> Jso
         case questions.Question():
             return await questions.resolve(s, p, body)
         case Request():
-            return records.public_plan((await service.prepare(s, p, body)).plan, builder=p.at_least("builder"))
+            planned = await service.prepare(s, p, body)
+            return records.public_plan(planned.plan, builder=p.at_least("builder"), definition=planned.release.d)
         case Execute():
             return await execute(s, p, body)
         case Lookup() if command == "verify":
@@ -104,4 +105,5 @@ def task_projection(command: str, result: Json) -> Json:
         return {"plan_id": result["plan_id"], "status": result["status"],
                 "preview": "/api/tally/plan", "review_required": True}
     require(command == "execute", "invalid_action", "A2A 不支持此操作。")
-    return {"record_id": result["id"], "href": "/api/tally/records/" + result["id"]}
+    return {"record_id": result["id"], "href": "/api/tally/records/" + result["id"],
+            **({"trust_label": result["trust_label"]} if result.get("trust_label") else {})}

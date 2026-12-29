@@ -96,6 +96,10 @@ def seal(s: AsyncSession, p: Principal, rel: Release, action: TallyAction, *, ki
                          kind=kind, purpose=action.purpose, parents=parents, body=data, fingerprint=digest(data),
                          expires_at=until, run_id=run_id)
     s.add(record)
+    from .learn_registration import edge
+    edge(s, "release", rel.row.id, "record", record_id)
+    if kind in ("investigation", "probe"):
+        edge(s, "release", rel.row.id, "investigation", record_id)
     return record
 
 

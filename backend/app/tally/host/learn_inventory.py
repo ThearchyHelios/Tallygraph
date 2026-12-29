@@ -53,7 +53,10 @@ def _required(rule):
     for expr in expressions:
         columns.update(atom["field"] for branch in expr for atom in branch)
     roster = rule["roster"]
-    return {"base": (base["table"], columns), "expected": (roster["table"], {roster["day"], *roster["keys"]})}
+    result = {"base": (base["table"], columns)}
+    if roster:
+        result["expected"] = (roster["table"], {roster["day"], *roster["keys"]})
+    return result
 
 
 def _references(state, units):
@@ -67,7 +70,8 @@ def _references(state, units):
         for ordinal in range(len(layout)):
             branch, mapping = layout[str(ordinal)]
             if branch == "batch":
-                binding = state["observation"]["decision"]["batch"]
+                binding = ({"table": state["control"]["tag"]} if state.get("control") else
+                           state["observation"]["decision"]["batch"])
             else:
                 binding = proposal[{"base": "fact", "expected": "roster"}[branch]]
             tag = binding["table"]
@@ -115,8 +119,11 @@ def audit(task_id, state, verified=None):
         require(chosen, "option_missing", "缺少当前登记的执行定义。")
         dispositions = learn_dispositions.reviewed(state, chosen, verified["agreement"])
         index = {(u["source_id"], u["position"]["name"]): u["id"] for u in units if u["kind"] == "catalog"}
+        sources = _required(verified["rule"])
+        if batch := (state.get("control") or {}).get("batch"):
+            sources["batch"] = (state["control"]["tag"], {batch["control_day_column"], batch["control_count_column"]})
         required = [dict(item_id=branch, unit_ids=[index[tag, name] for name in sorted(names)])
-                    for branch, (tag, names) in _required(verified["rule"]).items()]
+                    for branch, (tag, names) in sources.items()]
 
     def lookup(task, scope, version):
         if required is not None:

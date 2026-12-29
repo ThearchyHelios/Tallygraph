@@ -1,21 +1,18 @@
 import type { Data, Period } from './api'
 
-export type Member = [string, string[]]
+import type { TallyExceptionDisposition, TallyRegistrationCommandV2, TallyReviewPacket } from '@agentlab/sdk'
 export type Option = {
   id: string
   index: number
   label: string
   execution: Data
   items: { id: string; label: string; value: unknown }[]
-  review?: {
-    version: string; domain: string; period?: Period; missing: string[]
-    paragraphs: { id: string; source: string; text: string }[]
-    differences: { id: string; path: string; first: unknown; second: unknown }[]
-    fields: string[]
-    groups: { field: string; kind: string; value: unknown; side: string; disposition: string; count: number }[]
-  }
 }
 export type Registration = {
+  lifecycle?: 'pending_trial' | 'active'
+  re_review_required?: boolean
+  enterprise_floor?: 'L2' | 'L3'
+  assurance_level?: 'L2' | 'L3'
   issue_id: string
   version: string
   status: 'open' | 'confirmed' | 'withdrawn' | 'deferred'
@@ -26,15 +23,10 @@ export type Registration = {
   confirmed_option?: string | null
 }
 export type Signature = {
-  option_id: string
-  item_ids: string[]
-  period: Period
-  members: Member[]
+  semantics: boolean
+  authority: boolean
   independent: boolean
-  complete: boolean
-  paragraphs?: Record<string, { action: string; basis: string }>
-  differences?: string[]
-  domain?: string
+  dispositions: Record<string, TallyExceptionDisposition['action']>
 }
 
 const id = (value: unknown): value is string => typeof value === 'string' && !!value.trim()
@@ -69,6 +61,8 @@ export function registrationView(item: Data): Registration | undefined {
   if (historical(item) || !id(item.id) || !Number.isSafeInteger(item.revision) || item.revision < 1 ||
     !r || !id(r.issue_id) || (item.progress.issue_id && r.issue_id !== item.progress.issue_id) ||
     !id(r.version) || !['open', 'confirmed', 'withdrawn', 'deferred'].includes(r.status) ||
+    (r.re_review_required != null && (typeof r.re_review_required !== 'boolean' ||
+      (r.re_review_required && r.lifecycle !== 'pending_trial'))) ||
     !Array.isArray(r.actions) || !Array.isArray(r.options) || (r.period != null && !interval(r.period))) return
   const receipt = r.receipt
   if (receipt != null && (receipt.revision !== item.revision || !id(receipt.action_id) ||
@@ -83,82 +77,48 @@ export function registrationView(item: Data): Registration | undefined {
   return r
 }
 
-export function memberKeys(option: Option): string[] {
-  const keys = option.execution.roster?.keys
-  return Array.isArray(keys) && keys.every(id) && distinct(keys) ? keys : []
-}
-
-// A spreadsheet paste is a rectangular list, in the displayed column order.
-// Do not trim member values, convert codes to numbers or silently drop rows.
-export function pastedMembers(text: string, width: number): Member[] | undefined {
-  const rows = text.replaceAll('\r\n', '\n').split('\n')
-  if (rows.at(-1) === '') rows.pop()
-  const result: Member[] = []
-  for (const row of rows) {
-    const [day, ...keys] = row.split('\t')
-    if (!date(day) || keys.length !== width || !keys.every(id)) return
-    result.push([day, keys])
-  }
-  return result.length ? result : undefined
-}
-
-// Report input errors against the wire format. Source independence, actual
-// membership and authority are all rechecked on the server.
-export function rosterError(period: Period, members: Member[], width: number) {
-  if (!interval(period)) return '请填写起日和晚于起日的截止日。'
-  const days = (Date.parse(period.end) - Date.parse(period.start)) / 86400000
-  if (days > 3660) return '登记期间最多 3660 天。'
-  if (!width || !members.length || members.length > 50000) return '请填写 1 至 50000 行应报对象。'
-  const seen = new Set<string>(), covered = new Set<string>()
-  for (const [i, [day, keys]] of members.entries()) {
-    if (!date(day) || day < period.start || day >= period.end) return '第 ' + (i + 1) + ' 行需填写期间内的业务日。'
-    if (keys.length !== width || !keys.every(k => id(k) && [...k].length <= 256))
-      return '第 ' + (i + 1) + ' 行须填全业务键，每项最多 256 字。'
-    const key = JSON.stringify([day, keys])
-    if (seen.has(key)) return '第 ' + (i + 1) + ' 行的业务日和业务键重复。'
-    seen.add(key)
-    covered.add(day)
-  }
-  if (covered.size !== days) return '清单应覆盖每个业务日，仍缺 ' + (days - covered.size) + ' 天。'
-}
-
-export function selectionRequest(item: Data, action: 'register' | 'withdraw' | 'restore' | 'defer', draft?: Signature) {
+export function selectionRequest(item: Data, action: 'withdraw' | 'restore' | 'defer') {
   const view = registrationView(item)
   if (!view?.actions.includes(action)) return
-  const bind = (detail: Data) => ({
-    revision: item.revision, issue_id: view.issue_id,
-    selection: { action, version: view.version, ...detail },
+  const reg = view.receipt?.registration_id
+  if (action !== 'defer' && (!['withdraw', 'restore'].includes(action) || !id(reg))) return
+  return { revision: item.revision, issue_id: view.issue_id,
+    selection: { action, version: view.version, ...(action === 'defer' ? {} : { registration_id: reg }) } }
+}
+
+export function controlTables(item: Data, option: Option, level: 'L2' | 'L3') {
+  const fact = option.execution.fact?.table
+  const tables = item.tables
+  if (!fact || !tables?.[fact]) return []
+  return Object.keys(tables).filter(k => {
+    const t = tables[k]
+    return k !== fact && (level === 'L2' || (id(t.snapshot_id) && t.source_id !== tables[fact].source_id))
   })
-  if (action === 'defer') return bind({})
-  if (action === 'withdraw' || action === 'restore') {
-    const registration_id = view.receipt?.registration_id
-    return id(registration_id) ? bind({ registration_id }) : undefined
+}
+
+export function packetCommand(item: Data, packet: TallyReviewPacket, input: Signature): TallyRegistrationCommandV2 | undefined {
+  const view = registrationView(item)
+  const binding = packet.recommended_roster
+  const level = packet.achieved_assurance
+  if (!view?.actions.includes('register') || packet.study_id !== item.id || packet.head_revision !== item.revision ||
+      !view.options.some(o => o.index === packet.selected_variant_index) || !interval(packet.period) ||
+      ![packet.packet_id, packet.option_digest, packet.actor_id, packet.authority_digest, packet.evidence_digest].every(id) ||
+      !binding || !Number.isSafeInteger(binding.row_count) || binding.row_count < 0 || !id(binding.source_id) || !id(binding.table) || !id(binding.content_digest) ||
+      input.semantics !== true || input.authority !== true) return
+  if (level === 'L3') {
+    if (binding.mode !== 'L3_roster_snapshot' || !id(binding.snapshot_id) || input.independent !== true) return
+  } else if (level !== 'L2' || view.enterprise_floor === 'L3' || binding.mode !== 'L2_batch_control') return
+  const keys = packet.exceptions.map(x => x.item_id)
+  if (!distinct(keys) || keys.length !== Object.keys(input.dispositions).length ||
+      !keys.every(k => id(k) && ['apply', 'exclude'].includes(input.dispositions[k]))) return
+  const { mode, source_id, table, snapshot_id, row_count, content_digest, allow_empty_days } = binding
+  return {
+    study_id: item.id, packet_id: packet.packet_id, expected_head_revision: item.revision,
+    option_digest: packet.option_digest, variant_index: packet.selected_variant_index,
+    period: { start: packet.period.start, end: packet.period.end }, assurance_level: level,
+    roster_binding: { mode, source_id, table, snapshot_id, row_count, content_digest, allow_empty_days,
+      independent_attested: level === 'L3' },
+    exception_dispositions: keys.map(item_id => ({ item_id, action: input.dispositions[item_id] })),
+    confirm_semantics: true, confirm_authority: true,
   }
-  if (action !== 'register' || !draft || draft.independent !== true || draft.complete !== true || !interval(draft.period)) return
-  const option = view.options.find(o => o.id === draft.option_id)
-  if (!option?.items.length) return
-  const item_ids = option.items.map(i => i.id)
-  const signed = new Set(draft.item_ids)
-  if (draft.item_ids.length !== item_ids.length || !item_ids.every(k => signed.has(k))) return
-  if (rosterError(draft.period, draft.members, memberKeys(option).length)) return
-  const { start, end } = draft.period
-  const checks = option.review
-  if (!checks || checks.missing.length || !id(checks.version) || !id(checks.domain) ||
-      draft.domain !== checks.domain || checks.period?.start !== start || checks.period?.end !== end) return
-  const paragraphs = checks.paragraphs.map(p => {
-    const row = draft.paragraphs?.[p.id]
-    return { id: p.id, action: row?.action, basis: row?.basis }
-  })
-  const differences = checks.differences.map(d => d.id)
-  if (!paragraphs.length || !distinct(paragraphs.map(p => p.id)) || !distinct(differences) ||
-    paragraphs.length !== Object.keys(draft.paragraphs ?? {}).length ||
-    !paragraphs.every(p => id(p.id) && id(p.basis) && id(p.action) &&
-      ['used', 'outside', 'not_applicable'].includes(p.action)) ||
-    (draft.differences?.length ?? 0) !== differences.length ||
-    !differences.every(k => id(k) && draft.differences?.includes(k))) return
-  const review = { version: checks.version, paragraphs, differences, domain: checks.domain }
-  return bind({ option_id: option.id, registration: {
-    item_ids, period: { start, end }, members: draft.members.map(([day, keys]) => [day, [...keys]]),
-    independent: draft.independent, complete: draft.complete, review,
-  } })
 }

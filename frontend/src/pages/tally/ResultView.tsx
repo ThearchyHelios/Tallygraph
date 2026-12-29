@@ -193,6 +193,7 @@ export function ResultView({ result, builder, onDone, onRefresh, askRefresh }: {
           </button>
         </div>
       </div>
+      {result.trust_label && <p className="tg-note">{result.trust_label}</p>}
       {result.replay?.available === false && <p className="tg-note">当前环境缺少原版方法或依赖，仍可查看封存的原件。</p>}
       {result.excluded_corrections?.map(entry => <p className="tg-warn" key={entry.id}>
         <strong>已排除的历史更正</strong>　{entry.reason}　事件编号 <code>{entry.id}</code>
@@ -218,13 +219,15 @@ export function ResultView({ result, builder, onDone, onRefresh, askRefresh }: {
     {result.report && <Report result={result} enabled={enabled} />}
     {r.learned && <section className="tg-panel tg-stack"><h2>问题与证据范围</h2>
       <p>本版执行结构　{r.description}</p>
+      <p>统计总体　{r.population}</p>
       {result.request?.question && <p style={{ whiteSpace: 'pre-wrap' }}>原话　{result.request.question}</p>}
-      {(result.plan as Data)?.context?.intent?.summary && !(result.plan as Data)?.context?.intent?.preview?.execution_view &&
+      {(result.plan as Data)?.context?.intent?.summary && !(result.plan as Data)?.context?.intent?.preview?.glossary_version &&
         <p className="tg-warn">下列为当时保存的旧问数说明。旧版可能将文字说明列为总体，请另核原发布的执行条件。</p>}
       {(result.plan as Data)?.context?.intent?.summary?.map((s: string, i: number) => <p key={i}>{s}</p>)}
       {points.map((ep: Data) => {
         const proof = ep.coverage?.base?.obligation
         return proof && <p key={ep.id}>{ep.side === 'reference' ? '对照' : '本期'}　按日核对应报 {proof.expected}，实收 {proof.observed}，
+          {proof.assurance?.verified_empty_days?.length > 0 && <>已核验无业务记录 {proof.assurance.verified_empty_days.length} 天，</>}
           范围内 {proof.in_scope}，各输入分别计入 {Object.values(proof.qualified).join(' / ')} 条
           {proof.zeros && <>，统计总体 {proof.population}，范围内各项均无资格 {proof.ineligible}，各项计入值为零 {Object.values(proof.zeros).join(' / ')} 条。
             {Object.values(proof.qualified).includes(0) && '空计入集的加法结果为零，未观测到该输入的实际值。'}</>}</p>

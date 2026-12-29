@@ -1,15 +1,15 @@
 """Persist only server actions. Reopen the current event and its live predicates on every use."""
 from __future__ import annotations
 
-from copy import deepcopy
+import os
 
 from sqlalchemy import select
 
 from app.db.base import new_id
 from app.data.rls import has_rls_policies
-from app.db.models import DataSource, SnapshotActivation, SourceSnapshot, TableImport
-from app.db.models_identity import AuditEvent, GroupMember, User
-from app.db.models_tally import TallyEvent, TallyLearningAction as Action
+from app.db.models import DataSource, SourceSnapshot, TableImport
+from app.db.models_tally import TallyEvent, TallyLearningAction as Action, TallyLearningEvent, TallyGrantGeneration
+from ..v2_contracts.host_storage import ScopedAuthorityDigest
 
 from ..contracts import Refusal, digest, require
 from . import learn_registration as registry, learning_turn
@@ -32,12 +32,11 @@ def event_store():
 
 
 def projection(task):
-    learning_events = event_store()
-    state = task.state
-    chain = state.get("learning_events", [])
-    last = learning_events.project(chain)
-    require(last and last["task_id"] == task.id and last["revision"] == task.revision == len(chain)
-            and last["actor_id"] == task.actor_id and digest(last["current"]) == digest(facts(state)),
+    journal = getattr(task, "journal", None)
+    last = journal.current if journal else None
+    require(last and last["task_id"] == task.id and last["revision"] == task.revision
+            and last["head"] == task.state.get("review_basis") and last["actor_id"] == task.actor_id
+            and last["head"] == task.learning_head and digest(facts(task.state)) == task.authenticated_payload,
             "invalid_history", "当前修订与原事件不一致。", status=409)
     return last
 
@@ -49,61 +48,81 @@ def issue_of(event):
     return digest([event["task_id"], "question", event["head"]]) if current.get("question") else ""
 
 
-async def authority(session, p, state):
-    """Existing admin + verified human session + exclusive workspace + pinned source scope.
+def floor():
+    level = os.getenv("AGENTLAB_TALLY_ENTERPRISE_FLOOR", "L2")
+    require(level in ("L2", "L3"), "invalid_floor", "工作区发布门槛无效。")
+    return level
 
-    Bind the authority history too: removing a group and adding it back does not
-    reinstate an old signature even if today's effective permissions match.
-    """
+
+async def scoped_authority(session, p, state, control=None):
+    """No row locks, workspace audit history, unbound sources or unrelated activations."""
     await validate_actor(session, p)
     if state.get("based_on") is not None:
         from .learn_library import validate_parent
         await validate_parent(session, p, state)
-    if p.mode == "off" or not p.verified or p.via != "session" or not p.at_least("admin"):
+    if p.mode != "off" and (not p.verified or p.via != "session"):
         return None
-    manager(p, admin=True)
+    role = os.getenv("AGENTLAB_TALLY_REGISTRATION_ROLE", "builder")
+    require(role in ("admin", "builder"), "invalid_role", "工作区登记角色无效。")
+    if not p.at_least(role):
+        return None
     uid = identity(p)
-    user = await session.scalar(select(User.id).where(User.id == uid, User.kind == "person",
-                                                       User.role == p.role, User.disabled.is_(False))
-                                .with_for_update())
-    scope, fixed = await learning_turn.scope(session, p, state)
-    if not user or not fixed:
-        return None
-    origins = {}
-    for tag, asset in state["tables"].items():
-        source = await session.get(DataSource, asset["source_id"], populate_existing=True)
-        if (not source or has_rls_policies(source) or source.origin != "upload"
-                or (not state.get("previous") and source.current_snapshot_id != asset["snapshot_id"])):
-            return None
-        snap = await session.get(SourceSnapshot, asset["snapshot_id"], populate_existing=True)
-        if not snap or not snap.imports:
-            return None
-        parts = (await session.execute(select(TableImport.id, TableImport.raw_sha256, TableImport.build_id)
-                                       .where(TableImport.id.in_(snap.imports), TableImport.source_id == source.id,
-                                              TableImport.status != "retired"))).all()
-        if len(parts) != len(snap.imports) or any(not raw or not build for _, raw, build in parts):
-            return None
-        origins[tag] = sorted((item, raw, build) for item, raw, build in parts)
+    # Role and membership mutations advance a durable epoch, even when reverted
+    # before the next access. Reading a grant never creates a row or takes a lock.
+    generation = await session.scalar(select(TallyGrantGeneration.generation).where(
+        TallyGrantGeneration.actor_id == uid)) or 0
+    policy = [role, floor(), os.getenv("AGENTLAB_TALLY_GRANT_GENERATION", "0")]
     prop = state.get("proposal") or {}
-    if batch := ((state.get("observation") or {}).get("decision") or {}).get("batch"):
-        base = origins[prop["fact"]["table"]]
-        if batch["table"] not in origins or {r[1] for r in base}.intersection(
-                r[1] for r in origins[batch["table"]]):
+    control = control or state.get("control")
+    tags = []
+    if prop:
+        tags.append(prop["fact"]["table"])
+        batch = ((state.get("observation") or {}).get("decision") or {}).get("batch")
+        if control:
+            tags.append(control["tag"])
+        elif batch or prop.get("roster"):
+            tags.append((batch or prop["roster"])["table"])
+    bound, objects = {}, []
+    for tag in dict.fromkeys(tags):
+        asset = state["tables"].get(tag)
+        if not asset:
             return None
-    if prop.get("roster"):
-        # A common raw object defeats an independence claim. Distinct hashes
-        # only remove this objection. They do not establish independence.
-        left, right = (origins[prop[slot]["table"]] for slot in ("fact", "roster"))
-        if {r[1] for r in left}.intersection(r[1] for r in right):
+        source = await session.get(DataSource, asset["source_id"], populate_existing=True)
+        from ..tse import reader
+        if (not source or not source.enabled or not source.readonly or has_rls_policies(source)
+                or reader.source_identity(source) != asset["source"] or reader.domain(source, p) != asset["domain"]):
             return None
-    memberships = (await session.execute(select(GroupMember.id, GroupMember.group_id)
-                                         .where(GroupMember.user_id == uid))).all()
-    subjects = {uid, *(r.group_id for r in memberships), *(t["source_id"] for t in state["tables"].values())}
-    sources = {t["source_id"] for t in state["tables"].values()}
-    changes = await session.scalars(select(SnapshotActivation.id).where(SnapshotActivation.source_id.in_(sources)))
-    audit = await session.scalars(select(AuditEvent.id).where(AuditEvent.subject_id.in_(subjects)))
-    return digest([uid, p.username, p.mode, p.role, sorted(p.groups), sorted(r.id for r in memberships),
-                   sorted(audit), sorted(changes), scope, origins, registry.scope_of(state), learning_turn.implementation()])
+        key = asset.get("snapshot_id")
+        schema, parts, sha = source.schema_cache, [], None
+        if source.origin == "upload":
+            if not key or ((not state.get("previous") or state.get("refresh")) and source.current_snapshot_id != key):
+                return None
+            snap = await session.get(SourceSnapshot, key, populate_existing=True)
+            if not snap or snap.retired_at or snap.source_id != source.id or not snap.db_sha256 or not snap.imports:
+                return None
+            schema, sha = snap.schema_cache, snap.db_sha256
+            parts = [tuple(r) for r in await session.execute(select(
+                TableImport.id, TableImport.raw_sha256, TableImport.build_id).where(
+                    TableImport.id.in_(snap.imports), TableImport.source_id == source.id,
+                    TableImport.status != "retired"))]
+            if len(parts) != len(snap.imports) or any(not raw or not build for _, raw, build in parts):
+                return None
+            objects.append({r[1] for r in parts})
+        elif source.origin != "manual" or key:
+            return None
+        table = (schema or {}).get("tables", {}).get(asset["table"])
+        if not table:
+            return None
+        bound[tag] = digest([source.id, asset["table"], key, sha, asset["domain"], table, sorted(parts)])
+    if len(objects) == 2 and objects[0] & objects[1]:
+        return None
+    fields = dict(actor_id=uid, role=p.role, grant_generation=generation, bound_sources=bound)
+    return ScopedAuthorityDigest(**fields, digest=digest([fields, policy]))
+
+
+async def authority(session, p, state, control=None):
+    grant = await scoped_authority(session, p, state, control)
+    return grant.digest if grant else None
 
 
 def _receipt(last):
@@ -121,37 +140,33 @@ async def seal(session, p, state, task_id, revision, turn):
             from .learn_inventory import pin
             pin(task_id, state)
         registry.propose(state, task_id, revision, actor)
-    if kind in ("register", "restore"):
+    state.pop("learning_events", None)
+    if kind in ("register", "restore") or (kind == "trial" and state["mandate"]["status"] == "confirmed"):
         signed = registry.confirmed(state)
         require(signed and signed["authority"] == await authority(session, p, state),
                 "grant_changed", "登记授权或适用范围已经变化。", status=409)
     action_id = turn.action_id if turn else new_id()
-    chain = state.get("learning_events", [])
-    try:
-        state["learning_events"] = learning_events.append(
-            chain, task_id=task_id, revision=revision, action_id=action_id,
-            actor_id=actor, kind=kind, payload=deepcopy(facts(state)))
-        last = learning_events.project(state["learning_events"])
-        expected = (task_id, revision, action_id, actor, kind, digest(facts(state)))
-        require((last["task_id"], last["revision"], last["action_id"], last["actor_id"],
-                 last["kind"], digest(last["current"])) == expected and last["head"]
-                and len(state["learning_events"]) == revision,
-                "invalid_history", "当前操作回执与学习事件不符。")
-    except (KeyError, ValueError, TypeError):
-        raise Refusal("invalid_history", "无法封存本次学习事件。", status=409) from None
-    session.add(event(p, task_id, "learning_fact", **_receipt(last)))
-    # No durable can_submit flag. The event head is an integrity pin only.
+    if turn is None and state.get("authorship") == "manual":
+        state["source_log"] = [dict(kind="manual", actor=actor, action=action_id, revision=revision,
+                                   start=0, end=len(state["materials"]), digest=digest(state["materials"]))]
+    payload = facts(state)
+    row = TallyLearningEvent(id=new_id(), study_id=task_id, revision=revision, action_id=action_id,
+                             actor_id=actor, kind=kind, parent_digest=state.get("review_basis", ""),
+                             payload_digest=digest(payload), delta=learning_events.compact(payload, action_id))
+    last = learning_events.project_row(row, payload)
+    receipt = event(p, task_id, "learning_fact", **_receipt(last))
+    receipt.id = row.id
+    session.add_all([row, receipt])
     state["review_basis"] = last["head"]
     state.pop("progress", None)
+    return last
 
 
 async def _anchor(session, task, last):
-    receipts = (await session.execute(select(TallyEvent.details, TallyEvent.verified).where(
-        TallyEvent.subject_id == task.id, TallyEvent.actor_id == task.actor_id,
-        TallyEvent.kind == "learning_fact"))).all()
-    matching = [r for r in receipts if r.details.get("revision") == last["revision"]]
-    require(len(matching) == 1 and matching[0].details == _receipt(last)
-            and (matching[0].verified or task.actor_id == "off"),
+    receipt = await session.get(TallyEvent, last["event_id"], populate_existing=True)
+    require(receipt and receipt.subject_id == task.id and receipt.actor_id == task.actor_id
+            and receipt.kind == "learning_fact" and receipt.details == _receipt(last)
+            and (receipt.verified or task.actor_id == "off"),
             "invalid_history", "学习事件没有对应的原始操作回执。", status=409)
     if last["revision"] == 1 and last["current"].get("origin") == "revision":
         require(last["kind"] == "propose", "invalid_history", "原版本衔接记录错误。")
@@ -165,14 +180,13 @@ async def _anchor(session, task, last):
             and usage["scope"] == resources["scope"] and usage["method"] == resources["method"],
             "invalid_history", "原始派发和已保存动作不一致。", status=409)
     if last["kind"] == "propose" and kind == "answer" and usage.get("retry_of"):
-        previous = task.state["learning_events"][last["revision"] - 2]
+        previous = task.journal[last["revision"] - 2]
         prior = previous["payload"]
         current = last["current"]
         require(previous["head"] == usage["retry_of"] == current.get("retry_of")
                 and previous["kind"] == "propose" and prior.get("proposal_failed") is True
                 and not prior.get("proposal") and not prior.get("mandate")
-                and all(prior.get(k) == current.get(k) for k in
-                        ("materials", "source_log", "answers", "zone", "tables", "observed_only"))
+                and prior['input'] == task.journal[-1]['payload']['input']
                 and not usage.get("supplement") and not usage.get("share_values") and not usage.get("share_trial"),
                 "invalid_history", "原失败派发或重试范围不一致。", status=409)
     elif last["kind"] == "propose" and kind == "answer":
@@ -200,19 +214,44 @@ async def _anchor(session, task, last):
     return usage
 
 
+async def _prior_usage(session, task, entry, kind):
+    """Verify an earlier action without copying the previous study into its descendant."""
+    receipt = await session.get(TallyEvent, entry["event_id"], populate_existing=True)
+    require(receipt and receipt.subject_id == task.id and receipt.actor_id == task.actor_id
+            and receipt.kind == "learning_fact" and (receipt.verified or task.actor_id == "off")
+            and receipt.details == dict(action_id=entry["action_id"], revision=entry["revision"],
+                                        learning_kind=entry["kind"], head=entry["head"], payload=entry["payload_digest"]),
+            "invalid_history", "缺少原始修订回执。")
+    return await session.scalar(select(Action.usage).where(
+        Action.id == entry["action_id"], Action.study_id == task.id, Action.actor_id == task.actor_id,
+        Action.status == "saved", Action.kind == kind, Action.revision == entry["revision"]))
+
+
 async def _independent_receipt(session, task, state):
-    """Only the original proposal's metered dispatch can supply the blind extraction."""
     from . import learn_reextract
     revision = state["mandate"]["revision"]
-    proposal = event_store().project(task.state["learning_events"][:revision])
-    require(proposal and proposal["kind"] == "propose" and proposal["revision"] == revision
-            and proposal["current"]["mandate"]["version"] == state["mandate"]["version"]
-            and digest(proposal["current"].get("independent_extraction"))
-            == digest(state.get("independent_extraction")),
-            "extraction_pending", "无法核对原独立复查依据。")
-    usage = await _anchor(session, task, proposal)
-    require(usage and learn_reextract.verify(proposal, usage),
-            "extraction_pending", "独立复查缺少同版原始派发回执。")
+    entry = task.journal[revision - 1]
+    usage = await _prior_usage(session, task, entry, "begin" if revision == 1 else "answer")
+    proposal = dict(entry, current=dict(state, resources=entry["payload"]["resources"]))
+    require(usage and entry["payload"]["extraction_digest"] == digest(state.get("independent_extraction"))
+            and learn_reextract.verify(proposal, usage), "extraction_pending", "独立复查缺少同版原始派发回执。")
+
+
+async def _decision(session, task, signed):
+    """Recheck the actual operator dispatch. A copied JSON signature grants nothing."""
+    row = await session.get(registry.TallyRegistration, signed["registration_id"], populate_existing=True)
+    require(row and registry.matches(row, task, signed, allow_pending_review=True), "invalid_registration", "原登记已被替代或撤回。")
+    event = task.journal[row.revision - 1]
+    usage = await _prior_usage(session, task, event, "answer")
+    require(event["action_id"] == row.action_id and event["kind"] == signed["kind"] and usage
+            and usage.get("registration") == event["payload"]["command"] == task.state["mandate"]["command"],
+            "invalid_registration", "登记操作与签认依据不一致。")
+    if (task.state.get("independent_extraction") or {}).get("status") == "compared":
+        await _independent_receipt(session, task, task.state)
+    task.registration = row
+    if row.re_review_required:
+        failure = (task.state.get("trial") or {}).get("review_failure", {})
+        raise Refusal(failure.get("code", "exception_coverage"), "登记后的试算未通过，请重新生成审核包。")
 
 
 async def check_original(session, task, source_id, expected, dispatch):
@@ -235,6 +274,10 @@ async def check_original(session, task, source_id, expected, dispatch):
 async def _pins(session, state):
     trial = state["trial"]
     for sid, pin in trial["vector"].items():
+        if not pin.get("snapshot"):
+            source = await session.get(DataSource, sid, populate_existing=True)
+            require(source and source.origin == "manual" and not pin.get("sha"), "source_changed", "来源已变化。")
+            continue
         snap = await session.get(SourceSnapshot, pin.get("snapshot"), populate_existing=True)
         require(snap and not snap.retired_at and snap.source_id == sid and snap.db_sha256 == pin["sha"],
                 "snapshot_expired", "试算快照或内容已失效。", status=409)
@@ -245,13 +288,16 @@ async def authenticate(session, task, p=None):
     task.learning_head = task.registration_grant = task.live_signature = None
     task.observation_verified = False
     task.learning_gap = "registration_missing"
-    if not task.state.get("learning_events"):
-        task.learning_gap = ("invalid_history" if (task.state.get("resources") or {}).get("method")
-                             == learning_turn.implementation() else "prior_method")
+    task.journal = task.registration = None
+    if not task.state.get("review_basis") or "learning_events" in task.state:
+        task.learning_gap = "prior_method" if learning_turn.prior_method(task.state) else "invalid_history"
         return
     try:
         learning_events = event_store()
-        last = projection(task)
+        payload = facts(task.state)
+        task.journal = await learning_events.load(session, task, payload)
+        task.authenticated_payload = digest(payload)
+        last = task.journal.current
         require(task.state.get("review_basis") == last["head"], "invalid_history", "修订摘要已变化。")
         await _anchor(session, task, last)
         if learning_turn.prior_method(last["current"]):
@@ -281,15 +327,11 @@ async def authenticate(session, task, p=None):
         if not signed:
             return
         require(signed["authority"] == grant, "grant_changed", "授权变更后需重新签认。")
-        await _independent_receipt(session, task, last["current"])
-        source = learning_events.project(task.state["learning_events"][:signed["revision"]])
-        require(source["kind"] == signed["kind"] and source["kind"] in ("register", "restore")
-                and source["action_id"] == signed["action_id"] and source["actor_id"] == task.actor_id
-                and source["task_id"] == task.id and source["current"]["mandate"] == last["current"]["mandate"]
-                and source["current"].get("trial") is None, "invalid_registration", "原登记已被替代或撤回。")
-        await _anchor(session, task, source)
-        require(last["kind"] == "trial" and signed["revision"] < task.revision,
+        await _decision(session, task, signed)
+        require(last["kind"] == "trial" and signed["revision"] < task.revision
+                and task.registration.status == "active" and task.registration.sealed_trial_id == last["action_id"],
                 "trial_missing", "登记或恢复后需要同版试算。")
+        await registry.verify_obligations(session, task, signed)
         await _pins(session, last["current"])
         task.live_signature = signed["registration_id"]
         task.learning_gap = ""

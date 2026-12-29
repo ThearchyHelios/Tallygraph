@@ -4,7 +4,7 @@ from __future__ import annotations
 from ..contracts import Contract, Member, digest, require
 from ..tse.request import Request
 from ..tsm.graph import Scoped
-from . import execution_view, learning, probing, records, service
+from . import access, learning, probing, records, service
 from .access import authorize, identity, manager
 
 
@@ -29,7 +29,7 @@ async def fork(s, p, uid, body):
     for code, src in program.sources.items():
         choice = learning.Source(source_id=src.source_id, table=src.table)
         asset = (await learning.tables(s, [choice], p))["T1"]
-        if not body.refresh:
+        if not body.refresh and src.snapshot_id:
             from app.db.models import SourceSnapshot
             snap = await s.get(SourceSnapshot, src.snapshot_id)
             require(snap and not snap.retired_at, "snapshot_expired", "原快照已到期，可选择同来源的新批次。")
@@ -38,8 +38,11 @@ async def fork(s, p, uid, body):
                                 if c["name"] in asset["columns"]}
         asset["column_order"] = list(asset["columns"])
         tables[code] = asset
+    if batch := program.evidence.get("control", {}).get("batch"):
+        source = learning.Source(source_id=batch["source_id"], table=batch["control_table"])
+        tables[program.evidence["control"]["tag"]] = (await learning.tables(s, [source], p))["T1"]
     prefix = (f"已发布的业务定义（版本 {rel.row.version}）：{m.name}，单位 {m.unit}。"
-              f"{execution_view.describe(rel.d)[0]}\n原说明（仅供对照）：{program.rule.meaning}\n依据：")
+              f"{access.describe(rel.d)[0]}\n依据：")
     material = prefix + program.rule.quote
     feedback = lead = None
     if body.analysis:
@@ -49,10 +52,10 @@ async def fork(s, p, uid, body):
         feedback = {"record": row.id, "probe": prior.id if prior else None}
         if prior:
             lead = prior.details["next"]
-    base = {"name": m.name, "unit": m.unit, "fact": program.fact.wire(), "roster": program.roster.wire(),
+    base = {"name": m.name, "unit": m.unit, "fact": program.fact.wire(), "roster": program.roster.wire() if program.roster else None,
             "types": {col: spec.kind for col, spec in program.domains.items()
                        if col not in (*program.fact.keys, program.fact.day)},
-            "axes": {col: m.dimensions[k].label for k, col in program.roles.items()}, "rule": program.rule.wire()}
+            "axes": {col: m.dimensions[k].label for k, col in program.roles.items()}, "rule": dict(program.rule.wire(), meaning=access.describe(d)[0][:180])}
     state = {"zone": d.binding.calendar.zone, "object": m.object_id, "tables": tables, "materials": material, "previous": uid, "base": base,
              "readers": d.binding.readers, "feedback": feedback, "lead": lead,
              "question": "请说明要纠正的业务决定，未涉及的规则沿用原版本。"}
@@ -60,14 +63,13 @@ async def fork(s, p, uid, body):
         # A repeated string in the displayed description is not the source quote.
         location = (len(prefix), len(material))
         require(program.rule.quote.strip(), "quotation", "未能还原批准的口径依据。")
-        state.update(proposal={**{k: v for k, v in base.items() if k != "rule"},
+        state.update(refresh=True, proposal={**{k: v for k, v in base.items() if k != "rule"},
                                "variants": [base["rule"]], "unresolved": [], "question": ""},
                      locations=[list(location)], probes=[], audit={"inherited": uid},
                      question="", source_log=[dict(kind="release", release=uid, digest=digest(material),
                                                    base=digest(base), fingerprint=rel.row.fingerprint,
                                                    start=0, end=len(material), revision=1, actor=identity(p))],
-                     progress=dict(status="trial", reason="已沿用原批准定义，当前批次仍需试算。",
-                                   resume="请核对当前批次和原映射。", needs_window=True, can_submit=False))
+                     interview_open=False)
     return await learning.save(s, p, None, state)
 
 
@@ -95,8 +97,9 @@ async def restate(s, p, uid, body):
               "original_hash": row.fingerprint, "prior_request": previous.wire(), "semantic_changes": changes,
               "fixed_groups": q.groups, "same_batch": old.sources == new.sources}
     if not body.plan_id:
-        return {"plan": records.public_plan(planned.plan, builder=p.at_least("builder")), "origin": origin,
-                "before": execution_view.describe(prior.d)[0], "after": execution_view.describe(rel.d)[0]}
+        return {"plan": records.public_plan(planned.plan, builder=p.at_least("builder"), definition=rel.d),
+                "origin": origin,
+                "before": access.describe(prior.d)[0], "after": access.describe(rel.d)[0]}
     require(body.key, "no_key", "重述需要唯一的操作编号。")
     result = await service.execute(s, p, q, plan_id=body.plan_id, key=body.key, purpose="restate", origin=origin)
     return await records.present(s, p, result)

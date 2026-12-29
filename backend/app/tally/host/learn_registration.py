@@ -2,56 +2,60 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import date
+from types import SimpleNamespace
 from typing import Literal
 
-from pydantic import Field, StrictBool, model_validator
+from pydantic import Field, StrictBool, StrictInt, model_validator
+from sqlalchemy import select
 
-from ..contracts import Contract, MemberValue, Period, digest, require
-from ..tsm.knowledge import Proposal
+from app.db.base import new_id
+from app.db.models_tally import TallyDependencyEdge, TallyEvent, TallyObligation, TallyRegistration
+
+from ..contracts import Contract, Key, Label, Member, Period, Refusal, digest, require
+from ..v2_contracts.host_storage import (
+    ConsequenceContrast, RegistrationCommandV2, RegistrationRecord, ReviewPacket, RosterBinding,
+)
+from ..v2_contracts.tsm_ir import BatchControlRef
+from ..tsm.knowledge import Proposal, Relation
 from . import learn_obligation_core as core
 from . import learn_dispositions
 
 
-class Registration(Contract):
-    item_ids: list[str] = Field(min_length=1, max_length=4096)
+class BatchSelection(Contract):
+    table: Member
+    day: Member
+    count: Member
+
+
+class PacketRequest(Contract):
+    revision: StrictInt = Field(ge=1)
+    variant_index: StrictInt = Field(ge=0)
     period: Period
-    members: list[tuple[date, list[MemberValue]]] = Field(min_length=1, max_length=50000)
-    independent: StrictBool
-    complete: StrictBool
-    review: learn_dispositions.Review
+    roster: Relation | None = None
+    batch: BatchSelection | None = None
+    allow_empty_days: StrictBool = True
+    glossary_overrides: dict[Key, Label] = Field(default_factory=dict, max_length=128)
 
     @model_validator(mode="after")
-    def exact(self):
-        if len(set(self.item_ids)) != len(self.item_ids):
-            raise ValueError("登记项不得重复")
-        seen, days = set(), set()
-        for day, parts in self.members:
-            key = (day, *parts)
-            if (key in seen or not self.period.start <= day < self.period.end
-                    or not parts or not all(part.strip() for part in parts)):
-                raise ValueError("独立清单不得重复、缺键或超期")
-            seen.add(key)
-            days.add(day)
-        if len(days) != self.period.days:
-            raise ValueError("清单需逐日覆盖整个期间")
+    def control(self):
+        if self.roster and self.batch:
+            raise ValueError("请选择一种完整性依据。")
         return self
 
 
 class Selection(Contract):
     action: Literal["register", "withdraw", "restore", "defer"]
     version: str = Field(min_length=1, max_length=128)
-    option_id: str | None = Field(default=None, max_length=128)
     registration_id: str | None = Field(default=None, max_length=128)
-    registration: Registration | None = None
+    registration: RegistrationCommandV2 | None = None
 
     @model_validator(mode="after")
     def fields_for_action(self):
         expected = {"action", "version"}
         if self.action == "register":
-            expected.update(("option_id", "registration"))
-            if not self.option_id or self.registration is None:
-                raise ValueError("请逐项确认原展示选项")
+            expected.add("registration")
+            if self.registration is None:
+                raise ValueError("请确认原审核包")
         elif self.action != "defer":
             expected.add("registration_id")
             if not self.registration_id:
@@ -135,27 +139,20 @@ def options(m):
                    execution=rule, items=items(m["scope"], rule))
 
 
-def selected(m, option):
+def selected(m, option, control):
     prop = m["original"]
     i = option["index"]
-    return dict(prop, variants=[prop["variants"][i]], question="", unresolved=[]), [m["positions"][i]]
+    return dict(prop, roster=control.get("roster"), variants=[prop["variants"][i]],
+                question="", unresolved=[]), [m["positions"][i]]
 
 
 def eligible_offer(state, m):
-    original = m["original"]
-    if (state.get("observed_only") or original["unresolved"] or state.get("notices") or not original["roster"]
-            or (original["question"] and len(original["variants"]) < 2)):
-        return False
-    a, b = original["fact"], original["roster"]
-    first, second = (state["tables"][x["table"]] for x in (a, b))
-    return bool(len(a["keys"]) == len(b["keys"]) and first["source_id"] != second["source_id"]
-                and all(t.get("source") and t.get("domain") and t.get("snapshot_id")
-                        for t in (first, second)) and first["snapshot_id"] != second["snapshot_id"])
+    return bool(not state.get("observed_only") and m["original"]["variants"])
 
 
 def actions(state, m):
     if m["status"] == "withdrawn":
-        return ["restore"]
+        return ["register"] if m.get("re_review_required") else ["restore"]
     available = ["register"] if eligible_offer(state, m) else []
     if m["status"] == "confirmed":
         return [*available, "withdraw"]
@@ -169,31 +166,212 @@ def present(state, event, allowed):
     signed = m.get("signed", {})
     receipt = dict(action_id=event["action_id"], revision=event["revision"], kind=event["kind"],
                    head=event["head"], registration_id=signed.get("registration_id", ""))
+    from . import access
+    from ..tsm.graph import compile_rule
     choices = list(options(m))
+    task = SimpleNamespace(id=m["task_id"], revision=m["revision"], state=dict(state, proposal=m["original"]))
+    labels = state["tables"][m["original"]["fact"]["table"]].get("labels")
+    for choice in choices:
+        review = {"glossary": signed["glossary"]} if signed.get("option_id") == choice["id"] else None
+        definition = compile_rule(task, choice["index"], "工作区", review=review)
+        book = access.vocabulary(definition, labels)
+        choice["label"] = access.describe(access.business_graph(definition, glossary=book))[0]
+        if m["original"].get("roster") or len(choices) > 1:
+            choice["items"] = []  # Only the separate L1 observation protocol uses occurrence IDs.
     available = actions(state, m) if allowed else []
-    if "register" in available:
-        for option in choices:
-            try:
-                option["review"] = learn_dispositions.checklist(state, option, for_choice=True)
-            except (KeyError, ValueError, TypeError, Refusal):
-                # Missing historical positions must not prevent reading or withdrawal.
-                available.remove("register")
-                break
+    from .learn_signing import floor
     return {**{k: m[k] for k in ("issue_id", "version", "status")},
-            "options": choices, "actions": available,
+            "options": choices, "actions": available, "enterprise_floor": floor(),
             "receipt": receipt, "period": signed.get("agreement", {}).get("period"),
             "confirmed_option": signed.get("option_id")}
 
 
-def validate_agreement(option, agreement):
-    reg = Registration.model_validate(agreement)
-    require(reg.complete and reg.independent
-            and {item["id"] for item in option["items"]} == set(reg.item_ids)
-            and all(len(parts) == len(option["execution"]["fact"]["keys"]) for _, parts in reg.members),
-            "registration_incomplete", "请逐项签认完整规则、两侧独立来源及全期间有序应报键。")
+def _control(state, request):
+    from .learn_signing import floor
+    prop = state["mandate"]["original"]
+    base = state["tables"][prop["fact"]["table"]]
+    item = request.batch or request.roster or prop.get("roster")
+    require(item, "no_control", "请指定独立清单或按日批次控制表。")
+    if isinstance(item, dict):
+        item = Relation.model_validate(item)
+    table = state["tables"].get(item.table)
+    require(table and (base["source_id"], base["table"]) != (table["source_id"], table["table"]),
+            "control_scope", "控制表必须在授权范围内且不同于实收明细。")
+    control = dict(tag=item.table, snapshot_id=table["snapshot_id"], floor=floor(),
+                   allow_empty_days=request.allow_empty_days)
+    if request.batch:
+        require(control["floor"] == "L2", "assurance_floor", "企业要求 L3 独立清单。")
+        require(item.day != item.count and {item.day, item.count} <= table["columns"].keys(),
+                "batch_scope", "批次控制须使用不同的日期列与总数列。")
+        spec = BatchControlRef(fact_id="base", source_id=table["source_id"], control_table=table["table"],
+                               control_day_column=item.day, control_count_column=item.count)
+        return dict(control, level="L2", batch=spec.wire(),
+                    physical={k: table["columns"][k] for k in (item.day, item.count)})
+    require(table["snapshot_id"] and base["source_id"] != table["source_id"]
+            and base["snapshot_id"] != table["snapshot_id"] and item.day not in item.keys
+            and len(item.keys) == len(set(item.keys)) == len(prop["fact"]["keys"])
+            and {item.day, *item.keys} <= table["columns"].keys(),
+            "roster_scope", "应报清单需要固定的独立快照、日期列与对应的业务键。")
+    return dict(control, level="L3", roster=item.wire(), physical={k: table["columns"][k]
+                                                                 for k in (item.day, *item.keys)})
 
 
-def apply_selection(state, issue, choice, *, task_id, revision, action_id, actor, authority):
+def _contrasts(results, witnesses, index):
+    chosen = results[index]
+    output = []
+    left = witnesses[index]
+    for i, other in enumerate(results):
+        if i == index:
+            continue
+        right = witnesses[i]
+        changed = [key for key in left if left[key] != right[key]]
+        rows = [dict(day=k[0], key=list(k[1:]), selected=left[k].get("values", {}),
+                     alternative=right[k].get("values", {})) for k in (changed or list(left))[:5]]
+        output.append(ConsequenceContrast(contrast_id=digest([index, i, rows]), summary=f"解释 {index+1} 与解释 {i+1}",
+                      variant_values={f"解释 {index+1}": chosen["display"], f"解释 {i+1}": other["display"]},
+                      affected_row_count=len(changed), sample_witnesses=rows))
+    if not output:
+        keys = list(left)
+        rows = [dict(day=k[0], key=list(k[1:]), selected=left[k].get("values", {})) for k in keys[:5]]
+        output.append(ConsequenceContrast(contrast_id=digest([index, rows]), summary="按所选条件计入的记录",
+                      variant_values={"计算结果": chosen["display"], "实收": str(len(keys)),
+                                      "计入": str(chosen["proof"]["participants"])},
+                      affected_row_count=len(keys) - chosen["proof"]["participants"], sample_witnesses=rows))
+    return output
+
+
+def _selected_digest(result):
+    """Compare the chosen consequence across distinct reads, ignoring transport IDs."""
+    proof = result.get("proof", {})
+    return digest([result.get("value"), result.get("inputs"), proof.get("keys"),
+                   proof.get("membership"), proof.get("assurance")])
+
+
+def _exceptions(state, option, period, result, census):
+    from .learn_omissions import discrepancy
+    # The same comparison must survive a fresh read. Query IDs and action IDs
+    # change on every trial, while the reference, period and consequence must not.
+    trial = dict(feedback=dict(period=period, results=[result]), binding=digest([period, result.get("value")]))
+    comparison = discrepancy(state.get("reported"), trial, state["proposal"]["unit"])
+    if comparison:
+        comparison["observed"] = result.get("value")
+    original = state["mandate"]["original"]
+    return learn_dispositions.exceptions(dict(state, reconciliation=comparison, proposal=original), option, census)
+
+
+def check_trial_exceptions(state, signed):
+    agreement = RegistrationCommandV2.model_validate(signed["agreement"])
+    option = list(options(state["mandate"]))[agreement.variant_index]
+    feedback = state["trial"]["feedback"]
+    result, = feedback["results"]
+    current = _exceptions(state, option, feedback["period"], result, result.get("census", {}))
+    learn_dispositions.check_dispositions(current, agreement.exception_dispositions)
+
+
+async def _packet(s, p, task, request, packet_id):
+    from . import access, learn_omissions, learn_signing, learning, trials
+    state = task.state
+    m = state.get("mandate")
+    require(m and "register" in actions(state, m) and task.learning_head,
+            "registration_unavailable", "本次提议仅可探索，或当前修订无法核实。")
+    options_by_id = list(options(m))
+    require(task.revision == request.revision and request.variant_index < len(options_by_id),
+            "stale_study", "请刷新当前修订并重新选择解释。", status=409)
+    option = options_by_id[request.variant_index]
+    control = _control(state, request)
+    grant = await learn_signing.authority(s, p, state, control)
+    require(grant, "registration_authority", "当前账号无权登记所选来源。", status=403)
+    proposal = {**m["original"], "roster": control.get("roster")}
+    preview = dict(state, proposal=proposal, control=control, observation=None)
+    definitions, links, _ = await trials._plan(s, p, SimpleNamespace(id=task.id, revision=task.revision, state=preview))
+    if control["level"] == "L3":
+        from .learn_completeness import roster_range
+        dates = links["expected"].model_copy(update={"key": [], "fields": {}})
+        roster, _, _ = await learning.read_trial(s, p, {"expected": dates})
+        control["roster_range"] = roster_range(definitions[0], roster["expected"])
+        for d in definitions:
+            d.program.evidence["control"] = control
+    raw, receipts, vector = await learning.read_trial(s, p, links, period=request.period)
+    runs = [trials._result(d, raw, request.period) for d in definitions]
+    for result, _ in runs:
+        if "issue" in result:
+            issue = result["issue"]
+            raise Refusal(**issue)
+    results, witnesses = zip(*runs)
+    index = request.variant_index
+    definition, proof = definitions[index], results[index]["proof"]
+    table = state["tables"][control["tag"]]
+    binding = RosterBinding(mode="L3_roster_snapshot" if control["level"] == "L3" else "L2_batch_control",
+                            source_id=table["source_id"], table=table["table"], snapshot_id=table["snapshot_id"],
+                            row_count=proof["expected"], content_digest=proof["assurance"]["control_digest"],
+                            allow_empty_days=request.allow_empty_days)
+    if control["level"] == "L3":
+        # The independent pinned projection passed the full pre-filter comparison.
+        # Human confirmation on the recommended binding is still an explicit step.
+        control["roster_digest"] = binding.content_digest
+        definition.program.evidence["control"] = control
+    base = state["tables"][proposal["fact"]["table"]]
+    glossary = access.vocabulary(definition, base.get("labels"))
+    for term, text in request.glossary_overrides.items():
+        require(term in glossary.terms and text not in base["columns"], "unknown_term", "请使用已选业务词条。")
+        glossary.terms[term].display_name = text
+    rendered, population = access.describe(access.business_graph(definition, glossary=glossary))
+    census = learn_omissions.census(definition, raw["base"], request.period, witnesses[index],
+                                   learn_omissions.fields(state))
+    exceptions = _exceptions(state, option, request.period.wire(), results[index], census)
+    evidence = digest([task.learning_head, vector, [r["content"] for r in receipts], results, census,
+                       [ex.wire() for ex in exceptions]])
+    packet = ReviewPacket(packet_id=packet_id, study_id=task.id, actor_id=task.actor_id, head_revision=task.revision,
+                          selected_variant_index=index, option_digest=digest([option["id"], control, glossary.wire()]),
+                          evidence_digest=evidence, authority_digest=grant, period=request.period,
+                          rendered_definition=rendered, rendered_population=population,
+                          contrasts=_contrasts(results, witnesses, index), exceptions=exceptions,
+                          achieved_assurance=control["level"], recommended_roster=binding)
+    return packet, control, glossary.wire(), _selected_digest(results[index])
+
+
+async def build_review_packet(s, p, uid, request: PacketRequest) -> ReviewPacket:
+    from . import access, learning
+    task = await learning.study(s, p, uid, request.revision)
+    learning._require_current(task)
+    require(not task.in_flight, "busy_study", "有操作正在进行。", status=409)
+    packet, _, _, _ = await _packet(s, p, task, request, new_id())
+    record = access.event(p, uid, "review_packet", request=request.wire(), seal=digest(packet.wire()))
+    record.id = packet.packet_id
+    s.add(record)
+    await s.commit()
+    return packet
+
+
+async def verify_packet(s, p, task, cmd):
+    record = await s.get(TallyEvent, cmd.packet_id, populate_existing=True)
+    require(record and record.kind == "review_packet" and record.subject_id == task.id == cmd.study_id
+            and record.actor_id == task.actor_id and task.revision == cmd.expected_head_revision,
+            "packet_missing", "审核包与当前账号或修订不符。", status=409)
+    request = PacketRequest.model_validate(record.details["request"])
+    packet, control, glossary, consequence = await _packet(s, p, task, request, cmd.packet_id)
+    bound = cmd.roster_binding.model_copy(update={"independent_attested": False})
+    require(digest(packet.wire()) == record.details["seal"] and cmd.option_digest == packet.option_digest
+            and cmd.variant_index == packet.selected_variant_index and cmd.period == packet.period
+            and bound == packet.recommended_roster and cmd.assurance_level == packet.achieved_assurance
+            and cmd.glossary_overrides == request.glossary_overrides and cmd.preview_trial_id is None,
+            "packet_changed", "执行条件、证据、来源、授权或期间已变化，请重新核对。", status=409)
+    learn_dispositions.check_dispositions(packet.exceptions, cmd.exception_dispositions)
+    return dict(control=control, glossary=glossary, authority=packet.authority_digest,
+                evidence_digest=packet.evidence_digest, consequence=consequence, agreement=cmd.wire())
+
+
+async def register_v2(s, p, cmd: RegistrationCommandV2):
+    from . import learning
+    task = await learning.study(s, p, cmd.study_id, cmd.expected_head_revision)
+    m = task.state.get("mandate")
+    require(m, "registration_unavailable", "没有待登记解释。")
+    request = learning.Continue(revision=task.revision, request_id=cmd.packet_id, issue_id=m["issue_id"],
+                                selection=Selection(action="register", version=m["version"], registration=cmd))
+    return await learning._advance(s, p, task, deepcopy(task.state), request)
+
+
+def apply_selection(state, issue, choice, *, task_id, revision, action_id, actor, authority, verified=None):
     """Called only after the current task, grant and preceding event have been verified."""
     m = state.get("mandate")
     require(m and m["task_id"] == task_id and m["actor"] == actor and m["issue_id"] == issue
@@ -207,23 +385,21 @@ def apply_selection(state, issue, choice, *, task_id, revision, action_id, actor
         require(choice.registration_id == prior.get("registration_id"), "stale_registration",
                 "只能变更当前登记。", status=409)
     if choice.action in ("register", "restore"):
-        restoring = choice.action == "restore"
-        option_id = prior["option_id"] if restoring else choice.option_id
-        option = next((o for o in options(m) if o["id"] == option_id), None)
-        require(option and eligible_offer(state, m), "option_missing", "当前候选不能用于登记。")
-        agreement = prior["agreement"] if restoring else choice.registration.wire()
-        validate_agreement(option, agreement)
-        if not restoring:
-            learn_dispositions.reviewed(state, option, agreement, for_choice=True)
-            learn_dispositions.snapshot(state)
-        signed = dict(action_id=action_id, actor=actor, authority=authority, revision=revision,
-                      kind=choice.action, option_id=option_id, agreement=agreement,
-                      replaces=prior.get("registration_id"), rule=deepcopy(option["execution"]))
-        # Generated once from the registration, before any evidence is resolved.
+        if choice.action == "restore":
+            require(prior["authority"] == authority, "grant_changed", "授权变化后须重新签认。")
+            verified = {k: prior[k] for k in ("agreement", "authority", "control", "evidence_digest", "glossary", "consequence")}
+        require(verified and verified["authority"] == authority, "packet_changed", "缺少同版审核依据。")
+        cmd = RegistrationCommandV2.model_validate(verified["agreement"])
+        option = list(options(m))[cmd.variant_index]
+        state["control"] = verified["control"]
+        state["proposal"], state["locations"] = selected(m, option, state["control"])
+        signed = dict(**verified, action_id=action_id, actor=actor, revision=revision,
+                      kind=choice.action, option_id=option["id"], replaces=prior.get("registration_id"),
+                      rule=execution(state["proposal"], 0))
         signed["policy"] = digest(policy(state, signed)["controls"])
         signed["registration_id"] = digest([task_id, m["version"], signed])
+        m.pop("re_review_required", None)
         m.update(signed=signed, status="confirmed")
-        state["proposal"], state["locations"] = selected(m, option)
         state["question"] = ""
     else:
         m["status"] = "deferred" if choice.action == "defer" else "withdrawn"
@@ -239,16 +415,17 @@ def confirmed(state):
         return None
     signed = m["signed"]
     option = next((o for o in options(m) if o["id"] == signed["option_id"]), None)
-    if (not option or not eligible_offer(state, m) or signed["rule"] != option["execution"]
+    if (not option or not eligible_offer(state, m) or signed["rule"] != execution(state["proposal"], 0)
+            or state.get("control") != signed["control"]
             or signed["policy"] != digest(policy(state, signed)["controls"])
             or signed["actor"] != m["actor"] or m["scope"] != scope_of(state)
             or m.get("answers") != digest(state.get("answers", []))
             or m["material"] != digest(state["materials"]) or state.get("question")
-            or selected(m, option) != (state.get("proposal"), state.get("locations"))
+            or selected(m, option, signed["control"]) != (state.get("proposal"), state.get("locations"))
             or signed["registration_id"] != digest([m["task_id"], m["version"],
                                                    {k: v for k, v in signed.items() if k != "registration_id"}])):
         return None
-    validate_agreement(option, signed["agreement"])
+    RegistrationCommandV2.model_validate(signed['agreement'])
     return signed
 
 
@@ -256,7 +433,7 @@ def coverage(state):
     signed = confirmed(state)
     if signed:
         return dict(id=signed["registration_id"], period=signed["agreement"]["period"],
-                    members=digest(sorted((day, *parts) for day, parts in signed["agreement"]["members"])))
+                    control=signed["agreement"]["roster_binding"]["content_digest"])
 
 
 def literal(state):
@@ -280,7 +457,7 @@ def _spec(rule):
         yield path, value, ["human"]
     yield "@decision", "chosen", ["human"]
     yield "@source", "literal", ["literal"]
-    yield "@control", "independent", ["human", "catalog"]
+    yield "@control", "independent" if rule["roster"] else "dated_count", ["human", "catalog"]
     yield "@coverage", "exact", ["human", "tse"]
     yield "@execution", digest(rule), ["tse", "derivation"]
 
@@ -301,7 +478,7 @@ def policy(state, signed):
         controls.append(dict(id="c" + digest(fields), **fields, expr={
             "op": "ALL", "independent": path in ("@control", "@coverage"),
             "children": [dict(need=r, role=r) for r in roles]}))
-    return dict(version=digest(controls), coverage="closed" if agreement["complete"] else "unknown",
+    return dict(version=digest(controls), coverage="closed",
                 controls=controls, evidence=[])
 
 
@@ -325,7 +502,8 @@ def compare_external(basis, window, result, members):
         return result, members
     actual = digest(sorted(members))
     proof = result["proof"]
-    match = (basis["period"] == window and basis["members"] == actual == proof["keys"]
+    match = (basis["period"] == window and actual == proof["keys"]
+             and proof["assurance"]["control_digest"] == basis["control"]
              and proof["complete"] is True and proof["membership"] == digest(list(members.items())))
     return dict(result, proof=dict(proof, external=dict(registration=basis["id"], period=window,
                                                       keys=actual, complete=match))), members
@@ -335,24 +513,25 @@ def _facts(state, signed):
     trial = state.get("trial") or {}
     feedback = trial.get("feedback") or {}
     vector = trial.get("vector") or {}
-    expected = {state["tables"][signed["rule"][slot]["table"]]["source_id"]:
-                state["tables"][signed["rule"][slot]["table"]] for slot in ("fact", "roster")}
-    pins = len(expected) == 2 and set(expected) == set(vector) and all(
-        pin.get("sha") and pin.get("snapshot") == expected[k]["snapshot_id"]
-        and pin.get("source") == expected[k]["source"] and pin.get("domain") == expected[k]["domain"]
-        for k, pin in vector.items())
+    assets = [state["tables"][tag] for tag in (signed["rule"]["fact"]["table"], signed["control"]["tag"])]
+    pins = {a["source_id"] for a in assets} == set(vector) and all(
+        (pin := vector[a["source_id"]]).get("snapshot") == a["snapshot_id"]
+        and (not pin["snapshot"] or pin.get("sha"))
+        and pin.get("source") == a["source"] and pin.get("domain") == a["domain"] for a in assets)
     results = feedback.get("results", [])
     result = results[0] if len(results) == 1 else {}
     proof = result.get("proof", {})
     basis = coverage(state)
-    size = len(signed["agreement"]["members"])
+    size = signed["agreement"]["roster_binding"]["row_count"]
     good = (pins and basis and "issue" not in result and result.get("value") is not None
             and feedback.get("period") == basis["period"]
             and proof.get("complete") is True and proof.get("expected") == proof.get("observed") == size
-            and proof.get("keys") == basis["members"] and proof.get("membership")
+            and proof.get("keys") and proof.get("membership")
+            and proof.get("assurance", {}).get("control_digest") == basis["control"]
+            and proof["assurance"]["achieved_level"] == signed["agreement"]["assurance_level"]
             and proof.get("contexts") and not any(proof["differences"].values())
             and proof.get("external") == dict(registration=basis["id"], period=basis["period"],
-                                               keys=basis["members"], complete=True))
+                                               keys=proof["keys"], complete=True))
     return pins, good
 
 
@@ -370,7 +549,7 @@ def prove(state, signed):
     pins, good = _facts(state, signed)
     trial = state.get("trial") or {}
     signature = signed["registration_id"]
-    signed_ids = {item: i for i, item in enumerate(signed["agreement"]["item_ids"])}
+    signed_ids = {item["id"]: i for i, item in enumerate(items(scope_of(state), signed["rule"]))}
     values = dict(atoms(signed["rule"]))
     for instance in planned["instances"]:
         if not instance["use"]:
@@ -383,9 +562,9 @@ def prove(state, signed):
                 origin = "material/" + source
             elif role == "human":
                 item_id = digest([c["scope"], c["purpose"], values.get(c["purpose"])])
-                if c["purpose"] == "@control" and signed["agreement"]["independent"]:
+                if c["purpose"] == "@control" and signed["agreement"]["confirm_authority"]:
                     start = len(signed_ids)
-                elif c["purpose"] == "@coverage" and signed["agreement"]["complete"]:
+                elif c["purpose"] == "@coverage" and signed["agreement"]["confirm_semantics"]:
                     start = len(signed_ids) + 1
                 elif c["purpose"] == "@decision" and signed["option_id"] and signed["kind"] in ("register", "restore"):
                     start = len(signed_ids) + 2
@@ -414,19 +593,154 @@ def prove(state, signed):
     if "based_on" in state:
         report["dependencies"]["source_registration"] = state["based_on"]["registration_id"]
     report["positions"] = {k: v["purpose"] for k, v in controls.items()}
-    kinds = {"@decision": "assumption", "@coverage": "fact", "@source": "fact", "@execution": "derivation"}
-    report["claims"] = {k: kinds.get(v["purpose"], "norm") for k, v in controls.items()}
+    report["claims"] = {k: claim_kind(v["purpose"]) for k, v in controls.items()}
     report["evidence"] = snapshot["evidence"]
     return report
 
 
 def review_receipt(state):
-    """A bounded audit locator for the draft. Never disclose the signed member list."""
+    """A bounded audit locator for the draft, including the control digest."""
     signed = confirmed(state)
     require(signed, "registration_missing", "未找到同版完整登记。")
     return dict(id=signed["registration_id"], revision=signed["revision"], decision=signed["kind"],
                 issue=state["mandate"]["issue_id"], action=signed["action_id"],
                 option=signed["option_id"], grant=signed["authority"], scope=scope_of(state),
                 period=signed["agreement"]["period"], obligations=signed["policy"],
-                keys=coverage(state)["members"], trial=state["trial"]["binding"],
-                omission_review=digest(signed["agreement"]["review"]))
+                keys=coverage(state)["control"], trial=state["trial"]["binding"],
+                assurance_level=signed["agreement"]["assurance_level"], sealed_trial_id=state["resources"]["action"],
+                omission_review=digest(signed["agreement"]["exception_dispositions"]))
+
+
+def edge(session, upstream, key, downstream, target, relation="derives_from"):
+    session.add(TallyDependencyEdge(upstream_kind=upstream, upstream_id=key, downstream_kind=downstream,
+                                    downstream_id=target, relation=relation))
+
+
+def _record(uid, signed):
+    cmd = signed["agreement"]
+    return RegistrationRecord(registration_id=signed["registration_id"], study_id=uid, actor_id=signed["actor"],
+                              revision=signed["revision"], action_id=signed["action_id"],
+                              assurance_level=cmd["assurance_level"], authority_digest=signed["authority"],
+                              definition_digest=cmd["option_digest"], roster_binding=cmd["roster_binding"],
+                              period=cmd["period"]).wire()
+
+
+def matches(row, task, signed, *, allow_pending_review=False):
+    fields = _record(task.id, signed)
+    return (row.status in ("pending_trial", "active") and (allow_pending_review or not row.re_review_required)
+            and all(getattr(row, k) == v for k, v in fields.items()
+                    if k not in ("created_at", "status", "sealed_trial_id", "re_review_required")))
+
+
+def _proofs(state, signed):
+    report = prove(state, signed)
+    require(report["ready"], "trial_incomplete", "当期核对与登记依据不一致，请重新审核。")
+    return {r["control"]: (report["claims"][r["control"]], r["evidence"]) for r in report["proofs"]}
+
+
+async def _obligations(s, key):
+    return {o.control_key: o for o in await s.scalars(select(TallyObligation).where(
+        TallyObligation.registration_id == key).execution_options(populate_existing=True))}
+
+
+def _check_obligations(task, signed, rows, *, active):
+    if active:
+        expected = _proofs(task.state, signed)
+    else:
+        expected = {c["id"]: (claim_kind(c["purpose"]), []) for c in policy(task.state, signed)["controls"]}
+    status = "satisfied" if active else "pending"
+    require(rows.keys() == expected.keys() and all(
+        o.study_id == task.id and o.revision == task.revision and o.status == status
+        and (o.claim_kind, o.evidence_refs) == expected[k] for k, o in rows.items()),
+        "obligation_changed", "登记义务与本次试算凭据不一致。", status=409)
+
+
+async def verify_obligations(s, task, signed):
+    check_trial_exceptions(task.state, signed)
+    rows = await _obligations(s, signed["registration_id"])
+    _check_obligations(task, signed, rows, active=True)
+
+
+async def persist(s, task, state, last):
+    """Persist a new decision, supersession or withdrawal in the study CAS transaction."""
+    kind = last["kind"]
+    old = confirmed(task.state)
+    if old:
+        row = await s.get(TallyRegistration, old["registration_id"], populate_existing=True)
+        require(row and matches(row, task, old, allow_pending_review=True), "registration_missing", "原登记已不可用。")
+        row.status = "withdrawn" if kind == "withdraw" else "superseded"
+    signed = confirmed(state)
+    if not signed:
+        return
+    key = signed["registration_id"]
+    if kind in ("register", "restore"):
+        data = _record(task.id, signed)
+        data.pop("created_at")
+        s.add(TallyRegistration(**data))
+        await s.flush()
+        tags = {signed["rule"]["fact"]["table"], signed["control"]["tag"]}
+        assets = [state["tables"][t] for t in tags]
+        for field, name in (("source_id", "source"), ("snapshot_id", "snapshot")):
+            for item in {a[field] for a in assets if a.get(field)}:
+                edge(s, name, item, "registration", key, "reads")
+        if ref := state.get("based_on"):
+            edge(s, "registration", ref["registration_id"], "registration", key)
+        if state.get("previous"):
+            edge(s, "release", state["previous"], "registration", key)
+        for item in policy(state, signed)["controls"]:
+            obligation = digest([key, item["id"]])
+            s.add(TallyObligation(id=obligation, registration_id=key, study_id=task.id, revision=last["revision"],
+                                  control_key=item["id"], claim_kind=claim_kind(item["purpose"]),
+                                  status="pending", evidence_refs=[], detail=item["purpose"]))
+            edge(s, "registration", key, "obligation", obligation, "attests")
+        return
+
+
+async def stage_trial(s, task, state, turn):
+    """Stage the verdict with the action and CAS. A rejected observation is still a saved trial."""
+    signed = confirmed(state)
+    if not signed:
+        return
+    key = signed["registration_id"]
+    require(turn.revision > signed["revision"], "trial_missing", "请重新试算。")
+    row = await s.get(TallyRegistration, key, populate_existing=True)
+    require(row and matches(row, task, signed), "registration_missing", "登记无效。")
+    trial = state["trial"]
+    require(trial["receipts"] and all(r["execution_id"] == turn.action_id for r in trial["receipts"]),
+            "trial_missing", "登记后必须重新读取并封存试算。")
+    obligations = await _obligations(s, key)
+    try:
+        # Never repair missing or altered evidence by overwriting it on retrial.
+        _check_obligations(task, signed, obligations, active=row.status == "active")
+        proofs = _trial_proofs(task.id, state, signed)
+        require(obligations.keys() == proofs.keys(), "obligation_changed", "登记义务已变化。", status=409)
+    except Refusal as exc:
+        # Persist the refusal inside the authenticated trial so an idempotent
+        # replay returns the same decision without another read or a new seal.
+        trial["review_failure"] = dict(code=exc.code, message=exc.message, status=exc.status)
+        row.status, row.sealed_trial_id, row.re_review_required = "pending_trial", None, True
+        for obligation in obligations.values():
+            obligation.status, obligation.evidence_refs, obligation.revision = "pending", [], turn.revision
+        return
+    for k, obligation in obligations.items():
+        obligation.status, obligation.revision = "satisfied", turn.revision
+        obligation.claim_kind, obligation.evidence_refs = proofs[k]
+    row.status, row.sealed_trial_id = "active", turn.action_id
+
+
+def _trial_proofs(uid, state, signed):
+    from .learn_inventory import audit
+    results = state["trial"]["feedback"]["results"]
+    require(len(results) == 1 and signed["consequence"] == _selected_digest(results[0]),
+            "consequence_changed", "审核后所选解释的实收对象或计算结果已变动，请重新核对。", status=409)
+    check_trial_exceptions(state, signed)
+    inventory = audit(uid, state, signed)
+    require(not inventory["rejected"] and not inventory["unproved_columns"]
+            and inventory["disposed"] == inventory["paragraphs"],
+            "unbound_evidence", "登记依据未覆盖全部执行字段。")
+    return _proofs(state, signed)
+
+
+def claim_kind(path):
+    return {"@decision": "hypothetical", "@coverage": "factual", "@source": "factual",
+            "@execution": "derived"}.get(path, "normative")

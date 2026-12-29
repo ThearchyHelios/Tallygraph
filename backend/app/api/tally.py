@@ -18,12 +18,14 @@ from app.db.models_tally import (
 from app.tally.contracts import (
     AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, require,
 )
-from app.tally.host import learn_library, learn_preflight
+from app.tally.host import learn_completeness, learn_library, learn_preflight, learn_registration
+from app.tally.v2_contracts.host_storage import RegistrationCommandV2, ReviewPacket
 from app.tally.host import (
     actions, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
 )
 from app.tally.host import agent, intent, learning, probing, revision, trials
-from app.tally.host.access import authorize, descriptor, event, identity, manager
+from app.tally.v2_contracts.tsm_ir import DefinitionGraph
+from app.tally.host.access import authorize, describe, descriptor, event, identity, manager
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
 from app.tally.tse.request import Request
@@ -163,8 +165,14 @@ async def preview_impact(body: Definition, s: Session, p: Actor) -> Json:
 
 
 async def draft_view(s: AsyncSession, draft: TallyDraft, *, full: bool = True) -> Json:
-    return {"id": draft.id, "author": draft.actor, "created_at": draft.created_at.isoformat(),
-            "name": draft.definition["model"]["name"], "impact": draft.impact, "fingerprint": draft.fingerprint,
+    rendered = {}
+    if full and draft.definition.get("format") == "tallygraph/2":
+        definition, population = describe(DefinitionGraph.model_validate(draft.definition))
+        rendered.update(rendered_definition=definition, rendered_population=population)
+    return {**rendered, "id": draft.id, "author": draft.actor, "created_at": draft.created_at.isoformat(),
+            "trust_label": (draft.definition.get("provenance", {}).get("evidence", {}).get("trust_label")
+                            or learn_completeness.label("L1")),
+            "name": draft.definition.get("model", draft.definition)["name"], "impact": draft.impact, "fingerprint": draft.fingerprint,
             "reviews": await governance.reviews(s, draft.id), "model_revision": draft.model_revision,
             "binding_revision": draft.binding_revision, **({"definition": draft.definition} if full else {})}
 
@@ -234,7 +242,8 @@ async def resolve_question(body: questions.Question, s: Session, p: Actor) -> Js
 
 @router.post("/plan")
 async def plan(body: Request, s: Session, p: Actor) -> Json:
-    return records.public_plan((await service.prepare(s, p, body)).plan, builder=p.at_least("builder"))
+    planned = await service.prepare(s, p, body)
+    return records.public_plan(planned.plan, builder=p.at_least("builder"), definition=planned.release.d)
 
 
 @router.post("/execute")
@@ -303,7 +312,7 @@ async def reanalyze(body: Reanalyze, s: Session, p: Actor) -> Json:
 @router.post("/records/{uid}/supplement/plan")
 async def plan_supplement(uid: str, body: AnalysisOptions, s: Session, p: Actor) -> Json:
     planned, _, _ = await followup.supplement_plan(s, p, uid, body)
-    return records.public_plan(planned.plan, builder=p.at_least("builder"))
+    return records.public_plan(planned.plan, builder=p.at_least("builder"), definition=planned.release.d)
 
 
 @router.post("/records/{uid}/supplement")
@@ -469,6 +478,11 @@ async def start_learning(s: Session, p: Actor, body: learning.Begin) -> Json:
     return await learning.begin(s, p, body)
 
 
+@router.post("/learning/manual")
+async def start_manual_study(s: Session, p: Actor, body: learning.ManualStudy) -> Json:
+    return await learning.begin_manual(s, p, body)
+
+
 @router.get("/learning/{uid}")
 async def get_learning(uid: str, s: Session, p: Actor) -> Json:
     return learning.view(await learning.study(s, p, uid))
@@ -483,6 +497,17 @@ async def reuse_registration(uid: str, s: Session, p: Actor, body: learn_library
 async def respond_learning(uid: str, s: Session, p: Actor, body: learning.Continue) -> Json:
     return await learning.respond(s, p, uid, body)
 
+
+
+@router.post("/learning/{uid}/review-packet")
+async def build_review_packet(uid: str, body: learn_registration.PacketRequest, s: Session, p: Actor) -> ReviewPacket:
+    return await learn_registration.build_review_packet(s, p, uid, body)
+
+
+@router.post("/learning/{uid}/register-v2")
+async def register_v2(uid: str, body: RegistrationCommandV2, s: Session, p: Actor) -> Json:
+    require(uid == body.study_id, "wrong_study", "审核包与指定任务不符。")
+    return await learn_registration.register_v2(s, p, body)
 
 
 @router.post("/learning/{uid}/trial")

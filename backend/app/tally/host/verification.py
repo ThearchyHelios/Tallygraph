@@ -7,7 +7,8 @@ from .. import editions
 from ..contracts import Json, Refusal, digest, require
 from ..tse import planning
 from ..tsm import predicates
-from ..tse.request import Request, obligations
+from ..tse.request import Request
+from .learn_completeness import query_obligations
 from ..tsm.binding import Tables
 from ..tsm.graph import Scoped
 from .access import Release
@@ -78,7 +79,7 @@ def plan_context(rel: Release, action: TallyAction, data: Json, request: Request
                                        for kind in ("analysis", "observation")},
             "method_unavailable", "封存计划与原始计算方法不符。", status=409)
     if scoped:
-        require(context.get("obligations") == obligations(rel.d, request), "obligation_drift",
+        require(context.get("obligations") == query_obligations(rel.d, request), "obligation_drift",
                 "计划与原件求值条件或适用输入不一致。")
     reading(rel, request, context, actor_id=action.actor_id)
     if action.kind == "query":

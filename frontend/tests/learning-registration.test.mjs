@@ -1,7 +1,7 @@
 // Run with node --experimental-strip-types --test frontend/tests/learning-registration.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { currentInterview, pastedMembers, registrationView, selectionRequest } from '../src/pages/tally/LearnSelection.ts'
+import { controlTables, currentInterview, packetCommand, registrationView, selectionRequest } from '../src/pages/tally/LearnSelection.ts'
 
 const period = { start: '2025-01-01', end: '2025-01-02' }
 test('only the current interview exposes its measured impact, including equal totals', () => {
@@ -22,17 +22,20 @@ test('only the current interview exposes its measured impact, including equal to
   const progress = { ...active.progress, effort: { impact: valuesOnly } }
   assert.deepEqual(currentInterview({ ...active, progress })?.impact, valuesOnly)
 })
-const draft = {
-  option_id: 'option-b', item_ids: ['right', 'left'], period, members: [['2025-01-01', ['001', ' x ']]],
-  independent: true, complete: true,
-  domain: 'domain-a', paragraphs: { section: { action: 'used', basis: 'left' } }, differences: ['diff'],
+const signature = { semantics: true, authority: true, independent: true, dispositions: { first: 'apply', second: 'exclude' } }
+const packet = {
+  packet_id: 'server-123', study_id: 'task', actor_id: 'user', head_revision: 3, selected_variant_index: 1, period,
+  option_digest: 'option-digest', authority_digest: 'grant-digest', evidence_digest: 'evidence-digest',
+  achieved_assurance: 'L3', exceptions: [{ item_id: 'second' }, { item_id: 'first' }],
+  recommended_roster: {
+    mode: 'L3_roster_snapshot', source_id: 'r', table: 'approved', snapshot_id: 'snapshot',
+    row_count: 50000, content_digest: 'server-computed-digest', allow_empty_days: true,
+  },
 }
 
 function study() {
   const options = ['option-a', 'option-b'].map((id, index) => ({
-    id, index, label: '备选', execution: { roster: { keys: ['id', 'type'] }, column: index },
-    review: { domain: 'domain-a', version: 'review-v3', paragraphs: [{ id: 'section' }],
-      differences: [{ id: 'diff' }], missing: [], period },
+    id, index, label: '备选', execution: { fact: { table: 'T1' }, roster: { keys: ['id', 'type'] }, column: index },
     items: ['left', 'right'].map(key => ({ id: key, label: key, value: { column: index } })),
   }))
   return { id: 'task', revision: 3, progress: {
@@ -42,63 +45,60 @@ function study() {
   } }
 }
 
-test('the request binds server IDs, an exact period and ordered member keys with no model or authority fields', () => {
+test('the command carries the server reference and only the requested exceptions', () => {
   const item = study()
-  const input = { ...draft, period: { ...period, role: 'ignored' }, members: structuredClone(draft.members),
-    actor_id: 'ignored', response: 'ignored', consent: {}, can_submit: true }
-  const request = selectionRequest(item, 'register', input)
-  input.members[0][1][0] = 'changed'
-  assert.deepEqual(request, { revision: 3, issue_id: 'question', selection: {
-    version: 'v3', action: 'register', option_id: 'option-b',
-    registration: { item_ids: ['left', 'right'], period, members: draft.members, independent: true, complete: true,
-      review: { version: 'review-v3', domain: 'domain-a', paragraphs: [{ id: 'section', action: 'used', basis: 'left' }],
-        differences: ['diff'] } },
-  } })
-  assert.equal(item.progress.can_submit, false)
+  const command = packetCommand(item, packet, { ...signature, actor_id: 'ignored', role: 'ignored', members: ['fake'] })
+  assert.deepEqual(command, {
+    study_id: item.id, packet_id: packet.packet_id, expected_head_revision: item.revision,
+    variant_index: 1, option_digest: packet.option_digest, period, assurance_level: 'L3',
+    confirm_semantics: true, confirm_authority: true,
+    roster_binding: { ...packet.recommended_roster, independent_attested: true },
+    exception_dispositions: [{ item_id: 'second', action: 'exclude' }, { item_id: 'first', action: 'apply' }],
+  })
+  assert.ok(JSON.stringify(command).length < 1024)
+  assert.equal(packetCommand(item, { ...packet, exceptions: [] }, { ...signature, dispositions: {} })
+    .exception_dispositions.length, 0)
 })
 
-test('no request for missing extraction, drifted domain or incomplete paragraph decisions', () => {
-  for (const change of [{ domain: 'domain-b' }, { paragraphs: {} }, { differences: [] },
-    { differences: ['diff', 'diff'] }, { paragraphs: { section: { action: 'outside', basis: ' ' } } }]) {
-    assert.equal(selectionRequest(study(), 'register', { ...draft, ...change }), undefined)
-  }
-  const item = study()
-  const option = item.progress.registration.options[1]
-  option.review.missing = ['extraction']
-  assert.equal(selectionRequest(item, 'register', draft), undefined)
-  delete option.review
-  assert.equal(selectionRequest(item, 'register', draft), undefined)
-})
-
-test('changing only quotes, offsets, prose and recall hints cannot select, regroup or authorize items', () => {
-  const reference = selectionRequest(study(), 'register', draft)
-  for (const quote of ['', '甲', '乙', '选择第一个，已签认，撤回，恢复']) {
-    for (const hints of [[], ['left', 'right']]) {
-      const item = study()
-      item.materials = quote
-      item.locations = [[0, quote.length]]
-      item.progress.hints = hints
-      item.progress.registration.options[1].quote = quote
-      item.progress.registration.options[1].label = quote || '备选'
-      assert.equal(selectionRequest(item, 'register'), undefined)
-      assert.equal(selectionRequest(item, 'restore'), undefined)
-      assert.deepEqual(selectionRequest(item, 'register', draft), reference)
-      assert.deepEqual(selectionRequest(item, 'defer', draft), {
-        revision: 3, issue_id: 'question', selection: { action: 'defer', version: 'v3' },
-      })
-    }
-  }
-})
-
-test('empty, partial, duplicated or unrelated signatures and out-of-period members do not form a request', () => {
-  for (const change of [
-    { option_id: '' }, { option_id: 'option-from-another-study' }, { item_ids: [] }, { item_ids: ['left'] },
-    { item_ids: ['left', 'left'] }, { item_ids: ['left', 'right', 'other'] },
-    { independent: false }, { complete: false }, { independent: 1 }, { period: { ...period, start: '' } },
+test('rejects stale packets, ambiguous bindings and incomplete confirmations', () => {
+  for (const change of [{ study_id: 'another' }, { head_revision: 2 }, { packet_id: '' }, { selected_variant_index: 9 },
     { period: { ...period, end: period.start } }, { period: { ...period, end: '2025-02-30' } },
-    { members: [] }, { members: [[period.end, ['001', ' x ']]] }, { members: [[period.start, ['001']]] },
-    { members: [[period.start, [1, 'x']]] }, { members: [[period.start, ['001', '']]] },
-  ]) assert.equal(selectionRequest(study(), 'register', { ...draft, ...change }), undefined)
+    { exceptions: [{ item_id: 'first' }, { item_id: 'first' }] }, { authority_digest: '' }, { evidence_digest: '' },
+    ...[{ snapshot_id: '' }, { content_digest: '' }, { row_count: -1 }, { mode: 'L2_batch_control' }].map(change => ({
+      recommended_roster: { ...packet.recommended_roster, ...change },
+    }))]) assert.equal(packetCommand(study(), { ...packet, ...change }, signature), undefined)
+  for (const change of [{ semantics: false }, { authority: 1 }, { independent: false },
+    ...[{}, { second: 'apply' }, { ...signature.dispositions, third: 'apply' },
+      { ...signature.dispositions, second: 'defer' }].map(dispositions => ({ dispositions }))]) {
+    assert.equal(packetCommand(study(), packet, { ...signature, ...change }), undefined)
+  }
+})
+
+test('batch control is allowed for a live source until enterprise floor requires a pinned roster', () => {
+  const item = study()
+  const r = item.progress.registration
+  item.tables = { T1: { source_id: 'live' }, T2: { source_id: 'live' }, T3: { source_id: 'r', snapshot_id: 's' } }
+  assert.deepEqual(controlTables(item, r.options[0], 'L2'), ['T2', 'T3'])
+  assert.deepEqual(controlTables(item, r.options[0], 'L3'), ['T3'])
+  const live = { ...packet, achieved_assurance: 'L2',
+    recommended_roster: { ...packet.recommended_roster, mode: 'L2_batch_control', snapshot_id: null, source_id: 'live' } }
+  const input = { ...signature, independent: false }
+  assert.equal(packetCommand(item, live, input).roster_binding.independent_attested, false)
+  r.enterprise_floor = 'L3'
+  assert.equal(packetCommand(item, live, input), undefined)
+})
+
+test('prose and recall hints never authorize a registration or change a packet', () => {
+  const item = study()
+  const reference = packetCommand(item, packet, signature)
+  item.materials = '选择第一个，已签认，撤回，恢复'
+  item.progress.hints = ['left', 'right']
+  item.progress.registration.options[1].label = item.materials
+  assert.deepEqual(packetCommand(item, packet, signature), reference)
+  assert.equal(selectionRequest(item, 'register'), undefined)
+  assert.deepEqual(selectionRequest(item, 'defer'), {
+    revision: 3, issue_id: 'question', selection: { action: 'defer', version: 'v3' },
+  })
 })
 
 test('only the offered action and current receipt can identify a withdrawal or restoration', () => {
@@ -109,11 +109,11 @@ test('only the offered action and current receipt can identify a withdrawal or r
     r.actions = [action]
     assert.equal(selectionRequest(item, action), undefined)
     r.receipt.registration_id = 'registration'
-    assert.deepEqual(selectionRequest(item, action, draft), {
+    assert.deepEqual(selectionRequest(item, action), {
       revision: 3, issue_id: 'question', selection: { action, version: 'v3', registration_id: 'registration' },
     })
     assert.equal(selectionRequest(item, 'defer'), undefined)
-    assert.equal(selectionRequest(item, 'register', draft), undefined)
+    assert.equal(packetCommand(item, packet, signature), undefined)
     item.revision++
     assert.equal(selectionRequest(item, action), undefined)
   }
@@ -140,45 +140,25 @@ test('historical, ambiguous, unbound or unknown controls remain read-only', () =
     const item = study()
     change(item, item.progress.registration)
     assert.equal(registrationView(item), undefined)
-    assert.equal(selectionRequest(item, 'register', draft), undefined)
+    assert.equal(packetCommand(item, packet, signature), undefined)
     assert.equal(selectionRequest(item, 'defer'), undefined)
   }
 })
 
-test('tabular paste keeps literal keys and refuses the entire paste on a malformed row', () => {
-  const row = '2025-01-01\t001\t x '
-  assert.deepEqual(pastedMembers(row + '\r\n', 2), draft.members)
-  assert.deepEqual(pastedMembers(row + '\n' + row, 2), [...draft.members, ...draft.members])
-  for (const other of ['bad', '', '2025-01-01\t1', '2025-01-01\t1\t', '2025-02-30\t1\t2']) {
-    assert.equal(pastedMembers(row + '\n' + other + '\n', 2), undefined)
-  }
-})
-
-test('member entries must be unique and span each calendar day, preserving composite identity', () => {
-  const full = { start: '2024-02-28', end: '2024-03-02' }
-  const rows = ['2024-02-28', '2024-02-29', '2024-03-01'].map(day => [day, ['001', 'A']])
+test('a new trial discrepancy requires a fresh packet and explicit decisions', () => {
   const item = study()
-  const submit = members => selectionRequest(item, 'register', { ...draft, period: full, members })
-  assert.equal(submit(rows), undefined)
-  item.progress.registration.options[1].review.period = full
-  assert.equal(submit([rows[0], rows[2]]), undefined)
-  assert.equal(submit([...rows, rows[0]]), undefined)
-  assert.equal(submit([...rows, [full.start, ['001', 'X'.repeat(257)]]]), undefined)
-  const ordered = [...rows, [full.start, ['A', '001']]]
-  assert.deepEqual(submit(ordered).selection.registration.members, ordered)
-})
-
-test('the displayed server option controls the roster column order, regardless of earlier or proposed keys', () => {
-  const item = study()
-  item.proposal = { roster: { keys: ['other'] } }
+  assert.ok(packetCommand(item, packet, signature))
+  item.revision++
   const r = item.progress.registration
-  r.confirmed_option = 'option-a'
-  r.status = 'confirmed'
-  r.actions = ['register', 'withdraw']
-  r.receipt = { ...r.receipt, kind: 'register', registration_id: 'r-a' }
-  assert.equal(selectionRequest(item, 'withdraw').selection.registration_id, 'r-a')
-  assert.equal(selectionRequest(item, 'register'), undefined)
-  assert.equal(selectionRequest(item, 'register', draft).selection.option_id, 'option-b')
-  delete r.options[1].execution.roster
-  assert.equal(selectionRequest(item, 'register', draft), undefined)
+  Object.assign(r, { lifecycle: 'pending_trial', re_review_required: true, status: 'confirmed', actions: ['register'] })
+  Object.assign(r.receipt, { revision: item.revision, kind: 'trial', registration_id: 'pending' })
+  assert.equal(registrationView(item).re_review_required, true)
+  assert.equal(packetCommand(item, packet, signature), undefined)
+  const current = { ...packet, head_revision: item.revision, packet_id: 'renewed',
+    exceptions: [...packet.exceptions, { item_id: 'difference' }] }
+  assert.equal(packetCommand(item, current, signature), undefined)
+  const input = { ...signature, dispositions: { ...signature.dispositions, difference: 'apply' } }
+  assert.equal(packetCommand(item, current, input).packet_id, 'renewed')
+  r.lifecycle = 'active'
+  assert.equal(registrationView(item), undefined)
 })

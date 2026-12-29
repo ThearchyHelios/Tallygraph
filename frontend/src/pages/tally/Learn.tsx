@@ -67,10 +67,10 @@ function nextAttempt(path: string, body: Data, actions: Data[], recovery: Return
     ...(recovery.uncertain ? { acknowledge_action: recovery.uncertain.action } : {}) } }
 }
 
-function Explanation({ value, title }: { value: Data; title: string }) {
+function Explanation({ value, title, definition }: { value: Data; title: string; definition?: string }) {
   return <>
     <strong>{title} · 实际执行条件</strong>
-    <ExecutionSummary rule={value} label={value.meaning} />
+    {definition ? <p>{definition}</p> : <ExecutionSummary rule={value} />}
     <p>候选引文　「{value.quote}」</p>
   </>
 }
@@ -90,15 +90,18 @@ function StudySources({ tables }: { tables: Record<string, Data> }) {
 
 function Proposal({ item, confirmed }: { item: Data; confirmed: boolean }) {
   const prop = item.proposal
+  const registration = registrationView(item)
+  const batch = item.control?.batch
   const name = (id: string) => item.tables[id].name + ' · ' + item.tables[id].table
   return <section className="tg-stack">
     <div>
       <h2>{prop.name} · {prop.unit}</h2>
       <p>明细　{name(prop.fact.table)} · 按 {prop.fact.day} 归期（{item.zone}） · 身份 {prop.fact.keys.join('、')}</p>
-      <p>应报依据　{prop.roster ? name(prop.roster.table) + ' · ' + [prop.roster.day, ...prop.roster.keys].join('、') : '尚缺'}</p>
+      <p>核对依据　{batch ? batch.control_table + ' · 每日批次总数' : prop.roster ? name(prop.roster.table) + ' · ' + [prop.roster.day, ...prop.roster.keys].join('、') : '尚缺'}</p>
     </div>
     {prop.variants.map((v: Data, i: number) => <div className="tg-note" key={i}>
-      <Explanation value={v} title={confirmed ? '登记执行稿' : '候选解释 ' + (i + 1)} />
+      <Explanation value={v} definition={registration?.options.find(o => registration.confirmed_option
+        ? o.id === registration.confirmed_option : o.index === i)?.label} title={confirmed ? '登记执行稿' : '候选解释 ' + (i + 1)} />
     </div>)}
     {prop.unresolved.map((v: string, i: number) => <p className="tg-warn" key={i}>{v}</p>)}
   </section>
@@ -202,7 +205,17 @@ export function Learn({ sources, refresh, reload, review }: {
     registration?.version, registration?.receipt?.head, registration?.receipt?.registration_id])
   const register = (body: Data) => run(async () => {
     if (!item || !registration) return
-    show(await request('/learning/' + encodeURIComponent(item.id) + '/answer', body), true)
+    const path = '/learning/' + encodeURIComponent(item.id)
+    if (body.packet_id) {
+      try {
+        const pending = await send<Data>(path + '/register-v2', body)
+        show(pending, true)
+        show(await send<Data>(path + '/trial', { revision: pending.revision, request_id: actionKey() }), true)
+      } finally {
+        checkActions(true)
+        reload()
+      }
+    } else show(await request(path + '/answer', body), true)
   })
   const reuse = () => run(async () => {
     if (!item || !registration?.receipt?.registration_id || !item.progress?.reusable || uncertain || text) return
@@ -247,7 +260,7 @@ export function Learn({ sources, refresh, reload, review }: {
       onChange={e => { setObservedOnly(e.target.checked); changeConsent({ ...consent, approved: false }) }} />
       只探索可见记录，保留所有未决项。本任务不能转为正式登记或送审。</label>}
     {item?.observed_only && <p>本任务只探索可见记录。待证事项仍然有效，结果不能送审或发布。</p>}
-    {!item && <fieldset className="tg-toggles"><legend>{observedOnly ? '选择本次探索的数据来源' : '选择授权资料表，含明细和独立应报依据'}</legend>
+    {!item && <fieldset className="tg-toggles"><legend>{observedOnly ? '选择本次探索的数据来源' : '选择明细和按日控制表或独立应报清单'}</legend>
       {tables.map(t => <label key={t.id}><input type="checkbox" checked={picked.includes(t.id)}
         onChange={e => {
           select(e.target.checked ? [...picked, t.id] : picked.filter(k => k !== t.id))
@@ -333,7 +346,7 @@ export function Compiled({ program }: {program: Data}) {
     <ExecutionSummary rule={rule} label={rule.meaning} />
     <p>原文　{rule.quote}</p><p>送审说明　{evidence.basis}</p>
     <Types domains={program.domains} />
-    <p>独立应报依据　{program.sources[program.roster.table].table} · 按 {program.roster.day} 与 {program.roster.keys.join('、')} 核对</p>
+    {program.roster && <p>独立应报依据　{program.sources[program.roster.table].table} · 按 {program.roster.day} 与 {program.roster.keys.join('、')} 核对</p>}
     <Raw title="知识来源、逐项计入与试算依据" data={program} />
   </div>
 }

@@ -153,6 +153,8 @@ async def register(s: AsyncSession, p: Principal, q: Registration) -> Json:
                 "mode": p.mode}
         row = TallyWatch(id=uid, release_id=q.rule.request.release_id, owner=identity(p), spec=spec, revision=1,
                          status="active", next_at=datetime.fromisoformat(approved["first_at"]), last_result={})
+        from .learn_registration import edge
+        edge(s, "release", row.release_id, "watch", uid)
         s.add_all([row, event(p, uid, "watch_approved", revision=1, spec=digest(spec), approval=q.approval_id)])
         await s.commit()
         return progress(row)
