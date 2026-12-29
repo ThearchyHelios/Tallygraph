@@ -1,20 +1,39 @@
-"""Request-local dispatch contracts shared by the Host and Harness runtime."""
+"""Explicit per-run ports for the structured harness. No ambient model or request state."""
 from __future__ import annotations
 
-from contextvars import ContextVar
-from typing import Callable
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
 
-# An optional, request-local host reservation. No model or tool can install it.
-invocation_meter: ContextVar[Callable | None] = ContextVar("structured_invocation_meter", default=None)
-# Optional host receipt for the disposition of a returned step. No arguments,
-# diagnostic text or user data are copied into the operating meter.
-invocation_decision: ContextVar[Callable | None] = ContextVar("structured_invocation_decision", default=None)
-# The caller may retain the action trace even when the public error carries
-# only the last two diagnostic entries. This does not expose model responses.
-invocation_trace: ContextVar[list | None] = ContextVar("structured_invocation_trace", default=None)
-accept_named_calls: ContextVar[bool] = ContextVar("structured_accept_named_calls", default=False)
-native_actions: ContextVar[bool] = ContextVar("structured_native_actions", default=False)
+
+@dataclass(frozen=True)
+class Dispatch:
+    meter: Callable[[Any, list], Awaitable[Any]] | None = None
+    observe: Callable[[str, dict], None] | None = None
+    call_key: Callable[[str, dict], str] | None = None
+    run_tool: Callable[[Any, str, dict, dict], Awaitable[Any]] | None = None
+    named: bool = False
+    native: bool = False
+    max_repair_attempts: int | None = None
+    max_feedback_chars: int = 480
 
 
 class Repair(ValueError):
-    """A safe diagnostic to return to the model."""
+    """Safe feedback. An optional diagnostic describes this attempt without its data."""
+
+    def __init__(self, message: str, *, diagnostic: dict | None = None, response=None):
+        super().__init__(message)
+        self.diagnostic = diagnostic
+        self.response = response
+
+
+class _LegacyMeter:
+    """Temporary no-op for W4 learning._advance's set/reset pair. Never stores a callback."""
+
+    def set(self, _meter):
+        return None
+
+    def reset(self, _token):
+        pass
+
+
+invocation_meter = _LegacyMeter()

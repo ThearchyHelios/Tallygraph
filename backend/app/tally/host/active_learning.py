@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import Field, ValidationError
 
 from ..contracts import Contract, Refusal, digest, require
+from ..v2_contracts.llm_protocol import ModelDecodeDiagnostic
 from . import agent, learning, trials
 from .learn_protocol import Grounding
 from .learning_checks import make_tools as tools_for
@@ -35,7 +36,7 @@ class Notes(Contract):
     aside: list[Aside] = Field(default_factory=list, max_length=24)
 
 
-def repair_hint(error: ValidationError) -> str:
+def proposal_diagnostic(error: ValidationError, item, *, recoverable=True) -> ModelDecodeDiagnostic:
     """Report protocol field names and constraints only. Data and dynamic keys stay private."""
     from ..tsm.knowledge import Input, Interpretation, Proposal, Relation, Test
     from .learn_protocol import Claim
@@ -58,8 +59,12 @@ def repair_hint(error: ValidationError) -> str:
             reason += " count 的 field 为 null，sum 需原列名，条件按非空分支表达"
         elif reason == "value_error" and prefix and problem["loc"][:1] == ("claims",):
             reason += " 核对 kind 和 slot，身份列用 identity，日期用 time，资料约束用 goal 或 scope，不能把字段名当 slot"
-        issues.append(f"{prefix}{path or 'object'} {reason}")
-    return "请修正候选结构，保留全部业务约束。" + " | ".join(issues)[:388]
+        issues.append((prefix + (path or "object"), reason))
+    hint = " | ".join(f"{path} {reason}" for path, reason in issues)
+    return ModelDecodeDiagnostic.model_validate({
+        **item["diagnostic"], "category": "schema_validation", "recoverable": recoverable,
+        "field_path": issues[0][0], "detail": "请修正候选结构，保留全部业务约束。" + hint[:388],
+    })
 
 
 _no_hints = ContextVar("learning_no_hints", default=False)
@@ -219,24 +224,30 @@ def candidate(state, obj, *, compile_rule=None):
 
 async def _investigate(state, turn, context, tools, finish, audit, flow=None):
     """Spend only this turn's remaining allowance and use its verified model and transport."""
-    from agentlab_harness.dispatch import invocation_meter
     from . import learn_tasks
 
+    reserve = turn.policy.reserve_reextract_steps
+
     async def next_step(stage, prompt, data, validate, *, revision=None):
-        await turn.check()
-        require(invocation_meter.get() == turn.invoke and turn.binding and turn.binding.model,
-                "consent", "查证未绑定原派发。")
-        turn.binding.verify(turn.binding.model)
         from agentlab_harness.agent import AgentProfile
         from agentlab_harness.agent.structured import run_structured
 
-        system = turn.binding.prepare(stage, prompt, revision=revision)
-        profile = AgentProfile("semantic", system_prompt=system, max_steps=1)
-        return await run_structured(profile, turn.binding.model, data, [], validate, audit["steps"])
+        await turn.check()
+        binding = turn.binding
+        binding.verify(binding.client)
+        system = binding.prepare(stage, prompt, revision=revision)
+        # Selecting evidence must still leave an amendment and its first repair.
+        spare = turn.available_steps - reserve - (2 if stage == "inquiry" else 0)
+        if spare < 1:
+            raise agent.Repair("保留剩余额度用于独立抽取。")
+        profile = AgentProfile("semantic", system_prompt=system,
+                               max_steps=min(spare, 1 + turn.policy.max_repair_attempts))
+        return await run_structured(profile, binding.client, data, [], validate, audit["steps"],
+                                    dispatch=agent.dispatch(turn))
 
     report = await learn_inquiry.inspect(state, turn)
     # A read with no budget for its follow-up cannot inform the proposal.
-    while report["actions"] and turn.steps_left >= 2 and turn.resources["remaining"]["output_tokens"] >= 6400:
+    while report["actions"] and turn.available_steps >= reserve + 3:
         visible = learn_inquiry.menu(report)
 
         async def choose(choice):
@@ -259,7 +270,14 @@ async def _investigate(state, turn, context, tools, finish, audit, flow=None):
         amended = await next_step("amend", instruction, {**context, "先前解释": state.get("proposal"),
                                                         "本次查证": response}, finish, revision=revision)
         trace["after"] = digest(amended.get("proposal"))
-        if trace["before"] == trace["after"] or not amended.get("proposal"):
+        if not amended.get("proposal"):
+            if amended.get("question"):
+                state["question"] = amended["question"]
+            report = await learn_inquiry.inspect(state, turn)
+            break
+        if trace["before"] == trace["after"]:
+            # A corrected citation or question need not change the executable rule.
+            state.update(amended)
             report = await learn_inquiry.inspect(state, turn)
             break
         for key in ("trial", "proposal", "locations", "grounding", "suggestions", "notices",
@@ -274,18 +292,23 @@ async def _investigate(state, turn, context, tools, finish, audit, flow=None):
 
 async def run(s, p, state, consent, turn):
     from langchain_core.tools import tool
-    from agentlab_harness.dispatch import accept_named_calls, invocation_meter, invocation_trace, native_actions
-    from . import learn_output, learn_tasks
+    from . import learn_tasks
     from .learning_turn import Turn
 
     # Never ask the provider or attempt a diagnostic read on an unreserved caller's behalf.
     require(isinstance(turn, Turn) and turn.record is not None and turn.binding is not None
             and turn.s is s and turn.p is p and turn.state is state and turn.consent == consent
-            and invocation_meter.get() == turn.invoke,
+            and turn.binding.turn is turn and not turn.binding.closed,
             "unreserved_turn", "未绑定本次学习的授权和用量记录，无法派发。", status=409)
+    # Begin has no pre-existing source or supplement events. Its first source
+    # entry is created by Turn.finish, from the same authorized materials.
+    require(digest(state["materials"]) == turn.input_hash and digest(state.get("answers", [])) == turn.answers_hash
+            and (not turn.fresh or (turn.kind == "begin" and state["materials"] == turn.body.materials
+                                    and not state.get("answers") and not state.get("source_log"))),
+            "unreserved_turn", "本轮材料或答复与已登记的输入不一致。", status=409)
     await turn.check()
     book = Materials(state)
-    steps = min(turn.steps_left, turn.resources["remaining"]["steps"], 6)
+    steps = min(turn.available_steps, 6)
     context = book.context(turn)
     if state.get("answers"):
         # A supplement guides another proposal. It cannot independently establish
@@ -343,7 +366,7 @@ async def run(s, p, state, consent, turn):
         flow.current = "draft"
         try:
             parsed = candidate(state, obj, compile_rule=flow.compile)
-            if "proposal" not in parsed and turn.steps_left > 0:
+            if "proposal" not in parsed and turn.steps_left > 0 and not learn_inquiry.exploratory(state, turn):
                 raise agent.Repair("单问缺少可核对的候选。请先查阅未读材料或核对获准来源，列出可试算的具体解释。")
             if parsed.get("proposal"):
                 flow.packet = obj
@@ -356,25 +379,23 @@ async def run(s, p, state, consent, turn):
             raise
         except ValidationError as error:
             flow.correct(obj)
+            diagnostic = proposal_diagnostic(error, turn.usage["models"][-1])
+            hint = diagnostic.detail[:turn.policy.max_repair_feedback_chars]
             if trace:
-                trace[-1]["repair_kind"] = "proposal_schema"
-            hint = repair_hint(error)
+                trace[-1].update(repair_kind="proposal_schema", diagnostic=diagnostic.wire())
             key = json.dumps(obj, sort_keys=True, ensure_ascii=True)
             if key in rejected:
                 if trace:
                     trace[-1].update(action="repair", reason=hint, repeated=True)
-                raise Refusal("agent_incomplete", "同一无效结构已重复提交，停止本轮修订。") from None
+                raise Refusal("agent_incomplete", "同一无效结构已重复提交，停止本轮修订。") from error
             rejected.add(key)
-            raise agent.Repair(hint) from None
+            raise agent.Repair(hint, diagnostic=diagnostic.wire()) from error
         except agent.Repair:
             flow.correct(obj, ambiguous=not isinstance(obj, dict) or "variants" not in obj)
             raise
 
     trace = []
-    token = invocation_trace.set(trace)
-    protocol = accept_named_calls.set(True)
-    native = turn.binding.output["format"] == learn_output.TOOLS
-    calls = native_actions.set(native)
+    native = turn.binding.mode.startswith("native_tools_")
     try:
         if steps <= 0:
             raise Refusal("agent_incomplete", "本任务模型步骤已用尽。")
@@ -385,18 +406,24 @@ async def run(s, p, state, consent, turn):
             available = available[:1]
         instruction = learn_tasks.prompt("rules", structured=turn.binding.output["status"] == "declared")
         prompt = turn.binding.prepare("proposal", instruction, available)
-        answer, audit = await agent.ask(s, p, consent, prompt, context, finish, tools=available, steps=steps)
+        answer, audit = await agent.ask(s, p, consent, prompt, context, finish, tools=available, steps=steps,
+                                        turn=turn, trace=trace)
         state.update(answer, audit=audit)
-        if state.get("proposal", {}).get("roster") and turn.resources["remaining"]["reads"]:
-            state["trial"] = await trials.evaluate(s, p, state, turn)
+        proposal = state.get("proposal") or {}
+        if proposal.get("roster") and turn.resources["remaining"]["reads"]:
+            # Let a consented native contrast use the existing select_evidence
+            # menu. Eager evaluation otherwise consumes its handle before inquiry.
+            contrast = (native and turn.share_values and turn.share_trial and len(proposal["variants"]) > 1
+                        and turn.available_steps >= turn.policy.reserve_reextract_steps + 3)
+            if not contrast or not any(a["kind"] == "trial" for a in (await learn_inquiry.inspect(state, turn))["actions"]):
+                state["trial"] = await trials.evaluate(s, p, state, turn)
         try:
             report = await _investigate(state, turn, context, tools, finish, audit, flow)
         except agent.Repair:
             report = await learn_inquiry.inspect(state, turn)
-            report.update(ask=False, question="", stop="inquiry_incomplete")
+            report["stop"] = "inquiry_incomplete"
         state["inquiry"] = {k: v for k, v in report.items() if k != "actions"}
-        # The question offered to the operator must be supported by a controlled contrast.
-        state["question"] = report["question"] if report["ask"] else ""
+        state["question"] = report["question"]
         if state.get("proposal"):
             from .learn_reextract import collect
             await collect(state, turn)
@@ -407,10 +434,6 @@ async def run(s, p, state, consent, turn):
         state.update(audit={"error": exc.code, "steps": trace or exc.details.get("diagnostics", [])},
                      question="", progress=dict(status="error", reason="未取得完整的结构化提议。",
                                                 resume="核实剩余额度和接入后补充材料。"))
-    finally:
-        native_actions.reset(calls)
-        accept_named_calls.reset(protocol)
-        invocation_trace.reset(token)
     state["retrievals"] = book.calls
     flow.record()
     state["hint_receipt"] = dict(version=1, enabled=book.hints, search_ranking=book.ranked,

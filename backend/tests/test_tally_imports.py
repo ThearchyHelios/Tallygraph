@@ -57,14 +57,16 @@ assert any(route.path.endswith("/examples/factory") for route in tally.router.ro
     assert not (tmp_path / ".secret_key").exists()
 
 
-def test_host_and_runtime_share_dispatch_state():
+def test_host_and_runtime_share_ports_without_ambient_state():
     from app.tally.host import agent
     from agentlab_harness import dispatch
     from agentlab_harness.agent import structured
 
     assert agent.Repair is structured.Repair is dispatch.Repair
-    for name in ("invocation_meter", "invocation_trace", "invocation_decision", "accept_named_calls"):
-        assert getattr(structured, name) is getattr(dispatch, name)
+    assert agent.Dispatch is structured.Dispatch is dispatch.Dispatch
+    assert not hasattr(dispatch.invocation_meter, "get")
+    for name in ("invocation_trace", "invocation_decision", "accept_named_calls", "native_actions"):
+        assert not hasattr(structured, name) and not hasattr(dispatch, name)
 
 
 def test_missing_credential_store_still_blocks_real_resolution(monkeypatch):

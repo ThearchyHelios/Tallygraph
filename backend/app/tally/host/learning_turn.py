@@ -24,9 +24,11 @@ from app.db.models_tally import TallyLearningAction as Action, TallyStudy
 
 from ..contracts import Refusal, digest, require
 from ..editions import LEARNING_METHOD
+from ..v2_contracts.llm_protocol import LearningModelClient, ModelDecodeDiagnostic, ProtocolPolicy
+from ..v2_contracts.tse_plan import ExecutionRequestV2
 from . import agent, learn_output, learn_step_metrics
 from .access import identity, manager, validate_actor
-from .learn_guard_models import Binding, account, endpoint, known_cost, token_count
+from .learn_guard_models import Binding, endpoint, known_cost, token_count
 from .learn_guard_reads import ReadMeter, current_read
 
 
@@ -168,7 +170,12 @@ def revision_slot(actor, uid, revision):
 
 
 class Turn:
-    def __init__(self, s, p, state, row, body, kind):
+    def __init__(self, s, p, state, row, body, kind, *, client: LearningModelClient | None = None,
+                 policy: ProtocolPolicy | None = None, execution_request: ExecutionRequestV2 | None = None):
+        self.client = client
+        self.policy = policy or ProtocolPolicy()
+        self.execution_request = execution_request
+        self.read_meter = None
         self.s, self.p, self.state, self.body = s, p, state, body
         self.fresh = row is None
         self.uid = new_id() if self.fresh else row.id
@@ -237,30 +244,31 @@ class Turn:
                 "outcome_unknown", "仍有未确认的外部调用，请核对操作记录。", status=409)
 
     @contextmanager
-    def model_scope(self):
-        from app.providers.factory import model_resolver
-        from agentlab_harness.dispatch import invocation_decision
+    def model_scope(self, *, client: LearningModelClient | None = None):
         from langsmith import tracing_context
 
-        require(self.consent and self.binding is None, "consent", "无法建立模型授权。")
+        require(self.consent and self.binding is None and self.record is not None, "consent", "无法建立模型授权。")
+        if client is not None:
+            self.client = client
         self.binding = Binding(self)
-        token = model_resolver.set(self.binding.resolve)
-        observer = invocation_decision.set(self.decision)
+        # Consent never authorizes a separate tracing service to receive messages.
         try:
-            # A model grant does not include transferring prompts or tool
-            # results to an independently configured tracing service.
             with tracing_context(enabled=False):
-                yield
+                yield self.binding
         finally:
-            invocation_decision.reset(observer)
-            model_resolver.reset(token)
+            self.binding.close()
 
-    def decision(self, action):
-        from agentlab_harness.dispatch import invocation_trace
-
+    def decision(self, action, event):
+        if not self.usage["models"]:
+            return
         item = self.usage["models"][-1]
-        trace = invocation_trace.get()
-        learn_step_metrics.decision(item, action, trace[-1] if trace else {})
+        if "decision" not in item:
+            learn_step_metrics.decision(item, action, event)
+
+    @property
+    def available_steps(self):
+        left = self.resources["remaining"]
+        return min(self.steps_left, left["steps"], left["output_tokens"] // 3200) if left["seconds"] else 0
 
     @property
     def resources(self):
@@ -412,19 +420,18 @@ class Turn:
             await self.persist("unknown" if uncertain else "failed", release=not uncertain)
         finally:
             if self.binding:
-                await self.binding.close()
+                self.binding.close()
         if isinstance(exc, Refusal):
             exc.details.update(action=self.action_id, outcome="unknown" if uncertain else "failed")
 
     @_exclusive
     async def invoke(self, model, messages):
-        from app.providers.factory import MeteredInputs, single_dispatch
-
         self.settled()
         await self.check()
-        remaining = self.resources["remaining"]
-        require(self.steps_left and remaining["steps"] and remaining["output_tokens"] >= 3200,
-                "step_budget", "学习模型预算耗尽。")
+        require(self.binding and messages, "consent", "模型未绑定本次授权。")
+        self.binding.verify(model)
+        require(self.available_steps > 0, "step_budget", "学习模型预算耗尽。",
+                diagnostic=ModelDecodeDiagnostic(category="budget_exhausted").wire())
         self.steps_left -= 1
         prior = self.usage["models"]
         correction = prior[-1].get("decision") == "repair" if prior else getattr(self.body, "retry_format", False)
@@ -434,35 +441,21 @@ class Turn:
         self.usage["models"].append(item)
         await self.persist()
         started = monotonic()
-        token = single_dispatch.set(True)
         try:
             await self.check()
             async with asyncio.timeout(max(0, (self.deadline - utcnow()).total_seconds())):
-                if self.binding:
-                    value = await self.binding.invoke(model, messages, item)
-                else:
-                    # Preserve direct, data-free meter exercises. Never pass a
-                    # prompt or a Harness invocation to an unbound instance.
-                    from agentlab_harness.dispatch import invocation_meter
-                    from langchain_core.language_models.chat_models import BaseChatModel
-                    require(type(messages) is list and not messages and invocation_meter.get() is None
-                            and (not isinstance(model, BaseChatModel) or isinstance(model, MeteredInputs)),
-                            "consent", "模型未绑定本次授权。")
-                    item["dispatched"] = True
-                    value = await model.ainvoke(messages)
-            item["returned"] = True
-            account(item, value)
-            if self.binding:
-                value = self.binding.decode(value, item)
+                value = await self.binding.invoke(model, messages, item)
             item.update(complete=True, status="received")
             await self.check()
         except BaseException as exc:
             uncertain = item["dispatched"] and not item.get("returned")
-            item.update(status="unknown" if uncertain else "refused", code=_failure(exc))
+            if uncertain:
+                item.setdefault("diagnostic", ModelDecodeDiagnostic(category="uncertain_dispatch").wire())
+            code = item.get("format_status") if isinstance(exc, agent.Repair) else _failure(exc)
+            item.update(status="unknown" if uncertain else "refused", code=code)
             item.setdefault("complete", None if uncertain else False)
             raise
         finally:
-            single_dispatch.reset(token)
             item["ms"] = round((monotonic() - started) * 1000)
             await self.persist()
         return value
@@ -495,27 +488,17 @@ class Turn:
         if self.binding and models and models[-1]["status"] == "received":
             automatic = kind == "trial" and models[-1].get("stage") in ("proposal", "amend")
             item.update(model_step=len(models), origin="automatic" if automatic else "requested")
-        evidence_tag, selected = tag, None
+        evidence_tag = tag
         if kind == "trial":
             # Default trials prove their resolved period, never the reverse.
-            # A single confirmed choice can point to an earlier complete pair.
             for r in (r for u in self._cache_history() for r in u["reads"]
                       if r["status"] == "received"):
                 if r["key"] == tag or r.get("resolved") == tag:
                     evidence_tag = r["key"]
                     break
-                if tag in r.get("choices", {}):
-                    evidence_tag, selected = r["key"], r["choices"][tag]
-                    break
         cached = await self.cached(evidence_tag)
         if cached is not None:
             value = cached["value"]
-            if selected is not None:
-                from .trials import single_result
-                require(cached.get("choices", {}).get(tag) == selected, "invalid_evidence",
-                        "历史选择与当前试算依据不一致。")
-                value = single_result(value, selected)
-                item.update(option=selected, original=cached["digest"])
             await self.check()
             item.update(status="reused", source=cached["source"], digest=digest(value), adopted=True, complete=True)
             self.usage["reads"].append(item)
@@ -529,6 +512,7 @@ class Turn:
         await self.persist()
         started = monotonic()
         meter = ReadMeter(self, item)
+        self.read_meter = meter
         token = current_read.set(meter)
         try:
             await self.check()
@@ -548,22 +532,15 @@ class Turn:
             raise
         finally:
             current_read.reset(token)
+            self.read_meter = None
             item["ms"] = round((monotonic() - started) * 1000)
             if not item["adopted"]:
                 await self.persist()
         period = (value.get("feedback") or {}).get("period")
         if kind == "trial" and key.get("period") is None and period:
             item["resolved"] = tag_for({**key, "period": period})
-        self.memo[tag] = dict(source=self.action_id, digest=item["digest"], value=deepcopy(value))
-        if kind == "trial" and self.pinned and key.get("choices") and period:
-            base = {k: v for k, v in key.items() if k != "choices"}
-            aliases = {}
-            for i, rule in key["choices"].items():
-                entry = value["feedback"]["results"][int(i)]
-                if entry.get("value") is not None and entry.get("proof", {}).get("complete") is True:
-                    aliases[tag_for({**base, "rule": rule})] = int(i)
-                    aliases[tag_for({**base, "rule": rule, "period": period})] = int(i)
-            item["choices"] = self.memo[tag]["choices"] = aliases
+        if item["complete"]:
+            self.memo[tag] = dict(source=self.action_id, digest=item["digest"], value=deepcopy(value))
         await self.persist()
         return value
 
@@ -600,7 +577,7 @@ class Turn:
     @_exclusive
     async def finish(self, state):
         if self.binding:
-            await self.binding.close()
+            self.binding.close()
         await self.check()
         self.settled()
         modeling = self.kind != "trial" and not getattr(self.body, "selection", None)

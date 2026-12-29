@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import re
 
 from ..contracts import Refusal, digest, require
 from ..editions import LEARNING_METHOD
@@ -33,29 +34,35 @@ _ANSWER = {"action", "actor", "kind", "prior_head", "revision", "response", "ans
 
 
 def _raw_answer(entry):
-    # No free-form answer to a proposed choice or a model-generated question can be forwarded safely.
+    # A human supplement may name a range, set or column with brackets.
+    # Exclude serialized draft/tool envelopes, not punctuation in business text.
     if (type(entry) is not dict or entry.keys() != _ANSWER or entry["kind"] != "supplement"
-            or entry["answer_kind"] != "fact" or entry["issue_id"] or entry["scope"]
+            or entry["answer_kind"] not in ("fact", "correction", "unspecified")
             or type(entry["response"]) is not str or not entry["response"].strip()):
         return False
-    # Withhold embedded, partial and fenced structures as well as standalone objects.
-    return not set("{}[]").intersection(entry["response"])
+    return not re.search(r'"(?:proposal|variants|grounding|tool_calls|tool|mandate|trial|action_id)"\s*:',
+                         entry["response"])
 
 
 def _withheld(state):
     chain = state.get("learning_events", [])
     withheld = []
     for i, entry in enumerate(state.get("answers", [])):
-        revision = entry.get("revision")
+        revision = entry.get("revision") if isinstance(entry, dict) else None
         if not _raw_answer(entry) or type(revision) is not int or not 2 <= revision <= len(chain) + 1:
             withheld.append(i)
             continue
-        prior = chain[:revision - 1]
-        if (prior[-1]["head"] != entry["prior_head"] or prior[-1]["actor_id"] != entry["actor"]
-                or any(any(event["payload"].get(k) for k in
-                           ("proposal", "question", "mandate", "inquiry", "trial", "notices", "base",
-                            "independent_extraction"))
-                       for event in prior)):
+        prior = chain[revision - 2]
+        # Withhold a verbatim echo of a prior generated label or question,
+        # without disqualifying unrelated human facts from the same revision.
+        payload = prior["payload"]
+        proposal = payload.get("proposal") or {}
+        labels = [proposal.get("name"), payload.get("question"),
+                  *(v.get("meaning") for v in proposal.get("variants", []))]
+        copied = any(label and label not in state["materials"] and label in entry["response"]
+                     for label in labels)
+        if (prior["head"] != entry["prior_head"] or prior["actor_id"] != entry["actor"]
+                or prior["revision"] != revision - 1 or copied):
             withheld.append(i)
     return withheld
 
@@ -63,7 +70,7 @@ def _withheld(state):
 def _messages(state, mode, withheld):
     """Project inputs explicitly. No draft, history, identifiers, partial page or tool menu."""
     prompt = PROMPT + (_NATIVE if mode == "json_schema" else "")
-    if mode == learn_output.TOOLS:
+    if mode in learn_output.NATIVE:
         prompt = _SUBMIT
     if state.get("observed_only"):
         prompt += "\n仅可描述可见的实收范围，roster 只能为 null。"
@@ -129,7 +136,7 @@ def check_dispatch(turn, item, payload, url, headers):
     allowed = {"model", "messages", "input", "system", "temperature", "max_tokens", "max_completion_tokens",
                "max_output_tokens", "stream", "n", "response_format", "reasoning_effort", "thinking",
                "enable_thinking", "chat_template_kwargs", "output_config"}
-    if item["format"] == learn_output.TOOLS:
+    if item["format"] in learn_output.NATIVE:
         valid &= item.get("menu") == ["submit_proposal"]
         allowed.update(("tools", "tool_choice", "parallel_tool_calls"))
     valid &= (payload.keys() <= allowed and payload.get("temperature", 0) == 0
@@ -189,7 +196,7 @@ def _store(state, turn, status, reason, *, step=None, withheld=(), second=None):
                   positions=second["locations"] if second else None,
                   notices=second.get("notices", []) if second else [],
                   grounding=second.get("grounding") if second else None)
-    if status == "compared" and record["output"]["format"] == learn_output.TOOLS:
+    if status == "compared" and record["output"]["format"] in learn_output.NATIVE:
         record["native"] = _native_receipt(turn.usage["models"])
     record["version"] = _version(state, record)
     state["independent_extraction"] = record
@@ -198,7 +205,6 @@ def _store(state, turn, status, reason, *, step=None, withheld=(), second=None):
 
 async def collect(state, turn):
     """One independent request under the existing destination, lease, step and token budget."""
-    from agentlab_harness.dispatch import invocation_meter, invocation_trace
     from langchain_core.messages import HumanMessage, SystemMessage
     from pydantic import ValidationError
     from . import active_learning
@@ -207,12 +213,12 @@ async def collect(state, turn):
     turn.settled()
     models = turn.usage["models"]
     binding = turn.binding
-    require(state is turn.state and invocation_meter.get() == turn.invoke and binding and binding.model
+    require(state is turn.state and binding and binding.client
             and models and not any(m.get("stage") == "independent" for m in models)
             and digest(state["materials"]) == turn.input_hash
             and digest(state.get("answers", [])) == turn.answers_hash,
             "consent", "独立抽取必须使用本轮授权且只能进行一次。")
-    binding.verify(binding.model)
+    binding.verify(binding.client)
     if not any(m.get("stage") in ("proposal", "amend") and m.get("decision") == "submit"
                and m.get("adopted") and m.get("dispatched") is True for m in models):
         return _store(state, turn, "not_run", "primary_missing")
@@ -237,11 +243,11 @@ async def collect(state, turn):
         return _store(state, turn, "not_run", "context_limit", withheld=withheld)
     step = len(models) + 1
     try:
-        message = await turn.invoke(binding.model, [SystemMessage(content=prompt), HumanMessage(content=data)])
-    except Exception:
+        message = await turn.invoke(binding.client, [SystemMessage(content=prompt), HumanMessage(content=data)])
+    except Exception as exc:
         # A scope change, an uncertain dispatch or a failed checkpoint still aborts the whole turn.
         if len(models) == step and models[-1]["status"] == "unknown":
-            raise Refusal("outcome_unknown", "独立抽取结果未明，请核对原操作记录。", status=409) from None
+            raise Refusal("outcome_unknown", "独立抽取结果未明，请核对原操作记录。", status=409) from exc
         if (len(models) != step or models[-1]["status"] != "refused" or not models[-1].get("returned")
                 or models[-1].get("code") in ("consent", "expired_turn", "scope_changed", "time_exhausted")):
             raise
@@ -249,11 +255,7 @@ async def collect(state, turn):
         return _store(state, turn, "failed", "model_refused", step=step, withheld=withheld)
 
     event = dict(step=step, action="independent")
-    trace = invocation_trace.get()
-    if trace is not None:
-        trace.append(event)
-    if state["audit"]["steps"] is not trace:
-        state["audit"]["steps"].append(event)
+    state["audit"]["steps"].append(event)
     try:
         require(not message.tool_calls and not message.invalid_tool_calls and not message.additional_kwargs.get("refusal")
                 and not message.additional_kwargs.get("function_call"), "model_protocol_invalid", "独立抽取不允许工具操作。")
@@ -265,9 +267,12 @@ async def collect(state, turn):
         event["repair_kind"] = ("source_binding" if isinstance(exc, active_learning._SourceMismatch)
                                 else "json_syntax" if getattr(exc, "code", None) == "model_json_invalid"
                                 else "protocol")
-        turn.decision("refused")
+        if isinstance(exc, ValidationError):
+            diagnostic = active_learning.proposal_diagnostic(exc, models[-1], recoverable=False)
+            event.update(repair_kind="proposal_schema", diagnostic=diagnostic.wire())
+        turn.decision("refused", event)
         return _store(state, turn, "failed", "invalid_extraction", step=step, withheld=withheld)
-    turn.decision("submit")
+    turn.decision("submit", event)
     models[-1]["extraction"] = digest([parsed["proposal"], parsed["locations"], parsed["notices"],
                                        parsed.get("grounding")])
     _store(state, turn, "compared", "", step=step, withheld=withheld, second=parsed)
@@ -408,7 +413,7 @@ def verify(event, usage):
             return False
         item = models[-1]
         mode = record["output"]["format"]
-        if mode == learn_output.TOOLS and (
+        if mode in learn_output.NATIVE and (
                 item["menu"] != ["submit_proposal"] or item["function"] != "submit_proposal"
                 or not item["native_call"] or not item["native_messages"] or item["repeated"] is not False
                 or record["native"] != _native_receipt(models)):
@@ -432,9 +437,9 @@ def verify(event, usage):
                     and item["extraction"] == digest([record["second"], record["positions"], record["notices"],
                                                       record["grounding"]])
                     and item.get("schema") == record["schema"]
-                    and (mode not in ("json_schema", learn_output.TOOLS) or item["schema"])
-                    and item["format_status"] == {learn_output.TOOLS: "tool_checked",
-                                                  "json_schema": "schema_checked", "json_object": "object_checked",
-                                                  "prompt": "prompt_checked"}[mode])
+                    and (mode not in ("json_schema", *learn_output.NATIVE) or item["schema"])
+                    and item["format_status"] == ("tool_checked" if mode in learn_output.NATIVE else
+                        {"json_schema": "schema_checked", "json_object": "object_checked",
+                         "prompt_validated": "prompt_checked"}[learn_output.protocol(mode)]))
     except _ERRORS:
         return False

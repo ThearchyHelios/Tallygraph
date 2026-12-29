@@ -1208,14 +1208,15 @@ async def test_distinct_predicate_disjunction_is_not_an_enumeration(app):
 
 @pytest.mark.asyncio
 async def test_six_rejected_replies_remain_individually_auditable(app):
-    from agentlab_harness.agent.structured import invocation_trace
-
     current = await app.start(actions=[blocked_tool()]*6)
     failed(current)
     assert [row["step"] for row in current.view["audit"]["steps"]] == list(range(1, 7))
     assert steps(current) == ["repair"]*6 and not app.reads
     assert len(app.trace) == 6 and all(m["decision"] == "repair" and not m["adopted"] for m in app.trace)
-    assert invocation_trace.get() is None
+    for attempt, step in zip(app.trace, current.view["audit"]["steps"], strict=True):
+        assert attempt["repair_kind"] == step["repair_kind"] == "protocol"
+        for field in ("input_tokens", "output_tokens"):
+            assert attempt["diagnostic"][field] == step[field]
 
 
 @pytest.mark.asyncio
@@ -1264,8 +1265,6 @@ async def test_a_named_boundary_requires_an_independent_operator_match(app, oper
 
 @pytest.mark.asyncio
 async def test_named_calls_are_scoped_to_one_authorized_action_per_step(app):
-    from agentlab_harness.agent.structured import accept_named_calls
-
     actions = [{"retrieve": [{"query": "范围"}, {"query": "条件"}]},
                {"profile": {"columns": ["score"], "table": "T1"}, "question": "?"},
                {"tool": "profile", "args": {"columns": ["score"], "table": "T1"}, "extra": True},
@@ -1276,7 +1275,8 @@ async def test_named_calls_are_scoped_to_one_authorized_action_per_step(app):
     assert [r["kind"] for r in app.reads] == ["probe", "trial"]
     assert result.view["probes"][0]["args"] == {"table": "T1", "columns": ["score"]}
     assert probe(result)["score"]["distinct"] == 4 and len(result.view["retrievals"]) == 1
-    assert not accept_named_calls.get()
+    from agentlab_harness.dispatch import Dispatch
+    assert not Dispatch().named
 
 
 @pytest.mark.asyncio
@@ -2100,7 +2100,7 @@ async def test_control_mapping_must_be_sourced_checked_and_proposed(app, case):
         expected[0]["seq"] = None
     first = await app.start(stub, text=text, expected=expected, separate=case == "different_source",
                             spare=case == "multiple")
-    assert gap(first, "missing_roster") and not first.view["question"] and not app.reads
+    assert gap(first, "missing_roster") and first.view["question"] == stub["question"] and not app.reads
     assert first.state["proposal"]["roster"] is None and "trial" not in first.state
     tables = first.state["tables"]
     assert (tables["T1"]["source_id"] != tables["T2"]["source_id"]) == (case == "different_source")

@@ -137,7 +137,9 @@ async def test_original_unselected_offer_remains_recheckable_but_unsigned(isolat
 
 async def test_no_remaining_step_is_explicit_missing_evidence(isolated, wire):
     t = isolated
-    wire.responses.extend([reply("{" + str(i)) for i in range(5)] + [plain(t), plain(t)])
+    # Valid, distinct tool calls can still use the primary turn's full allowance.
+    wire.responses.extend([reply(json.dumps(dict(tool="retrieve", args=dict(offset=i)))) for i in range(5)]
+                          + [plain(t), plain(t)])
     state, event, usage = await begin(t)
     result = learn_reextract.review(state)
     assert len(wire.requests) == 6 and state["resources"]["remaining"]["steps"] > 0
@@ -217,6 +219,7 @@ async def test_invalid_second_reply_cannot_repair_or_replace_first(isolated, wir
 
 @pytest.mark.parametrize(("prior_proposal", "response", "forward"), [
     (True, "PRIVATE_CHOICE 采用前一版本", False),
+    (True, "按日 [0,24) 核对 {实际} 记录", True),
     (False, '{"proposal":{"name":"PRIVATE_CHOICE"}}', False),
     (False, '补充原件 {"proposal":{"name":"PRIVATE_CHOICE"}}', False),
     (False, "补充原始资料，按天核对", True),

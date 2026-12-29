@@ -1,20 +1,18 @@
-"""A single host-approved model instance and its final SDK request.
-
-Only the learning host installs this resolver. The model never receives the
-consent object, and neither credentials nor request/response bodies enter the
-operational receipts.
-"""
+"""Destination-bound, single-dispatch learning client and host receipt adapter."""
 from __future__ import annotations
 
 import json
 import math
 import os
+from types import MappingProxyType
 from urllib.parse import urlsplit
 
 import httpx2
 
-
 from ..contracts import Refusal, digest, require
+from ..v2_contracts.llm_protocol import (
+    LearningModelClient as ClientPort, ModelCallSpec, ModelDecodeDiagnostic, ModelResponseEnvelope,
+)
 from . import learn_output
 
 _DEFAULTS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com"}
@@ -39,8 +37,8 @@ def endpoint(row):
                 and base.isascii() and all(32 < ord(c) < 127 for c in base)
                 and "//" not in parsed.path and not {".", ".."}.intersection(parsed.path.split("/")),
                 "consent", _CONSENT)
-    except (ValueError, httpx2.InvalidURL):
-        raise Refusal("consent", _CONSENT) from None
+    except (ValueError, httpx2.InvalidURL) as exc:
+        raise Refusal("consent", _CONSENT) from exc
     return str(url).rstrip("/")
 
 
@@ -58,55 +56,172 @@ def _raw_usage(data):
         return {}
     return {k: token_count(usage[k]) for k in (
         "prompt_tokens", "completion_tokens", "input_tokens", "output_tokens",
-        "total_tokens", "cache_read_input_tokens", "cache_creation_input_tokens") if k in usage}
+        "total_tokens", "cache_read_input_tokens", "cache_creation_input_tokens") if usage.get(k) is not None}
 
 
-def account(item, message):
-    """Keep reported usage even when a later scope, shape or budget check fails."""
-    usage = getattr(message, "usage_metadata", None) or {}
-    metadata = getattr(message, "response_metadata", None) or {}
-    require(isinstance(usage, dict) and isinstance(metadata, dict),
-            "model_usage", "模型用量回执无效。")
-    details = usage.get("output_token_details")
-    price = metadata.get("response_cost")
-    if known_cost(price):
-        item["cost"] = price
-    item["reasoning"] = token_count(details.get("reasoning")) if isinstance(details, dict) else None
-    for name in ("input_tokens", "output_tokens"):
-        # SDKs may substitute zero for absent counters. Preserve unknowns.
-        if "raw_usage" not in item:
-            item[name] = token_count(usage.get(name))
-        elif item.get(name) is not None and token_count(usage.get(name)) is not None:
-            item[name] = max(item[name], usage[name])
-    stop = metadata.get("finish_reason") or metadata.get("stop_reason") or metadata.get("status")
-    item["truncated"] = stop in ("length", "max_tokens", "incomplete", "model_context_window_exceeded")
-    require(not item.get("truncated"), "model_truncated", "模型回复被截断，不能作为完整结果使用。")
-    require(stop in (None, "end_turn", "stop", "stop_sequence", "completed")
-            or (stop == "tool_calls" and item.get("format") == learn_output.TOOLS),
-            "model_incomplete", "模型未返回可采用的完整结果。")
-    require(not any(n is None for n in item.get("raw_usage", {}).values())
-            and all(usage.get(k) is None or token_count(usage[k]) is not None for k in ("input_tokens", "output_tokens")),
-            "model_usage", "模型用量回执无效。")
-    require((item.get("output_tokens") or 0) <= 3200, "model_budget", "模型返回用量超限。")
+def _compact(data):
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _wire_message(message):
+    roles = {"system": "system", "human": "user", "ai": "assistant", "tool": "tool"}
+    out = dict(role=roles[message.type], content=message.content)
+    if message.type == "tool":
+        out["tool_call_id"] = message.tool_call_id
+    elif message.type == "ai":
+        replay = message.additional_kwargs.get("reasoning_payload") or {}
+        require(replay.keys() <= {"reasoning_content", "reasoning", "reasoning_details"}, "consent", _CONSENT)
+        out.update(replay)
+        if message.tool_calls:
+            call, = message.tool_calls
+            out["tool_calls"] = [dict(type="function", id=call["id"],
+                                      function=dict(name=call["name"], arguments=_compact(call["args"])))]
+    return out
+
+
+def _schema_name(stage):
+    return {"propose": "proposal", "select_evidence": "inquiry", "reextract": "independent",
+            "revise_rules": "amend", "revise_fields": "amend"}.get(stage, stage)
+
+
+def _request(spec, kind):
+    from app.providers.factory import learning_options
+
+    options = learning_options(kind, spec.destination_model, spec.thinking, spec.temperature)
+    allowed = {"temperature", *spec.policy.allowed_extra_body_keys}
+    if kind == "anthropic":
+        allowed.add("output_config")
+    require(options.keys() <= allowed, "consent", _CONSENT)
+    messages = spec.messages
+    payload = dict(model=spec.destination_model, messages=messages, **options)
+    if kind == "anthropic":
+        require(spec.mode == "prompt_validated", "model_format_unsupported", _CONSENT)
+        payload["max_tokens"] = spec.max_tokens
+        if messages[0]["role"] == "system":
+            payload.update(system=messages[0]["content"], messages=messages[1:])
+    else:
+        payload["max_completion_tokens" if kind == "openai" else "max_tokens"] = spec.max_tokens
+        if spec.mode in learn_output.NATIVE:
+            payload.update(tools=spec.tools, tool_choice=spec.tool_choice, parallel_tool_calls=False)
+        elif spec.mode == "json_schema":
+            schema = dict(name="learning_" + _schema_name(spec.stage), strict=True, schema=spec.output_schema)
+            payload["response_format"] = dict(type="json_schema", json_schema=schema)
+        elif spec.mode == "json_object":
+            payload["response_format"] = dict(type="json_object")
+    return payload
+
+
+def _failed(category, field, *, usage=None, detail="", recoverable=False):
+    usage = usage or {}
+    diagnostic = ModelDecodeDiagnostic(category=category, field_path=field, detail=detail,
+                                       recoverable=recoverable,
+                                       input_tokens=usage.get("input_tokens", usage.get("prompt_tokens")),
+                                       output_tokens=usage.get("output_tokens", usage.get("completion_tokens")))
+    return ModelResponseEnvelope(ok=False, diagnostic=diagnostic)
+
+
+class LearningModelClient:
+    """A single provider, no SDK retries, ambient credentials, cookies or redirects.
+
+    Optional callbacks checkpoint the exact outbound request and the raw usage
+    for the host. Neither callback is obtained from the model or its messages.
+    """
+
+    def __init__(self, row, *, before_send=None, received=None):
+        from app.providers.factory import learning_key
+
+        self.base_url, self.model, self.kind = endpoint(row), row.default_model, row.kind
+        key = learning_key(row)
+        self.keyless = key is None
+        headers = {}
+        if self.kind == "anthropic":
+            headers["anthropic-version"] = "2023-06-01"
+        if key:
+            if self.kind == "anthropic" and (row.extra or {}).get("auth_style") != "bearer":
+                headers["x-api-key"] = key
+            else:
+                headers["authorization"] = "Bearer " + key
+        self.headers = MappingProxyType(headers)
+        self.before_send, self.received = before_send, received
+
+    async def invoke(self, spec: ModelCallSpec) -> ModelResponseEnvelope:
+        require(spec.destination_model == self.model and spec.endpoint_url == self.base_url
+                and spec.keyless == self.keyless, "consent", _CONSENT)
+        anthropic = self.kind == "anthropic"
+        url = self.base_url + ("/v1/messages" if anthropic else "/chat/completions")
+        payload = _request(spec, self.kind)
+        expected = digest(payload)
+        dispatched = False
+
+        async def check(request):
+            nonlocal dispatched
+            try:
+                body = json.loads(request.content, object_pairs_hook=learn_output._unique,
+                                  parse_constant=learn_output._invalid_constant)
+                matches = digest(body) == expected
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise Refusal("consent", _CONSENT) from exc
+            auth = {"authorization", "x-api-key", "api-key", "cookie", "proxy-authorization",
+                    "openai-organization", "openai-project"}
+            require(not dispatched and matches and request.method == "POST" and str(request.url) == url
+                    and request.headers.get("host") == request.url.netloc.decode("ascii")
+                    and not (self.keyless and auth.intersection(request.headers))
+                    and all(request.headers.get_list(k) == ([self.headers[k]] if k in self.headers else [])
+                            for k in auth), "consent", _CONSENT)
+            if self.before_send:
+                await self.before_send(body, url, request.headers)
+            dispatched = True
+
+        try:
+            async with httpx2.AsyncClient(trust_env=False, follow_redirects=False, timeout=spec.timeout_s,
+                                          event_hooks={"request": [check]}) as client:
+                response = await client.post(url, headers=self.headers, json=payload)
+        except (httpx2.HTTPError, OSError, TimeoutError):
+            # Nothing after the dispatch checkpoint can prove non-delivery.
+            return _failed("uncertain_dispatch" if dispatched else "transport_error", "request")
+        try:
+            data = json.loads(response.content, object_pairs_hook=learn_output._unique,
+                              parse_constant=learn_output._invalid_constant)
+        except (ValueError, TypeError, RecursionError):
+            data = None
+        usage = _raw_usage(data) if isinstance(data, dict) else {}
+        if self.received:
+            self.received(response.status_code, usage)
+        if not 200 <= response.status_code < 300:
+            error = data.get("error") if isinstance(data, dict) else None
+            param = error.get("param") if isinstance(error, dict) else None
+            rejected = ("tools", "tool_choice", "parallel_tool_calls") if spec.mode in learn_output.NATIVE else (
+                "response_format",)
+            return _failed("transport_error", param if param in rejected else "http", usage=usage)
+        if not isinstance(data, dict):
+            return _failed("json_syntax", "response", recoverable=True)
+        if anthropic:
+            from .learn_reextract import response_text
+
+            text = response_text(data, True)
+            data = dict(model=data.get("model"), choices=[dict(finish_reason=data.get("stop_reason"),
+                                                              message=dict(role="assistant", content=text))])
+        return learn_output.decode_response(spec, data, usage=usage)
 
 
 class Binding:
-    """One resolver per turn, no shared client, response cache, proxy or redirects."""
+    """Prepare each host-approved menu and account for each model attempt separately."""
 
     def __init__(self, turn):
         self.turn = turn
-        self.model = self.client = self.item = self.blocked = None
         self.output = dict(turn.usage["learning_output"])
-        self.stage = self.contract = self.expected = self.returned = None
-        self.native = None
-        self.keyless = False
+        self.mode = learn_output.protocol(self.output["format"])
+        self.stage = "proposal"
+        self.contract = self.native = None
+        self.client: ClientPort | None = None
+        self.closed = False
 
     def prepare(self, stage, prompt, tools=(), *, revision=None):
         """Only the host can select a stage and enumerate its permitted actions."""
         self.stage = stage
-        require(revision is None or (stage == "amend" and self.output["format"] == learn_output.TOOLS),
+        require(revision is None or (stage == "amend" and self.mode in learn_output.NATIVE),
                 "consent", _CONSENT)
-        if self.output["format"] == learn_output.TOOLS:
+        if self.mode in learn_output.NATIVE:
             from .learn_native import Menu
             self.native = Menu(self.turn, stage, tools)
             if revision:
@@ -129,219 +244,163 @@ class Binding:
             "下方工具目录仅说明用途和参数。若示例或目录的格式不同，最终以本轮 JSON Schema 为准。"
         )
 
-    async def resolve(self, session, spec):
-        from app.providers import factory
-
-        turn = self.turn
-        row = await turn.check()
-        require(session is turn.s and row and spec.provider == row.id and spec.model == row.default_model
-                and spec.max_retries == 0 and spec.max_tokens == 3200 and self.client is None
-                and factory.model_resolver.get() == self.resolve,
-                "consent", _CONSENT)
+    async def resolve(self) -> ClientPort:
+        row = await self.turn.check()
+        require(self.client is None and row and not self.closed, "consent", _CONSENT)
         self.name, self.base_url = row.default_model, endpoint(row)
-        self.anthropic = row.kind == "anthropic"
-        self.client = httpx2.AsyncClient(
-            trust_env=False, follow_redirects=False,
-            event_hooks={"request": [self.dispatch], "response": [self.receive]})
-        self.transport = self.client._transport
-        self.model = factory.build_chat_model(row, spec, binding=self)
-        self.root = self.model._async_client if self.anthropic else self.model.root_async_client
-        self.verify(self.model)
-        return self.model, self.name
-
-    def verify(self, model):
-        from app.providers import factory
-
-        require(model is self.model and self.model is not None and factory.model_resolver.get() == self.resolve
-                and self.output == self.turn.usage["learning_output"],
-                "consent", _CONSENT)
-        root = self.root
-        if self.anthropic:
-            matched = (model._async_client is root and model.model == self.name
-                       and root.messages._client is root and model.anthropic_api_url == self.base_url)
+        self.url = self.base_url + ("/v1/messages" if row.kind == "anthropic" else "/chat/completions")
+        if self.turn.client is None:
+            client = LearningModelClient(row, before_send=self.dispatch, received=self.receive)
+            self.keyless = client.keyless
+            self.client = client
         else:
-            matched = (model.root_async_client is root and model.async_client is root.chat.completions
-                       and model.async_client._client is root and model.model_name == self.name
-                       and model.openai_api_base == self.base_url and model.http_async_client is self.client)
-        require(matched and root._client is self.client and str(root.base_url).rstrip("/") == self.base_url
-                and model.cache is False and model.disable_streaming is True
-                and model.max_retries == root.max_retries == 0 and model.max_tokens == 3200
-                and not self.client.follow_redirects and not self.client.trust_env
-                and self.client._transport is self.transport and not self.client._mounts
-                and self.client.event_hooks == {"request": [self.dispatch], "response": [self.receive]},
-                "consent", _CONSENT)
+            # A caller-supplied port owns its credentials and transport. The host
+            # still binds its request to the same consent, menu and reservation.
+            self.client = self.turn.client
+            self.keyless = row.kind == "openai_compatible" and not row.api_key
+        return self.client
 
-    async def dispatch(self, request):
-        """HTTP client hook, after SDK URL joining and serialization, before transport."""
-        from app.providers import factory
+    def verify(self, client):
+        require(not self.closed and self.turn.binding is self and client is not None and client is self.client
+                and self.output == self.turn.usage["learning_output"]
+                and self.name == self.turn.usage["model"] and digest(self.base_url) == self.turn.usage["base"]
+                and self.mode == learn_output.protocol(self.output["format"]), "consent", _CONSENT)
 
-        try:
-            item = self.item
-            require(item is not None and item["dispatched"] is False and factory.single_dispatch.get(),
-                    "consent", _CONSENT)
-            if self.keyless:
-                # A constructor placeholder is not an authorization to transmit a bearer header.
-                # Reject unexpected credentials instead of falling back after an HTTP error.
-                headers = request.headers
-                require(headers.get_list("authorization") in ([], ["Bearer " + factory.SDK_KEY_PLACEHOLDER])
-                        and not any(k in headers for k in ("cookie", "x-api-key", "api-key", "proxy-authorization",
-                                                           "openai-organization", "openai-project")),
-                        "consent", _CONSENT)
-                headers.pop("authorization", None)
-            try:
-                payload = json.loads(request.content, object_pairs_hook=learn_output._unique,
-                                     parse_constant=learn_output._invalid_constant)
-            except (TypeError, ValueError, RecursionError):
-                raise Refusal("consent", _CONSENT) from None
-            paths = ["/v1/messages"] if self.anthropic else ["/chat/completions", "/responses"]
-            require(request.method == "POST" and str(request.url) in [self.base_url + p for p in paths]
-                    and request.headers.get("host") == request.url.netloc.decode("ascii")
-                    and isinstance(payload, dict)
-                    and (self.native is not None) == (self.output["format"] == learn_output.TOOLS)
-                    and digest(payload.get("response_format")) == self.expected
-                    and (payload.get("response_format") is None or str(request.url) == self.base_url + "/chat/completions")
-                    and not {"functions", "function_call"}.intersection(payload)
-                    and (self.native is not None
-                         or not {"tools", "tool_choice", "parallel_tool_calls"}.intersection(payload))
-                    and payload.get("model") == self.name and not payload.get("stream") and payload.get("n", 1) == 1
-                    and [payload[k] for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")
-                         if k in payload] == [3200], "consent", _CONSENT)
-            if self.native:
-                require(self.output["format"] == learn_output.TOOLS and self.stage == self.native.stage
-                        and str(request.url) == self.base_url + "/chat/completions"
-                        and "cookie" not in request.headers, "consent", _CONSENT)
-                self.native.check(payload, item)
-            elif self.output["status"] in ("declared", "syntax_only"):
-                messages = payload.get("messages")
-                require(isinstance(messages, list) and messages
-                        and all(type(m) is dict and m.keys() == {"role", "content"} for m in messages)
-                        and digest([m["content"] for m in messages]) == item["input"],
-                        "consent", _CONSENT)
-            if self.stage == "independent":
-                from .learn_reextract import check_dispatch
-                check_dispatch(self.turn, item, payload, str(request.url), request.headers)
-            # At this checkpoint an interruption cannot establish delivery.
-            item.update(endpoint=digest(str(request.url)), dispatched=None)
-            try:
-                await self.turn.persist()
-                await self.turn.check()
-                self.verify(self.model)
-            except BaseException:
-                item["dispatched"] = False
-                raise
-            item["dispatched"] = True
-        except Refusal as exc:
-            # Some SDKs translate client hook errors into generic connection errors.
-            self.blocked = exc
-            raise
-
-    async def receive(self, response):
-        item = self.item
-        item["http_status"] = response.status_code
-        await response.aread()
-        item["returned"] = True
-        try:
-            data = (json.loads(response.content, object_pairs_hook=learn_output._unique,
-                               parse_constant=learn_output._invalid_constant) if self.native else response.json())
-        except (ValueError, UnicodeError, RecursionError):
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        raw = item["raw_usage"] = _raw_usage(data)
-        item["input_tokens"] = raw.get("input_tokens", raw.get("prompt_tokens"))
-        item["output_tokens"] = raw.get("output_tokens", raw.get("completion_tokens"))
-        item["model_match"] = data["model"] == self.name if data.get("model") else None
-        if self.output["status"] in ("declared", "syntax_only") or self.stage == "independent":
-            choices = data.get("choices")
-            choice = choices[0] if isinstance(choices, list) and len(choices) == 1 else None
-            message = choice.get("message") if isinstance(choice, dict) else None
-            if response.status_code >= 300:
-                error = data.get("error")
-                param = error.get("param") if isinstance(error, dict) else None
-                rejected = ("tools", "tool_choice", "parallel_tool_calls") if self.native else ("response_format",)
-                item["format_status"] = ("format_rejected" if param in rejected else "http_error")
-            elif self.native:
-                self.returned = data
-            elif self.stage == "independent" and (self.anthropic or str(response.request.url).endswith("/responses")):
-                from .learn_reextract import response_text
-                self.returned = response_text(data, self.anthropic)
-                if self.returned is None:
-                    item["format_status"] = "invalid_envelope"
-            elif isinstance(message, dict) and message.get("refusal"):
-                item["format_status"] = "refused"
-            elif (isinstance(message, dict) and message.get("role") == "assistant"
-                  and isinstance(message.get("content"), str) and not message.get("tool_calls")
-                  and not message.get("function_call") and choice.get("finish_reason") == "stop"):
-                self.returned = message["content"]
-            else:
-                item["format_status"] = "invalid_envelope"
-        await self.turn.persist()
-
-    async def invoke(self, model, messages, item):
-        self.verify(model)
-        self.item, self.blocked, self.returned = item, None, None
-        try:
-            mode = self.output["format"]
-            item.update(format=mode, stage=self.stage)
-            options = {}
-            if mode == learn_output.TOOLS:
-                require(self.native and self.native.stage == self.stage, "model_protocol_missing", "缺少本步函数菜单。")
-                options = self.native.prepare(item, messages)
-            elif mode == "json_schema":
-                require(self.contract and self.stage, "model_protocol_missing", "缺少本轮输出协议。")
-                spec = dict(name="learning_" + self.stage, strict=True, schema=self.contract)
-                options["response_format"] = dict(type=mode, json_schema=spec)
-                item["schema"] = digest(self.contract)
-                size = len(json.dumps(options, ensure_ascii=False, separators=(",", ":")))
-                require(size + sum(len(m.content) for m in messages) <= 42000,
-                        "agent_incomplete", "材料和输出协议超过上下文预算，请缩小本次材料范围。")
-            elif mode == "json_object":
-                options["response_format"] = dict(type=mode)
-            self.expected = digest(options.get("response_format"))
-            response = await model.ainvoke(messages, **options)
-            require(item["dispatched"] and item.get("returned") and item["model_match"], "consent", _CONSENT)
-            self.verify(model)
-            return response
-        except Exception:
-            if item.get("format_status") == "format_rejected":
-                raise Refusal("model_format_rejected", "接入拒绝所声明的输出协议，未改用其他格式。") from None
-            raise
-        finally:
-            self.item = None
-            if self.blocked:
-                raise self.blocked from None
-
-    def decode(self, message, item):
-        if self.native:
-            try:
-                return self.native.decode(self.returned, message, item)
-            except Refusal as exc:
-                item["format_status"] = exc.code
-                raise
-            finally:
-                self.returned = None
-        if self.stage != "independent" and self.output["status"] not in ("declared", "syntax_only"):
-            return message
-        if item.get("format_status") == "refused":
-            raise Refusal("model_output_refused", "模型拒绝提供结构化结果。")
-        content = message.content
+    async def dispatch(self, payload, url, headers):
+        item = self.turn.usage["models"][-1]
+        require(self.turn.busy and item["status"] == "reserved" and item["dispatched"] is False
+                and url == self.url, "consent", _CONSENT)
         if self.stage == "independent":
-            from .learn_reextract import response_content
-            content = response_content(content)
-        if self.returned is None or self.returned != content:
-            raise Refusal("model_protocol_invalid", "接入未返回单一结构化回复。")
+            from .learn_reextract import check_dispatch
+            check_dispatch(self.turn, item, payload, url, headers)
+        item.update(endpoint=digest(url), dispatched=None)
         try:
-            result = learn_output.decode(self.returned, self.contract, self.stage)
-        except Refusal as exc:
-            item["format_status"] = exc.code
+            await self.turn.persist()
+            await self.turn.check()
+            self.verify(self.client)
+        except BaseException:
+            item["dispatched"] = False
             raise
-        finally:
-            self.returned = None
-        item["format_status"] = {"json_schema": "schema_checked", "json_object": "object_checked",
-                                 "prompt": "prompt_checked"}[self.output["format"]]
-        return message.model_copy(update={"content": json.dumps(result, ensure_ascii=False, separators=(",", ":"))})
+        item["dispatched"] = True
 
-    async def close(self):
-        self.returned = None
-        if self.client:
-            await self.client.aclose()
+    def receive(self, status, usage):
+        self.turn.usage["models"][-1].update(http_status=status, raw_usage=usage, returned=True)
+
+    def specification(self, messages, item):
+        wire = [_wire_message(m) for m in messages]
+        stage = {"proposal": "propose", "independent": "reextract",
+                 "inquiry": "select_evidence", "amend": "revise_rules"}[self.stage]
+        scope = "full_proposal"
+        tools = []
+        if self.mode in learn_output.NATIVE:
+            require(self.native and self.native.stage == self.stage, "model_protocol_missing", "缺少本步函数菜单。")
+            tools = self.native.prepare(item, wire)
+            scope = self.native.repair_scope
+            if self.native.task:
+                stage = "revise_rules" if self.native.task == "rules" else "revise_fields"
+        elif self.mode == "json_schema":
+            require(self.contract, "model_protocol_missing", "缺少本轮输出协议。")
+            item["schema"] = digest(self.contract)
+        item.update(format=self.output["format"], stage=self.stage, mode=self.mode, repair_scope=scope)
+        spec = ModelCallSpec(stage=stage, destination_model=self.name, endpoint_url=self.base_url,
+                             keyless=self.keyless, mode=self.mode, policy=self.turn.policy,
+                             messages=wire, tools=tools, tool_choice="required" if tools else "none",
+                             output_schema=self.contract, repair_scope=scope)
+        if not tools:
+            require(len(_compact(wire)) + len(_compact(self.contract)) <= 42000,
+                    "agent_incomplete", "材料和输出协议超过上下文预算，请缩小本次材料范围。")
+        return spec
+
+    async def invoke(self, client, messages, item):
+        self.verify(client)
+        spec = self.specification(messages, item)
+        if self.turn.client is not None:
+            await self.dispatch(_request(spec, (await self.turn.check()).kind), self.url, {})
+        result = await client.invoke(spec)
+        self.verify(client)
+        require(item["dispatched"] is True and isinstance(result, ModelResponseEnvelope), "consent", _CONSENT)
+        diagnostic = result.diagnostic
+        item.update(diagnostic=diagnostic.wire(), input_tokens=diagnostic.input_tokens,
+                    output_tokens=diagnostic.output_tokens, model_match=result.model_id == self.name,
+                    truncated=diagnostic.finish_reason in ("length", "max_tokens", "incomplete"))
+        if diagnostic.category == "uncertain_dispatch":
+            raise Refusal("outcome_unknown", "模型请求状态未明，请先核对操作记录。", status=409,
+                          diagnostic=diagnostic.wire())
+        item["returned"] = True
+        require(item["model_match"] or (not result.ok and not result.model_id), "consent", _CONSENT)
+        if not result.ok:
+            self.reject(result, item)
+        require((diagnostic.output_tokens or 0) <= spec.max_tokens, "model_budget", "模型返回用量超限。")
+        if self.native and self.turn.client is not None:
+            # Injected ports may supply already parsed arguments. Recheck
+            # the exact scoped menu before merging a patch into the draft.
+            menu = {t["function"]["name"]: t["function"]["parameters"] for t in spec.tools}
+            require(result.tool_name in menu and result.tool_call_id, "consent", _CONSENT)
+            if issue := learn_output.schema_problem(menu[result.tool_name], result.arguments):
+                category, field, reason = issue
+                diagnostic = diagnostic.model_copy(update=dict(category=category, recoverable=True,
+                                                                 field_path=field, detail=reason,
+                                                                 tool_name=result.tool_name))
+                self.reject(result.model_copy(update=dict(ok=False, diagnostic=diagnostic)), item)
+        try:
+            if self.native:
+                obj = self.native.adapt(result, item)
+                text = _compact(obj)
+            elif self.contract:
+                raw = result.raw_text or _compact(result.arguments)
+                text = _compact(learn_output.decode(raw, self.contract, self.stage))
+                item["format_status"] = "schema_checked"
+            else:
+                text = result.raw_text or _compact(result.arguments)
+                item["format_status"] = "object_checked" if self.mode == "json_object" else "prompt_checked"
+        except (KeyError, ValueError, TypeError, Refusal) as exc:
+            diagnostic = diagnostic.model_copy(update=dict(category="schema_validation", recoverable=True,
+                                                             field_path="arguments", detail="请核对映射键及参数结构。"))
+            self.reject(result.model_copy(update=dict(ok=False, diagnostic=diagnostic)), item, cause=exc)
+        return self.message(result, text, item)
+
+    def message(self, result, text, item):
+        from langchain_core.messages import AIMessage
+
+        extra = {"repeated": item.get("repeated", False)}
+        if self.turn.policy.replay_reasoning_verbatim and result.reasoning_payload is not None:
+            extra["reasoning_payload"] = result.reasoning_payload
+        calls = []
+        if (self.native and self.stage != "independent" and result.tool_name in item["menu"]
+                and result.tool_call_id and result.arguments is not None):
+            calls = [dict(id=result.tool_call_id, name=result.tool_name, args=result.arguments)]
+        return AIMessage(content=text, additional_kwargs=extra, tool_calls=calls,
+                         response_metadata={"usage": {"input_tokens": item["input_tokens"],
+                                                       "output_tokens": item["output_tokens"]}})
+
+    def reject(self, result, item, *, cause=None):
+        from agentlab_harness.dispatch import Repair
+
+        d = result.diagnostic
+        item["diagnostic"] = d.wire()
+        code = "model_json_invalid" if d.category == "json_syntax" else "model_protocol_invalid"
+        item["format_status"] = code
+        if d.recoverable:
+            feedback = f"{d.category} {d.field_path or '$'} {d.detail}。请按本步协议修正该字段并重新提交。"
+            response = self.message(result, "", item)
+            if d.category == "json_syntax":
+                response.response_metadata["invalid_json"] = digest(result.raw_text)
+            raise Repair(feedback[:self.turn.policy.max_repair_feedback_chars], diagnostic=d.wire(),
+                         response=response) from cause
+        if d.field_path in ("tools", "tool_choice", "parallel_tool_calls", "response_format"):
+            code, item["format_status"] = "model_format_rejected", "format_rejected"
+        elif d.field_path == "message.refusal":
+            code, item["format_status"] = "model_output_refused", "refused"
+        elif d.category == "budget_exhausted":
+            code = "model_budget"
+        elif d.field_path == "model":
+            code = "consent"
+        elif d.category == "transport_error":
+            code, item["format_status"] = "model_error", "http_error"
+        else:
+            item["format_status"] = "invalid_envelope"
+        raise Refusal(code, d.detail or "模型未返回可采用的完整结果。", diagnostic=d.wire()) from cause
+
+    def close(self):
+        self.closed = True
+        self.client = None

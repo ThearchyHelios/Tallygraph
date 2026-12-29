@@ -51,7 +51,8 @@ router = APIRouter(prefix="/api", tags=["settings"])
 # --------------------------------------------------------------------------
 
 
-LearningFormat = Literal["openai_tools_strict", "json_schema"]
+LearningFormat = Literal["openai_tools_strict", "native_tools_strict", "native_tools_tolerant",
+                         "json_schema", "json_object", "prompt_validated"]
 
 
 class ProviderIn(BaseModel):
@@ -165,7 +166,8 @@ def _declare_learning_output(row: Provider, mode: LearningFormat | None) -> None
     if mode is None:
         return
     from app.tally.host.learn_output import SETTING, VERSION, profile
-    if (row.kind not in ("openai_compatible", "openai") or not (row.default_model or "").strip()
+    supported = row.kind in ("openai_compatible", "openai") or (row.kind == "anthropic" and mode == "prompt_validated")
+    if (not supported or not (row.default_model or "").strip()
             or (row.kind == "openai_compatible" and not (row.base_url or "").strip())):
         raise HTTPException(400, "请指定支持该结构化协议的接入及默认模型。")
     if row.id is None:

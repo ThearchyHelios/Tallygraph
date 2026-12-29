@@ -177,14 +177,23 @@ async def test_never_adopt_ambiguous_or_undeclared_calls(configured, wire, chang
         msg["refusal"] = "private diagnostic"
     else:
         choice["finish_reason"] = "stop"
-    wire.responses.extend([answer, submit(t)])
-    with pytest.raises(Refusal) as caught:
-        await begin(t)
-    assert caught.value.code in ("model_protocol_invalid", "model_json_invalid", "model_output_refused")
-    assert len(wire.requests) == 1
-    action, = await learning_turn.actions(t.s, t.p)
-    assert not action["usage"]["reads"] and action["counts"]["model_dispatches"] == 1
-    assert action["counts"]["model_adopted"] == 0 and "private diagnostic" not in json.dumps(action)
+    wire.responses.extend([answer, submit(t), submit(t)])
+    if change == "refusal":
+        with pytest.raises(Refusal) as caught:
+            await begin(t)
+        assert caught.value.code == "model_output_refused" and len(wire.requests) == 1
+        action, = await learning_turn.actions(t.s, t.p)
+        assert not action["usage"]["reads"] and action["counts"]["model_adopted"] == 0
+        assert "private diagnostic" not in json.dumps(action)
+        return
+    state, event, usage = await begin(t)
+    first, retry, blind = usage["models"]
+    assert first["status"] == "refused" and first["decision"] == "repair" and not first["adopted"]
+    assert first["diagnostic"]["recoverable"] and retry["correction"] and retry["adopted"]
+    assert blind["stage"] == "independent" and learn_reextract.verify(event, usage)
+    assert [r["model_step"] for r in usage["reads"]] == [2]
+    assert list(menu(wire.requests[0])) == list(menu(wire.requests[1])) == ["submit_proposal"]
+    assert state["resources"]["used"]["model_dispatches"] == 3
 
 
 @pytest.mark.parametrize("change", ["name", "route", "strict", "schema", "parallel", "choice", "history", "role"])

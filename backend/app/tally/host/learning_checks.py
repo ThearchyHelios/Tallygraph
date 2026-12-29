@@ -24,16 +24,15 @@ if TYPE_CHECKING:
 _LIMIT = "只描述本次可见数据。反例仅针对所查断言，未见反例不能证明完整性、独立性或业务含义。"
 
 
-async def read_projection(s, p, links):
-    """Use inside turn.evidence. Keep driver text and file paths out of the study and tool output."""
-    from agentlab_harness.dispatch import invocation_meter
-
+async def read_projection(s, p, links, *, meter=None, profile=False, local_read=None):
+    """An active learning read always requires its own host reservation."""
     try:
-        if meter := current_read.get():
-            return await meter.project(s, p, links)
-        if invocation_meter.get() is not None:
+        meter = meter or current_read.get()  # W4 trials.evaluate compatibility
+        if meter is None and local_read:
+            return await local_read(s, p, links)
+        if meter is None:
             raise Refusal("trial_receipt", "学习取证需要已登记的读取操作。")
-        return await learning.read_trial(s, p, links)
+        return await meter.project(s, p, links, profile=profile)
     except (SnapshotMissing, SnapshotTampered):
         raise Refusal("snapshot_expired", "无法核对已选快照，请重新选择来源批次。", status=409) from None
     except (OSError, ValueError, SQLAlchemyError):
@@ -258,7 +257,10 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
                "args": args, "tables": digest({table: catalog[table] for table in links})}
 
         async def read():
-            raw, receipts, vector = await read_projection(s, p, links)
+            # Standalone local diagnostics have no model turn or reservation.
+            raw, receipts, vector = await read_projection(
+                s, p, links, meter=getattr(turn, "read_meter", None), profile=name == "profile",
+                local_read=None if hasattr(turn, "read_meter") else learning.read_trial)
             return {"summary": summarize(raw), "receipts": receipts, "vector": vector}
 
         try:
@@ -273,6 +275,11 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
                 return {"status": "deferred", "reason": exc.code, "limit": _LIMIT}
             record.update(status="refused", code=exc.code)
             raise
+        if name == "profile" and any(r["truncated"] for r in evidence["receipts"]):
+            record.update(status="sampled", **evidence)
+            return {"summary": evidence["summary"], "status": "sampled",
+                    "sample_rows": evidence["receipts"][0]["row_count"],
+                    "limit": "仅为有界前缀样本，不能推断总体数量或分布。" + _LIMIT}
         record.update(status="observed", **evidence)
         return {"summary": evidence["summary"], "limit": _LIMIT}
 
