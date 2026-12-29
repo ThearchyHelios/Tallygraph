@@ -905,6 +905,8 @@ class CompositeExecutionResultV3(Contract):
             verified_pins[rid] = dict(pins)
 
             # Authoritative TSE cryptographic offline replay verification for ALL fact-backed releases (L1/L2/L3)!
+            if not g.scalar_only and set(res.parent_operands) != set(g.operands):
+                raise ValueError(f"发布 {rid} 的 parent_operands 键集与定义图操作数集合不一致。")
             has_metric_ref = any(fn.op == "metric_ref" for fn in g.formulas.values())
             proof_mat = mat
             if g.facts:
@@ -1005,8 +1007,6 @@ class CompositeExecutionResultV3(Contract):
 
             # Bottom-up bounded domain-checked arithmetic for EVERY non-scalar release!
             if not g.scalar_only:
-                if set(res.parent_operands) != set(g.operands):
-                    raise ValueError(f"发布 {rid} 的 parent_operands 键集与定义图操作数集合不一致。")
                 vals: dict[str, Fraction] = {}
                 for oid, op in g.operands.items():
                     if oid not in res.parent_operands:

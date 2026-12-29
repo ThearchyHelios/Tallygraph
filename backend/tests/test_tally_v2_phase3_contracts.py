@@ -1072,7 +1072,7 @@ async def test_phase3_0_17_authoritative_tse_parity_conflicts_budget_sametable_a
     # Extra mirrored operand MUST FAIL!
     extra_local = local_res.model_copy(update={"parent_operands": {"oa": "60", "extra": "1"}})
     extra_hyb_parent = hyb_parent_res.model_copy(update={"parent_operands": {"oa": "60", "extra": "1"}})
-    with pytest.raises(ValidationError, match="键集与图定义局部操作数不一致"):
+    with pytest.raises(ValidationError, match="parent_operands 键集"):
         CompositeExecutionResultV3(
             dag=dag_hyb, parent_result=extra_hyb_parent, child_results={rel_same.release_id: res_same},
             watermark_closure=cl_hyb, hybrid_local_results={hyb_p.release_id: extra_local},
@@ -1242,6 +1242,15 @@ async def test_phase3_0_17_authoritative_tse_parity_conflicts_budget_sametable_a
                 CompositeExecutionResultV3(
                     dag=dag_ht, parent_result=bad_par, child_results={rel_same.release_id: res_child_g},
                     watermark_closure=cl_ht, hybrid_local_results={hyb_tot.release_id: bad_loc},
+                )
+        # Deleting or renaming one grouped leaf parent_operand MUST raise clean ValidationError (never KeyError)!
+        missing_ob = res_child_g.model_copy(update={"parent_operands": {"oa": res_child_g.parent_operands["oa"]}})
+        renamed_ob = res_child_g.model_copy(update={"parent_operands": {"oa": res_child_g.parent_operands["oa"], "ob_renamed": res_child_g.parent_operands["ob"]}})
+        for bad_leaf in (missing_ob, renamed_ob):
+            with pytest.raises(ValidationError, match="parent_operands 键集"):
+                CompositeExecutionResultV3(
+                    dag=dag_ht, parent_result=ht_parent_res, child_results={rel_same.release_id: bad_leaf},
+                    watermark_closure=cl_ht, hybrid_local_results={hyb_tot.release_id: loc_ht_res},
                 )
 
     # 12. R1 3ef766c3: 96-char local_agg... operand name allocates short unused ID cleanly!
