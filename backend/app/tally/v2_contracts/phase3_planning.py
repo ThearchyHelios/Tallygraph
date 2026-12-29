@@ -791,12 +791,15 @@ class CompositeExecutionResultV3(Contract):
                         q_sid = q_item.get("source_id")
                         q_fid = q_item.get("fact_id")
                         q_nodes = q_item.get("nodes")
+                        q_rows = q_item.get("rows")
                         if type(q_sd) is not str or not q_sd.strip() or type(q_sid) is not str or q_sid not in pins:
                             raise ValueError(f"发布 {rid} 的 queries 包含未授权或未固定的来源 {q_sid!r}。")
                         if type(q_fid) is not str or q_fid not in fact_queries:
                             raise ValueError(f"发布 {rid} 的 queries 条目缺少有效 fact_id 或引用了未知事实 {q_fid!r}。")
                         if not isinstance(q_nodes, list) or not q_nodes or any(type(n) is not str or not n.strip() for n in q_nodes):
                             raise ValueError(f"发布 {rid} 的 queries 条目缺少有效 nodes 列表。")
+                        if type(q_rows) is not int or q_rows < 0:
+                            raise ValueError(f"发布 {rid} 的 queries 条目缺少非负整数 rows 计数。")
                         fact_queries[q_fid].append(q_item)
                     if "statement_digests" in mat and mat["statement_digests"] != [q["statement_digest"] for q in queries_raw]:
                         raise ValueError(f"发布 {rid} 的 statement_digests 与 queries 序列不一致。")
@@ -804,6 +807,7 @@ class CompositeExecutionResultV3(Contract):
                     if not isinstance(p_inputs, dict) or set(p_inputs) != set(g.facts):
                         raise ValueError(f"发布 {rid} 缺少覆盖全部事实的 proof_inputs 完整证明材料。")
                     expected_days = {(closure.period.start + timedelta(days=i)).isoformat() for i in range(closure.period.days)}
+                    target_level = res.assurance.requested_level
                     for fid, fp in res.assurance.fact_proofs.items():
                         fb = g.binding.facts[fid]
                         if fp.source_pin != pins[fb.source_id]:
@@ -821,13 +825,37 @@ class CompositeExecutionResultV3(Contract):
                         if sum(daily.values()) != fp.raw_row_count:
                             raise ValueError(f"发布 {rid} 事实 {fid} 的 daily_counts 总和与 raw_row_count 不一致。")
 
-                        # Reconcile L3 roster & dated-count control records (blocks L3 controls=[]!)
-                        roster = rosters_by_fact.get(fid)
+                        # Mirror tse/assurance.py:454-458,658-704: derive obligations from requested target!
+                        if target_level == "L1":
+                            roster, fact_ctrls = None, []
+                        else:
+                            roster, fact_ctrls = rosters_by_fact.get(fid), ctrls_by_fact[fid]
+                        expected_fact_level = "L3" if roster is not None else "L2" if fact_ctrls else "L1"
+                        if fp.achieved_level != expected_fact_level or _ASSURANCE_RANK[fp.achieved_level] < requested_rank:
+                            raise ValueError(
+                                f"发布 {rid} 事实 {fid} 的达成等级 {fp.achieved_level} 与依据推导等级 {expected_fact_level} 或请求等级不符。"
+                            )
+
+                        f_qs = fact_queries[fid]
+                        assurance_qs = [q for q in f_qs if q["nodes"] == ["assurance"]]
+                        lookup_qs = [q for q in f_qs if any(n.startswith("lookup_") for n in q["nodes"])]
+                        scan_qs = [q for q in f_qs if any(n.startswith("scan_") for n in q["nodes"])]
+                        if not assurance_qs:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 缺少 assurance 核验读取记录。")
+                        if len(scan_qs) != 1:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 必须恰好对应一条主扫描读取语句。")
+                        expected_stmt_digests = [q["statement_digest"] for q in assurance_qs]
+                        if lookup_qs:
+                            expected_stmt_digests.append(scan_qs[0]["statement_digest"])
+                            expected_stmt_digests.extend(q["statement_digest"] for q in lookup_qs)
+                        if fp.statement_digests != expected_stmt_digests:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的 statement_digests 顺序或内容与 queries 不一致。")
+
                         rec_idx = 0
                         controls_list = f_in["controls"]
-                        if roster is not None and fp.achieved_level == "L3":
+                        if roster is not None:
                             if rec_idx >= len(controls_list):
-                                raise ValueError(f"发布 {rid} 事实 {fid} 签发 L3 时 proof_inputs.controls 缺少独立应报清单证明记录。")
+                                raise ValueError(f"发布 {rid} 事实 {fid} 缺少独立应报清单证明记录。")
                             r_rec = controls_list[rec_idx]
                             non_zero_daily = {d: n for d, n in daily.items() if n}
                             if (
@@ -838,18 +866,21 @@ class CompositeExecutionResultV3(Contract):
                                 or type(r_rec[2]) is not str
                                 or not r_rec[2].strip()
                                 or type(r_rec[3]) is not int
-                                or r_rec[3] != fp.raw_row_count
-                                or r_rec[4] != non_zero_daily
+                                or r_rec[3] < fp.raw_row_count
+                                or digest(r_rec[4]) != digest(non_zero_daily)
                             ):
-                                raise ValueError(f"发布 {rid} 事实 {fid} 的 L3 清单证明记录与应报清单或逐日计数不符。")
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的独立清单证明记录与应报清单或逐日计数不符。")
+                            roster_reads = [q for q in assurance_qs if q["source_id"] == roster.source_id]
+                            if not roster_reads or not all(q["rows"] == r_rec[3] for q in roster_reads):
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的清单读取行数与清单证明记录不一致。")
                             rec_idx += 1
-                        for ctrl in ctrls_by_fact[fid]:
+                        for ctrl in fact_ctrls:
                             if ctrl.control_table:
                                 if rec_idx >= len(controls_list):
                                     raise ValueError(f"发布 {rid} 事实 {fid} 缺少按日控制总数证明记录。")
                                 c_rec = controls_list[rec_idx]
                                 expected_pairs = [[d, daily[d]] for d in sorted(daily)]
-                                if not isinstance(c_rec, list) or len(c_rec) != 2 or digest(c_rec[0]) != digest(ctrl.wire()) or c_rec[1] != expected_pairs:
+                                if not isinstance(c_rec, list) or len(c_rec) != 2 or digest(c_rec) != digest([ctrl.wire(), expected_pairs]):
                                     raise ValueError(f"发布 {rid} 事实 {fid} 的按日控制总数证明与逐日计数不符。")
                                 rec_idx += 1
                             if ctrl.watermark_column:
@@ -859,25 +890,9 @@ class CompositeExecutionResultV3(Contract):
                                 if not isinstance(w_rec, list) or len(w_rec) != 3 or digest(w_rec[0]) != digest(ctrl.wire()):
                                     raise ValueError(f"发布 {rid} 事实 {fid} 的批次水位证明记录顺序或定义不符。")
                                 rec_idx += 1
-                        if fp.achieved_level in ("L2", "L3") and rec_idx != len(controls_list):
+                        if rec_idx != len(controls_list):
                             raise ValueError(f"发布 {rid} 事实 {fid} 的 proof_inputs.controls 包含多余或未登记控制记录。")
 
-                        # Mirror tse/assurance.py:535-554,795-800: assurance reads compute control_digest;
-                        # local/cross-source lookup reads follow scan in fp.statement_digests!
-                        f_qs = fact_queries[fid]
-                        assurance_qs = [q for q in f_qs if q["nodes"] == ["assurance"]]
-                        lookup_qs = [q for q in f_qs if any(n.startswith("lookup_") for n in q["nodes"])]
-                        scan_qs = [q for q in f_qs if any(n.startswith("scan_") for n in q["nodes"])]
-                        if not assurance_qs:
-                            raise ValueError(f"发布 {rid} 事实 {fid} 缺少 assurance 核验读取记录。")
-                        expected_stmt_digests = [q["statement_digest"] for q in assurance_qs]
-                        if lookup_qs:
-                            if len(scan_qs) != 1:
-                                raise ValueError(f"发布 {rid} 事实 {fid} 存在关联查询时必须恰好对应一条主扫描语句。")
-                            expected_stmt_digests.append(scan_qs[0]["statement_digest"])
-                            expected_stmt_digests.extend(q["statement_digest"] for q in lookup_qs)
-                        if fp.statement_digests != expected_stmt_digests:
-                            raise ValueError(f"发布 {rid} 事实 {fid} 的 statement_digests 顺序或内容与 queries 不一致。")
                         f_sources = sorted({q["source_id"] for q in assurance_qs})
                         if fp.control_digest is not None:
                             expected_fp_digest = digest([
@@ -951,9 +966,10 @@ class CompositeExecutionResultV3(Contract):
 
                 proven_wms: list[tuple[datetime, int]] = []
                 wm_ctrls_by_fact: dict[str, list[Any]] = {}
-                for ctrl in g.assurance.batch_controls:
-                    if ctrl.watermark_column:
-                        wm_ctrls_by_fact.setdefault(ctrl.fact_id, []).append(ctrl)
+                if res.assurance.requested_level != "L1":
+                    for ctrl in g.assurance.batch_controls:
+                        if ctrl.watermark_column:
+                            wm_ctrls_by_fact.setdefault(ctrl.fact_id, []).append(ctrl)
                 has_missing_wm = any(verified_watermarks[c] is None for c in direct_children[rid])
                 if wm_ctrls_by_fact:
                     proof_inputs = mat.get("proof_inputs")

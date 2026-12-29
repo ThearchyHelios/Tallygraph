@@ -157,7 +157,9 @@ def _sealed_result(
             for s_idx, sid in enumerate(f_sources):
                 sd = digest([rel.release_id, fid, sid, s_idx])
                 stmt_digests.append(sd)
-                queries.append({"fact_id": fid, "statement_digest": sd, "source_id": sid, "nodes": ["assurance"]})
+                queries.append({"fact_id": fid, "statement_digest": sd, "source_id": sid, "nodes": ["assurance"], "rows": 1})
+            scan_sd = digest([rel.release_id, fid, "scan"])
+            queries.append({"fact_id": fid, "statement_digest": scan_sd, "source_id": fb.source_id, "nodes": ["scan_0"], "rows": 1})
             c_digest = digest([fid, {sid: pins[sid] for sid in f_sources}, f_in["controls"], f_in["daily_counts"]]) if level != "L1" else None
             fact_proofs[fid] = FactAssuranceProof(
                 fact_id=fid, achieved_level=level, raw_row_count=sum(f_in["daily_counts"].values()),
@@ -594,6 +596,108 @@ async def test_real_tse_sqlite_cross_source_scd2_lookup_accepted_by_composite_co
         dag=dag, parent_result=parent_res, child_results={rev.release_id: real_child}, watermark_closure=closure,
     )
     assert comp.parent_result.parent_total == "100"
+
+
+async def test_real_tse_sqlite_l3_two_row_roster_and_l1_draft_accepted(tmp_path):
+    """Genuine L3 2-row roster covering 1 in-period fact AND L1 draft with unused controls MUST pass."""
+    from types import SimpleNamespace
+    from app.tally.tse import assurance as tse_assurance
+    from app.tally.tse.executor_v2 import PlanExecutor
+    from app.tally.v2_contracts import RosterSourceRef
+
+    fact_db = tmp_path / "fact_l3.sqlite"
+    con = sqlite3.connect(fact_db)
+    con.execute("CREATE TABLE rev_l3 (d DATE, eid TEXT, amt INTEGER)")
+    con.execute("INSERT INTO rev_l3 VALUES ('2026-01-01', 'e1', 100)")
+    con.commit()
+    con.close()
+
+    ros_db = tmp_path / "roster_l3.sqlite"
+    con2 = sqlite3.connect(ros_db)
+    con2.execute("CREATE TABLE ros_tbl (d DATE, eid TEXT)")
+    # Two rows in roster: one in-period ('2026-01-01'), one out-of-period ('2026-01-05') -> roster_rows=2 > raw_row_count=1!
+    con2.execute("INSERT INTO ros_tbl VALUES ('2026-01-01', 'e1'), ('2026-01-05', 'e2')")
+    con2.commit()
+    con2.close()
+
+    import hashlib
+    ros_sha = hashlib.sha256(ros_db.read_bytes()).hexdigest()
+    ros_pin = "snap_ros_l3"
+    srcs = {
+        "src_f": SimpleNamespace(id="src_f", name="f", kind="sqlite", enabled=True, readonly=True, origin="manual", options={}, host=None, port=None, username=None, password=None, database=str(fact_db), schema_cache=None),
+        "src_r": SimpleNamespace(id="src_r", name="r", kind="sqlite", enabled=True, readonly=True, origin="upload", immutable=True, snapshot_id=ros_pin, expected_sha256=ros_sha, options={}, host=None, port=None, username=None, password=None, database=str(ros_db), schema_cache=None),
+    }
+    principal = SimpleNamespace(username="tester", user_id="u1", key_id="k1", mode="user", role="admin", groups=())
+    probe_exe = PlanExecutor(srcs, principal=principal)
+    ros_digest = ros_sha
+
+    rev_g = DefinitionGraph(
+        lifecycle="published", object_id="rev_l3", name="L3收入", owner="owner", unit="CNY",
+        glossary=BusinessGlossary(terms={
+            "day": GlossaryTerm(term_id="day", display_name="日期", kind="date", value_kind="date"),
+            "eid": GlossaryTerm(term_id="eid", display_name="编号", kind="identity", value_kind="identity"),
+            "amt": GlossaryTerm(term_id="amt", display_name="金额", kind="measure", value_kind="number", unit="CNY"),
+        }),
+        facts={"f1": FactSpec(fact_id="f1", label="事实", grain_terms=["eid"], day_term="day")},
+        operands={"m1": OperandSpec(operand_id="m1", label="金额", fact_id="f1", op="sum", measure_term="amt", unit="CNY")},
+        formulas={}, output="m1",
+        assurance=AssurancePolicy(
+            enterprise_floor="L2", minimum_publish_level="L3",
+            rosters=[RosterSourceRef(
+                fact_id="f1", source_id="src_r", table="ros_tbl", snapshot_id=ros_pin,
+                day_column="d", key_columns=["eid"], content_digest=ros_digest, independent_attested=True,
+            )],
+        ),
+        binding=PhysicalBindingV2(facts={"f1": FactBindingV2(fact_id="f1", source_id="src_f", table="rev_l3", day_column="d", term_columns={"day": "d", "eid": "eid", "amt": "amt"})}),
+    )
+    rev = ReleaseWrapperV2(release_id="rel_l3", space_id="workspace", version=1, definition=rev_g, fingerprint=digest(rev_g.wire()))
+    p_g = DefinitionGraph(
+        lifecycle="published", object_id="rev_l3_p", name="L3组合", owner="owner", unit="CNY",
+        glossary=BusinessGlossary(terms={}), facts={}, operands={},
+        formulas={"r": FormulaNode(node_id="r", label="r", op="metric_ref", metric_ref=MetricRef(release_id=rev.release_id, object_id="rev_l3", version=1, fingerprint=rev.fingerprint))},
+        output="r", assurance=AssurancePolicy(enterprise_floor="L2", minimum_publish_level="L3"), binding=PhysicalBindingV2(),
+    )
+    parent = ReleaseWrapperV2(release_id="rel_l3_p", space_id="workspace", version=1, definition=p_g, fingerprint=digest(p_g.wire()))
+    dag = MetricDagBundle(
+        parent_release=parent, resolved_releases={rev.release_id: rev}, topological_releases=[rev.release_id],
+        dependency_digest=_metric_dag_digest(parent, {rev.release_id: rev}, [rev.release_id]),
+    )
+    period = Period(start="2026-01-01", end="2026-01-02")
+    req = ExecutionRequestV2(release_id=rev.release_id, purpose="explore", period=period, requested_assurance="L3")
+    logical = probe_exe.build_logical_plan(rev.definition, req, release_fingerprint=rev.fingerprint)
+    physical = probe_exe.compile_physical_plan(rev.definition, logical, dialect="sqlite", source_pins=probe_exe.source_pins, actor_domain=probe_exe.actor_domain)
+    real_child = await probe_exe.execute(rev.definition, physical)
+    tse_assurance.verify_replay_proofs(rev.definition, req, real_child, side="target", release_fingerprint=rev.fingerprint)
+    assert real_child.assurance.achieved_level == "L3"
+    assert real_child.replay_material["proof_inputs"]["f1"]["controls"][0][3] == 2
+
+    live_pins = real_child.replay_material["source_pins"]
+    dep = MetricDependencyPin(
+        release_id=rev.release_id, object_id="rev_l3", version=1,
+        release_fingerprint=rev.fingerprint, graph_fingerprint=digest(rev.definition.wire()),
+        referenced_nodes=[f"{parent.release_id}:r"], unit="CNY", achieved_level="L3",
+        source_pins=live_pins, latest_closed_watermark=None, parent_total=real_child.parent_total,
+    )
+    closure = CommonWatermarkClosure(
+        parent_release_id=parent.release_id, parent_fingerprint=parent.fingerprint, period=period,
+        calendar=Calendar(zone="Asia/Shanghai"), dependencies=[dep],
+        common_watermark=None, minimum_achieved_level="L3", incomplete_watermarks=[rev.release_id],
+    )
+    parent_res = ExecutionResultV2(
+        plan_id="p" * 32, parent_total="100",
+        assurance=AssuranceReceipt(requested_level="L3", achieved_level="L3", trust_label="L3 ok", control_digest="c" * 32),
+        replay_material={
+            "release_id": parent.release_id, "release_fingerprint": parent.fingerprint,
+            "graph_fingerprint": digest(parent.definition.wire()), "period": period.wire(),
+            "actor_domain": real_child.replay_material["actor_domain"], "groups": [],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": live_pins,
+        },
+    )
+    comp = CompositeExecutionResultV3(
+        dag=dag, parent_result=parent_res, child_results={rev.release_id: real_child}, watermark_closure=closure,
+    )
+    assert comp.parent_result.assurance.achieved_level == "L3"
 
 
 def test_multidim_whitespace_truncation_duplicates_and_coverage():
