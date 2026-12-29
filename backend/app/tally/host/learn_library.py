@@ -68,7 +68,7 @@ async def reuse(session, actor, task_id, body: Reuse):
         # Copy only the input and the selected execution definition. The roster's
         # attestation, previous signature, verdict and trial are never transferable.
         candidate = {k: deepcopy(source[k]) for k in (
-            "zone", "materials", "tables", "source_log", "proposal", "locations", "answers"
+            "zone", "materials", "tables", "source_log", "proposal", "locations", "answers", "additional_status"
         ) if k in source}
         candidate.update(object="m_" + uid, based_on=ref, question="")
         return await learning.save(session, actor, None, candidate, reuse_id=uid)

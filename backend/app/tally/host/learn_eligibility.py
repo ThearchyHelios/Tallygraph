@@ -84,8 +84,12 @@ def assess(task):
                 or trial.get("binding") != trials._binding(task, trial)):
             return _failure("trial_changed")
         from .learn_inventory import audit
-        coverage = audit(task.id, state, signed)
-        if coverage["rejected"] or coverage["unproved_columns"] != 0:
+        try:
+            coverage = audit(task.id, state, signed)
+        except Refusal as exc:
+            return _failure(exc.code)
+        if (coverage["rejected"] or coverage["unproved_columns"] != 0
+                or coverage["disposed"] != coverage["paragraphs"]):
             return dict(_failure("unbound_evidence"), inventory=coverage)
         return dict(registry.prove(state, signed), inventory=coverage)
     except (KeyError, TypeError, IndexError, ValueError, AttributeError, Refusal):

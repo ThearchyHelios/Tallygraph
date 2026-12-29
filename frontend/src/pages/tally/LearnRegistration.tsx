@@ -69,8 +69,9 @@ function Roster({ fields, members, change }: {
 
 function Sign({ item, option, submit }: { item: Data; option: Option; submit: Submit }) {
   const fields = memberKeys(option)
+  const check = option.review
   const [draft, set] = useState<Signature>(() => ({
-    option_id: option.id, item_ids: [], period: { start: '', end: '' },
+    option_id: option.id, item_ids: [], period: check?.period ?? { start: '', end: '' },
     members: [['', fields.map(() => '')]], independent: false, complete: false,
   }))
   const change = (patch: Partial<Signature>) => set({ ...draft, ...patch, independent: false, complete: false })
@@ -78,9 +79,51 @@ function Sign({ item, option, submit }: { item: Data; option: Option; submit: Su
   const signed = new Set(item_ids)
   const error = rosterError(period, members, fields.length)
   const request = selectionRequest(item, 'register', draft)
+  if (!check || check.missing.length) return <p className="tg-warn" role="status">
+    {!check || check.missing.includes('extraction') ? '缺少独立抽取。请在授权范围内补充材料后重新学习。' : ''}
+    {check?.missing.includes('census') ? '请先完成所选解释在登记期间的同版诊断试算，核对分类列和状态列。' : ''}
+  </p>
   if (!fields.length || !option.items.length) return <p className="tg-warn">缺少应报业务键或签认项目，请核对候选结构。</p>
   return <fieldset className="tg-stack">
     <legend>逐项签认 · {item_ids.length} / {option.items.length}</legend>
+    <h4>核对材料和独立抽取</h4>
+    <p>逐段记录这次计算如何处理材料。暂时无法判断时请暂缓决定。若独立抽取更符合原意，请修订提议后重新核对。</p>
+    {check.paragraphs.map((row, i) => {
+      const value = draft.paragraphs?.[row.id] ?? { action: '', basis: '' }
+      const update = (patch: Partial<typeof value>) => change({
+        paragraphs: { ...draft.paragraphs, [row.id]: { ...value, ...patch } },
+      })
+      return <div className="tg-path tg-stack" key={row.id}>
+        <strong>第 {i + 1} 段 · {row.source === 'original' ? '原文' : '补充答复'}</strong>
+        <div style={{ whiteSpace: 'pre-wrap' }}>{row.text}</div>
+        <Field label="本段如何处理"><select className="field" value={value.action}
+          onChange={e => update({ action: e.target.value, basis: '' })}>
+          <option value="">待判断</option><option value="used">已用于所选解释</option>
+          <option value="outside">超出本次范围</option><option value="not_applicable">不适用</option>
+        </select></Field>
+        <Field label="对应项目或排除理由"><input className="field" maxLength={500} value={value.basis}
+          onChange={e => update({ basis: e.target.value })} /></Field>
+      </div>
+    })}
+    {check.differences.map(d => <div className="tg-path" key={d.id}>
+      <p>分歧位置　{d.path}</p>
+      <p>首稿　{JSON.stringify(d.first)}</p><p>独立抽取　{JSON.stringify(d.second)}</p>
+      <label className="tg-pick"><input type="checkbox" checked={draft.differences?.includes(d.id) ?? false}
+        onChange={e => change({ differences: e.target.checked ? [...(draft.differences ?? []), d.id]
+          : draft.differences?.filter(id => id !== d.id) })} />本项按所选解释执行</label>
+    </div>)}
+    <h4>分类及状态取值</h4>
+    <p>这里只说明当前期间各分量实际计入的记录。分组列没有参与筛选时标为无关。若漏了状态列，请回到手动试算补选。</p>
+    <p>本次已核对列　{check.fields.join('、') || '未声明分类或状态列'}</p>
+    {!!check.groups.length && <Table title="实收记录逐值核对" headers={['字段', '类型', '取值', '分量', '处理', '行数']}>
+      {check.groups.map((g, i) => <tr key={i}><th scope="row">{g.field}</th><td>{g.kind}</td>
+        <td>{JSON.stringify(g.value)}</td><td>{g.side}</td>
+        <td>{g.disposition === 'included' ? '计入' : g.disposition === 'excluded' ? '排除' : '无关'}</td><td>{g.count}</td></tr>)}
+    </Table>}
+    <label className="tg-pick"><input type="checkbox" checked={draft.domain === check.domain}
+      onChange={e => change({ domain: e.target.checked ? check.domain : undefined })} />
+      我已核对本期事实表中的分类列、状态列及其全部取值。</label>
+    <h4>执行定义</h4>
     {option.items.map(i => <label className="tg-pick" key={i.id}>
       <input type="checkbox" checked={signed.has(i.id)} onChange={e => change({
         item_ids: e.target.checked ? [...item_ids, i.id] : item_ids.filter(k => k !== i.id),
@@ -143,7 +186,7 @@ export function LearnRegistration({ item, view, blocked, submit }: {
       <p className="tg-meta">选项 <code>{o.id}</code></p>
       <Raw title="核对完整执行结构" data={o.execution} />
       {view.actions.includes('register') && selected === o.id
-        ? <Sign item={item} option={o} submit={submit} />
+        ? <Sign key={o.review?.version ?? o.id} item={item} option={o} submit={submit} />
         : <Raw title={'查看签认项目 · ' + o.items.length} data={o.items} />}
     </div>)}
     <div className="tg-line">

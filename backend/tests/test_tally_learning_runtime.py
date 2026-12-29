@@ -198,6 +198,27 @@ async def test_step_and_interview_budget(task, monkeypatch):
     assert model.calls == 6
 
 
+async def test_unsigned_trial_separates_status_census_and_untrusted_reference(task, trial_reads):
+    period = dict(start="2025-01-01", end="2025-01-03")
+    report = dict(source="display", version="v1", position="B2", period=period, unit="项", value="1")
+    async def run(rev, **updates):
+        return await trials.trial(task.s, task.p, task.uid, Trial(revision=rev, period=period, **updates))
+    before = await run(1)
+    first = await run(2, additional_status=["seq"], reported=report)
+    assert not first["progress"]["can_submit"]
+    assert not before["trial"]["feedback"]["results"][0]["census"]["fields"]
+    assert first["trial"]["feedback"]["results"][0]["census"]["fields"] == ["seq"]
+    assert first["reconciliation"]["investigations"][0]["difference"] == "2"
+    second = await run(3, reported={**report, "value": "3"})
+    assert second["reconciliation"]["status"] == "matched" and not second["progress"]["can_submit"]
+    assert first["trial"]["feedback"] == second["trial"]["feedback"]
+    assert len(trial_reads) == 2 and second["resources"]["used"]["cache_hits"] == 1
+    async with task.sessions() as session:
+        restored = learning.view(await learning.study(session, task.p, task.uid, revision=4))
+        assert restored["reconciliation"] == second["reconciliation"]
+        assert not restored["progress"]["can_submit"]
+
+
 async def test_same_pinned_proof_is_not_re_read_or_recharged(task, trial_reads):
     seen = trial_reads
     trial = Trial(revision=1)

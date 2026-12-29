@@ -165,7 +165,7 @@ async def _anchor(session, task, last):
             and usage["scope"] == resources["scope"] and usage["method"] == resources["method"],
             "invalid_history", "原始派发和已保存动作不一致。", status=409)
     if last["kind"] == "propose" and kind == "answer" and usage.get("retry_of"):
-        previous = task.state["learning_events"][-2]
+        previous = task.state["learning_events"][last["revision"] - 2]
         prior = previous["payload"]
         current = last["current"]
         require(previous["head"] == usage["retry_of"] == current.get("retry_of")
@@ -197,6 +197,22 @@ async def _anchor(session, task, last):
                    and r.get("adopted") and r.get("complete") and r.get("digest") == expected]
         require(len(matches) == 1, "invalid_trial", "试算缺少唯一同版读取回执。", status=409)
         await check_original(session, task, matches[0].get("source", last["action_id"]), expected, usage)
+    return usage
+
+
+async def _independent_receipt(session, task, state):
+    """Only the original proposal's metered dispatch can supply the blind extraction."""
+    from . import learn_reextract
+    revision = state["mandate"]["revision"]
+    proposal = event_store().project(task.state["learning_events"][:revision])
+    require(proposal and proposal["kind"] == "propose" and proposal["revision"] == revision
+            and proposal["current"]["mandate"]["version"] == state["mandate"]["version"]
+            and digest(proposal["current"].get("independent_extraction"))
+            == digest(state.get("independent_extraction")),
+            "extraction_pending", "无法核对原独立复查依据。")
+    usage = await _anchor(session, task, proposal)
+    require(usage and learn_reextract.verify(proposal, usage),
+            "extraction_pending", "独立复查缺少同版原始派发回执。")
 
 
 async def check_original(session, task, source_id, expected, dispatch):
@@ -265,6 +281,7 @@ async def authenticate(session, task, p=None):
         if not signed:
             return
         require(signed["authority"] == grant, "grant_changed", "授权变更后需重新签认。")
+        await _independent_receipt(session, task, last["current"])
         source = learning_events.project(task.state["learning_events"][:signed["revision"]])
         require(source["kind"] == signed["kind"] and source["kind"] in ("register", "restore")
                 and source["action_id"] == signed["action_id"] and source["actor_id"] == task.actor_id

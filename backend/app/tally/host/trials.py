@@ -12,7 +12,7 @@ from ..editions import active
 from ..tse import calendar, qualified, reader
 from ..tsm.binding import Calendar
 from ..tsm.graph import compile_rule
-from . import governance, learn_eligibility, learn_registration, learning
+from . import governance, learn_eligibility, learn_omissions, learn_registration, learning
 from .access import authorize, validate_actor
 from .learning_checks import read_projection
 from .learn_completeness import Observation
@@ -20,6 +20,8 @@ from .learn_completeness import Observation
 
 class Trial(Contract):
     revision: int
+    additional_status: list[Member] | None = Field(default=None, max_length=256)
+    reported: learn_omissions.Reference | None = None
     observation: Observation | None = None
     period: Period | None = None
     request_id: str = Field(default="", max_length=128)
@@ -62,6 +64,14 @@ async def _plan(s, p, task):
         for name, link in d.program.links().items():
             fields = sorted(set(link.fields.values()) | (set(links[name].fields.values()) if name in links else set()))
             links[name] = link.model_copy(update={"fields": {f"v{i}": col for i, col in enumerate(fields)}})
+    extra = learn_omissions.fields(state)
+    if extra:
+        base = links["base"]
+        names = sorted(set(base.fields.values()).union(extra))
+        base = base.model_copy(update={"fields": {f"v{i}": name for i, name in enumerate(names)}})
+        schema = state["tables"][state["proposal"]["fact"]["table"]]["columns"]
+        base._physical = {**{name: schema[name] for name in extra}, **base._physical}
+        links["base"] = base
     from .learn_completeness import batch_link
     if batch := batch_link(state):
         links["batch"] = batch
@@ -75,6 +85,7 @@ def _key(state, period, method):
     rules = [{k: v[k] for k in ("population", "left", "right")} for v in prop["variants"]]
     basis = learn_registration.coverage(state)
     return {**({"coverage": digest(basis)} if basis else {}),
+            "status_fields": learn_omissions.fields(state),
             **({"observation": digest(state["observation"])} if state.get("observation") else {}),
             "version": 1, "method": method, "zone": state.get("zone"), "previous": state.get("previous"),
             "period": period, "tables": digest(state["tables"]),
@@ -259,6 +270,10 @@ async def evaluate(s, p, state, turn, period=None):
             current = len(state["proposal"]["variants"])
             runs = [_result(d, raw, window, observed=bool(state.get("observation")),
                             batch=links.get("batch")) for d in defs]
+            for definition, (result, members) in zip(defs[:current], runs[:current], strict=True):
+                if members is not None:
+                    result["census"] = learn_omissions.census(
+                        definition, raw["base"], window, members, learn_omissions.fields(state))
             if basis:
                 for i in range(current):
                     runs[i] = learn_registration.compare_external(basis, window.wire(), *runs[i])

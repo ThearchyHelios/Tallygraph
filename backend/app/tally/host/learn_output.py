@@ -89,6 +89,13 @@ def schema(stage, tools):
         _object(**{"not": _ref("Condition")}),
     ]}
     actions = [_object(proposal=_object(**fields)), _object(question=fields["question"], issues=fields["issues"])]
+    if stage == "independent":
+        # A new one-shot extraction has no operations and cannot borrow a previous choice.
+        if tools:
+            raise Refusal("consent", "独立抽取不能使用工具。")
+        root = _strict(_object(action=actions[0]))
+        root["$defs"] = {name: _strict(spec) for name, spec in defs.items()}
+        return root
     for tool in tools:
         args = contract(tool.get_input_schema())
         if tool.name == "check_distribution":

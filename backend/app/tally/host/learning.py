@@ -95,6 +95,10 @@ async def tables(s, choices: list[Source], p) -> Json:
         result[f"T{i+1}"] = dict(**choice.wire(), name=src.name, columns=columns, column_order=list(columns),
                                  snapshot_id=src.current_snapshot_id, source=reader.source_identity(src),
                                  domain=reader.domain(src, p))
+        roles = [c["name"] for c in meta.get("columns", ()) if c["name"] in columns
+                 and c.get("semantic_role") in ("status", "category")]
+        if roles:
+            result[f"T{i+1}"]["status_fields"] = roles
     require(len({(t.source_id, t.table) for t in choices}) == len(choices),
             "duplicate_table", "同一张表只能选择一次。")
     return result
@@ -391,6 +395,14 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
                 require(state["observation"]["authority"] == await learn_signing.authority(s, p, state),
                         "batch_scope", "批次控制依据与数据来源重复或不可核实。")
             signed = learn_registration.confirmed(state)
+            from . import learn_omissions
+            if request.additional_status is not None:
+                require(not signed and not request.observation, "status_frozen",
+                        "已登记后的额外状态字段需重新核对。")
+                learn_omissions.fields(state, request.additional_status)
+                state["additional_status"] = sorted(request.additional_status)
+            if request.reported is not None:
+                state["reported"] = request.reported.wire()
             period = request.period
             if signed:
                 from ..contracts import Period
@@ -404,6 +416,8 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
             report = await inspect(state, turn)
             state["inquiry"] = {k: v for k, v in report.items() if k != "actions"}
         elif choice:
+            if choice.action in ("register", "restore"):
+                await learn_signing._independent_receipt(s, row, state)
             state.pop("inquiry", None)
             state["interview_open"] = False
             learn_registration.apply_selection(
@@ -422,9 +436,16 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
                 else:
                     turn.attach_answer(state, prior)
             from .learn_inventory import pin
+            # These inputs belong to the last proposal, not to the raw materials.
+            for field in ("additional_status", "reported", "reconciliation"):
+                state.pop(field, None)
             pin(turn.uid, state)
             with turn.model_scope():
                 state = await active_learning.run(s, p, state, request.consent, turn)
+        state.pop("reconciliation", None)
+        if state.get("reported") and state.get("trial"):
+            from .learn_omissions import discrepancy
+            state["reconciliation"] = discrepancy(state["reported"], state["trial"], state["proposal"]["unit"])
         state = await turn.finish(state)
         return await save(s, p, row, state, turn=turn)
     except BaseException as exc:

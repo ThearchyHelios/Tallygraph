@@ -129,6 +129,36 @@ def _identity(items, names, domains, dependent):
     return summary
 
 
+def _direction(source, target, aligned):
+    """Evaluate a directed equality join on the full visible composite keys.
+
+    Excess matches and unmatched rows are measured separately. They may
+    cancel in a total row count. No joined rows or sampled estimates needed.
+    """
+    a, first = source
+    b, second = target
+    matched = sum(n for k, n in a.items() if k in b)
+    expanded = sum(n * b.get(k, 0) for k, n in a.items())
+    unknown = not a or not b or first["incomplete"] or second["incomplete"]
+
+    def verdict(counterexample):
+        if not aligned:
+            return "incomparable"
+        if counterexample:
+            return "counterexample"
+        return "insufficient" if unknown else "no_counterexample"
+
+    return {
+        "containment": verdict(bool(a.keys() - b.keys()) and not unknown),
+        "target_unique": verdict(bool(second["duplicate_keys"])),
+        "no_inflation": verdict(expanded > matched),
+        "matched_rows": matched if aligned else None,
+        "unmatched_nonnull_rows": sum(a.values()) - matched if aligned else None,
+        "inner_rows": expanded if aligned else None,
+        "excess_rows": expanded - matched if aligned else None,
+    }
+
+
 def _correspondence(left, right, aligned):
     a, first = left
     b, second = right
@@ -137,6 +167,8 @@ def _correspondence(left, right, aligned):
     sets = "insufficient" if gaps else "counterexample" if only_a or only_b else "no_counterexample"
     one_to_one = "counterexample" if not gaps and (first["duplicate_keys"] or second["duplicate_keys"]) else sets
     return {"left": first, "right": second, "matched": len(a.keys() & b.keys()),
+            "left_to_right": _direction(left, right, aligned),
+            "right_to_left": _direction(right, left, aligned),
             "left_only": len(only_a), "right_only": len(only_b),
             "left_examples": _examples(only_a), "right_examples": _examples(only_b),
             "key_sets": sets if aligned else "incomparable",
@@ -232,6 +264,13 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
         try:
             evidence = await turn.evidence("probe", key, read)
         except Refusal as exc:
+            if exc.code == "read_timeout":
+                record.update(status="deferred", code=exc.code)
+                # Never continue past an unacknowledged dispatch. The meter
+                # independently keeps the first failure, including prior reads.
+                if any(r.get("status") == "unknown" for r in getattr(turn, "usage", {}).get("reads", ())):
+                    raise
+                return {"status": "deferred", "reason": exc.code, "limit": _LIMIT}
             record.update(status="refused", code=exc.code)
             raise
         record.update(status="observed", **evidence)
@@ -256,7 +295,7 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
     @tool(args_schema=_Correspondence)
     async def check_correspondence(table: str, keys: list[str], other_table: str, other_keys: list[str],
                                    day=None, other_day=None) -> dict:
-        """双向检查两表按顺序对应的键，列出两侧重复与未匹配反例。日期另填 day 和 other_day，须同时给或同时省略。"""
+        """按顺序双向核对取值包含、目标键唯一和关联膨胀。日期另填 day 和 other_day，须同时给或同时省略。"""
         def prepare():
             _check(table != other_table and len(keys) == len(other_keys) and (day is None) == (other_day is None),
                    "请指定两张不同表和一一对应的键，业务日期另行成对指定。")

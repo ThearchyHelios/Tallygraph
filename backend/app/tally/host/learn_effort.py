@@ -49,6 +49,12 @@ def _project(events, saved):
             if usage.get("registration") != command or command["action"] != action or command["kind"] != kind:
                 return None
             kinds[kind] += 1
+            if kind == "register":
+                review = state["mandate"]["signed"]["agreement"].get("review")
+                if review:
+                    kinds["paragraphs"] += len(review["paragraphs"])
+                    kinds["differences"] += len(review["differences"])
+                    kinds["domain_reviews"] += 1
         if kind == "trial" and (observation := state.get("observation")):
             if usage.get("observation") != digest(observation) or observation["action"] != action:
                 return None
@@ -81,7 +87,8 @@ def _project(events, saved):
     return dict(result, asked=len(questions), distinct=len(set(questions)), supplements=kinds["supplement"],
                 observations=kinds["observation"],
                 registrations=kinds["register"], deferred=kinds["defer"], restored=kinds["restore"],
-                withdrawn=kinds["withdraw"], retained=len(retained), current=_current(report.get("decisions", [])))
+                withdrawn=kinds["withdraw"], retained=len(retained), current=_current(report.get("decisions", [])),
+                review_items={k: kinds[k] for k in ("paragraphs", "differences", "domain_reviews")})
 
 
 async def measure(session, task):

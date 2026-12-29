@@ -25,11 +25,14 @@ test('only the current interview exposes its measured impact, including equal to
 const draft = {
   option_id: 'option-b', item_ids: ['right', 'left'], period, members: [['2025-01-01', ['001', ' x ']]],
   independent: true, complete: true,
+  domain: 'domain-a', paragraphs: { section: { action: 'used', basis: 'left' } }, differences: ['diff'],
 }
 
 function study() {
   const options = ['option-a', 'option-b'].map((id, index) => ({
     id, index, label: '备选', execution: { roster: { keys: ['id', 'type'] }, column: index },
+    review: { domain: 'domain-a', version: 'review-v3', paragraphs: [{ id: 'section' }],
+      differences: [{ id: 'diff' }], missing: [], period },
     items: ['left', 'right'].map(key => ({ id: key, label: key, value: { column: index } })),
   }))
   return { id: 'task', revision: 3, progress: {
@@ -47,9 +50,24 @@ test('the request binds server IDs, an exact period and ordered member keys with
   input.members[0][1][0] = 'changed'
   assert.deepEqual(request, { revision: 3, issue_id: 'question', selection: {
     version: 'v3', action: 'register', option_id: 'option-b',
-    registration: { item_ids: ['left', 'right'], period, members: draft.members, independent: true, complete: true },
+    registration: { item_ids: ['left', 'right'], period, members: draft.members, independent: true, complete: true,
+      review: { version: 'review-v3', domain: 'domain-a', paragraphs: [{ id: 'section', action: 'used', basis: 'left' }],
+        differences: ['diff'] } },
   } })
   assert.equal(item.progress.can_submit, false)
+})
+
+test('no request for missing extraction, drifted domain or incomplete paragraph decisions', () => {
+  for (const change of [{ domain: 'domain-b' }, { paragraphs: {} }, { differences: [] },
+    { differences: ['diff', 'diff'] }, { paragraphs: { section: { action: 'outside', basis: ' ' } } }]) {
+    assert.equal(selectionRequest(study(), 'register', { ...draft, ...change }), undefined)
+  }
+  const item = study()
+  const option = item.progress.registration.options[1]
+  option.review.missing = ['extraction']
+  assert.equal(selectionRequest(item, 'register', draft), undefined)
+  delete option.review
+  assert.equal(selectionRequest(item, 'register', draft), undefined)
 })
 
 test('changing only quotes, offsets, prose and recall hints cannot select, regroup or authorize items', () => {
@@ -139,7 +157,10 @@ test('tabular paste keeps literal keys and refuses the entire paste on a malform
 test('member entries must be unique and span each calendar day, preserving composite identity', () => {
   const full = { start: '2024-02-28', end: '2024-03-02' }
   const rows = ['2024-02-28', '2024-02-29', '2024-03-01'].map(day => [day, ['001', 'A']])
-  const submit = members => selectionRequest(study(), 'register', { ...draft, period: full, members })
+  const item = study()
+  const submit = members => selectionRequest(item, 'register', { ...draft, period: full, members })
+  assert.equal(submit(rows), undefined)
+  item.progress.registration.options[1].review.period = full
   assert.equal(submit([rows[0], rows[2]]), undefined)
   assert.equal(submit([...rows, rows[0]]), undefined)
   assert.equal(submit([...rows, [full.start, ['001', 'X'.repeat(257)]]]), undefined)

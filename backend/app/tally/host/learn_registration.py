@@ -10,6 +10,7 @@ from pydantic import Field, StrictBool, model_validator
 from ..contracts import Contract, MemberValue, Period, digest, require
 from ..tsm.knowledge import Proposal
 from . import learn_obligation_core as core
+from . import learn_dispositions
 
 
 class Registration(Contract):
@@ -18,6 +19,7 @@ class Registration(Contract):
     members: list[tuple[date, list[MemberValue]]] = Field(min_length=1, max_length=50000)
     independent: StrictBool
     complete: StrictBool
+    review: learn_dispositions.Review
 
     @model_validator(mode="after")
     def exact(self):
@@ -167,8 +169,18 @@ def present(state, event, allowed):
     signed = m.get("signed", {})
     receipt = dict(action_id=event["action_id"], revision=event["revision"], kind=event["kind"],
                    head=event["head"], registration_id=signed.get("registration_id", ""))
+    choices = list(options(m))
+    available = actions(state, m) if allowed else []
+    if "register" in available:
+        for option in choices:
+            try:
+                option["review"] = learn_dispositions.checklist(state, option, for_choice=True)
+            except (KeyError, ValueError, TypeError, Refusal):
+                # Missing historical positions must not prevent reading or withdrawal.
+                available.remove("register")
+                break
     return {**{k: m[k] for k in ("issue_id", "version", "status")},
-            "options": list(options(m)), "actions": actions(state, m) if allowed else [],
+            "options": choices, "actions": available,
             "receipt": receipt, "period": signed.get("agreement", {}).get("period"),
             "confirmed_option": signed.get("option_id")}
 
@@ -201,6 +213,9 @@ def apply_selection(state, issue, choice, *, task_id, revision, action_id, actor
         require(option and eligible_offer(state, m), "option_missing", "当前候选不能用于登记。")
         agreement = prior["agreement"] if restoring else choice.registration.wire()
         validate_agreement(option, agreement)
+        if not restoring:
+            learn_dispositions.reviewed(state, option, agreement, for_choice=True)
+            learn_dispositions.snapshot(state)
         signed = dict(action_id=action_id, actor=actor, authority=authority, revision=revision,
                       kind=choice.action, option_id=option_id, agreement=agreement,
                       replaces=prior.get("registration_id"), rule=deepcopy(option["execution"]))
@@ -413,4 +428,5 @@ def review_receipt(state):
                 issue=state["mandate"]["issue_id"], action=signed["action_id"],
                 option=signed["option_id"], grant=signed["authority"], scope=scope_of(state),
                 period=signed["agreement"]["period"], obligations=signed["policy"],
-                keys=coverage(state)["members"], trial=state["trial"]["binding"])
+                keys=coverage(state)["members"], trial=state["trial"]["binding"],
+                omission_review=digest(signed["agreement"]["review"]))

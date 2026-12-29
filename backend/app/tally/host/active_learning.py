@@ -357,7 +357,7 @@ async def run(s, p, state, consent, turn):
     # Preserve event history. New information never silently reinstates an earlier vote.
     for key in ("proposal", "locations", "grounding", "suggestions", "notices", "mandate", "trial",
                 "question", "progress", "probes", "factored_day", "review_basis", "observation", "inquiry",
-                "interview_open", "proposal_failed", "investigations"):
+                "interview_open", "proposal_failed", "investigations", "independent_extraction"):
         state.pop(key, None)
 
     state["probes"] = []
@@ -409,6 +409,9 @@ async def run(s, p, state, consent, turn):
         state["inquiry"] = {k: v for k, v in report.items() if k != "actions"}
         # The question offered to the operator must be supported by a controlled contrast.
         state["question"] = report["question"] if report["ask"] else ""
+        if state.get("proposal"):
+            from .learn_reextract import collect
+            await collect(state, turn)
     except Refusal as exc:
         if exc.code not in ("agent_incomplete", "model_timeout", "model_error"):
             raise

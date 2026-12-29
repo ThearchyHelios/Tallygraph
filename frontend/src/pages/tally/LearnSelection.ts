@@ -7,6 +7,13 @@ export type Option = {
   label: string
   execution: Data
   items: { id: string; label: string; value: unknown }[]
+  review?: {
+    version: string; domain: string; period?: Period; missing: string[]
+    paragraphs: { id: string; source: string; text: string }[]
+    differences: { id: string; path: string; first: unknown; second: unknown }[]
+    fields: string[]
+    groups: { field: string; kind: string; value: unknown; side: string; disposition: string; count: number }[]
+  }
 }
 export type Registration = {
   issue_id: string
@@ -25,6 +32,9 @@ export type Signature = {
   members: Member[]
   independent: boolean
   complete: boolean
+  paragraphs?: Record<string, { action: string; basis: string }>
+  differences?: string[]
+  domain?: string
 }
 
 const id = (value: unknown): value is string => typeof value === 'string' && !!value.trim()
@@ -132,8 +142,23 @@ export function selectionRequest(item: Data, action: 'register' | 'withdraw' | '
   if (draft.item_ids.length !== item_ids.length || !item_ids.every(k => signed.has(k))) return
   if (rosterError(draft.period, draft.members, memberKeys(option).length)) return
   const { start, end } = draft.period
+  const checks = option.review
+  if (!checks || checks.missing.length || !id(checks.version) || !id(checks.domain) ||
+      draft.domain !== checks.domain || checks.period?.start !== start || checks.period?.end !== end) return
+  const paragraphs = checks.paragraphs.map(p => {
+    const row = draft.paragraphs?.[p.id]
+    return { id: p.id, action: row?.action, basis: row?.basis }
+  })
+  const differences = checks.differences.map(d => d.id)
+  if (!paragraphs.length || !distinct(paragraphs.map(p => p.id)) || !distinct(differences) ||
+    paragraphs.length !== Object.keys(draft.paragraphs ?? {}).length ||
+    !paragraphs.every(p => id(p.id) && id(p.basis) && id(p.action) &&
+      ['used', 'outside', 'not_applicable'].includes(p.action)) ||
+    (draft.differences?.length ?? 0) !== differences.length ||
+    !differences.every(k => id(k) && draft.differences?.includes(k))) return
+  const review = { version: checks.version, paragraphs, differences, domain: checks.domain }
   return bind({ option_id: option.id, registration: {
     item_ids, period: { start, end }, members: draft.members.map(([day, keys]) => [day, [...keys]]),
-    independent: draft.independent, complete: draft.complete,
+    independent: draft.independent, complete: draft.complete, review,
   } })
 }

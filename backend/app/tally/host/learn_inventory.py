@@ -107,7 +107,13 @@ def audit(task_id, state, verified=None):
     require(state.get("inventory") == dict(version=plan["version"], units=len(units)),
             "coverage_drift", "登记后的原件或授权目录发生变化。")
     required = None
+    dispositions = []
     if verified:
+        from . import learn_dispositions, learn_registration
+        chosen = next((o for o in learn_registration.options(state["mandate"])
+                       if o["id"] == verified["option_id"]), None)
+        require(chosen, "option_missing", "缺少当前登记的执行定义。")
+        dispositions = learn_dispositions.reviewed(state, chosen, verified["agreement"])
         index = {(u["source_id"], u["position"]["name"]): u["id"] for u in units if u["kind"] == "catalog"}
         required = [dict(item_id=branch, unit_ids=[index[tag, name] for name in sorted(names)])
                     for branch, (tag, names) in _required(verified["rule"]).items()]
@@ -116,7 +122,7 @@ def audit(task_id, state, verified=None):
         if required is not None:
             return dict(task_id=task, scope=scope, version=version, registration_id=verified["registration_id"],
                         actor_id=verified["actor"], authority=verified["authority"],
-                        requirements=required, dispositions=[])
+                        requirements=required, dispositions=dispositions)
 
     report = learn_coverage.check(**inputs, lookup=lookup, citations=list(_references(state, units)))
     gaps = report["registry_only"]
@@ -124,6 +130,9 @@ def audit(task_id, state, verified=None):
     shared = set(report["common_omissions"] or [])
     missing = set(report["missing"])
     return dict(version=plan["version"], units=len(units), partial=len(report["partial"]),
+                paragraphs=sum(u["kind"] == "text" for u in units),
+                disposed=len(dispositions), residual_exclusions=sum(
+                    d["action"] == "not_applicable" for d in dispositions),
                 rejected=len(report["rejected"]), missing=len(report["missing"]),
                 unproved_columns=len(gaps) if gaps is not None else None,
                 common_omissions=sum(u["id"] in shared for u in units) if verified else None,

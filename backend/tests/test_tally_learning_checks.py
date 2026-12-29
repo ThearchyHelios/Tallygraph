@@ -83,14 +83,67 @@ async def test_bidirectional_check_keeps_identity_and_missing_evidence_separate(
     result = both["summary"]
     assert result["matched"] == 3 and result["key_sets"] == "counterexample"
     assert result["one_to_one"] == "counterexample"
+    assert result["left_to_right"] == result["right_to_left"] == {
+        "containment": "counterexample", "target_unique": "no_counterexample",
+        "no_inflation": "no_counterexample", "matched_rows": 3, "unmatched_nonnull_rows": 1,
+        "inner_rows": 3, "excess_rows": 0,
+    }
     assert result["left_examples"] == [["2031-06-01", "1", "1"]]
     assert result["right_examples"] == [["2031-06-01", "1", "3"]]
     gaps = await tools["check_correspondence"].ainvoke(dict(table="T3", keys=["k"], other_table="T4", other_keys=["k"]))
     assert gaps["summary"]["key_sets"] == "insufficient"
+    assert gaps["summary"]["left_to_right"]["containment"] == "insufficient"
     assert gaps["summary"]["left"]["incomplete"] == 2 and gaps["summary"]["right"]["rows"] == 0
     ambiguity = await tools["check_identity"].ainvoke(dict(table="T3", keys=["k"], dependent="v"))
     assert ambiguity["summary"]["uniqueness"] == "counterexample"
     assert ambiguity["summary"]["dependency"] == "insufficient"
+
+
+async def test_directed_join_rejects_multiplication_of_only_some_keys(checks):
+    state, _, tools = checks
+    args = dict(table="T1", keys=["band"], other_table="T2", other_keys=["stripe"])
+    summary = (await tools["check_correspondence"].ainvoke(args))["summary"]
+    forward = summary["left_to_right"]
+    assert forward["containment"] == "no_counterexample"
+    assert forward["no_inflation"] == forward["target_unique"] == "counterexample"
+    assert (forward["matched_rows"], forward["inner_rows"], forward["excess_rows"]) == (4, 10, 6)
+    assert "proposal" not in state and "mandate" not in state
+
+
+def test_lost_and_multiplied_records_do_not_cancel_out():
+    from collections import Counter
+    def pair(*keys):
+        return Counter(keys), {"duplicate_keys": len(set(keys)) != len(keys), "incomplete": 0}
+    a, b = pair("x", "y"), pair("x", "x")
+    forward = learning_checks._direction(a, b, True)
+    assert forward["inner_rows"] == 2 and forward["unmatched_nonnull_rows"] == forward["excess_rows"] == 1
+    assert forward["containment"] == forward["no_inflation"] == "counterexample"
+    reverse = learning_checks._direction(b, a, True)
+    assert reverse["containment"] == reverse["target_unique"] == reverse["no_inflation"] == "no_counterexample"
+    separate = learning_checks._direction(a, b, False)
+    assert separate["inner_rows"] is None and separate["target_unique"] == "incomparable"
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_timeout_defers_check_and_preserves_unresolved_dispatch(checks, monkeypatch, unknown):
+    state, turn, tools = checks
+    turn.usage = {"reads": [{"status": "unknown" if unknown else "refused"}]}
+
+    async def timeout(*_):
+        raise Refusal("read_timeout", "test")
+
+    monkeypatch.setattr(turn, "evidence", timeout)
+    args = dict(table="T1", keys=["band"], other_table="T2", other_keys=["stripe"])
+    if unknown:
+        with pytest.raises(Refusal) as exc:
+            await tools["check_correspondence"].ainvoke(args)
+        assert exc.value.code == "read_timeout"
+    else:
+        result = await tools["check_correspondence"].ainvoke(args)
+        assert result["status"] == "deferred" and "summary" not in result
+    assert state["probes"][-1]["status"] == "deferred"
+    assert "receipts" not in state["probes"][-1]
+    assert "proposal" not in state
 
 
 async def test_conditional_contrast_uses_three_valued_predicates(checks):

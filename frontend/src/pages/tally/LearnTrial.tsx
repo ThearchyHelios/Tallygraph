@@ -147,7 +147,18 @@ function Explore({ item, option, version, blocked, submit }: {
 }
 
 export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Props) {
+  return <ScopedTrial key={item.id + '/' + item.revision} {...{ item, run, manual, review, blocked, uncertain }} />
+}
+
+function ScopedTrial({ item, run, manual, review, blocked, uncertain }: Props) {
   const [start, from] = useState(''), [end, until] = useState('')
+  const [extra, mark] = useState<string[]>(item.additional_status ?? [])
+  const [report, edit] = useState({ source: '', version: '', position: '', value: '' })
+  const compare = Object.values(report).some(v => v.length > 0)
+  const missing = compare && (!start || !end || Object.values(report).some(v => !v.trim()))
+  const fact = item.tables?.[item.proposal?.fact?.table]
+  const fields = Object.keys(fact?.columns ?? {}).filter(c => !fact.status_fields?.includes(c))
+  const alarm = item.reconciliation
   const invalid = !!start !== !!end || (!!start && start >= end)
   const path = '/learning/' + item.id
   const f = item.trial?.feedback
@@ -193,6 +204,18 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
       </div>)}
       {f.prior && <Result result={f.prior} name="原发布同批复算" />}
       <Comparison feedback={f} confirmed={confirmed} />
+      {alarm && <div className="tg-note">
+        <strong>与现有报表核对</strong>
+        <p>{item.reported?.source} · {item.reported?.version} · {item.reported?.position}　
+          {item.reported?.value} {item.reported?.unit}（原值）</p>
+        <p>{alarm.status === 'matched' ? '可比项原值相同，仍需独立核对口径。'
+          : alarm.status === 'different' ? '发现差异，已列为调查项。' :
+            alarm.status === 'incomparable' ? '期间或单位不一致，无法比较。' : '试算缺证，尚不能核对。'}</p>
+        {alarm.investigations?.map((issue: Data) => <p key={issue.id}>
+          {nameOf(issue.candidate, confirmed)}　试算减报表为 {issue.difference}，待调查
+        </p>)}
+        {!!alarm.unmeasured?.length && <p>还有 {alarm.unmeasured.length} 项未能复算。</p>}
+      </div>}
       <Raw title="核对试算方法、来源和回执" data={item.trial} />
     </>}
     {view && !item.progress.trial_readonly && <>
@@ -214,8 +237,25 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
             <Field label="截止日（不含）"><input className="field" type="date" value={end} onChange={e => until(e.target.value)} /></Field>
           </div>
           {invalid && <p className="tg-warn">请同时填入两端日期，截止日晚于起日。</p>}
-          <div><button className="btn" disabled={blocked || invalid} onClick={() => run(() =>
-            manual(path + '/trial', { revision: item.revision, period: start ? { start, end } : null }))}>
+          <details>
+            <summary>补充事实表中的状态列（已选 {extra.length} 列）</summary>
+            <p>系统会核对执行条件、分组及目录中已声明的状态列。请补选目录未标出的状态列。</p>
+            {fields.map(c => <label className="tg-pick" key={c}>
+              <input type="checkbox" checked={extra.includes(c)} onChange={e =>
+                mark(e.target.checked ? [...extra, c] : extra.filter(name => name !== c))} />{c}</label>)}
+          </details>
+          <details>
+            <summary>添加同期间报表对照</summary>
+            <p>按本次试算期间和单位填写原值。比率请填未转成百分数的数值。报表只用于提示差异。</p>
+            {([['source', '报表来源'], ['version', '报表版本'], ['position', '位置'], ['value', '报表原值 ' + (item.proposal?.unit ?? '')]] as const)
+              .map(([key, label]) => <Field key={key} label={label}><input className="field"
+                maxLength={key === 'value' ? 512 : 256} value={report[key]} onChange={e => edit({ ...report, [key]: e.target.value })} /></Field>)}
+            {missing && <p className="tg-warn">请补全日期和报表信息，或清空报表输入。</p>}
+          </details>
+          <div><button className="btn" disabled={blocked || invalid || missing} onClick={() => run(() =>
+            manual(path + '/trial', { revision: item.revision, period: start ? { start, end } : null,
+              additional_status: extra,
+              ...(compare ? { reported: { ...report, unit: item.proposal.unit, period: { start, end } } } : {}) }))}>
             同批数据诊断试算</button></div>
         </div>
       </details>}

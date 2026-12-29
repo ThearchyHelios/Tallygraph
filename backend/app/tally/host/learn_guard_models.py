@@ -104,7 +104,7 @@ class Binding:
         if self.output["format"] != "json_schema":
             return prompt
         self.contract = learn_output.schema(stage, tools)
-        if stage == "inquiry":
+        if stage in ("inquiry", "independent"):
             return prompt
         return prompt + (
             "\n本轮采用原生 JSON Schema，传输层以指定结构为准。仅返回 action 对象。"
@@ -181,6 +181,9 @@ class Binding:
                         and all(type(m) is dict and m.keys() == {"role", "content"} for m in messages)
                         and digest([m["content"] for m in messages]) == item["input"],
                         "consent", _CONSENT)
+            if self.stage == "independent":
+                from .learn_reextract import check_dispatch
+                check_dispatch(self.turn, item, payload, str(request.url), request.headers)
             # At this checkpoint an interruption cannot establish delivery.
             item.update(endpoint=digest(str(request.url)), dispatched=None)
             try:
@@ -211,7 +214,7 @@ class Binding:
         item["input_tokens"] = raw.get("input_tokens", raw.get("prompt_tokens"))
         item["output_tokens"] = raw.get("output_tokens", raw.get("completion_tokens"))
         item["model_match"] = data["model"] == self.name if data.get("model") else None
-        if self.output["status"] in ("declared", "syntax_only"):
+        if self.output["status"] in ("declared", "syntax_only") or self.stage == "independent":
             choices = data.get("choices")
             choice = choices[0] if isinstance(choices, list) and len(choices) == 1 else None
             message = choice.get("message") if isinstance(choice, dict) else None
@@ -219,6 +222,11 @@ class Binding:
                 error = data.get("error")
                 param = error.get("param") if isinstance(error, dict) else None
                 item["format_status"] = ("format_rejected" if param == "response_format" else "http_error")
+            elif self.stage == "independent" and (self.anthropic or str(response.request.url).endswith("/responses")):
+                from .learn_reextract import response_text
+                self.returned = response_text(data, self.anthropic)
+                if self.returned is None:
+                    item["format_status"] = "invalid_envelope"
             elif isinstance(message, dict) and message.get("refusal"):
                 item["format_status"] = "refused"
             elif (isinstance(message, dict) and message.get("role") == "assistant"
@@ -261,11 +269,15 @@ class Binding:
                 raise self.blocked from None
 
     def decode(self, message, item):
-        if self.output["status"] not in ("declared", "syntax_only"):
+        if self.stage != "independent" and self.output["status"] not in ("declared", "syntax_only"):
             return message
         if item.get("format_status") == "refused":
             raise Refusal("model_output_refused", "模型拒绝提供结构化结果。")
-        if self.returned is None or self.returned != message.content:
+        content = message.content
+        if self.stage == "independent":
+            from .learn_reextract import response_content
+            content = response_content(content)
+        if self.returned is None or self.returned != content:
             raise Refusal("model_protocol_invalid", "接入未返回单一结构化回复。")
         try:
             result = learn_output.decode(self.returned, self.contract, self.stage)
@@ -274,7 +286,8 @@ class Binding:
             raise
         finally:
             self.returned = None
-        item["format_status"] = "schema_checked" if self.contract else "object_checked"
+        item["format_status"] = {"json_schema": "schema_checked", "json_object": "object_checked",
+                                 "prompt": "prompt_checked"}[self.output["format"]]
         return message.model_copy(update={"content": json.dumps(result, ensure_ascii=False, separators=(",", ":"))})
 
     async def close(self):
