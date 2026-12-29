@@ -748,6 +748,29 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
                                 TallyObligation.id == row.id).values(evidence_refs=refs))
 
 
+@pytest.mark.parametrize("postgres", [False, True])
+def test_metering_socket_guard_only_allows_the_configured_postgres_endpoint(monkeypatch, postgres):
+    import socket
+    from sqlalchemy.engine import make_url
+    from tests.m6_metering import _guard_study_sockets
+
+    connections = []
+    monkeypatch.setattr(socket.socket, "connect", lambda _, address: connections.append(address))
+    url = "postgresql+asyncpg://127.0.0.1:15432/test" if postgres else "sqlite+aiosqlite:///test"
+    _guard_study_sockets(monkeypatch, make_url(url))
+    db = ("127.0.0.1", 15432)
+    with socket.socket() as sock:
+        for address in (("127.0.0.1", 1234), ("127.0.0.2", 15432), ("203.0.113.1", 443)):
+            with pytest.raises(pytest.fail.Exception, match="Unexpected connection"):
+                sock.connect(address)
+        if postgres:
+            sock.connect(db)
+        else:
+            with pytest.raises(pytest.fail.Exception, match="Unexpected connection"):
+                sock.connect(db)
+    assert connections == ([db] if postgres else [])
+
+
 @pytest.mark.asyncio
 async def test_metering_reopens_normalized_events_without_inline_history(runtime_task, monkeypatch):
     from tests.m6_metering import manual_pair, reopen, runtime_pair, watch
