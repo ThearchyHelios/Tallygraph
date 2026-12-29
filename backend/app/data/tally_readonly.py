@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import asynccontextmanager
+from fractions import Fraction
+from functools import lru_cache
 from typing import Any, AsyncIterator
 
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
@@ -23,6 +25,20 @@ SUPPORTED = LOCAL | POSTGRES | MYSQL | {"oracle"}
 
 class ReadUnavailable(Exception):
     """The provider cannot establish the requested read contract."""
+
+
+class _TallySQLiteConnection(engine._DqsOffConnection):
+    """Order canonical rational key strings exactly, including on an uploaded roster."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        parse = lru_cache(maxsize=2048)(Fraction)
+
+        def compare(left, right):
+            a, b = parse(left), parse(right)
+            return (a > b) - (a < b)
+
+        self.create_collation("TG_FRACTION", compare)
 
 
 def check_source(source: Any) -> None:
@@ -121,6 +137,9 @@ async def connection(source: Any, seconds: float) -> AsyncIterator[AsyncConnecti
                 raise ReadUnavailable
             pin = await engine._verify_snapshot(source, sha)
         url, options = engine.engine_args(source)
+        if source.kind in LOCAL:
+            # Register on the SQLite owner thread, retaining the engine's DQS hardening.
+            options["connect_args"]["factory"] = _TallySQLiteConnection
         db = create_async_engine(url, poolclass=NullPool, hide_parameters=True, **options)
         try:
             async with db.connect() as conn:

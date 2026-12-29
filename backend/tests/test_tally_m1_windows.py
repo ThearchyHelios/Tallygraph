@@ -233,6 +233,23 @@ def read_inputs(tmp_path):
     return source, branches, periods, principal, limits, digest([plan.sql, plan.params])
 
 
+@pytest.mark.parametrize("physical,mode", [
+    ("TIMESTAMP(8)", "local_time"), ("TIMESTAMP(8) WITH TIME ZONE", "instant"),
+    ("TIMESTAMP(8) WITHOUT TIME ZONE", "local_time"),
+])
+def test_eight_digit_timestamp_survives_projection_clock_checks(read_inputs, physical, mode):
+    source, branches, *_ = read_inputs
+    source.schema_cache["tables"]["t"]["columns"][0]["type"] = physical
+    link = branches["a"]
+    link.date_kind = mode
+    link._calendar = Calendar(zone="UTC")
+    assert database.verify_schema(source.schema_cache, source, link)
+    assert calendar.instant_key("2026-01-02T23:59:59.99999998Z", link._calendar) == "2026-01-02T23:59:59.999999980Z"
+    link.date_kind = "business_date"
+    with pytest.raises(Refusal):
+        database.verify_schema(source.schema_cache, source, link)
+
+
 async def test_managed_dispatch_only_on_the_verified_transaction(read_inputs, monkeypatch):
     source, _, _, actor, limits, _ = read_inputs
     original = engine.run_query

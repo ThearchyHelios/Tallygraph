@@ -7,6 +7,7 @@ import os
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from fractions import Fraction
 
 from sqlglot import exp as sql
 
@@ -18,7 +19,7 @@ from . import database, facts
 from .calendar import cut, instant_key
 from .planner_v2 import branches
 from .projection import boolean_encoding
-from .pushdown import FactSQL, SQL, choose, func, split_table
+from .pushdown import FactSQL, SQL, choose, func
 
 _LABELS = {"L1": "L1 探索 · 已核对可见日键", "L2": "L2 已核对批次闭合或逐日控制总数",
            "L3": "L3 已逐键核对独立应报快照"}
@@ -157,16 +158,25 @@ class _RosterDigest:
         return self.content.hexdigest()
 
 
+def _numeric_order(field, dialect):
+    # A numeric DB and an uploaded SQLite roster must compare 1/4 before 1/2.
+    # The latter holds canonical rational strings, without a lossy REAL cast.
+    if dialect == "sqlite":
+        return sql.Collate(this=field, expression=sql.to_identifier("TG_FRACTION", quoted=True))
+    return field
+
+
 def _fact_key_statement(builder):
     fields = [builder.fields[builder.fact.day_term]]
     order = fields.copy()
     for term in builder.fact.grain_terms:
         kind = builder.graph.glossary.terms[term].value_kind
-        if builder.dialect != "sqlite" and kind in {"number", "boolean"}:
-            # Keep the driver value for exact ingest. A text cast only determines
-            # cursor order, which _ordered checks again after canonicalization.
+        if kind == "number":
+            field = builder.group_key(term)
+            order.append(_numeric_order(field, builder.dialect))
+        elif builder.dialect != "sqlite" and kind == "boolean":
             field = builder.source_value(term)
-            if kind == "boolean" and boolean_encoding(builder.physical(term)):
+            if boolean_encoding(builder.physical(term)):
                 order.append(builder.group_key(term))
             else:
                 order.append(builder.text(field))
@@ -178,19 +188,21 @@ def _fact_key_statement(builder):
     return builder.statement(query, builder.binding.source_id, ["assurance"])
 
 
-async def _ordered(cursor, *, period, evidence, builder=None, content=None):
+async def _ordered(cursor, *, period, evidence, builder=None, content=None, kinds=()):
     """Stream sorted grain tuples, normalizing native types before the anti-join."""
+    if builder:
+        kinds = [builder.graph.glossary.terms[t].value_kind for t in builder.fact.grain_terms]
     previous = None
     async for row in cursor:
         day = _day(row[0])
         parts = []
-        for i, raw in enumerate(row[1:]):
+        for kind, raw in zip(kinds, row[1:], strict=True):
             value = _key(raw)
-            if builder and builder.dialect != "sqlite":
-                kind = builder.graph.glossary.terms[builder.fact.grain_terms[i]].value_kind
-                if kind in {"number", "boolean"}:
-                    logical = facts.normalized_value(raw, kind, builder.graph.numeric)
-                    value = facts.group_key([logical])[0]
+            if kind == "number":
+                value = (facts.normalized_value(raw, kind, builder.graph.numeric)
+                         if builder and builder.dialect != "sqlite" else Fraction(value))
+            elif kind == "boolean" and builder and builder.dialect != "sqlite":
+                value = str(facts.boolean_value(raw)).lower()
             parts.append(value)
         key = (day.isoformat(), *parts)
         if content:
@@ -235,7 +247,9 @@ async def _roster(dispatch, builder, roster, evidence):
         async with dispatch.stream(b.statement(query, source.id, ["assurance"])) as cursor:
             async for row in cursor:
                 content.add((_day(row[0]).isoformat(), *(_key(v) for v in row[1:])))
-    query = sql.select(*expected).from_(b.table(roster.table)).order_by(*expected)
+    order = [day, *(_numeric_order(c, b.dialect) if kind == "number" else c
+                    for c, kind in zip(expected[1:], kinds, strict=True))]
+    query = sql.select(*expected).from_(b.table(roster.table)).order_by(*order)
     control = b.statement(query, source.id, ["assurance"])
     observed = _fact_key_statement(builder)
     period = builder.branch.scan.period
@@ -243,7 +257,7 @@ async def _roster(dispatch, builder, roster, evidence):
     # side are counted before set subtraction in either direction.
     async with dispatch.stream(observed) as left, dispatch.stream(control) as right:
         seen = _ordered(left, period=period, evidence=evidence, builder=builder)
-        due = _ordered(right, period=period, evidence=evidence, content=None if normalize else content)
+        due = _ordered(right, period=period, evidence=evidence, kinds=kinds, content=None if normalize else content)
         a, b_key = await anext(seen, None), await anext(due, None)
         while a is not None or b_key is not None:
             if a is None or b_key is not None and b_key < a:
@@ -292,12 +306,8 @@ async def _watermark(dispatch, builder, control, evidence):
     if control.watermark_closed_at_col:
         columns.append(control.watermark_closed_at_col)
     fact = builder.binding
-    fact_source = dispatch.batches[fact.source_id].source
-    same_source = (control.source_id == fact.source_id or
-                   batch.source.kind in ro.LOCAL and fact_source.kind in ro.LOCAL and
-                   os.path.samefile(batch.source.database, fact_source.database))
-    if same_source and split_table(table)[1].casefold() == split_table(fact.table)[1].casefold():
-        require(fact.day_column.casefold() not in {c.casefold() for c in columns},
+    if fact.day_column.casefold() in {c.casefold() for c in columns}:
+        require(not await database.same_relation(dispatch.batches[fact.source_id], fact.table, batch, table),
                 "invalid_control", "事实业务日本身不能证明批次已闭合。")
     types = await database.verify_table(batch, table, set(columns), allow_views=True)
     scan, calendar = builder.branch.scan, builder.graph.binding.calendar
@@ -383,14 +393,16 @@ async def _verify_fact(dispatch, builder, evidence, target, policy, days):
     return "L3" if roster else "L2" if evidence.proofs else "L1"
 
 
-async def check_assurance(graph, physical, dispatch) -> AssuranceReceipt:
+async def check_assurance(graph, physical, dispatch, *, builders=None) -> AssuranceReceipt:
     """Keep diagnostics from completed grain reads even when a later control fails."""
     target, policy = physical.logical.assurance_target, graph.assurance
     verified, missing, proofs, levels = set(), set(), {}, []
     missing_keys = extra_keys = duplicates = 0
     failure = None
-    for branch in branches(physical.logical):
-        builder = FactSQL(graph, branch, physical.decision.dialect)
+    if builders is None:
+        builders = [FactSQL(graph, b, physical.decision.dialect) for b in branches(physical.logical)]
+    for builder in builders:
+        branch = builder.branch
         period, fid = branch.scan.period, branch.scan.fact_id
         days = {period.start + timedelta(days=i) for i in range(period.days)}
         evidence = Evidence()

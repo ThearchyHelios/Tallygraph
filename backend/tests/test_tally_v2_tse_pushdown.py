@@ -17,7 +17,7 @@ from sqlglot import exp
 
 from app.data import table_versions
 from app.tally.contracts import Refusal, digest
-from app.tally.tse import database
+from app.tally.tse import assurance, database
 from app.tally.tse.executor_v2 import PlanExecutor, execute_request
 from app.tally.tse.planner_v2 import branches, build_logical_plan
 from app.tally.tse.pushdown import FactSQL, compile_physical_plan
@@ -517,8 +517,10 @@ async def test_pre_population_numeric_validation(tmp_path, bad, policy, code, ex
         assert rejected.value.details["assurance"]["achieved_level"] == "L1"
 
 
-@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
-def test_postgres_numeric_proof_sees_nonfinite_spellings_before_population(tmp_path, value):
+@pytest.mark.parametrize("value,violations", [
+    ("NaN", 1), ("Infinity", 1), ("-Infinity", 1), ("1e-120", 0), ("1e-121", 1), ("9" * 129, 1),
+])
+def test_postgres_numeric_proof_checks_ingest_bounds_before_population(tmp_path, value, violations):
     definition = graph()
     definition.binding.facts["orders"].physical_types["amount"] = "NUMERIC"
     branch, = branches(build_logical_plan(definition, request()))
@@ -530,12 +532,75 @@ def test_postgres_numeric_proof_sees_nonfinite_spellings_before_population(tmp_p
     assert not parsed.find(exp.Literal)
     assert {"NaN", "Infinity", "-Infinity"} <= set(params.values())
     assert {"PAID", "STORE"}.isdisjoint(params.values())
-    # The portable CAST AS TEXT + IN proof can also run on SQLite with the
-    # spellings emitted by PostgreSQL's NUMERIC output function.
-    with sqlite3.connect(source(tmp_path).database) as db:
+    # Exercise the generated proof on a portable test table. SCALE is the
+    # PostgreSQL NUMERIC operation missing from SQLite.
+    with sqlite3.connect(source(tmp_path, data_type="TEXT").database) as db:
+        db.create_function("scale", 1, lambda x: max(0, -Decimal(str(x)).as_tuple().exponent))
         assert db.execute(stmt.sql, params).fetchone() == (0, 0)
         db.execute("UPDATE orders SET amount=? WHERE status='VOID'", (value,))
-        assert db.execute(stmt.sql, params).fetchone() == (1, 0)
+        assert db.execute(stmt.sql, params).fetchone() == (violations, 0)
+
+
+def _joined_numeric_graph(op):
+    data = graph(joins=True).wire()
+    data["glossary"]["terms"]["threshold"] = dict(
+        term_id="threshold", display_name="Threshold", kind="attribute", value_kind="number")
+    data["binding"]["relations"]["location"]["exposed_terms"]["threshold"] = "threshold"
+    data["operands"]["num"]["where"] = leaf("threshold", op, *([9007199254740992] if op == "eq" else []))
+    return DefinitionGraph.model_validate(data)
+
+
+@pytest.mark.parametrize("dialect", ["mysql", "postgres", "oracle", "sqlite"])
+@pytest.mark.parametrize("op", ["eq", "present"])
+def test_untyped_joined_numbers_stream_before_predicates(dialect, op):
+    plan = _compile(_joined_numeric_graph(op), dialect)
+    assert plan.decision.engine == "hybrid_streaming"
+    assert "joined" in plan.decision.fallback_reason
+    statement, = plan.statements
+    parsed = sqlglot.parse_one(statement.sql, read=dialect)
+    assert parsed.find(exp.Join) and not parsed.find(exp.Sum)
+    assert not any(c.name == "threshold" for c in parsed.args["where"].find_all(exp.Column))
+    assert 9007199254740992 not in {p.value for p in statement.params}
+
+
+async def test_joined_numeric_text_never_uses_double_comparison_or_bypasses_present(tmp_path):
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.execute("ALTER TABLE locations ADD COLUMN threshold TEXT DEFAULT '7'")
+        db.execute("UPDATE locations SET threshold='9007199254740993' WHERE code='EAST'")
+        db.execute("INSERT INTO locations VALUES ('VOID','WEST','1')")
+        db.execute("UPDATE orders SET region='VOID' WHERE status='VOID'")
+    ex = executor(sales)
+    for ref in (False, True):
+        result = await ex.run(_joined_numeric_graph("eq"), request(), force_reference_engine=ref)
+        assert result.parent_operands == {"num": "0", "den": "100"}
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE locations SET threshold='bad-data' WHERE code='VOID'")
+    for ref in (False, True):
+        with pytest.raises(Refusal) as rejected:
+            await ex.run(_joined_numeric_graph("present"), request(), force_reference_engine=ref)
+        assert rejected.value.code == "not_numeric"
+
+
+@pytest.mark.parametrize("declared", [False, True])
+async def test_numeric_text_discovered_at_dispatch_uses_exact_pre_filter_ingest(tmp_path, declared):
+    sales = source(tmp_path, data_type="TEXT")
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE orders SET amount='1/3' WHERE id=1")
+    definition = graph()
+    if declared:
+        definition.binding.facts["orders"].physical_types["amount"] = "TEXT"
+    ex = executor(sales)
+    result = await ex.run(definition, request())
+    decision = result.replay_material["decision"]
+    assert decision["engine"] == "hybrid_streaming" and "text" in decision["fallback_reason"]
+    ref = await ex.run(definition, request(), force_reference_engine=True)
+    assert result.parent_operands == ref.parent_operands == {"num": "31/3", "den": "151/3"}
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE orders SET amount='1e-121' WHERE status='VOID'")
+    with pytest.raises(Refusal) as rejected:
+        await ex.run(definition, request())
+    assert rejected.value.code == "not_numeric"
 
 
 @pytest.mark.parametrize("path", ["join", "roster"])
@@ -761,6 +826,61 @@ async def test_fact_day_cannot_certify_its_own_closure(tmp_path, table):
     assert err.value.code == "invalid_control"
 
 
+@pytest.mark.parametrize("table", [None, "orders", "public.orders"])
+async def test_postgres_source_alias_cannot_certify_the_same_physical_day(table, monkeypatch):
+    control = dict(fact_id="orders", source_id="alias", table=table, watermark_column="day")
+    definition = graph(controls=[control])
+    branch, = branches(build_logical_plan(definition, request()))
+    builder = FactSQL(definition, branch, "postgres")
+
+    class Connection:
+        async def exec_driver_sql(self, sql):
+            assert "current_database()" in sql
+            return SimpleNamespace(one=lambda: ("sales", "public", "127.0.0.1", 5432))
+
+    def batch(source_id, driver, host):
+        source = table_versions.SourceView(id=source_id, name=source_id, kind=driver, host=host, origin="manual",
+                                          database="sales", username=source_id)
+        return SimpleNamespace(source=source, checked_connection=lambda *_: Connection())
+
+    batches = {"sales": batch("sales", "postgres", "localhost"),
+               "alias": batch("alias", "postgresql", "127.0.0.1")}
+    dispatch = SimpleNamespace(batches=batches)
+
+    async def should_not_read(*args, **kwargs):
+        pytest.fail("a second data source ID cannot establish independence")
+
+    monkeypatch.setattr(database, "verify_table", should_not_read)
+    with pytest.raises(Refusal) as error:
+        await assurance._watermark(dispatch, builder, definition.assurance.batch_controls[0], assurance.Evidence())
+    assert error.value.code == "invalid_control"
+    assert not await database.same_relation(batches["sales"], "orders", batches["alias"], "audit.orders")
+
+
+async def test_fractional_postgres_grain_and_sqlite_roster_share_numeric_order(tmp_path):
+    # In canonical text order 1/2 precedes 1/4. Native NUMERIC reverses this.
+    values = [Decimal("-1.5"), Decimal("0.25"), Decimal("0.5"), Decimal("1"), Decimal("1.25"), Decimal("10")]
+    sales = source(tmp_path)
+    roster, snapshot = independent(tmp_path, ["-3/2", "1/4", "1/2", "1", "5/4", "10"])
+    definition = _text_key_graph(sales, "number", list(map(str, values)), roster=roster)
+    definition.binding.facts["orders"].physical_types["business_key"] = "NUMERIC(20,4)"
+    branch, = branches(build_logical_plan(definition, request()))
+    builder = FactSQL(definition, branch, "postgres")
+    statement = assurance._fact_key_statement(builder)
+    order = sqlglot.parse_one(statement.sql, read="postgres").args["order"]
+    assert not order.find(exp.Cast)
+
+    async def rows():
+        for value in values:
+            yield (date.fromisoformat(FRIDAY), value)
+
+    observed = assurance._ordered(rows(), period=branch.scan.period, evidence=assurance.Evidence(), builder=builder)
+    assert [key[1] async for key in observed] == list(map(Fraction, values))
+    definition.binding.facts["orders"].physical_types.clear()
+    result = await executor(sales, snapshot).run(definition, request())
+    assert result.assurance.achieved_level == "L3"
+
+
 async def test_dedicated_closure_on_fact_must_cover_the_exclusive_end(tmp_path):
     sales = source(tmp_path)
     with sqlite3.connect(sales.database) as db:
@@ -794,7 +914,7 @@ async def test_watermark_must_be_known_at_dispatch_or_explicit_as_of(tmp_path, a
     assert err.value.code == "open_watermark"
 
 
-@pytest.mark.parametrize("scale", [15, 17, 18])
+@pytest.mark.parametrize("scale", [14, 15, 17, 18])
 async def test_high_decimal_scale_falls_back_before_sqlite_integer_overflow(tmp_path, scale):
     sales = source(tmp_path, rows=[(1, "EAST", "ONLINE", "PAID", 98765.125, 1)], data_type="REAL")
     definition = graph(numeric=dict(mode="bounded_decimal", decimal_scale=scale))

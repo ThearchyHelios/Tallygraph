@@ -131,6 +131,7 @@ class FactSQL(SQL):
         self.graph, self.branch = graph, branch
         self.binding = graph.binding.facts[branch.scan.fact_id]
         self.fact = graph.facts[branch.scan.fact_id]
+        self.verified_types: dict[str, str] = {}
         self.fields = {t: self.col(c) for t, c in self.binding.term_columns.items()}
         self.fields[self.fact.day_term], self.period_gate = self._clock()
         self.edges = []
@@ -186,7 +187,12 @@ class FactSQL(SQL):
         return value
 
     def physical(self, term):
-        return self.binding.physical_types.get(self.binding.term_columns.get(term), "")
+        if term in self.verified_types:
+            return self.verified_types[term]
+        column = self.binding.term_columns.get(term)
+        # EntityRelation has no physical type manifest. Never borrow a fact
+        # declaration for an identically named column from a joined table.
+        return self.binding.physical_types.get(column, "") if column else ""
 
     def boolean_column(self, value, column):
         if self.dialect == "sqlite":
@@ -241,8 +247,21 @@ class FactSQL(SQL):
                 if self.dialect == "sqlite":
                     numeric.append(func("TG_VALIDATE_NUM", raw).eq(self.bind(0)))
                 elif self.dialect == "postgres":
-                    numeric.append(sql.In(this=sql.cast(raw, "TEXT"),
-                                          expressions=[self.bind(v) for v in ("NaN", "Infinity", "-Infinity")]))
+                    if (term not in self.binding.term_columns or self.graph.numeric.mode == "bounded_decimal"
+                            or self.physical(term) and storage(self.physical(term)) == "text"):
+                        # Never cast untrusted text in SQL. Exact streaming ingests
+                        # these driver values before evaluating any predicate.
+                        continue
+                    value = self.source_value(term)
+                    spelling = sql.cast(value, "TEXT")
+                    # number() bounds the driver's decimal spelling to 128
+                    # characters and the absolute exponent to 120. PostgreSQL
+                    # NUMERIC expands positive powers and retains fractional scale.
+                    numeric.extend([
+                        sql.In(this=spelling, expressions=[self.bind(v) for v in ("NaN", "Infinity", "-Infinity")]),
+                        func("LENGTH", spelling) > self.bind(128),
+                        func("SCALE", sql.cast(value, "DECIMAL")) > self.bind(120),
+                    ])
             elif kind == "boolean":
                 if self.dialect != "sqlite" and not boolean_encoding(self.physical(term)):
                     continue  # unknown native representations use exact streaming
@@ -409,9 +428,9 @@ class FactSQL(SQL):
         values = [v for spec in node.accumulators for v in self.accumulator(spec)]
         return query.select(*keys, sql.Count(this=sql.Star()), *values)
 
-    def detail_terms(self):
+    def detail_terms(self, *, include_groups=True):
         node = self.branch.aggregate
-        terms = set(node.group_terms)
+        terms = set(node.group_terms) if include_groups else set()
         if self.branch.population:
             terms.update(self.branch.population.predicate.referenced_terms())
         for op in node.accumulators:
@@ -436,22 +455,25 @@ class FactSQL(SQL):
         return self.statement(query, self.branch.scan.source_id, nodes)
 
 
-def _streaming_reason(graph, dialect, paths):
-    if dialect == "sqlite" and (graph.numeric.decimal_scale or 0) >= 15:
-        return "SQLite decimal scale >= 15 risks scaled integer overflow"
+def _streaming_reason(graph, dialect, builders):
+    if dialect == "sqlite" and (graph.numeric.decimal_scale or 0) >= 14:
+        return "SQLite decimal scale >= 14 risks scaled integer overflow"
     if any(op.op == "latest" for op in graph.operands.values()):
         return "latest requires an exact tie check"
     if dialect != "sqlite" and graph.numeric.mode == "bounded_decimal":
         # Native ROUND(float) is neither portable nor an implementation of Decimal.quantize.
         return "driver decimal quantization before predicates"
-    for path in paths:
-        builder = FactSQL(graph, path, dialect)
+    for builder in builders:
         for term in sorted(set(builder.detail_terms()) | set(builder.fact.grain_terms)):
             kind, physical = graph.glossary.terms[term].value_kind, builder.physical(term)
             if dialect != "sqlite" and kind == "boolean" and not boolean_encoding(physical):
                 return "boolean physical encoding requires exact streaming"
+            if kind == "number" and term not in builder.binding.term_columns:
+                return "joined numeric domain requires exact streaming before predicates"
             if kind == "number" and physical and graph.numeric.mode == "strict_exact" and storage(physical) == "text":
-                return "lossless decimal text"
+                # SQLite's TG_KEY_NUM canonicalizes keys without scaled arithmetic.
+                if dialect != "sqlite" or term in builder.detail_terms(include_groups=False):
+                    return "lossless decimal text"
     return None
 
 
@@ -463,9 +485,15 @@ def compile_physical_plan(graph: DefinitionGraph, logical: LogicalPlan, *, diale
     require(expected.keys() == source_pins.keys(), "source_changed", "事实或完整性依据的来源向量不符。")
     require(all(not pin or pin == source_pins[sid] for sid, pin in expected.items()),
             "snapshot_changed", "事实或独立清单快照不符。")
-    paths = branches(logical)
-    reason = "explicit exact reference" if force_reference_engine else _streaming_reason(graph, dialect, paths)
-    statements = [FactSQL(graph, b, dialect).compile(reference=bool(reason)) for b in paths]
+    builders = [FactSQL(graph, b, dialect) for b in branches(logical)]
+    return lower_verified_plan(graph, logical, builders, source_pins, actor_domain, force_reference_engine)
+
+
+def lower_verified_plan(graph, logical, builders, source_pins, actor_domain, force_reference_engine):
+    """Seal the actual engine, statement and parameters after any live type refinement."""
+    dialect = builders[0].dialect
+    reason = "explicit exact reference" if force_reference_engine else _streaming_reason(graph, dialect, builders)
+    statements = [builder.compile(reference=bool(reason)) for builder in builders]
     pushed = [nid for statement in statements for nid in statement.node_ids]
     decision = PushdownDecision(
         engine=("python_exact_ref" if force_reference_engine else "hybrid_streaming") if reason else "sql_pushdown",

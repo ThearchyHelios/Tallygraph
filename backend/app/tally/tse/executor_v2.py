@@ -21,7 +21,7 @@ from .assurance import check_assurance
 from .planner_v2 import Side, branches, build_logical_plan
 from .planning import v2_source_requirements
 from .projection import check_source
-from .pushdown import FactSQL, compile_physical_plan
+from .pushdown import FactSQL, compile_physical_plan, lower_verified_plan
 from .request import predicate_v2
 
 
@@ -41,8 +41,10 @@ async def _prepare(builder, dispatch):
             "revision_conflict", "来源字段与修订标记冲突。")
     for _, edge in builder.edges:
         columns = {b for _, b in edge.join_keys} | set(edge.exposed_terms.values())
-        await database.verify_table(batch, edge.to_table, columns, numeric=builder.graph.numeric,
-                                    allow_views=binding.allow_views)
+        joined = await database.verify_table(batch, edge.to_table, columns, numeric=builder.graph.numeric,
+                                             allow_views=binding.allow_views)
+        selected = {term: edge.exposed_terms[term] for term in builder.detail_terms() if term in edge.exposed_terms}
+        database.validate_term_types(builder, joined, selected)
 
 
 def _empty(branch):
@@ -218,7 +220,12 @@ class PlanExecutor:
                 builders = [FactSQL(graph, path, plan.decision.dialect) for path in branches(plan.logical)]
                 for builder in builders:
                     await _prepare(builder, dispatch)
-                assurance = await check_assurance(graph, plan, dispatch)
+                if any(b.verified_types for b in builders):
+                    # Metadata can reveal previously undeclared decimal text or
+                    # MONEY. Recompile before any business read on this snapshot.
+                    plan = lower_verified_plan(graph, plan.logical, builders, self.source_pins, self.actor_domain,
+                                               plan.decision.engine == "python_exact_ref")
+                assurance = await check_assurance(graph, plan, dispatch, builders=builders)
                 reduced = {}
                 for builder, statement in zip(builders, plan.statements, strict=True):
                     async with dispatch.stream(statement) as cursor:

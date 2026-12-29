@@ -142,7 +142,11 @@ def verify_schema(schema: Json, source, link: Link, *, windowed: bool = True) ->
         physical = rel.types[col]
         if source.kind == "oracle" and families[col] == "date":
             physical = "TIMESTAMP WITHOUT TIME ZONE"  # Oracle DATE includes a time of day.
-        check_clock(physical, mode, link._calendar)
+        # storage() already verified the full precision. The legacy semantic
+        # clock validator only recognizes up to six digits, and needs the
+        # zone modifier, not the fractional width, to check the mapping.
+        clock_type = re.sub(r"^TIMESTAMP\([7-9]\)", "TIMESTAMP", " ".join(physical.upper().split()))
+        check_clock(clock_type, mode, link._calendar)
         if source.kind in ro.MYSQL and physical.upper().startswith("TIMESTAMP"):
             require(mode == "instant", "native_clock", "MySQL TIMESTAMP 须声明按实际时刻转换。")
         if source.kind in ro.POSTGRES and families[col] == "timestamp" and mode == "instant":

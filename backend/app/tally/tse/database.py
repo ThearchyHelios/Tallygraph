@@ -1,6 +1,7 @@
 """Execute a bound projection only after checking live metadata on its read transaction."""
 from __future__ import annotations
 
+import os
 import re
 import time
 from uuid import UUID
@@ -113,16 +114,21 @@ def validate_fact_types(builder, types):
                      or builder.dialect == "postgres" and
                      ("WITH TIME ZONE" in physical or physical.startswith("TIMESTAMPTZ")))
             require(zoned == (binding.day_kind == "instant"), "native_clock", "时间戳与已批准的转换方式不符。")
-    for t in builder.branch.scan.projected_terms:
-        col = binding.term_columns[t]
-        kind = builder.graph.glossary.terms[t].value_kind
+    validate_term_types(builder, types, {t: binding.term_columns[t] for t in builder.branch.scan.projected_terms})
+
+
+def validate_term_types(builder, types, columns):
+    """Bind fact and joined terms to the checked projection, never to a same-named neighbor."""
+    for term, col in columns.items():
+        kind = builder.graph.glossary.terms[term].value_kind
         if binary_type(types[col]):
             require(kind == "number" and builder.graph.numeric.mode == "bounded_decimal",
                     "binary_precision", "只有绑定精度的计量值允许二进制浮点列。")
         elif kind == "number":
             family = storage(types[col])
-            require(family == "number" or family == "text" and (local or col in binding.physical_types),
-                    "physical_type", "精确数值文本需要显式类型绑定。")
+            require(family in {"number", "text"}, "physical_type", "数值字段须为数值或精确数值文本。")
+            if not builder.physical(term) and (family == "text" or types[col].upper() == "MONEY"):
+                builder.verified_types[term] = types[col]
 
 
 def _wire(value, physical, kind):
@@ -290,6 +296,41 @@ async def verify_table(batch, table, required, *, declared=None, numeric=None, a
         if expected:
             require(_normalized(expected) == _normalized(actual), "schema_changed", "绑定字段类型已改变。")
     return types
+
+
+async def same_relation(left, left_table, right, right_table):
+    """Resolve aliases on the checked sessions. An ID, login or DNS name is not a relation."""
+    from .pushdown import split_table
+
+    dialect = ro.dialect(left.source)
+    left_schema, left_name = split_table(left_table)
+    right_schema, right_name = split_table(right_table)
+    if dialect != ro.dialect(right.source) or left_name.casefold() != right_name.casefold():
+        return False
+    if dialect == "sqlite":
+        return os.path.samefile(left.source.database, right.source.database)
+
+    async def identity(batch, schema):
+        source = batch.source
+        conn = batch.checked_connection(source.id, dialect)
+        if dialect == "postgres":
+            database, default, address, port = (await conn.exec_driver_sql(
+                "SELECT current_database(), current_schema(), CAST(inet_server_addr() AS text), "
+                "COALESCE(inet_server_port(), CAST(current_setting('port') AS integer))"
+            )).one()
+            # Unix sockets have no inet_server_addr. Treat local TCP aliases
+            # and socket connections to the same cluster as one endpoint.
+            host = "localhost" if address in (None, "127.0.0.1", "::1") else address
+            return host, port, database, (schema or default).casefold()
+        if dialect == "mysql":
+            host, port, default = (await conn.exec_driver_sql("SELECT @@hostname, @@port, DATABASE()")).one()
+            return host.casefold(), port, (schema or default).casefold()
+        database, default = (await conn.exec_driver_sql(
+            "SELECT SYS_CONTEXT('USERENV', 'DB_UNIQUE_NAME'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL"
+        )).one()
+        return database, (schema or default).casefold()
+
+    return await identity(left, left_schema) == await identity(right, right_schema)
 
 
 def _normalized(t):
