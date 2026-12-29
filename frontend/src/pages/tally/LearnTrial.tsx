@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { actionKey, submitDraft, periodText, send, type Data } from './api'
 import { Field, Raw, Table } from './common'
+import { ExecutionSummary } from './ExecutionSummary'
 import { registrationView, type Option } from './LearnSelection'
 
 export function Types({ domains }: { domains?: Data }) {
@@ -283,9 +284,10 @@ function Decision({ item, run, review }: Pick<Props, 'item' | 'run' | 'review'>)
   return <section className="tg-path tg-stack" aria-label="选择解释并送审" onChange={() => preview(undefined)}>
     <h2>核对执行稿与送审</h2>
     <p>本次送审对应第 {item.revision} 版、{periodText(f.period)} 的试算。提交后，业务定义与本地绑定仍需分别审核。</p>
+    <ExecutionSummary rule={item.proposal.variants[0]} />
     <label className="tg-pick"><input name="learn_choice" type="checkbox" checked={selected}
       onChange={e => { pick(e.target.checked); affirm(false); match({}); explain('') }} />
-      我确认送审此登记对应的执行稿 · {item.proposal.variants[0]?.meaning} · {f.results[0]?.display}</label>
+      我确认送审以上登记执行条件和对应的试算结果 · {f.results[0]?.display}</label>
     {selected && <>
       {continuity && <fieldset className="tg-stack"><legend>逐项确认沿用的业务身份</legend>
         <p>仅当含义、日期或对象身份、成员编码规则延续时选择原字段。即使同名，含义改变也要选择新含义。应报名册的键按顺序一一对应。</p>

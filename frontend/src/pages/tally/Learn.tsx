@@ -5,6 +5,7 @@ import { actionKey, read, send, useJob, useRemote, type Data } from './api'
 import { ErrorLine, Field, Raw } from './common'
 import { BeginRecovery, Progress, RecentActions, Recovery } from './LearnProgress'
 import { LearnRegistration } from './LearnRegistration'
+import { ExecutionSummary } from './ExecutionSummary'
 import { historical, registrationView } from './LearnSelection'
 import { LearnTrial, Types } from './LearnTrial'
 import type { Sources } from './Sources'
@@ -34,14 +35,7 @@ export function ModelChoice({ providers, value, change, learning = false }: {
   </div>
 }
 
-export function scopeText(expr: Data[][] = []) {
-  return expr.map(g => '(' + g.map(t => t.field + ' ' + ({
-    eq: '=', ne: '≠', lt: '<', le: '≤', gt: '>', ge: '≥', in: '属于', not_in: '排除', is_null: '为空', present: '非空',
-  } as Data)[t.op] + ' ' + t.values.join('、')).join(' 且 ') + ')').join(' 或 ') || '无附加限制'
-}
-function term(t: Data) {
-  return (t.op === 'sum' ? '求和 ' + t.field : '计数') + ' · ' + scopeText(t.where)
-}
+export { scopeText } from './LearnExecution'
 
 type Attempt = { signature: string; id: string; seen: Set<string> }
 
@@ -75,11 +69,9 @@ function nextAttempt(path: string, body: Data, actions: Data[], recovery: Return
 
 function Explanation({ value, title }: { value: Data; title: string }) {
   return <>
-    <strong>{title}　{value.meaning}</strong>
+    <strong>{title} · 实际执行条件</strong>
+    <ExecutionSummary rule={value} label={value.meaning} />
     <p>候选引文　「{value.quote}」</p>
-    <p>总体　{scopeText(value.population)}</p>
-    <p>{value.right ? '分子' : '计算'}　{term(value.left)}</p>
-    {value.right && <p>分母　{term(value.right)}</p>}
   </>
 }
 
@@ -268,7 +260,8 @@ export function Learn({ sources, refresh, reload, review }: {
     {item && !stale && <>
       <Progress item={item} />
       {uncertain && !checking && !active && <Recovery action={uncertain} checked={acknowledged === uncertain.action} setAcknowledged={setAcknowledged} />}
-      {item.base && <div className="tg-note">修订 {item.base.name}　{item.base.rule.meaning}
+      {item.base && <div className="tg-note">修订 {item.base.name}
+        <ExecutionSummary rule={item.base.rule} label={item.base.rule.meaning} />
         <Raw title="原批准规则及本地映射" data={item.base} /></div>}
       {item.lead && <p className="tg-warn">调查待核问题，仅供追问　{item.lead}</p>}
       <details className="tg-details"><summary>查阅原始材料与历次回答</summary>
@@ -336,11 +329,10 @@ export function Learn({ sources, refresh, reload, review }: {
 
 export function Compiled({ program }: {program: Data}) {
   const { rule, evidence } = program
-  return <div className="tg-note"><strong>{rule.meaning}</strong>
+  return <div className="tg-note"><strong>已编译的执行条件</strong>
+    <ExecutionSummary rule={rule} label={rule.meaning} />
     <p>原文　{rule.quote}</p><p>送审说明　{evidence.basis}</p>
-    <p>统计总体　{scopeText(rule.population)}</p><Types domains={program.domains} />
-    <p>{rule.right ? '分子' : '计算'}　{term(rule.left)}</p>
-    {rule.right && <p>分母　{term(rule.right)}</p>}
+    <Types domains={program.domains} />
     <p>独立应报依据　{program.sources[program.roster.table].table} · 按 {program.roster.day} 与 {program.roster.keys.join('、')} 核对</p>
     <Raw title="知识来源、逐项计入与试算依据" data={program} />
   </div>

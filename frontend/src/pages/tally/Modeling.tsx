@@ -7,9 +7,12 @@ import { Learn, Compiled } from './Learn'
 import { FromAsset, TableBuilder, type Sources } from './Sources'
 
 function Impact({ item }: { item: Data }) {
-  const levels: Record<string, string> = { new: '新口径', presentation: '展示修订', definition: '业务定义变化', binding: '绑定变化', republish: '同版重发' }
+  const levels: Record<string, string> = {
+    new: '新口径', presentation: '展示修订', definition: '业务定义变化',
+    binding: '绑定变化', evidence: '解释或证据变化', republish: '同版重发',
+  }
   return <div className="tg-note">
-    <strong>{levels[item.risk]}</strong> · 保留 {item.preserved_records} 份历史记录 · {item.pinned_watches.length} 个订阅仍固定旧版本
+    <strong>{levels[item.risk] ?? '影响类型待核对'}</strong> · 保留 {item.preserved_records} 份历史记录 · {item.pinned_watches.length} 个订阅仍固定旧版本
     <p>{item.changed.length ? '改动字段　' + item.changed.join('、') : '此次发布将生成新的批准事件。'}</p>
     <Raw title="核对物理来源及影响" data={item} />
   </div>

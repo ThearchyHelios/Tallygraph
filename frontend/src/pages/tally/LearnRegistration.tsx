@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { Data } from './api'
 import { Field, Raw, Table } from './common'
+import { ExecutionSummary } from './ExecutionSummary'
 import {
   memberKeys, pastedMembers, rosterError, selectionRequest,
   type Member, type Option, type Registration, type Signature,
@@ -179,10 +180,13 @@ export function LearnRegistration({ item, view, blocked, submit }: {
       <label className="tg-pick">
         {view.actions.includes('register') && <input name="learning_option" type="radio" value={o.id}
           checked={selected === o.id} onChange={() => { setPending(undefined); choose(o.id) }} />}
-        <strong>解释 {o.index + 1} · {o.label}</strong>
+        <strong>解释 {o.index + 1} · 核对执行条件</strong>
         {o.id === view.confirmed_option && <span className="tg-pill">
           {view.status === 'withdrawn' ? '撤回的选项' : '当前登记选项'}</span>}
       </label>
+      <ExecutionSummary rule={o.execution} label={o.label} />
+      {view.options.some(other => other.id !== o.id && other.label === o.label) &&
+        <p className="tg-warn">有多个选项使用相同说明。请逐项比较总体、分量和来源。</p>}
       <p className="tg-meta">选项 <code>{o.id}</code></p>
       <Raw title="核对完整执行结构" data={o.execution} />
       {view.actions.includes('register') && selected === o.id
