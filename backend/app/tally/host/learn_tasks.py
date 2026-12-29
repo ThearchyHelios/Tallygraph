@@ -96,7 +96,7 @@ def check_link(name, link, tables):
     from .agent import Repair
 
     if link.table not in tables:
-        raise Repair(f"{name}.table 只能用本次目录中的表标识 {list(tables)}，不要用物理表名。")
+        raise Repair(f"{name}.table 只能用本次目录中的 T 编号，不要用物理表名。")
     visible = tables[link.table]["columns"]
     if link.day not in visible:
         raise Repair(f"{name}.day 应引用所选表中的业务日期列。")
@@ -146,9 +146,11 @@ def check_fields(axes, types, columns, day, keys):
                 raise Repair(f"{name}[{i}].key 只能是 fact 所属列，不填控制表或名册字段。")
     if day in axes:
         raise Repair("axes 不得包含 fact.day，业务日期是归期依据。仅列出原文要求的分组列，无分组用空映射。")
-    for key, expected in [(day, "date"), *((k, "identity") for k in keys)]:
-        if types.get(key, expected) != expected:
-            raise Repair(f"types.{key} 是已确定的 {expected} 列，请省略该项或使用 {expected}。")
+    if types.get(day, "date") != "date":
+        raise Repair("types.* 中的 fact.day 已确定为 date，请省略该项或使用 date。")
+    for i, key in enumerate(keys):
+        if types.get(key, "identity") != "identity":
+            raise Repair(f"types.* 中的 fact.keys[{i}] 已确定为 identity，请省略该项或使用 identity。")
     if len(set(axes.values())) != len(axes) or len(axes) > 24:
         raise Repair("axes 的业务角色名称不能重复，最多 24 个。")
 

@@ -9,48 +9,48 @@ import pytest
 from sqlalchemy import select
 
 from app.api.deps import Principal
+from app.data import table_versions
 from app.db.base import SessionLocal, new_id, utcnow
 from app.db.models import DataSource, SourceSnapshot
-from app.db.models_tally import TallyAction, TallyEvent, TallyHead, TallyPin, TallyRelease
+from app.db.models_tally import TallyEvent, TallyPin
 from app.tally import editions
-from app.tally.contracts import Refusal, digest
-from app.tally.host import actions, probing
-from app.tally.host.access import Release, signer
+from app.tally.contracts import Period, Refusal, digest
+from app.tally.host import governance, learn_registration, learning, probing, service, trials
 from app.tally.tae import probes
-from app.tally.tse import qualified
-from app.tally.tsm.graph import compile_rule
+from tests.test_tally_m1_registration import packet_command
 
 
-def anchor(s, p):
-    key, action_id = new_id(), new_id()
-    tables = {t: dict(source_id=t, snapshot_id=t, table=t,
-                      columns=dict(k="TEXT", d="TEXT", g="TEXT", n="INTEGER")) for t in ("a", "b")}
-    proposal = dict(name="n", unit="u", fact=dict(table="a", keys=["k"], day="d"),
-                    roster=dict(table="b", keys=["k"], day="d"), axes={"g": "g"},
-                    variants=[dict(meaning="m", quote="q", left=dict(op="sum", field="n"))])
-    d = compile_rule(SimpleNamespace(id=key, revision=1, state=dict(
-        object="x", proposal=proposal, tables=tables)), 0, "owner")
-    manifest = dict(release_id=key, family=key, version=1, definition=d.wire())
-    release = TallyRelease(id=key, family=key, version=1, draft_id=key, space_id=key, object_id="x",
-                           binding_key="test", manifest=manifest, fingerprint=digest(manifest), **signer(p))
-    head = TallyHead(family=key, release_id=key)
-    rel = Release(release, head, d)
-    action = TallyAction(id=action_id, dedupe=key, intent=key, release_id=key, actor_id="off", kind="query",
-                         purpose="explore", state="committed", attempt=1, lease=key, expires_at=utcnow()+timedelta(days=1))
-    s.add_all([release, head, action])
-    sides = {}
-    for i, side in enumerate(("reference", "target"), 1):
-        day = f"2025-02-0{i}"
-        window = dict(start=day, end=f"2025-02-0{i+1}", days=1)
-        raw = {k: [dict(query_id=k, index=0, row=dict(k="u", d=day, **v))]
-               for k, v in {"base": dict(n=i, g="x"), "expected": {}}.items()}
-        rows, proof, states = qualified.qualify(d, raw, window)
-        point = qualified.reduce(d, window, rows, proof, list(d.program.roles))
-        material = dict(raw=raw, eligibility=[[list(k), v] for k, v in states.items()], facts={"base": rows})
-        sides[side] = actions.seal(s, p, rel, action, kind="observation", parents=[], material=material,
-                                   body=dict(endpoint=point)).id
-    return actions.seal(s, p, rel, action, kind="analysis", parents=list(sides.values()),
-                        body=dict(analysis=dict(views={"C05": {}}, claims=[dict(kind="C05", id="c")]), endpoints=sides)).id
+@pytest.fixture(scope="module")
+async def signed_request():
+    """Exercise compatibility analysis on a genuine, active L3 release."""
+    async with SessionLocal() as s:
+        p = Principal(username=None, via="off")
+        choices = []
+        for name, data in [("sales", b"d,k,g,n\n2025-02-01,u,x,1\n2025-02-02,u,x,2\n"),
+                           ("roster", b"d,k\n2025-02-01,u\n2025-02-02,u\n")]:
+            source = DataSource(id=new_id(), name=new_id(), kind="sqlite", origin="upload", readonly=True)
+            await table_versions.publish_upload(s, source, data, name + ".csv")
+            await s.refresh(source)
+            choices.append(learning.Source(source_id=source.id, table=next(iter(source.schema_cache["tables"]))))
+        text = "按业务日和区域核对实收合计。"
+        proposal = dict(name="实收合计", unit="元", fact=dict(table="T1", keys=["k"], day="d"),
+                        roster=dict(table="T2", keys=["k"], day="d"), axes={"g": "区域"}, types={"n": "number"},
+                        variants=[dict(meaning=text, quote=text, left=dict(op="sum", field="n"))])
+        study = await learning.begin_manual(s, p, learning.ManualStudy(
+            sources=choices, zone="UTC", materials=text, proposal=proposal))
+        uid = study["id"]
+        packet = await learn_registration.build_review_packet(s, p, uid, learn_registration.PacketRequest(
+            revision=study["revision"], variant_index=0, period=Period(start="2025-02-01", end="2025-02-03")))
+        signed = await learn_registration.register_v2(s, p, packet_command(packet))
+        checked = await trials.trial(s, p, uid, trials.Trial(revision=signed["revision"], request_id=new_id()))
+        draft = await trials.decide(s, p, uid, trials.Decision(
+            revision=checked["revision"], request_id=new_id(), basis=text, index=0, independent=True))
+        for step in ("model", "binding"):
+            await governance.review(s, p, draft.id, step=step, reason=text, fingerprint=draft.fingerprint)
+        rel = await governance.publish(s, p, draft.id)
+        return service.Request(release_id=rel.row.id, period=Period(start="2025-02-02", end="2025-02-03"),
+                               groups=list(rel.d.program.roles), reference=dict(kind="actual", previous=True),
+                               operations=["C05"])
 
 
 def snapshot(s, path, value):
@@ -78,10 +78,11 @@ LINKS = [["necessary", "lead", "lead"], ["equivalent", "necessary", "necessary"]
 
 
 @pytest.fixture
-async def case(tmp_path, monkeypatch):
+async def case(tmp_path, monkeypatch, signed_request):
     async with SessionLocal() as s:
         p = Principal(username=None, via="off")
-        uid = anchor(s, p)
+        plan = await service.prepare(s, p, signed_request)
+        uid = await service.execute(s, p, signed_request, plan_id=plan.plan["plan_id"], key=new_id())
         sources = [snapshot(s, tmp_path / f"{i}.db", v) for i, v in enumerate("TF")]
         await s.commit()
         answers = []
@@ -277,6 +278,7 @@ async def test_fixed_observations_readable_without_original_scheduler(case, two,
         monkeypatch.setattr(probes, name, lambda *a, **kw: pytest.fail("Cannot reuse a different method"))
     state, _ = await probing.inspect(case.s, case.p, case.uid)
     assert state["read_only"] and state["id"] == two[1]["id"] and state["verdict"] == two[1]["verdict"]
+    assert "next" not in state
     result = await case.verify()
     assert result["id"] == two[1]["id"] and result["count"] == 3 and not result["verified"]
     assert result["levels"]["observation"]["status"] == "verified"
@@ -304,6 +306,19 @@ async def test_unreviewed_direct_plan_shared_projection_and_budget(case):
     with pytest.raises(Refusal) as mismatch:
         await case.verify()
     assert mismatch.value.code == "approval_drift"
+
+
+async def test_resealed_empty_round_still_needs_the_original_proposal(case):
+    first = await case.run([])
+    assert (await probing.latest(case.s, case.p, case.uid)).details["next"] == "more"
+
+    def change(data):
+        data["next"] = data["sources"][-1]["plan"]["need"] = "unapproved"
+
+    await replace(case.s, first["id"], change)
+    with pytest.raises(Refusal) as drift:
+        await probing.inspect(case.s, case.p, case.uid)
+    assert drift.value.code == "approval_drift"
 
 
 async def test_empty_plan_unknown_lead_and_round_cap(case):
@@ -390,7 +405,8 @@ async def test_expired_pin_blocks_replay_and_continuation(case, one):
     pin = await case.s.scalar(select(TallyPin).where(TallyPin.snapshot_id == one["sources"][0]["snapshot"]))
     pin.expires_at = utcnow() - timedelta(days=1)
     await case.s.commit()
-    for action in (case.verify, lambda: case.run(previous=one["id"])):
+    for action in (case.verify, lambda: probing.inspect(case.s, case.p, case.uid),
+                   lambda: probing.latest(case.s, case.p, case.uid), lambda: case.run(previous=one["id"])):
         with pytest.raises(Refusal) as denied:
             await action()
         assert denied.value.code == "evidence_expired"
@@ -401,6 +417,7 @@ async def test_historical_anchor_still_requires_permission(case, two, monkeypatc
     monkeypatch.setattr(editions, "available", lambda body: body["kind"] != "observation" and installed(body))
     state, _ = await probing.inspect(case.s, case.p, case.uid)
     assert state["archive_id"] == two[1]["id"] and state["archive"]["verdict"] == two[1]["verdict"]
+    assert "next" not in state["archive"]
     result = await case.verify()
     assert not result["verified"] and result["count"] == 3
     denied = Principal(username=None, via="off", role="user")

@@ -46,7 +46,11 @@ def proposal_diagnostic(error: ValidationError, item, *, recoverable=True) -> Mo
     prefix = "grounding." if error.title == "Grounding" else ""
     issues = []
     for problem in error.errors(include_url=False)[:4]:
-        path = ".".join(str(x) if isinstance(x, int) or x in known else "*" for x in problem["loc"])
+        location = problem["loc"]
+        path = ".".join(str(x) if isinstance(x, int) or (
+            x in known and not (i and location[i-1] in {"axes", "types", "basis"})
+            and not (problem["type"] == "extra_forbidden" and i == len(location)-1)
+        ) else "*" for i, x in enumerate(location))
         reason = problem["type"]
         # Pydantic builds this enumeration from the declared Literal, never its input.
         if reason == "literal_error":
@@ -225,8 +229,11 @@ def candidate(state, obj, *, compile_rule=None):
                     raise agent.Repair(f"{path}.slot 只能用 left 或 right，field、op 对应 variants[{i}] 的计算项，无分母不写 right 声明。")
                 if claim.kind == "source" and (slot not in ("fact", "roster")
                         or not answer["proposal"][slot] or claim.table != answer["proposal"][slot]["table"]):
-                    choices = [{"slot": role, "table": answer["proposal"][role]["table"]}
-                               for role in ("fact", "roster") if answer["proposal"].get(role)]
+                    # Only the host-issued T ordinals may appear in feedback.
+                    tags = {f"T{i+1}" for i in range(len(state["tables"]))}
+                    choices = [{"slot": role, "table": link["table"]}
+                               for role in ("fact", "roster") if (link := answer["proposal"].get(role))
+                               and link["table"] in tags]
                     raise _SourceMismatch(
                         f"grounding.claims.{ordinal} 的来源绑定与提议不符。"
                         f"kind=source 必须同时写 slot 和 table，当前映射仅有 {json.dumps(choices)}。"

@@ -8,10 +8,13 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from fractions import Fraction
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any, AsyncIterator
+from urllib.parse import unquote
 
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -27,11 +30,42 @@ class ReadUnavailable(Exception):
     """The provider cannot establish the requested read contract."""
 
 
+@dataclass(frozen=True)
+class _SQLiteFile:
+    path: str
+    identity: tuple[int, int]
+
+    @classmethod
+    def capture(cls, url):
+        # Parquet sources also use SQLite, on a separate backing file.
+        database = make_url(url).database
+        if not database or not database.startswith("file:"):
+            raise ReadUnavailable
+        path = unquote(database[5:])
+        fingerprint = engine._fingerprint(path)
+        if not fingerprint:
+            raise engine.SnapshotTampered
+        return cls(path, fingerprint[:2])
+
+    def check(self):
+        fingerprint = engine._fingerprint(self.path)
+        if not fingerprint or fingerprint[:2] != self.identity:
+            raise engine.SnapshotTampered
+
+
 class _TallySQLiteConnection(engine._DqsOffConnection):
     """Order canonical rational key strings exactly, including on an uploaded roster."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, opened: _SQLiteFile, **kwargs):
+        # Bracket sqlite3_open on the driver thread as well as checking the
+        # snapshot after setup. A later lookup of the path cannot identify it.
+        opened.check()
         super().__init__(*args, **kwargs)
+        try:
+            opened.check()
+        except engine.SnapshotTampered:
+            self.close()
+            raise
         parse = lru_cache(maxsize=2048)(Fraction)
 
         def compare(left, right):
@@ -78,6 +112,7 @@ async def _setup(conn: AsyncConnection, kind: str, deadline: float) -> None:
                 or (await execute("PRAGMA busy_timeout")).scalar_one() != ms):
             raise ReadUnavailable
         await execute("BEGIN")
+        await execute("SELECT 1 FROM main.sqlite_master LIMIT 1")
     elif kind in POSTGRES:
         await execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         await execute(f"SET LOCAL statement_timeout = {ms}")
@@ -137,9 +172,11 @@ async def connection(source: Any, seconds: float) -> AsyncIterator[AsyncConnecti
                 raise ReadUnavailable
             pin = await engine._verify_snapshot(source, sha)
         url, options = engine.engine_args(source)
+        opened = None
         if source.kind in LOCAL:
             # Register on the SQLite owner thread, retaining the engine's DQS hardening.
-            options["connect_args"]["factory"] = _TallySQLiteConnection
+            opened = _SQLiteFile.capture(url)
+            options["connect_args"]["factory"] = partial(_TallySQLiteConnection, opened=opened)
         db = create_async_engine(url, poolclass=NullPool, hide_parameters=True, **options)
         try:
             async with db.connect() as conn:
@@ -148,11 +185,16 @@ async def connection(source: Any, seconds: float) -> AsyncIterator[AsyncConnecti
                     if pin and engine._fingerprint(source.database) != pin:
                         raise ReadUnavailable
                     info = conn.info
+                    if opened:
+                        opened.check()
+                        info["tally_file"] = opened
                     info["tally_readonly"] = (id(source), seconds, asyncio.current_task(), conn.get_transaction())
                     try:
                         yield conn
                     finally:
                         info.pop("tally_readonly", None)
+                    if opened:
+                        opened.check()
                     if pin and engine._fingerprint(source.database) != pin:
                         raise ReadUnavailable
                     if time.monotonic() >= deadline:
@@ -183,8 +225,13 @@ class ReadSession:
             raise ReadUnavailable
         self.source = source
         self.conn = conn
+        self._file = conn.info["tally_file"] if source.kind in LOCAL else None
         self._transaction = conn.get_transaction()
         self._task = asyncio.current_task()
+
+    @property
+    def file_identity(self) -> tuple[int, int] | None:
+        return self._file.identity if self._file else None
 
     def checked_connection(self, source_id: str, provider: str) -> AsyncConnection:
         conn = self.conn
@@ -192,6 +239,8 @@ class ReadSession:
                 or conn.closed or conn.invalidated or not conn.in_transaction()
                 or conn.get_transaction() is not self._transaction or asyncio.current_task() is not self._task):
             raise ReadUnavailable
+        if self._file:
+            self._file.check()
         return conn
 
 

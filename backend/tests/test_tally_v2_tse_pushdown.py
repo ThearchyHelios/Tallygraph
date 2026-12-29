@@ -299,6 +299,60 @@ async def test_dated_control_must_be_a_distinct_physical_relation_across_source_
     assert err.value.code == "invalid_control"
 
 
+@pytest.mark.parametrize("proof", ["daily", "nested", "watermark", "roster"])
+async def test_controls_must_be_base_tables_on_the_checked_session(tmp_path, proof):
+    sales = source(tmp_path, rows=[FACTS[0]])
+    with sqlite3.connect(sales.database) as db:
+        db.executescript("""
+            CREATE VIEW daily AS SELECT day AS d, tenant AS n FROM orders;
+            CREATE VIEW nested AS SELECT * FROM daily;
+            CREATE VIEW marks AS SELECT '2026-01-03T00:00:00Z' AS watermark,
+                '2026-01-03T01:00:00Z' AS closed_at FROM orders;
+        """)
+    roster, snapshot = independent(tmp_path, [1])
+    if proof == "roster":
+        with sqlite3.connect(snapshot.database) as db:
+            db.execute("CREATE VIEW expected AS SELECT * FROM roster")
+        snapshot.expected_sha256 = hashlib.sha256((tmp_path / "obligations.db").read_bytes()).hexdigest()
+        roster["table"] = "expected"
+        definition = graph(controls=[], roster=roster)
+        ex = executor(sales, snapshot)
+    else:
+        control = dict(WATERMARK, table="marks") if proof == "watermark" else dict(CONTROL, control_table=proof)
+        definition = graph(controls=[control])
+        ex = executor(sales)
+    with pytest.raises(Refusal) as denied:
+        await ex.run(definition, request(requested_assurance="L3" if proof == "roster" else "L2"))
+    assert denied.value.code == "invalid_control"
+
+
+async def test_effective_fact_view_cannot_hide_its_control_dependency(tmp_path):
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.executescript("""
+            CREATE VIEW inner_orders AS SELECT o.* FROM orders o JOIN totals t ON t.d=o.day;
+            CREATE VIEW effective_orders AS SELECT * FROM inner_orders;
+        """)
+    definition = graph()
+    definition.binding.facts["orders"].table = "effective_orders"
+    with pytest.raises(Refusal) as denied:
+        await executor(sales).run(definition, request())
+    assert denied.value.code == "invalid_control"
+
+
+async def test_effective_fact_view_cannot_rename_the_day_to_certify_a_watermark(tmp_path):
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.execute("CREATE VIEW effective_orders AS SELECT day AS order_day, * FROM orders")
+    definition = graph(controls=[dict(fact_id="orders", source_id="sales", table="orders", watermark_column="day")])
+    binding = definition.binding.facts["orders"]
+    binding.table = "effective_orders"
+    binding.day_column = binding.term_columns["day"] = "order_day"
+    with pytest.raises(Refusal) as denied:
+        await executor(sales).run(definition, request())
+    assert denied.value.code == "invalid_control"
+
+
 async def test_l1_explore_only_and_l2_closed_watermark(tmp_path):
     sales = source(tmp_path)
     ex = executor(sales)
@@ -925,7 +979,8 @@ async def test_postgres_source_alias_cannot_certify_the_same_physical_day(table,
             assert "pg_catalog.pg_class" in sql and "pg_catalog.pg_database" in sql
             assert params["name"] == "orders"
             oid = 202 if params["schema"] == "audit" else 101
-            return SimpleNamespace(one=lambda: (datetime(2026, 1, 1, tzinfo=UTC), 5432, 42, oid, host))
+            assert "c.relkind" in sql
+            return SimpleNamespace(one=lambda: (datetime(2026, 1, 1, tzinfo=UTC), 5432, 42, oid, host, "r"))
 
         source = table_versions.SourceView(id=source_id, name=source_id, kind=driver, host=host, origin="manual",
                                           database="sales", username=source_id)
@@ -949,12 +1004,14 @@ async def test_postgres_source_alias_cannot_certify_the_same_physical_day(table,
 
 async def test_mysql_watermark_identity_uses_server_uuid_and_resolved_database():
     def batch(server):
-        async def execute(sql):
+        async def execute(query, params):
+            sql = str(query)
             assert "@@server_uuid" in sql and "@@hostname" not in sql
-            return SimpleNamespace(one=lambda: (server, 3306, "sales"))
+            assert "information_schema.TABLES" in sql and "TABLE_TYPE" in sql
+            return SimpleNamespace(one=lambda: (server, 3306, params["schema"] or "sales", "BASE TABLE"))
 
         return SimpleNamespace(source=SimpleNamespace(id=server, kind="mysql"),
-                               checked_connection=lambda *_: SimpleNamespace(exec_driver_sql=execute))
+                               checked_connection=lambda *_: SimpleNamespace(execute=execute))
 
     server, other = str(uuid4()), str(uuid4())
     assert await database.same_relation(batch(server), "orders", batch(server), "sales.orders")
@@ -962,12 +1019,41 @@ async def test_mysql_watermark_identity_uses_server_uuid_and_resolved_database()
     assert not await database.same_relation(batch(server), "orders", batch(server), "batches")
 
 
+@pytest.mark.parametrize(("dialect", "kind"), [
+    ("postgres", "v"), ("postgres", "m"), ("postgres", "f"), ("mysql", "VIEW"),
+    ("oracle", "VIEW"), ("oracle", "MATERIALIZED VIEW"), ("oracle", "SYNONYM"),
+])
+async def test_catalog_non_base_controls_fail_closed(dialect, kind):
+    looked_up = []
+
+    async def execute(query, params):
+        sql = str(query)
+        name = params["name"].lower()
+        looked_up.append(name)
+        if dialect == "postgres":
+            assert "pg_catalog.pg_class" in sql and "c.relkind" in sql
+            row = (datetime.now(UTC), 5432, 42, 100, "::1", "r" if name == "orders" else kind)
+        elif dialect == "mysql":
+            assert "information_schema.TABLES" in sql and "TABLE_TYPE" in sql
+            row = ("server", 3306, "sales", "BASE TABLE" if name == "orders" else kind)
+        else:
+            assert "ALL_OBJECTS" in sql and "OBJECT_TYPE" in sql
+            row = ("server", "SALES", "TABLE" if name == "orders" else kind)
+        return SimpleNamespace(one=lambda: row)
+
+    batch = SimpleNamespace(source=SimpleNamespace(id="sales", kind=dialect),
+                            checked_connection=lambda *_: SimpleNamespace(execute=execute))
+    with pytest.raises(Refusal) as error:
+        await database.same_relation(batch, "orders", batch, "daily")
+    assert looked_up == ["orders", "daily"] and error.value.code == "invalid_control"
+
+
 @pytest.mark.parametrize("failure", ["unavailable", "missing_oid"])
 async def test_unresolved_watermark_identity_fails_closed(failure):
     async def execute(query, params):
         if failure == "unavailable":
             raise RuntimeError("catalog unavailable")
-        return SimpleNamespace(one=lambda: (datetime.now(UTC), 5432, 42, None, "::1"))
+        return SimpleNamespace(one=lambda: (datetime.now(UTC), 5432, 42, None, "::1", "r"))
 
     batch = SimpleNamespace(source=SimpleNamespace(id="sales", kind="postgres"),
                             checked_connection=lambda *_: SimpleNamespace(execute=execute))

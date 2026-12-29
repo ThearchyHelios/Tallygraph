@@ -1,5 +1,9 @@
 """Narrow learning tasks tested through real SDK serialization and isolated unsigned studies."""
 import json
+import sqlite3
+from copy import deepcopy
+from hashlib import sha256
+from pathlib import Path
 
 import httpx2
 import pytest
@@ -69,6 +73,48 @@ def test_candidate_repair_identifies_location_without_echoing_generated_notes(ch
     with pytest.raises(agent.Repair) as error:
         active_learning.candidate(structural(), obj)
     assert field in str(error.value) and "SUM(T1.amount)" not in str(error.value)
+
+
+@pytest.mark.parametrize(("error", "task_name", "path"), [
+    ("identity", "fields", "types.*"),
+    ("measure", "rules", "variants[0].left.field"),
+    ("unordered", "rules", "where"),
+])
+async def test_native_repairs_do_not_echo_physical_identifiers(configured, wire, error, task_name, path):
+    t = configured
+    key, amount = "sensitive_customer_key", "sensitive_amount"
+    with sqlite3.connect(t.snap.db_path) as db:
+        db.execute(f"ALTER TABLE events ADD COLUMN {key} INTEGER")
+        db.execute(f"ALTER TABLE events ADD COLUMN {amount} TEXT")
+        db.execute(f"UPDATE events SET {key}=seq")
+    db.close()
+    schema = deepcopy(t.src.schema_cache)
+    schema["tables"]["events"]["columns"].extend([
+        {"name": key, "type": "INTEGER"}, {"name": amount, "type": "TEXT"}])
+    t.src.schema_cache = t.snap.schema_cache = schema
+    t.snap.db_sha256 = sha256(Path(t.snap.db_path).read_bytes()).hexdigest()
+    await t.s.commit()
+
+    valid = proposal(t)
+    valid["fact"]["keys"] = [key]
+    broken = deepcopy(valid)
+    left = broken["variants"][0]["left"]
+    if error == "identity":
+        broken["types"] = [dict(key=key, value="number")]
+    elif error == "measure":
+        left.update(op="sum", field=amount)
+    else:
+        left.update(where=dict(field=amount, op="gt", values=["10"]))
+    fix = {k: valid[k] for k in learn_tasks.FIELDS[task_name]}
+    wire.responses.extend([call("submit_proposal", broken), call("revise_" + task_name, fix),
+                           call("submit_proposal", valid)])
+    state, event, usage = await begin(t)
+    assert learn_reextract.verify(event, usage)
+    assert usage["models"][0]["repair_task"] == task_name
+    repair = json.loads(wire.requests[1].content)["messages"][-1]
+    assert repair["role"] == "tool" and path in repair["content"]
+    for payload in (repair, state["audit"]["steps"][0]["reason"], [m["diagnostic"] for m in usage["models"]]):
+        assert key not in json.dumps(payload) and amount not in json.dumps(payload)
 
 
 @pytest.mark.parametrize("name", ["relations", "fields", "rules", "draft"])

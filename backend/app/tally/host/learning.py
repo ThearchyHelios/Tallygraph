@@ -163,7 +163,31 @@ def boolean(value):
     try:
         return predicates.normalize(value)
     except Refusal as exc:
-        raise agent.Repair(exc.message) from None
+        rule = {"logic_limit": "逻辑组合超过可核验范围，请拆分条件。",
+                "logic_op": "请使用可否定的原子条件运算。"}.get(
+                    exc.code, "请显式标明 all、any、not 或原子条件，all 和 any 须带非空条件数组。")
+        raise agent.Repair(rule) from None
+
+
+def _type_repair(index, item, code):
+    """Compiler errors may name physical inputs. Only return protocol paths and fixed constraints."""
+    prefix = f"variants[{index}]"
+    if code == "measure_type":
+        paths = "、".join(f"{prefix}.{role}.field" for role, term in item.inputs().items() if term.field)
+        return f"{paths} 求和必须使用数值列。十进制文本须经核对后在 types.* 声明 number。"
+    if code == "unordered_type":
+        return f"{prefix} 的 population 或 where 中，gt/ge/lt/le 仅适用于已确认的数值或日期列。"
+    rule = {
+        "unsafe_cast": "types.* 与列的物理类型不兼容。",
+        "physical_type": "types.* 需要可无损绑定的列类型。",
+        "binary_precision": "求和与比较须用精确数值。",
+        "clock_required": "核对 fact.day、fact.date_kind 和业务时区。",
+        "invalid_date": "日期常量必须是有效的 ISO 年月日。",
+        "boolean_type": "布尔常量须为 true/false 或经确认的整数 0/1。",
+        "text_type": "文本比较必须使用文本常量。",
+        "invalid_code": "身份和编码只接受整数或文本常量。",
+    }.get(code, "核对 types.* 与 population、where 中的值类型。")
+    return f"{prefix} {rule} 请保留全部业务条件。"
 
 
 def validate_proposal(obj, tables, text):
@@ -214,7 +238,7 @@ def _validate_rules(prop, catalog, text, normalized, *, calendar=None):
         try:
             graph.type_rule(prop, item, catalog, calendar=calendar)
         except Refusal as exc:
-            raise agent.Repair(f"variants[{index}] 和 types {exc.message} 请核对类型和业务依据，不能丢弃条件。") from None
+            raise agent.Repair(_type_repair(index, item, exc.code)) from None
         at = text.find(item.quote)
         if at < 0:
             raise agent.Repair(f"variants[{index}].quote 候选依据未在原文定位，请逐字引用连续原文。")

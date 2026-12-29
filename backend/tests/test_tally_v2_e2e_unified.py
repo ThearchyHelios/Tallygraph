@@ -19,10 +19,10 @@ from app.core.config import settings
 from app.data import table_versions, tally_readonly
 from app.db.base import new_id, utcnow
 from app.db.models import DataSource, User
-from app.db.models_tally import TallyAction, TallyEvent, TallyObligation, TallyRecord, TallyRegistration
+from app.db.models_tally import TallyAction, TallyEvent, TallyObligation, TallyPin, TallyRecord, TallyRegistration
 from app.tally.contracts import Period, Refusal, digest, number
 from app.tally.host import access, actions, governance, learn_registration, learning, probing, records, revision, service, trials
-from app.tally.tse import executor_v2, reader
+from app.tally.tse import database, executor_v2, reader
 from app.tally.v2_contracts import DefinitionGraph, DisplaySpec, ExecutionRequestV2
 from tests import test_tally_m1_registration as fixtures
 
@@ -435,7 +435,7 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
                 learn_registration.PacketRequest(revision=1, variant_index=0, period=BASE, batch=BATCH))
         assert collision.exception.code == "private_label"
 
-    async def test_dated_control_identity_rechecked_at_packet_registration_trial_and_execution(self):
+    async def sales_studies(self, *, daily=None):
         fact, totals, alias = (settings.data_dir / f"{name}.sqlite" for name in ("fact", "totals", "alias"))
         for path in (fact, totals):
             with closing(sqlite3.connect(path)) as db, db:
@@ -450,12 +450,20 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
             alias.unlink(missing_ok=True)
             alias.hardlink_to(path)
 
-        point_to(totals)
+        if daily:
+            with closing(sqlite3.connect(fact)) as db, db:
+                db.executescript(f"""
+                    CREATE TABLE {daily}(control_day DATE, order_key TEXT, amount INTEGER, control_count INTEGER);
+                    INSERT INTO {daily} VALUES ('2026-01-01','A',7,1);
+                """)
+            schema[daily] = schema["sales"]
+        point_to(fact if daily else totals)
         sources = [DataSource(id=new_id(), name=new_id(), kind="sqlite", readonly=True, origin="manual",
                               database=str(path), schema_cache={"tables": schema}) for path in (fact, alias)]
         self.s.add_all(sources)
         await self.s.commit()
-        choices = [learning.Source(source_id=src.id, table="sales") for src in sources]
+        choices = [learning.Source(source_id=sources[0].id, table="sales"),
+                   learning.Source(source_id=sources[1].id, table=daily or "sales")]
         text = "按业务日汇总发生金额。"
         prop = dict(name="发生金额", unit="元", axes={}, fact=dict(table="T1", day="control_day", keys=["order_key"]),
                     variants=[dict(meaning=text, quote=text, left=dict(op="sum", field="amount"))])
@@ -464,9 +472,12 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
             return await learning.begin_manual(self.s, self.actor, learning.ManualStudy(
                 sources=choices, zone="UTC", materials=text, proposal=prop))
 
-        study = await begin()
-        uid = study["id"]
         request = learn_registration.PacketRequest(revision=1, variant_index=0, period=BASE, batch=BATCH)
+        return begin, request, fact, totals, alias, point_to
+
+    async def test_dated_control_identity_rechecked_at_packet_registration_trial_and_execution(self):
+        begin, request, fact, totals, _, point_to = await self.sales_studies()
+        uid = (await begin())["id"]
         packet = await learn_registration.build_review_packet(self.s, self.actor, uid, request)
         cmd = fixtures.packet_command(packet)
         point_to(fact)
@@ -494,6 +505,70 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
             await service.execute_v2(self.s, self.actor, q, plan_id=plan["plan_id"], key=new_id())
         assert denied.exception.code == "invalid_control"
         assert (await service.verify_v2(self.s, self.actor, record["id"]))["verified"]
+
+    async def check_control_view(self, name):
+        begin, request, fact, _, _, _ = await self.sales_studies(daily=name)
+        rel = await self.publish(await begin(), "L2")
+        q = ExecutionRequestV2(release_id=rel.row.id, period=BASE)
+        valid = await service.execute_v2(self.s, self.actor, q, key=new_id())
+        assert valid["parent_total"] == "7"
+        uid = (await begin())["id"]
+        packet = await learn_registration.build_review_packet(self.s, self.actor, uid, request)
+        # Preserve names, columns and the catalog cache. Inspect the actual
+        # relation on every checked transaction, including after preview.
+        with closing(sqlite3.connect(fact)) as db, db:
+            db.execute(f"DROP TABLE {name}")
+            db.execute("CREATE VIEW daily AS SELECT * FROM sales")
+            if name == "daily2":
+                db.execute("CREATE VIEW daily2 AS SELECT * FROM daily")
+        with self.assertRaises(Refusal) as review:
+            await learn_registration.build_review_packet(self.s, self.actor, uid, request)
+        with self.assertRaises(Refusal) as register:
+            await learn_registration.register_v2(self.s, self.actor, fixtures.packet_command(packet))
+        with self.assertRaises(Refusal) as execute:
+            await service.execute_v2(self.s, self.actor, q, plan_id=valid["plan_id"], key=new_id())
+        assert review.exception.code == register.exception.code == execute.exception.code == "invalid_control"
+        assert (await service.verify_v2(self.s, self.actor, valid["id"]))["verified"]
+
+    async def test_direct_control_view_cannot_certify_the_fact(self):
+        await self.check_control_view("daily")
+
+    async def test_nested_control_view_cannot_certify_the_fact(self):
+        await self.check_control_view("daily2")
+
+    async def test_sqlite_control_path_restored_after_connect_cannot_certify_the_fact(self):
+        begin, request, fact, totals, alias, point_to = await self.sales_studies()
+        rel = await self.publish(await begin(), "L2")
+        q = ExecutionRequestV2(release_id=rel.row.id, period=BASE)
+        plan = await service.plan_v2(self.s, self.actor, q)
+        uid = (await begin())["id"]
+        with closing(sqlite3.connect(totals)) as db, db:
+            db.execute("UPDATE sales SET control_count=99")
+        compare = database.same_relation
+        opened = []
+
+        async def restore(left, lt, right, rt):
+            assert alias.samefile(fact)
+            opened.append((left.file_identity, right.file_identity))
+            replacement = alias.with_suffix(".restore")
+            replacement.hardlink_to(totals)
+            replacement.replace(alias)
+            assert alias.samefile(totals) and not alias.samefile(fact)
+            return await compare(left, lt, right, rt)
+
+        with patch.object(database, "same_relation", restore):
+            point_to(fact)
+            with self.assertRaises(Refusal) as review:
+                await learn_registration.build_review_packet(self.s, self.actor, uid, request)
+            point_to(fact)
+            with self.assertRaises(Refusal) as execute:
+                await service.execute_v2(self.s, self.actor, q, plan_id=plan["plan_id"], key=new_id())
+        identity = (fact.stat().st_dev, fact.stat().st_ino)
+        assert opened == [(identity, identity)] * 2
+        assert review.exception.code == execute.exception.code == "snapshot_changed"
+        with self.assertRaises(Refusal) as independent:
+            await service.execute_v2(self.s, self.actor, q, key=new_id())
+        assert independent.exception.code == "control_mismatch"
 
     async def test_signed_l2_flagship_fences_and_offline_parity(self):
         rel = await self.flagship("L2")
@@ -549,7 +624,7 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
             await probing.inspect(self.s, self.actor, solo["id"])
         assert no_comparison.exception.code == "no_proof"
 
-    async def test_signed_restatement_and_historical_verification(self):
+    async def probed_analysis(self):
         rel = await self.flagship("L2")
         _, client = await self.api_client(self.actor)
         q = ExecutionRequestV2(release_id=rel.row.id, period=TARGET, reference_period=BASE, groups=[REGION],
@@ -576,9 +651,49 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
             checked = (await client.post(probe, json=body)).raise_for_status().json()
         assert checked["focus"] == focus and checked["history"]
         assert (await client.get(probe + "/verify")).raise_for_status().json()["verified"]
+        return rel, client, q, original, probe, checked
+
+    async def test_unverified_probe_lead_cannot_be_displayed_or_copied_into_revision(self):
+        rel, _, _, original, _, checked = await self.probed_analysis()
+        uid = original["id"]
+        row = await self.s.get(TallyEvent, checked["id"])
+        pristine = deepcopy(row.details)
+        request = revision.Revise(refresh=True, analysis=uid)
+
+        async def blocked(code):
+            await self.s.commit()
+            with self.assertRaises(Refusal) as display:
+                await probing.inspect(self.s, self.actor, uid)
+            with self.assertRaises(Refusal) as fork:
+                await revision.fork(self.s, self.actor, rel.row.id, request)
+            assert display.exception.code == fork.exception.code == code
+
+        row.details = dict(pristine, next="altered")
+        await blocked("probe_drift")
+        # Recomputing the envelope cannot change the sealed follow-up response.
+        row.details = dict(row.details, seal=probing.seal(row))
+        await blocked("probe_drift")
+        row.details = dict(pristine, dependencies=dict(pristine["dependencies"], analysis=new_id()))
+        row.details["seal"] = probing.seal(row)
+        await blocked("scope_drift")
+        row.details = pristine
+        await self.s.commit()
+        state, _ = await probing.inspect(self.s, self.actor, uid)
+        assert state["next"] == "check again"
+        record = await self.s.get(TallyRecord, uid)
+        pin = await self.s.get(TallyPin, (record.action_id, pristine["sources"][-1]["snapshot"]))
+        assert pin
+        await self.s.delete(pin)
+        await blocked("evidence_expired")
+
+    async def test_signed_restatement_and_historical_verification(self):
+        rel, client, q, original, probe, checked = await self.probed_analysis()
         single = await service.execute_v2(self.s, self.actor, q.model_copy(update={"reference_period": None}),
                                           key=new_id())
         fork = await revision.fork(self.s, self.actor, rel.row.id, revision.Revise(refresh=True, analysis=original["id"]))
+        study = await learning.study(self.s, self.actor, fork["id"])
+        assert study.state["lead"] == checked["next"] == "check again"
+        assert study.state["feedback"]["probe"] == checked["id"]
         revised = await self.publish(fork, "L2", continuity={k: k for k in rel.d.program.domains})
         request = q.model_copy(update={"purpose": "restate", "release_id": revised.row.id})
         plan = await service.plan_v2(self.s, self.actor, request)

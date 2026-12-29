@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import ipaddress
-import os
 import re
+import sqlite3
 import time
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -342,34 +342,90 @@ class _PostgresRelation:
     host: str = field(compare=False, repr=False)
 
 
-async def _relation_identity(batch, dialect, schema, name):
+async def _sqlite_tables(conn, schema, name, *, fact):
+    """Require base-table evidence, including for an opt-in effective fact view."""
+    require(schema in (None, "main"), "invalid_control", "无法核对控制表命名空间。")
+
+    async def kind(table):
+        result = await conn.execute(text("""
+            SELECT s.type, t.type FROM main.sqlite_master s JOIN pragma_table_list(:name) t
+              ON t.schema='main' AND s.name=t.name
+            WHERE s.name=:name COLLATE NOCASE AND s.type IN ('table','view')
+        """), {"name": table})
+        declared, actual = result.one()
+        require(declared == actual, "invalid_control", "虚拟表或影子表不能证明控制独立性。")
+        return actual
+
+    if await kind(name) == "table":
+        return {name.casefold()}
+    require(fact, "invalid_control", "控制数、水位和应报清单必须来自独立的实体表。")
+
+    # SQLite resolves nested views while preparing the statement. Collect the
+    # actual dependencies without running a business query or trusting view SQL.
+    reads = set()
+
+    def authorize(action, table, column, database, context):
+        if action == sqlite3.SQLITE_READ:
+            if database != "main" or not table:
+                return sqlite3.SQLITE_DENY
+            reads.add(table)
+        return sqlite3.SQLITE_OK
+
+    driver = await engine._driver(conn)
+    quoted = conn.dialect.identifier_preparer.quote_identifier(name)
+    await driver.set_authorizer(authorize)
+    try:
+        await conn.exec_driver_sql(f"EXPLAIN SELECT * FROM main.{quoted}")
+    finally:
+        await driver.set_authorizer(None)
+    bases = {table.casefold() for table in reads if await kind(table) == "table"}
+    require(bases, "invalid_control", "无法核对事实视图的底层表。")
+    return bases
+
+
+async def _relation_identity(batch, dialect, schema, name, *, fact=False):
     conn = batch.checked_connection(batch.source.id, dialect)
+    if dialect == "sqlite":
+        return batch.file_identity, await _sqlite_tables(conn, schema, name, fact=fact)
     if dialect == "postgres":
         row = await conn.execute(text("""
             SELECT pg_postmaster_start_time(),
                    COALESCE(inet_server_port(), CAST(current_setting('port') AS integer)),
-                   d.oid, c.oid, host(inet_server_addr())
+                   d.oid, c.oid, host(inet_server_addr()), CAST(c.relkind AS text)
             FROM pg_catalog.pg_database AS d
             JOIN pg_catalog.pg_namespace AS n ON n.nspname = COALESCE(CAST(:schema AS text), current_schema())
             JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relname = :name
-            WHERE d.datname = current_database()
+            WHERE d.datname = current_database() AND NOT c.relhassubclass
               AND (CAST(:schema AS text) IS NOT NULL OR pg_catalog.pg_table_is_visible(c.oid))
         """), {"schema": schema, "name": name})
-        started, port, db_oid, rel_oid, address = row.one()
-        require(isinstance(started, datetime) and all(type(n) is int and n > 0 for n in (port, db_oid, rel_oid)),
+        started, port, db_oid, rel_oid, address, kind = row.one()
+        require(kind == "r" and isinstance(started, datetime)
+                and all(type(n) is int and n > 0 for n in (port, db_oid, rel_oid)),
                 "invalid_control", "无法确认 PostgreSQL 控制表身份。")
         ip = ipaddress.ip_address(address) if address is not None else None
         host = "localhost" if ip is None or ip.is_loopback else str(ip)
         return _PostgresRelation(started, port, db_oid, rel_oid, host)
     if dialect == "mysql":
-        server, port, default = (await conn.exec_driver_sql("SELECT @@server_uuid, @@port, DATABASE()")).one()
-        require(server and port is not None and (schema or default), "invalid_control", "无法确认 MySQL 控制表身份。")
-        return server.casefold(), port, (schema or default).casefold(), name.casefold()
-    database, default = (await conn.exec_driver_sql(
-        "SELECT SYS_CONTEXT('USERENV', 'DB_UNIQUE_NAME'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL"
-    )).one()
-    require(database and (schema or default), "invalid_control", "无法确认 Oracle 控制表身份。")
-    return database, (schema or default).casefold(), name.casefold()
+        row = await conn.execute(text("""
+            SELECT @@server_uuid, @@port, TABLE_SCHEMA, TABLE_TYPE FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA=COALESCE(:schema,DATABASE()) AND TABLE_NAME=:name
+        """), {"schema": schema, "name": name})
+        server, port, namespace, kind = row.one()
+        require(kind == "BASE TABLE" and server and port is not None and namespace,
+                "invalid_control", "无法确认 MySQL 控制表身份。")
+        return server.casefold(), port, namespace.casefold(), name.casefold()
+    from .pushdown import SQL
+    identifier = SQL("oracle").identifier
+    row = await conn.execute(text("""
+        SELECT SYS_CONTEXT('USERENV', 'DB_UNIQUE_NAME'), OWNER, OBJECT_TYPE FROM ALL_OBJECTS
+        WHERE OWNER=COALESCE(:schema,SYS_CONTEXT('USERENV','CURRENT_SCHEMA')) AND OBJECT_NAME=:name
+          AND SUBOBJECT_NAME IS NULL AND OBJECT_TYPE IN ('TABLE','VIEW','MATERIALIZED VIEW','SYNONYM')
+    """), {"schema": identifier(schema), "name": identifier(name)})
+    # An Oracle materialized view can also have a TABLE entry. Require a
+    # single unambiguous object, not merely the presence of a TABLE row.
+    database, namespace, kind = row.one()
+    require(kind == "TABLE" and database and namespace, "invalid_control", "无法确认 Oracle 控制表身份。")
+    return database, namespace.casefold(), name.casefold()
 
 
 async def same_relation(left, left_table, right, right_table):
@@ -377,17 +433,18 @@ async def same_relation(left, left_table, right, right_table):
     from .pushdown import split_table
 
     try:
-        dialect = ro.dialect(left.source)
-        if dialect != ro.dialect(right.source):
-            return False
+        dialect, other = ro.dialect(left.source), ro.dialect(right.source)
         left_schema, left_name = split_table(left_table)
         right_schema, right_name = split_table(right_table)
+        a = await _relation_identity(left, dialect, left_schema, left_name, fact=True)
+        b = await _relation_identity(right, other, right_schema, right_name)
+        if dialect != other:
+            return False
         if dialect == "sqlite":
-            return (left_name.casefold() == right_name.casefold()
-                    and os.path.samefile(left.source.database, right.source.database))
-        a = await _relation_identity(left, dialect, left_schema, left_name)
-        b = await _relation_identity(right, dialect, right_schema, right_name)
+            return a[0] == b[0] and not a[1].isdisjoint(b[1])
         return a == b
+    except engine.SnapshotTampered:
+        raise Refusal("snapshot_changed", "已打开的数据库文件被替换。") from None
     except Exception:
         raise Refusal("invalid_control", "无法确认控制表与事实表的物理身份。") from None
 
