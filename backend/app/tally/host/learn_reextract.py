@@ -258,6 +258,7 @@ def response_text(data, anthropic):
 def check_dispatch(turn, item, payload, url, headers):
     """Reconstruct the permitted inputs again after SDK serialization, before the transport."""
     from app.providers import catalog
+    from app.providers.factory import _REASONING_HINT_KEYS
     valid = "cookie" not in headers and item["stage"] == "independent"
     allowed = {"model", "messages", "input", "system", "temperature", "max_tokens", "max_completion_tokens",
                "max_output_tokens", "stream", "n", "response_format", "reasoning_effort", "thinking",
@@ -265,14 +266,11 @@ def check_dispatch(turn, item, payload, url, headers):
     if item["format"] in learn_output.NATIVE:
         valid &= item.get("menu") == ["submit_proposal"]
         allowed.update(("tools", "tool_choice", "parallel_tool_calls"))
-    effort = "none" if (catalog._norm(payload.get("model")).startswith("qwen")
-                        and item["format"] not in learn_output.NATIVE) else "low"
+    expected_opts = turn.binding.expected_wire_options()
+    expected_hints = {k: expected_opts[k] for k in _REASONING_HINT_KEYS if k in expected_opts}
+    sent_hints = {k: payload[k] for k in _REASONING_HINT_KEYS if k in payload}
     valid &= (payload.keys() <= allowed and payload.get("temperature", 0) == 0
-              and payload.get("reasoning_effort", effort) == effort
-              and payload.get("enable_thinking", False) is False
-              and payload.get("chat_template_kwargs") in (None, {"enable_thinking": False})
-              and payload.get("output_config") in (None, {"effort": "low"})
-              and payload.get("thinking") in (None, {"type": "disabled"}, {"type": "adaptive", "display": "omitted"}))
+              and sent_hints == expected_hints)
     messages = payload.get("messages", payload.get("input"))
     valid &= isinstance(messages, list) and not ("messages" in payload and "input" in payload)
     if valid and "system" in payload:

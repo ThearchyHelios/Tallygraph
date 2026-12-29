@@ -1055,9 +1055,22 @@ async def test_gateway_reasoning_hint_options_and_single_dispatch_diagnostic(iso
 
 
 async def test_gateway_tool_400_and_invalid_reasoning_hint_fail_closed(isolated, wire):
+    from app.providers import factory
+    from app.tally.host import agent as tally_agent
+
     t = isolated
     model = "deepseek-v4.1-flash-1214"
     await setup_model(t, model, "native_tools_tolerant")
+
+    # False-positive 400 messages must NEVER be misclassified as thinking-hint rejection.
+    for msg in (
+        "Unknown parameter tools",
+        "Unsupported parameter response format",
+        "context length exceeded for reasoning model",
+    ):
+        assert factory.rejects_reasoning_hint_response(
+            400, {"error": {"message": msg}}, {"model", "thinking", "tools"}
+        ) is False
 
     async def reject_tools(request):
         return httpx2.Response(
@@ -1073,9 +1086,31 @@ async def test_gateway_tool_400_and_invalid_reasoning_hint_fail_closed(isolated,
     assert exc.value.details["diagnostic"]["field_path"] == "tools"
     assert len(wire.requests) == 1
 
-    t.prov.extra = {**(t.prov.extra or {}), "reasoning_hint": "bogus"}
+    # Refresh consent destination BEFORE testing invalid hints (including int 0/1) so _reasoning_hint rejects them directly.
+    for bad in ("bogus", 0, 1):
+        await t.s.refresh(t.prov)
+        t.prov.extra = {**(t.prov.extra or {}), "reasoning_hint": bad}
+        await t.s.commit()
+        await t.s.refresh(t.prov)
+        t.body.consent.destination = tally_agent.destination(t.prov)
+        with pytest.raises(Refusal) as bad_hint:
+            await begin(t)
+        assert bad_hint.value.code == "consent"
+        with pytest.raises(ValueError):
+            factory.learning_options("openai_compatible", model, "off", 0.0, reasoning_hint=bad)
+
+    # Stale injected LearningModelClient created with "none" must be rejected after consent switches to "enable_thinking".
+    await t.s.refresh(t.prov)
+    t.prov.extra = {**(t.prov.extra or {}), "reasoning_hint": "none"}
     await t.s.commit()
     await t.s.refresh(t.prov)
-    with pytest.raises(Refusal) as bad_hint:
-        await begin(t)
-    assert bad_hint.value.code == "consent"
+    stale_client = LearningModelClient(t.prov)
+    t.prov.extra = {**(t.prov.extra or {}), "reasoning_hint": "enable_thinking"}
+    await t.s.commit()
+    await t.s.refresh(t.prov)
+    t.body.consent.destination = tally_agent.destination(t.prov)
+    wire.requests.clear()
+    with pytest.raises(Refusal) as mismatch:
+        await _begin_bound(t, client=stale_client)
+    assert mismatch.value.code == "consent"
+    assert not wire.requests

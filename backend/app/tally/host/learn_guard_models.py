@@ -100,7 +100,7 @@ def _schema_name(stage):
 
 def _reasoning_hint(row):
     hint = (getattr(row, "extra", None) or {}).get("reasoning_hint")
-    require(hint in (None, True, False, "auto", "none", "enable_thinking"), "consent", _CONSENT)
+    require(hint is None or type(hint) is bool or hint in ("auto", "none", "enable_thinking"), "consent", _CONSENT)
     return hint
 
 
@@ -269,6 +269,7 @@ class Binding:
         self.stage = "proposal"
         self.contract = self.native = None
         self.client: ClientPort | None = None
+        self.kind = None
         self.reasoning_hint = None
         self.closed = False
 
@@ -309,7 +310,7 @@ class Binding:
     async def resolve(self) -> ClientPort:
         row = await self.turn.check()
         require(self.client is None and row and not self.closed, "consent", _CONSENT)
-        self.name, self.base_url = row.default_model, endpoint(row)
+        self.name, self.base_url, self.kind = row.default_model, endpoint(row), row.kind
         self.reasoning_hint = _reasoning_hint(row)
         self.url = self.base_url + ("/v1/messages" if row.kind == "anthropic" else "/chat/completions")
         if self.turn.client is None:
@@ -322,9 +323,18 @@ class Binding:
             self.client = self.turn.client
             self.keyless = row.kind == "openai_compatible" and not row.api_key
             if isinstance(self.client, LearningModelClient):
-                require(self.client.kind == row.kind and self.client.keyless == self.keyless, "consent", _CONSENT)
+                require(self.client.kind == row.kind and self.client.keyless == self.keyless
+                        and self.client.reasoning_hint == self.reasoning_hint, "consent", _CONSENT)
                 self.client = self.client.with_receipts(self.dispatch, self.receive)
         return self.client
+
+    def expected_wire_options(self) -> dict:
+        from app.providers.factory import learning_options
+
+        thinking = "auto" if self.reasoning_hint in (False, "none") else "off"
+        return learning_options(self.kind, self.name, thinking, 0.0,
+                                native_tools=self.mode in learn_output.NATIVE,
+                                reasoning_hint=self.reasoning_hint)
 
     def verify(self, client):
         require(not self.closed and self.turn.binding is self and client is not None and client is self.client
@@ -333,9 +343,14 @@ class Binding:
                 and self.mode == learn_output.protocol(self.output["format"]), "consent", _CONSENT)
 
     async def dispatch(self, payload, url, headers):
+        from app.providers.factory import _REASONING_HINT_KEYS
+
         item = self.turn.usage["models"][-1]
+        expected_opts = self.expected_wire_options()
+        sent_hints = {k: payload[k] for k in _REASONING_HINT_KEYS if k in payload}
+        expected_hints = {k: expected_opts[k] for k in _REASONING_HINT_KEYS if k in expected_opts}
         require(self.turn.busy and item["status"] == "reserved" and item["dispatched"] is False
-                and url == self.url, "consent", _CONSENT)
+                and url == self.url and sent_hints == expected_hints, "consent", _CONSENT)
         if self.stage == "independent":
             from .learn_reextract import check_dispatch
             check_dispatch(self.turn, item, payload, url, headers)

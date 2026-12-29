@@ -232,7 +232,8 @@ def learning_key(provider: Provider) -> str | None:
     return key or None
 
 
-_VALID_REASONING_HINTS = (None, True, False, "auto", "none", "enable_thinking")
+def _valid_reasoning_hint(value: Any) -> bool:
+    return value is None or type(value) is bool or value in ("auto", "none", "enable_thinking")
 
 
 def learning_options(
@@ -245,7 +246,7 @@ def learning_options(
     reasoning_hint: Any = None,
 ) -> dict:
     """Return only model-specific wire options, without SDK retry or fallback behavior."""
-    if reasoning_hint not in _VALID_REASONING_HINTS:
+    if not _valid_reasoning_hint(reasoning_hint):
         raise ValueError(f"Unsupported reasoning_hint: {reasoning_hint!r}")
     options = {"temperature": temperature} if catalog.supports_sampling(model) else {}
     if reasoning_hint in (False, "none"):
@@ -718,52 +719,6 @@ def _record_no_reasoning_hint(key: tuple[str, str]) -> None:
     _NO_REASONING_HINT.add(key)
 
 
-def has_no_reasoning_hint(endpoint: str, model: str) -> bool:
-    return _has_no_reasoning_hint((endpoint.rstrip("/"), model))
-
-
-def record_no_reasoning_hint(endpoint: str, model: str) -> None:
-    _record_no_reasoning_hint((endpoint.rstrip("/"), model))
-
-
-_REASONING_HINT_KEYS = frozenset({
-    "thinking",
-    "enable_thinking",
-    "chat_template_kwargs",
-    "reasoning_effort",
-    "output_config",
-})
-
-
-def rejects_reasoning_hint_response(status_code: int, data: Any, sent_keys: set[str] | frozenset[str]) -> bool:
-    """Return True only when an HTTP 400/422 payload rejects a sent reasoning-hint parameter."""
-    if status_code not in (400, 422) or not isinstance(data, dict):
-        return False
-    sent_hints = set(sent_keys) & _REASONING_HINT_KEYS
-    if not sent_hints:
-        return False
-    error = data.get("error")
-    param = error.get("param") if isinstance(error, dict) else None
-    if isinstance(error, dict):
-        raw_text = " ".join(str(error.get(k) or "") for k in ("message", "code", "type", "param"))
-    else:
-        raw_text = str(error or data.get("message") or data.get("detail") or "")
-    text = raw_text.lower()
-    if param in ("tools", "tool_choice", "parallel_tool_calls", "response_format"):
-        return False
-    if any(bad in text for bad in (*_NON_REASONING_400_INDICATORS, "response_format", "messages[")):
-        return False
-    if isinstance(param, str) and param in sent_hints:
-        return True
-    if any(hint in text for hint in sent_hints):
-        return True
-    if any(w in text for w in _REASONING_PARAM_NAMES):
-        return True
-    if any(p in text for p in _SCHEMA_REJECTION_PHRASES):
-        return True
-    return False
-
-
 def _endpoint_key(model: Any) -> str:
     return str(getattr(model, "openai_api_base", None) or "https://api.openai.com/v1")
 
@@ -827,6 +782,49 @@ def _rejects_reasoning_hint(exc: Exception) -> bool:
         if not any(bad in text for bad in _NON_REASONING_400_INDICATORS):
             return True
     return False
+
+
+_REASONING_HINT_KEYS = frozenset({
+    "thinking",
+    "enable_thinking",
+    "chat_template_kwargs",
+    "reasoning_effort",
+    "output_config",
+})
+_NON_HINT_400_TERMS = (
+    *_NON_REASONING_400_INDICATORS,
+    "response_format",
+    "response format",
+    "context length",
+    "messages[",
+    "tools",
+    "parallel_tool_calls",
+)
+
+
+def rejects_reasoning_hint_response(status_code: int, data: Any, sent_keys: set[str] | frozenset[str]) -> bool:
+    """Return True only when an HTTP 400/422 payload explicitly rejects a sent reasoning-hint key."""
+    import re
+
+    if status_code not in (400, 422) or not isinstance(data, dict):
+        return False
+    sent_hints = set(sent_keys) & _REASONING_HINT_KEYS
+    if not sent_hints:
+        return False
+    error = data.get("error")
+    param = error.get("param") if isinstance(error, dict) else None
+    if isinstance(error, dict):
+        raw_text = " ".join(str(error.get(k) or "") for k in ("message", "code", "type", "param"))
+    else:
+        raw_text = str(error or data.get("message") or data.get("detail") or "")
+    text = raw_text.lower()
+    if param in ("tools", "tool_choice", "parallel_tool_calls", "response_format"):
+        return False
+    if any(bad in text for bad in _NON_HINT_400_TERMS):
+        return False
+    if isinstance(param, str) and param in sent_hints:
+        return True
+    return any(re.search(rf"(?<![a-z0-9_]){re.escape(hint)}(?![a-z0-9_])", text) for hint in sent_hints)
 
 
 _DEFINITE_NON_STREAM_OPT_400 = (

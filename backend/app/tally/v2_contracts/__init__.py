@@ -19,6 +19,7 @@ from .host_storage import (
     ReviewPacket,
     RosterBinding,
     ScopedAuthorityDigest,
+    SemanticProjectionDigest,
 )
 from .llm_protocol import (
     DecodeCategory,
@@ -35,13 +36,19 @@ from .phase2_temporal import (
     BiTemporalEvidence,
     BiTemporalMode,
     BiTemporalRestater,
-    CompiledRuleSchedule,
+    JoinKeyPair,
+    ProbeContrastSummary,
     RelationProbeSpec,
     RuleCompiler,
+    TableTag,
+    TemporalProbeSpec,
+)
+from .proofs import (
+    CompiledRuleSchedule,
+    FactAssuranceProof,
     RuleConflictWitness,
     RuleWindowSlice,
     TemporalJoinProof,
-    TemporalProbeSpec,
 )
 from .tse_plan import (
     AggregateAccumulator,
@@ -58,6 +65,7 @@ from .tse_plan import (
     JoinNode,
     LogicalNode,
     LogicalPlan,
+    LookupNode,
     PhysicalPlan,
     PlanExecutor,
     PushdownDecision,
@@ -138,6 +146,7 @@ __all__ = [
     "JoinNode",
     "LogicalNode",
     "LogicalPlan",
+    "LookupNode",
     "PhysicalPlan",
     "PlanExecutor",
     "PushdownDecision",
@@ -155,6 +164,7 @@ __all__ = [
     "ReviewPacket",
     "RosterBinding",
     "ScopedAuthorityDigest",
+    "SemanticProjectionDigest",
     "DecodeCategory",
     "LearningModelClient",
     "ModelCallSpec",
@@ -168,10 +178,14 @@ __all__ = [
     "BiTemporalMode",
     "BiTemporalRestater",
     "CompiledRuleSchedule",
+    "FactAssuranceProof",
+    "JoinKeyPair",
+    "ProbeContrastSummary",
     "RelationProbeSpec",
     "RuleCompiler",
     "RuleConflictWitness",
     "RuleWindowSlice",
+    "TableTag",
     "TemporalJoinProof",
     "TemporalProbeSpec",
 ]

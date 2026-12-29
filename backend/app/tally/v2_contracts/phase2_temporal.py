@@ -1,123 +1,52 @@
-"""Contract 5 (Phase 2): Temporal Joins, RuleLayer Compilation, Bi-Temporal Restatement & Multi-Role Probes.
+"""Contract 5 (Phase 2 — R1-hardened): Bi-Temporal Restatement, Multi-Role Probes & Protocols.
 
-Strictly additive to Phase 1 frozen contracts (`tsm_ir.py`, `tse_plan.py`, `host_storage.py`, `llm_protocol.py`).
-Enforces `docs/tallygraph/core/implementation.md` §2.3, §2.4 & §7 Phase 2 invariants:
-- Zero implicit priority override: competing `RuleLayer`s must either explicitly `override` or be proven
-  disjoint/equivalent by `tsm/logic.py` MDD, else emit a concrete `RuleConflictWitness`.
-- Disjoint gap-free effective-period slicing for mid-period rule transitions (`CompiledRuleSchedule`).
-- Pre-aggregation temporal join cardinality & SCD-2 overlap proofs (`TemporalJoinProof`).
-- Bi-temporal & qualification restatement separating data revisions (`as_of`) from rule/role qualification
-  changes with exact rational conservation (`BiTemporalEvidence` -> `BiTemporalAttributionResult`).
-- Budgeted read-only role & temporal active-learning probe contracts.
+Tier-1 proof models live in `proofs.py` (below `tse_plan.py`) so imports remain strictly acyclic.
+This module re-exports those proof types and defines Tier-3 bi-temporal restatement and
+active-learning probe contracts.
 """
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal, Protocol, Self, runtime_checkable
+from typing import Annotated, Literal, Protocol, Self, runtime_checkable
 
-from pydantic import Field, StrictBool, model_validator
+from pydantic import Field, StrictBool, StringConstraints, model_validator
 
-from ..contracts import Contract, Json, Key, Member, Period, Refusal, number
+from ..contracts import Contract, Json, Key, Period, Refusal, number
+from ..tsm.binding import Column
+from .host_storage import ConsequenceContrast
+from .proofs import (
+    CompiledRuleSchedule,
+    FactAssuranceProof,
+    RuleConflictWitness,
+    RuleWindowSlice,
+    TemporalJoinProof,
+)
 from .tse_plan import ExecutionResultV2
-from .tsm_ir import DefinitionGraph, PredicateExpr, ReleaseWrapperV2
+from .tsm_ir import DefinitionGraph, ReleaseWrapperV2
 
 BiTemporalMode = Literal["ordered_data_first", "ordered_rule_first", "symmetric"]
+TableTag = Annotated[str, StringConstraints(pattern=r"^T[1-9]\d*$")]
 
 
-class RuleConflictWitness(Contract):
-    """Formal zero-data MDD conflict proof between two active, non-overriding RuleLayers."""
-
-    left_layer_id: Key
-    right_layer_id: Key
-    target_scope: Key = "population"
-    overlap_window: Period | None = None
-    relation: Literal["different", "wider", "narrower", "unknown"]
-    witness_description: str = Field(min_length=1, max_length=600)
-    overlapping_domain_digest: str = Field(min_length=16, max_length=128)
-
-    @model_validator(mode="after")
-    def distinct_layers(self) -> Self:
-        if self.left_layer_id == self.right_layer_id:
-            raise ValueError("规则冲突见证必须涉及两个不同的规则层。")
-        return self
-
-
-class RuleWindowSlice(Contract):
-    """One half-open effective sub-window `[period.start, period.end)` with resolved rule predicate."""
-
-    period: Period
-    active_layer_ids: list[Key] = Field(default_factory=list, max_length=64)
-    overridden_layer_ids: list[Key] = Field(default_factory=list, max_length=64)
-    effective_predicate: PredicateExpr | None = None
-
-    @model_validator(mode="after")
-    def disjoint_active_and_overridden(self) -> Self:
-        if len(set(self.active_layer_ids)) != len(self.active_layer_ids):
-            raise ValueError("active_layer_ids 不得重复。")
-        if len(set(self.overridden_layer_ids)) != len(self.overridden_layer_ids):
-            raise ValueError("overridden_layer_ids 不得重复。")
-        if set(self.active_layer_ids) & set(self.overridden_layer_ids):
-            raise ValueError("同一规则层在同一时间窗内不能既生效又被完全覆盖。")
-        return self
-
-
-class CompiledRuleSchedule(Contract):
-    """Conflict-free, gap-free piecewise rule compilation over a business period."""
-
-    target_scope: Key = "population"
-    period: Period
-    slices: list[RuleWindowSlice] = Field(min_length=1, max_length=128)
-    lowered_predicate: PredicateExpr | None = None
-    mdd_proof_digest: str = Field(min_length=16, max_length=128)
-    conflicts: list[RuleConflictWitness] = Field(default_factory=list, max_length=32)
-
-    @model_validator(mode="after")
-    def validate_exact_partition_and_zero_conflicts(self) -> Self:
-        if self.conflicts:
-            raise ValueError("存在未裁决的规则层冲突，不得产出可执行规则计划。")
-        if self.slices[0].period.start != self.period.start or self.slices[-1].period.end != self.period.end:
-            raise ValueError("编译后的规则时间切片必须精确覆盖整个请求期间。")
-        for prev, curr in zip(self.slices, self.slices[1:]):
-            if prev.period.end != curr.period.start:
-                raise ValueError("规则时间切片之间存在空洞或重叠。")
-        return self
-
-
-class TemporalJoinProof(Contract):
-    """Per-edge TSE runtime proof verifying zero fan-out and zero SCD-2 / as_of interval overlap."""
-
-    edge_id: Key
-    role: Key
-    temporal_mode: Literal["static", "scd2_interval", "as_of"]
-    temporal_anchor: Literal["fact_day", "period_end", "as_of_date"] = "fact_day"
-    cardinality: Literal["1:1", "N:1"]
-    to_source_id: Member
-    to_table: Member
-    to_snapshot_id: Member | None = None
-    as_of_applied: datetime | None = None
-    input_fact_rows: int = Field(ge=0)
-    joined_rows: int = Field(ge=0)
-    overlap_violations: int = Field(default=0, ge=0)
-    unmatched_rows: int = Field(default=0, ge=0)
-    proof_digest: str = Field(min_length=16, max_length=128)
-
-    @model_validator(mode="after")
-    def enforce_zero_fanout_and_overlap(self) -> Self:
-        if self.joined_rows != self.input_fact_rows:
-            raise ValueError(
-                f"实体关联 {self.edge_id} 导致事实行数变化（{self.input_fact_rows} -> {self.joined_rows}），存在扇出或丢行。"
-            )
-        if self.overlap_violations > 0:
-            raise ValueError(f"时态关联 {self.edge_id} 存在 {self.overlap_violations} 处有效区间或版本重叠冲突。")
-        if self.temporal_mode == "as_of" and self.as_of_applied is None:
-            raise ValueError("as_of 时态关联证明必须记录实际应用的 as_of_applied 时点。")
-        if self.as_of_applied is not None and self.as_of_applied.utcoffset() is None:
-            raise ValueError("as_of_applied 必须携带显式时区偏移。")
-        return self
+def _parse_iso_instant(raw: object) -> datetime:
+    if isinstance(raw, datetime):
+        dt = raw
+    elif isinstance(raw, str) and raw.strip():
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    else:
+        raise ValueError("replay_material 缺少合法的 ISO 时点 as_of。")
+    if dt.utcoffset() is None:
+        raise ValueError("replay_material.as_of 必须携带显式时区偏移。")
+    return dt
 
 
 class BiTemporalEvidence(Contract):
-    """Governed multi-cell observations separating data revision (`as_of`) from rule/qualification change."""
+    """Governed multi-cell observations separating data revision (`as_of`) from rule/qualification change.
+
+    Allows pure data revision (`original_release == current_release`, `as_of_before < as_of_after`)
+    and pure rule/qualification restatement (`as_of_before == as_of_after`, same `source_pins`),
+    while rejecting wrong-purpose, L1, missing-total, mismatched-release, or contradictory duplicate cells.
+    """
 
     original_release: ReleaseWrapperV2
     current_release: ReleaseWrapperV2
@@ -136,18 +65,78 @@ class BiTemporalEvidence(Contract):
             raise ValueError("双时间重述的 as_of_before 与 as_of_after 均须携带显式时区偏移。")
         if self.as_of_before > self.as_of_after:
             raise ValueError("as_of_before 不得晚于 as_of_after。")
+        if (
+            self.original_release.definition.policy.compare == "relative"
+            or self.current_release.definition.policy.compare == "relative"
+        ):
+            raise ValueError("双时间重述分配仅支持绝对量或百分点口径，不支持 relative 相对比较。")
         if self.mode == "ordered_data_first" and self.cell_01 is None:
             raise ValueError("ordered_data_first 模式必须提供 cell_01（旧规则 @ 新知识时点）。")
         if self.mode == "ordered_rule_first" and self.cell_10 is None:
             raise ValueError("ordered_rule_first 模式必须提供 cell_10（新规则 @ 旧知识时点）。")
         if self.mode == "symmetric" and (self.cell_01 is None or self.cell_10 is None):
             raise ValueError("symmetric 模式必须同时提供 cell_01 与 cell_10。")
+
+        expected_cells: dict[str, tuple[ReleaseWrapperV2, datetime, ExecutionResultV2]] = {
+            "00": (self.original_release, self.as_of_before, self.cell_00),
+            "11": (self.current_release, self.as_of_after, self.cell_11),
+        }
+        if self.cell_01 is not None:
+            expected_cells["01"] = (self.original_release, self.as_of_after, self.cell_01)
+        if self.cell_10 is not None:
+            expected_cells["10"] = (self.current_release, self.as_of_before, self.cell_10)
+
+        period_wire = self.period.wire()
+        shared_domain: tuple[object, object, object] | None = None
+        side_pins: dict[str, object] = {}
+        seen_obs: dict[tuple[str, str, str], tuple[str, dict[str, str]]] = {}
+
+        for key, (rel, expected_as_of, cell) in expected_cells.items():
+            if cell.parent_total is None:
+                raise ValueError(f"单元 cell_{key} 缺少已证母体总值 parent_total。")
+            if cell.assurance.achieved_level not in ("L2", "L3"):
+                raise ValueError(f"单元 cell_{key} 完整度为 {cell.assurance.achieved_level}，双时间重述仅接受 L2/L3。")
+            mat = cell.replay_material
+            if mat.get("purpose") != "restate":
+                raise ValueError(f"单元 cell_{key} 未经 restate 用途授权。")
+            if mat.get("period") != period_wire:
+                raise ValueError(f"单元 cell_{key} 的业务期间与请求 period 不一致。")
+            if mat.get("release_id") != rel.release_id:
+                raise ValueError(f"单元 cell_{key} 的 release_id 与授权发布 {rel.release_id} 不一致。")
+            if "graph_fingerprint" in mat and mat["graph_fingerprint"] != rel.fingerprint:
+                raise ValueError(f"单元 cell_{key} 的发布指纹与 {rel.release_id} 不一致。")
+            cell_as_of = _parse_iso_instant(mat.get("as_of"))
+            if cell_as_of != expected_as_of:
+                raise ValueError(f"单元 cell_{key} 的 as_of（{cell_as_of.isoformat()}）与期望时点不一致。")
+            actor_domain = mat.get("actor_domain")
+            groups = mat.get("groups")
+            scope_filters = mat.get("scope_filters")
+            if not isinstance(actor_domain, str) or not actor_domain.strip():
+                raise ValueError(f"单元 cell_{key} 缺少 actor_domain。")
+            domain_sig = (actor_domain, tuple(groups) if isinstance(groups, list) else groups, str(scope_filters))
+            if shared_domain is None:
+                shared_domain = domain_sig
+            elif shared_domain != domain_sig:
+                raise ValueError(f"单元 cell_{key} 的 actor_domain / groups / scope_filters 与其他单元不一致。")
+            pins = mat.get("source_pins")
+            if not isinstance(pins, dict) or not pins:
+                raise ValueError(f"单元 cell_{key} 缺少 source_pins。")
+            side_key = key[1]
+            if side_key in side_pins and side_pins[side_key] != pins:
+                raise ValueError(f"同一知识时点侧的单元 cell_{key} source_pins 不一致。")
+            side_pins[side_key] = pins
+            obs_key = (rel.fingerprint, expected_as_of.isoformat(), str(sorted(pins.items())))
+            obs_val = (cell.parent_total, dict(cell.parent_operands))
+            if obs_key in seen_obs and seen_obs[obs_key] != obs_val:
+                raise ValueError(f"相同规则、时点与快照下的单元 cell_{key} 给出了矛盾的观测值。")
+            seen_obs[obs_key] = obs_val
         return self
 
 
 class BiTemporalAttributionResult(Contract):
     """Exact rational decomposition into data-revision delta vs qualification/rule delta."""
 
+    status: Literal["verified", "insufficient_evidence"] = "verified"
     method: Literal[
         "bitemporal.ordered_data_first/1",
         "bitemporal.ordered_rule_first/1",
@@ -157,16 +146,40 @@ class BiTemporalAttributionResult(Contract):
     as_of_before: datetime
     as_of_after: datetime
     unit: str = Field(default="", max_length=40)
-    original_reported: str
-    current_restated: str
-    total_delta: str
-    data_revision_delta: str
-    qualification_and_rule_delta: str
+    original_reported: str | None = None
+    current_restated: str | None = None
+    total_delta: str | None = None
+    data_revision_delta: str | None = None
+    qualification_and_rule_delta: str | None = None
     uncertain_items: list[str] = Field(default_factory=list, max_length=32)
     coordinates: dict[str, Json] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def verify_exact_conservation(self) -> Self:
+        if self.as_of_before.utcoffset() is None or self.as_of_after.utcoffset() is None:
+            raise ValueError("as_of_before 与 as_of_after 必须携带显式时区偏移。")
+        if self.as_of_before > self.as_of_after:
+            raise ValueError("as_of_before 不得晚于 as_of_after。")
+        if self.status == "insufficient_evidence":
+            if not self.uncertain_items:
+                raise ValueError("insufficient_evidence 状态必须列出具体的 uncertain_items 缺口说明。")
+            if any(
+                v is not None
+                for v in (self.total_delta, self.data_revision_delta, self.qualification_and_rule_delta)
+            ):
+                raise ValueError("insufficient_evidence 状态不得出具数值型差额拆解。")
+            return self
+        if any(
+            v is None
+            for v in (
+                self.original_reported,
+                self.current_restated,
+                self.total_delta,
+                self.data_revision_delta,
+                self.qualification_and_rule_delta,
+            )
+        ):
+            raise ValueError("verified 状态的双时间重述必须提供全部 5 项精确数值。")
         try:
             orig = number(self.original_reported)
             curr = number(self.current_restated)
@@ -182,29 +195,102 @@ class BiTemporalAttributionResult(Contract):
         return self
 
 
-class RelationProbeSpec(Contract):
-    """Read-only budgeted active-learning probe inspecting join cardinality & role ambiguity."""
+class JoinKeyPair(Contract):
+    """Named key pair (JSON-Schema portable; avoids tuple prefixItems dropped by learn_output)."""
 
-    fact_table: Member
-    dimension_table: Member
-    join_keys: list[tuple[Key, Key]] = Field(min_length=1, max_length=8)
+    fact_col: Column
+    dim_col: Column
+
+
+class RelationProbeSpec(Contract):
+    """Read-only budgeted active-learning probe inspecting join cardinality & role/temporal ambiguity.
+
+    Uses T-tags only (`table`, `dimension_table`) and catalog-checked `Column` names; NEVER raw SQL.
+    `table` matches `learning_checks.py`'s `args['table']` metering field directly.
+    """
+
+    table: TableTag
+    dimension_table: TableTag
+    role: Key
+    allow_self_join: StrictBool = False
+    join_keys: list[JoinKeyPair] = Field(min_length=1, max_length=8)
+    exposed_field: Column | None = None
     temporal_mode: Literal["static", "scd2_interval", "as_of"] = "static"
-    valid_from_col: Key | None = None
-    valid_to_col: Key | None = None
-    known_at_col: Key | None = None
-    fact_day_col: Key | None = None
+    temporal_anchor: Literal["fact_day", "period_end", "as_of_date"] = "fact_day"
+    valid_from_col: Column | None = None
+    valid_to_col: Column | None = None
+    known_at_col: Column | None = None
+    fact_day_col: Column | None = None
+    period: Period | None = None
+    as_of: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_probe(self) -> Self:
+        if self.table == self.dimension_table and not self.allow_self_join:
+            raise ValueError("关联探针指向同一表时必须显式声明 allow_self_join=True。")
+        left_cols = [p.fact_col for p in self.join_keys]
+        right_cols = [p.dim_col for p in self.join_keys]
+        if len(set(left_cols)) != len(left_cols) or len(set(right_cols)) != len(right_cols):
+            raise ValueError("关联探针键列不得重复。")
+        if self.temporal_mode == "scd2_interval":
+            if not (self.valid_from_col and self.valid_to_col and self.fact_day_col):
+                raise ValueError("scd2_interval 关联探针必须提供 valid_from_col、valid_to_col 与 fact_day_col。")
+            if self.valid_from_col == self.valid_to_col:
+                raise ValueError("valid_from_col 与 valid_to_col 不得相同。")
+            if self.temporal_anchor == "as_of_date" and not self.known_at_col:
+                raise ValueError("as_of_date 锚点探针必须提供 known_at_col。")
+        elif self.temporal_anchor != "fact_day":
+            raise ValueError("仅 scd2_interval 探针支持自定义 temporal_anchor。")
+        if self.temporal_mode == "as_of" and not self.known_at_col:
+            raise ValueError("as_of 关联探针必须提供 known_at_col。")
+        if self.as_of is not None and self.as_of.utcoffset() is None:
+            raise ValueError("探针 as_of 必须携带显式时区偏移。")
+        return self
 
 
 class TemporalProbeSpec(Contract):
-    """Read-only budgeted active-learning probe inspecting fact revision/cancellation & known_at coverage."""
+    """Read-only budgeted active-learning probe inspecting revision/cancellation & known_at coverage."""
 
-    table: Member
-    day_col: Key
-    key_cols: list[Key] = Field(min_length=1, max_length=8)
-    revision_col: Key | None = None
-    cancelled_col: Key | None = None
-    known_at_col: Key | None = None
+    table: TableTag
+    day_col: Column
+    key_cols: list[Column] = Field(min_length=1, max_length=8)
+    revision_mode: Literal["unique", "latest", "increments"] = "latest"
+    revision_col: Column | None = None
+    cancelled_col: Column | None = None
+    known_at_col: Column | None = None
+    period: Period | None = None
+    as_of: datetime | None = None
     require_continuous_increments: StrictBool = False
+
+    @model_validator(mode="after")
+    def validate_lifecycle(self) -> Self:
+        if len(set(self.key_cols)) != len(self.key_cols) or self.day_col in self.key_cols:
+            raise ValueError("key_cols 不得重复或包含 day_col。")
+        if self.revision_mode in ("latest", "increments") and not self.revision_col:
+            raise ValueError(f"{self.revision_mode} 生命周期探针必须提供 revision_col。")
+        if self.require_continuous_increments and self.revision_mode != "increments":
+            raise ValueError("require_continuous_increments 仅适用于 revision_mode='increments'。")
+        if self.as_of is not None:
+            if self.as_of.utcoffset() is None:
+                raise ValueError("探针 as_of 必须携带显式时区偏移。")
+            if not self.known_at_col:
+                raise ValueError("指定 as_of 时必须提供 known_at_col。")
+        return self
+
+
+class ProbeContrastSummary(Contract):
+    """Bounded, sanitized probe receipt returned to AI & ReviewPacket (zero raw secret leakage)."""
+
+    probe_kind: Literal["relation_cardinality", "temporal_coverage"]
+    table: TableTag
+    input_rows: int = Field(ge=0)
+    matched_rows: int = Field(default=0, ge=0)
+    unmatched_rows: int = Field(default=0, ge=0)
+    fanout_keys_count: int = Field(default=0, ge=0)
+    overlap_count: int = Field(default=0, ge=0)
+    missing_sequence_count: int = Field(default=0, ge=0)
+    null_known_at_count: int = Field(default=0, ge=0)
+    contrasts: list[ConsequenceContrast] = Field(default_factory=list, max_length=6)
 
 
 @runtime_checkable
@@ -215,7 +301,7 @@ class RuleCompiler(Protocol):
         ...
 
     def compile_schedule(
-        self, graph: DefinitionGraph, period: Period, *, target_scope: Key = "population"
+        self, graph: DefinitionGraph, period: Period, *, fact_id: Key, target_scope: Key = "population"
     ) -> CompiledRuleSchedule:
         ...
 
@@ -226,3 +312,22 @@ class BiTemporalRestater(Protocol):
 
     def restate_bitemporal(self, evidence: BiTemporalEvidence) -> BiTemporalAttributionResult:
         ...
+
+
+__all__ = [
+    "BiTemporalAttributionResult",
+    "BiTemporalEvidence",
+    "BiTemporalMode",
+    "BiTemporalRestater",
+    "CompiledRuleSchedule",
+    "FactAssuranceProof",
+    "JoinKeyPair",
+    "ProbeContrastSummary",
+    "RelationProbeSpec",
+    "RuleCompiler",
+    "RuleConflictWitness",
+    "RuleWindowSlice",
+    "TableTag",
+    "TemporalJoinProof",
+    "TemporalProbeSpec",
+]

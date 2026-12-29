@@ -222,7 +222,16 @@ class PredicateExpr(Contract):
 
 
 class EntityRelation(Contract):
-    """G2-ready entity/role edge enabling multi-role joins & temporal SCD-2 / as_of lookups."""
+    """G2-ready entity/role edge enabling multi-role joins & temporal SCD-2 / as_of lookups.
+
+    Temporal semantics (frozen Phase 2):
+    - `fact_day`: evaluate SCD-2 `[valid_from, valid_to)` at the fact row's business day (`day_term`).
+    - `period_end`: evaluate SCD-2 at the last included business day (`period.end - 1 day`) in `binding.calendar.zone`.
+    - `as_of_date`: project timezone-aware `as_of` via `binding.calendar` (`zone` + `cutoff`) to its business date
+      and filter `known_at <= as_of` before revision/cancel closure and half-open interval lookup.
+    - Bi-temporal SCD-2 closure order: `known_at <= as_of` -> unique latest revision per `(join_keys_right, valid_from_col)`
+      (ties fail closed) -> exclude `cancelled_col` -> half-open `[valid_from, valid_to)` lookup.
+    """
 
     edge_id: Key
     from_fact: Key
@@ -237,9 +246,13 @@ class EntityRelation(Contract):
     )
     valid_from_col: Column | None = None
     valid_to_col: Column | None = None
+    valid_time_kind: Literal["date", "timestamp"] = Field(default="date", exclude_if=lambda v: v == "date")
     known_at_col: Column | None = None
     revision_col: Column | None = Field(default=None, exclude_if=lambda v: v is None)
     cancelled_col: Column | None = Field(default=None, exclude_if=lambda v: v is None)
+    unmatched_policy: Literal["allow_null", "reject", "unknown_member"] = Field(
+        default="allow_null", exclude_if=lambda v: v == "allow_null"
+    )
     snapshot_id: Member | None = Field(default=None, exclude_if=lambda v: v is None)
     physical_types: dict[Column, str] = Field(default_factory=dict, max_length=128, exclude_if=lambda v: not v)
     exposed_terms: dict[Key, Column] = Field(default_factory=dict, max_length=64)
@@ -250,11 +263,18 @@ class EntityRelation(Contract):
         right_cols = [b for _, b in self.join_keys]
         if len(set(left_cols)) != len(left_cols) or len(set(right_cols)) != len(right_cols):
             raise ValueError("关联键列在来源侧或目标侧均不得重复。")
+        if self.temporal_mode != "static":
+            if not self.exposed_terms:
+                raise ValueError(f"{self.temporal_mode} 时态关联必须至少暴露 1 个逻辑词条 exposed_terms。")
+            if self.cardinality not in ("1:1", "N:1"):
+                raise ValueError(f"{self.temporal_mode} 时态关联只允许无扇出的 1:1 或 N:1 基数。")
         if self.temporal_mode == "scd2_interval":
             if not (self.valid_from_col and self.valid_to_col):
                 raise ValueError("scd2_interval 时态关系必须声明 valid_from_col 与 valid_to_col。")
             if self.valid_from_col == self.valid_to_col:
                 raise ValueError("scd2_interval 的 valid_from_col 与 valid_to_col 不得相同。")
+            if self.temporal_anchor == "as_of_date" and not self.known_at_col:
+                raise ValueError("temporal_anchor='as_of_date' 必须声明维度表的 known_at_col。")
         elif self.temporal_anchor != "fact_day":
             raise ValueError("仅 scd2_interval 时态关系支持自定义 temporal_anchor（period_end / as_of_date）。")
         if self.temporal_mode == "as_of":
@@ -262,11 +282,22 @@ class EntityRelation(Contract):
                 raise ValueError("as_of 时态关系必须声明 known_at_col。")
             if self.revision_col and self.revision_col == self.known_at_col:
                 raise ValueError("as_of 时态关系的 revision_col 不得与 known_at_col 相同。")
+        meta_cols = [c for c in (self.valid_from_col, self.valid_to_col, self.known_at_col, self.revision_col, self.cancelled_col) if c]
+        if len(set(meta_cols)) != len(meta_cols):
+            raise ValueError("时态/修订/撤销控制列不得彼此复用同一物理列。")
         return self
 
 
 class RuleLayer(Contract):
-    """G2/G3-ready rule inheritance & override layer with explicit provenance and subdomain scope."""
+    """G2/G3-ready rule inheritance & override layer with explicit provenance and subdomain scope.
+
+    3-valued truth semantics (frozen Phase 2, `implementation.md` §2.4):
+    - `applies_to` is guarded with TRUE-only semantics (`applies_to IS TRUE`; FALSE/UNKNOWN retains parent).
+    - `effect='require'`: on `applies_to IS TRUE`, row passes iff `predicate IS TRUE`.
+    - `effect='exclude'`: on `applies_to IS TRUE AND predicate IS TRUE`, row is excluded.
+    - `effect='include'`: must list ancestor layer(s) in `overrides`; replaces overridden ancestors on
+      `applies_to IS TRUE` (passing when `predicate IS TRUE`), retaining parent outside `applies_to`.
+    """
 
     layer_id: Key
     priority: int = Field(default=0, ge=-1000, le=1000)
@@ -286,6 +317,8 @@ class RuleLayer(Contract):
             raise ValueError("规则层不能覆盖自身。")
         if len(set(self.overrides)) != len(self.overrides):
             raise ValueError("规则层 overrides 不得包含重复目标。")
+        if self.effect == "include" and not self.overrides:
+            raise ValueError("effect='include' 的规则层必须在 overrides 中显式指定被覆盖的父规则层。")
         return self
 
 
@@ -297,6 +330,9 @@ class FactSpec(Contract):
     grain_terms: list[Key] = Field(min_length=1, max_length=8)
     day_term: Key
     revision_mode: Literal["rows", "unique", "latest", "increments", "effective_view"] = "unique"
+    moved_day_policy: Literal["day_scoped", "reject_moved_day"] = Field(
+        default="day_scoped", exclude_if=lambda v: v == "day_scoped"
+    )
     missing_group: Literal["unknown", "structural_zero"] = "unknown"
     population: PredicateExpr | None = None
 
@@ -613,6 +649,8 @@ class DefinitionGraph(Contract):
             if nid != fnode.node_id:
                 raise ValueError(f"公式键 {nid} 与 node_id {fnode.node_id} 不一致。")
 
+        if "population" in self.operands:
+            raise ValueError("操作数标识不得使用保留关键字 'population'。")
         if set(self.operands) & set(self.formulas):
             raise ValueError("operands 与 formulas 节点标识不能重复。")
         order = self.topological_order()
@@ -713,7 +751,20 @@ class DefinitionGraph(Contract):
         for rel in self.binding.relations.values():
             if rel.from_fact not in self.facts:
                 raise ValueError(f"关系边 {rel.edge_id} 引用了未知事实 {rel.from_fact}。")
+            unknown_exposed = sorted(set(rel.exposed_terms) - set(self.glossary.terms))
+            if unknown_exposed:
+                raise ValueError(f"关系边 {rel.edge_id} 暴露了未在词汇表登记的逻辑字段：{unknown_exposed}。")
+            dup_rel = sorted(set(rel.exposed_terms) & relation_terms_by_fact[rel.from_fact])
+            if dup_rel:
+                raise ValueError(f"事实 {rel.from_fact} 存在多条关系边重复暴露同一逻辑字段：{dup_rel}。")
             relation_terms_by_fact[rel.from_fact].update(rel.exposed_terms.keys())
+            if self.numeric.mode == "strict_exact":
+                for col, sql_type in rel.physical_types.items():
+                    if _BINARY_FLOAT_RE.search(sql_type):
+                        raise ValueError(
+                            f"strict_exact 模式禁止在关系边 {rel.edge_id} 绑定二进制浮点列 {col}（{sql_type}）；"
+                            "请切换为 bounded_decimal 并声明 decimal_scale。"
+                        )
 
         for fid, fact in self.facts.items():
             if fid not in self.binding.facts:
@@ -723,6 +774,14 @@ class DefinitionGraph(Contract):
                 raise ValueError(f"事实 {fid} 的 day_term 未在词汇表登记。")
             if not set(fact.grain_terms) <= set(self.glossary.terms):
                 raise ValueError(f"事实 {fid} 的 grain_terms 未在词汇表登记。")
+            if fact.day_term not in fb.term_columns or not set(fact.grain_terms) <= set(fb.term_columns):
+                raise ValueError(f"事实 {fid} 的 day_term 与 grain_terms 必须直接绑定在事实表 term_columns 上，不得由关系边代供。")
+            dup_fact_rel = sorted(set(fb.term_columns) & relation_terms_by_fact[fid])
+            if dup_fact_rel:
+                raise ValueError(f"事实 {fid} 的物理绑定与关系边重复提供同一逻辑字段：{dup_fact_rel}。")
+            for rel in self.binding.relations.values():
+                if rel.from_fact == fid and rel.temporal_anchor == "as_of_date" and not fb.known_at_column:
+                    raise ValueError(f"事实 {fid} 使用 as_of_date 锚点时态关系 {rel.edge_id} 时必须声明事实表 known_at_column。")
             if fact.revision_mode in ("latest", "increments") and not fb.revision_column:
                 raise ValueError(f"事实 {fid} 的修订模式 {fact.revision_mode} 必须声明 revision_column。")
             if fact.revision_mode == "effective_view" and not fb.effective_view_proof:

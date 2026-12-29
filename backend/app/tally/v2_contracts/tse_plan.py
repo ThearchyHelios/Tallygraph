@@ -17,6 +17,8 @@ from typing import Any, Literal, Protocol, Self, Union, runtime_checkable
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
 from ..contracts import Contract, Json, Key, Member, Period, Purpose, Refusal, number
+from ..tsm.binding import Column
+from .proofs import FactAssuranceProof
 from .tsm_ir import (
     AssuranceLevel,
     DefinitionGraph,
@@ -39,10 +41,25 @@ class ScanNode(Contract):
     projected_terms: list[Key] = Field(min_length=1, max_length=256)
 
 
+class LookupNode(Contract):
+    """Typed dimension/relation lookup node enabling cross-source & temporal joins with pinned provenance."""
+
+    kind: Literal["lookup"] = "lookup"
+    node_id: Key
+    edge_id: Key
+    source_id: Member
+    table: Member
+    snapshot_id: Member | None = None
+    temporal_mode: Literal["static", "scd2_interval", "as_of"] = "static"
+    as_of: datetime | None = None
+    projected_columns: list[Column] = Field(min_length=1, max_length=64)
+
+
 class JoinNode(Contract):
     kind: Literal["join"] = "join"
     node_id: Key
     left_id: Key
+    right_id: Key | None = Field(default=None, exclude_if=lambda v: v is None)
     edge_id: Key
     join_type: Literal["left", "inner", "semi"] = "left"
 
@@ -85,6 +102,14 @@ class AlignNode(Contract):
     align_terms: list[Key] = Field(default_factory=list, max_length=16)
     join_mode: Literal["outer", "inner"] = "outer"
 
+    @model_validator(mode="after")
+    def distinct_inputs(self) -> Self:
+        if len(set(self.input_ids)) != len(self.input_ids):
+            raise ValueError("AlignNode 的 input_ids 不得重复。")
+        if len(set(self.align_terms)) != len(self.align_terms):
+            raise ValueError("AlignNode 的 align_terms 不得重复。")
+        return self
+
 
 class FormulaEvalNode(Contract):
     kind: Literal["formula_eval"] = "formula_eval"
@@ -119,6 +144,7 @@ class DisplayProjectNode(Contract):
 
 LogicalNode = Union[
     ScanNode,
+    LookupNode,
     JoinNode,
     FilterNode,
     AggregateNode,
@@ -132,7 +158,8 @@ _ASSURANCE_RANK = {"L1": 1, "L2": 2, "L3": 3}
 
 _ALLOWED_PARENTS: dict[str, set[str]] = {
     "scan": set(),
-    "join": {"scan", "join"},
+    "lookup": set(),
+    "join": {"scan", "join", "lookup"},
     "filter": {"scan", "join"},
     "aggregate": {"scan", "join", "filter"},
     "align": {"aggregate", "align"},
@@ -143,10 +170,10 @@ _ALLOWED_PARENTS: dict[str, set[str]] = {
 
 
 def _node_inputs(node: LogicalNode) -> list[str]:
-    if isinstance(node, ScanNode):
+    if isinstance(node, (ScanNode, LookupNode)):
         return []
     if isinstance(node, JoinNode):
-        return [node.left_id]
+        return [node.left_id] + ([node.right_id] if node.right_id else [])
     if isinstance(node, (AlignNode, FormulaEvalNode)):
         return list(node.input_ids)
     return [node.input_id]
@@ -190,6 +217,20 @@ class LogicalPlan(Contract):
                         f"完整性节点 {nid} 的级别 {node.target_level} 低于计划要求的 {self.assurance_target}。"
                     )
             allowed = _ALLOWED_PARENTS[node.kind]
+            if isinstance(node, JoinNode):
+                if node.left_id not in self.nodes or self.nodes[node.left_id].kind not in {"scan", "join"}:
+                    raise ValueError(f"JoinNode {nid} 的 left_id 必须指向 scan 或 join 节点。")
+                if node.right_id is not None:
+                    right = self.nodes.get(node.right_id)
+                    if not isinstance(right, LookupNode) or right.edge_id != node.edge_id:
+                        raise ValueError(f"JoinNode {nid} 的 right_id 必须指向同 edge_id 的 LookupNode。")
+            if isinstance(node, AlignNode):
+                for cid in node.input_ids:
+                    child = self.nodes.get(cid)
+                    if isinstance(child, AggregateNode) and child.group_terms != node.align_terms:
+                        raise ValueError(f"AlignNode {nid} 的输入 {cid} 分组键与 align_terms 不一致。")
+                    if isinstance(child, AlignNode) and child.align_terms != node.align_terms:
+                        raise ValueError(f"AlignNode {nid} 的嵌套对齐输入 {cid} 与 align_terms 不一致。")
             for child_id in _node_inputs(node):
                 if child_id not in self.nodes:
                     raise ValueError(f"节点 {nid} 引用了不存在的上游节点 {child_id}。")
@@ -295,31 +336,41 @@ class PhysicalPlan(Contract):
                 raise ValueError(f"数据源 {sid} 的 source_pin 不能为空白。")
 
         scan_nodes = {nid: n for nid, n in self.logical.nodes.items() if isinstance(n, ScanNode)}
-        for nid, scan in scan_nodes.items():
-            if scan.source_id not in self.source_pins:
-                raise ValueError(f"source_pins 缺少逻辑计划 ScanNode {nid} 的数据源 {scan.source_id}。")
-            if scan.snapshot_id and self.source_pins[scan.source_id] != scan.snapshot_id:
+        lookup_nodes = {nid: n for nid, n in self.logical.nodes.items() if isinstance(n, LookupNode)}
+        source_nodes = {**scan_nodes, **lookup_nodes}
+        for nid, src_node in source_nodes.items():
+            if src_node.source_id not in self.source_pins:
+                raise ValueError(f"source_pins 缺少逻辑计划节点 {nid} 的数据源 {src_node.source_id}。")
+            if src_node.snapshot_id and self.source_pins[src_node.source_id] != src_node.snapshot_id:
                 raise ValueError(
-                    f"数据源 {scan.source_id} 的 source_pin（{self.source_pins[scan.source_id]}）"
-                    f"与 ScanNode {nid} 的 snapshot_id（{scan.snapshot_id}）冲突。"
+                    f"数据源 {src_node.source_id} 的 source_pin（{self.source_pins[src_node.source_id]}）"
+                    f"与节点 {nid} 的 snapshot_id（{src_node.snapshot_id}）冲突。"
                 )
+
+        # Validate every compiled statement across ALL engines (sql_pushdown, hybrid_streaming, python_exact_ref).
+        covered: set[str] = set()
+        for stmt in self.statements:
+            if stmt.source_id not in self.source_pins:
+                raise ValueError(f"SQL 语句引用了未固定的数据源 {stmt.source_id}。")
+            if not set(stmt.node_ids) <= logical_ids:
+                raise ValueError(f"SQL 语句引用了不在逻辑计划中的节点：{stmt.node_ids}。")
+            for nid in stmt.node_ids:
+                if nid in source_nodes and source_nodes[nid].source_id != stmt.source_id:
+                    raise ValueError(
+                        f"SQL 语句数据源 {stmt.source_id} 与节点 {nid} 的数据源 {source_nodes[nid].source_id} 不匹配。"
+                    )
+                node_obj = self.logical.nodes[nid]
+                if isinstance(node_obj, JoinNode) and node_obj.right_id is not None:
+                    right = lookup_nodes[node_obj.right_id]
+                    if right.source_id != stmt.source_id and node_obj.right_id in stmt.node_ids:
+                        raise ValueError(f"跨源关联节点 {nid} 不得与异源 LookupNode 合并在同一语句中。")
+            covered.update(stmt.node_ids)
 
         if self.decision.engine == "sql_pushdown":
             if not self.statements or not pushed_set:
                 raise ValueError("sql_pushdown 物理计划必须包含已编译参数化 SQL 语句与下推节点。")
-            covered: set[str] = set()
-            for stmt in self.statements:
-                if stmt.source_id not in self.source_pins:
-                    raise ValueError(f"SQL 语句引用了未固定的数据源 {stmt.source_id}。")
-                if not set(stmt.node_ids) <= pushed_set:
-                    raise ValueError(f"SQL 语句包含未声明下推的节点：{stmt.node_ids}。")
-                for nid in stmt.node_ids:
-                    if nid in scan_nodes and scan_nodes[nid].source_id != stmt.source_id:
-                        raise ValueError(
-                            f"SQL 语句数据源 {stmt.source_id} 与其下推的 ScanNode {nid} 数据源 "
-                            f"{scan_nodes[nid].source_id} 不匹配。"
-                        )
-                covered.update(stmt.node_ids)
+            if not all(set(stmt.node_ids) <= pushed_set for stmt in self.statements):
+                raise ValueError("sql_pushdown 模式下所有语句节点都必须列在 pushed_node_ids 中。")
             if covered != pushed_set:
                 raise ValueError("SQL 语句覆盖的节点集合必须与 pushed_node_ids 完全一致。")
         return self
@@ -340,6 +391,9 @@ class AssuranceReceipt(Contract):
     control_digest: str | None = None
     numeric_mode: Literal["strict_exact", "bounded_decimal"] = "strict_exact"
     claim_limits: list[str] = Field(default_factory=list, max_length=32)
+    fact_proofs: dict[Key, FactAssuranceProof] = Field(
+        default_factory=dict, max_length=24, exclude_if=lambda v: not v
+    )
 
     @model_validator(mode="after")
     def enforce_level_proofs(self) -> Self:
@@ -355,6 +409,18 @@ class AssuranceReceipt(Contract):
                 or self.missing_days
             ):
                 raise ValueError("存在缺键、多键、重键或未解释缺日时不得签发 L3 完整度回执。")
+        if self.fact_proofs:
+            for fid, fp in self.fact_proofs.items():
+                if fid != fp.fact_id:
+                    raise ValueError(f"fact_proofs 键 {fid} 与 fact_id {fp.fact_id} 不一致。")
+            min_rank = min(_ASSURANCE_RANK[fp.achieved_level] for fp in self.fact_proofs.values())
+            if _ASSURANCE_RANK[self.achieved_level] > min_rank:
+                raise ValueError("整表达成信任等级不得高于任一事实的最低达成等级。")
+            all_missing = set().union(*(set(fp.missing_days) for fp in self.fact_proofs.values()))
+            if not all_missing <= set(self.missing_days):
+                raise ValueError("任一事实的 missing_days 均须保留在总回执 missing_days 中，不得被其他事实掩盖。")
+            if set(self.verified_empty_days) & all_missing:
+                raise ValueError("任一事实缺失的业务日不得标记为整表 verified_empty_days。")
         return self
 
 

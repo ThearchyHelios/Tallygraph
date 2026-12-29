@@ -25,6 +25,7 @@ _ROSTER_MODE_TO_LEVEL = {
     "L2_batch_control": "L2",
     "L1_explore_only": "L1",
 }
+_ASSURANCE_RANK = {"L1": 1, "L2": 2, "L3": 3}
 
 
 class ConsequenceContrast(Contract):
@@ -115,6 +116,9 @@ class RegistrationCommandV2(Contract):
     variant_index: int = Field(ge=0)
     period: Period
     roster_binding: RosterBinding
+    fact_controls: dict[Key, RosterBinding] = Field(
+        default_factory=dict, max_length=24, exclude_if=lambda v: not v
+    )
     assurance_level: PublishAssuranceLevel = "L2"
     exception_dispositions: list[ExceptionDisposition] = Field(default_factory=list, max_length=64)
     glossary_overrides: dict[Key, Label] = Field(default_factory=dict, max_length=128)
@@ -132,12 +136,29 @@ class RegistrationCommandV2(Contract):
             )
         if self.assurance_level == "L3" and not self.roster_binding.independent_attested:
             raise ValueError("L3 登记必须显式确认应报清单来源独立性。")
+        for fid, ctrl in self.fact_controls.items():
+            ctrl_level = _ROSTER_MODE_TO_LEVEL[ctrl.mode]
+            if _ASSURANCE_RANK[ctrl_level] < _ASSURANCE_RANK[self.assurance_level]:
+                raise ValueError(f"事实 {fid} 的控制模式 {ctrl.mode} 低于登记目标级别 {self.assurance_level}。")
+            if ctrl_level == "L3" and not ctrl.independent_attested:
+                raise ValueError(f"事实 {fid} 的 L3 清单必须显式确认来源独立性。")
         seen_ids: set[str] = set()
         for disp in self.exception_dispositions:
             if disp.item_id in seen_ids:
                 raise ValueError(f"异常项 {disp.item_id} 存在重复或矛盾处置。")
             seen_ids.add(disp.item_id)
         return self
+
+
+class SemanticProjectionDigest(Contract):
+    """Single shared Phase 2 semantic projection hashed across registration, trials, blind compare & authority."""
+
+    proposal_digest: str = Field(min_length=16, max_length=128)
+    facts_digest: str = Field(min_length=16, max_length=128)
+    relations_digest: str = Field(min_length=16, max_length=128)
+    rule_layers_digest: str = Field(min_length=16, max_length=128)
+    controls_digest: str = Field(min_length=16, max_length=128)
+    combined_digest: str = Field(min_length=16, max_length=128)
 
 
 class ScopedAuthorityDigest(Contract):
@@ -179,6 +200,9 @@ class RegistrationRecord(Contract):
     authority_digest: str = Field(min_length=16, max_length=128)
     definition_digest: str = Field(min_length=16, max_length=128)
     roster_binding: RosterBinding
+    fact_controls: dict[Key, RosterBinding] = Field(
+        default_factory=dict, max_length=24, exclude_if=lambda v: not v
+    )
     period: Period
     re_review_required: StrictBool = False
     created_at: datetime | None = None
@@ -190,6 +214,12 @@ class RegistrationRecord(Contract):
             raise ValueError("登记记录的 assurance_level 与 roster_binding.mode 不一致。")
         if self.assurance_level == "L3" and not self.roster_binding.independent_attested:
             raise ValueError("L3 登记记录必须保留 independent_attested=True。")
+        for fid, ctrl in self.fact_controls.items():
+            ctrl_level = _ROSTER_MODE_TO_LEVEL[ctrl.mode]
+            if _ASSURANCE_RANK[ctrl_level] < _ASSURANCE_RANK[self.assurance_level]:
+                raise ValueError(f"登记记录的事实 {fid} 控制模式 {ctrl.mode} 低于 {self.assurance_level}。")
+            if ctrl_level == "L3" and not ctrl.independent_attested:
+                raise ValueError(f"登记记录的事实 {fid} L3 清单必须保留 independent_attested=True。")
         if self.status == "active" and not self.sealed_trial_id:
             raise ValueError("active 状态的登记记录必须绑定登记后封存试算 sealed_trial_id。")
         return self
