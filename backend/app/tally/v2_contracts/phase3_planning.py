@@ -161,10 +161,17 @@ def _needs_key_stream(g: DefinitionGraph, fid: str, dialect: str, fact_types: di
     return False
 
 
-def _active_fact_edges(g: DefinitionGraph, fid: str, period: Period, groups: list[str], scope_filters_raw: Any) -> list[Any]:
-    """Derive active joins per effective rule slice mirroring tsm/rules.py:176-199."""
+def _active_fact_edges_and_pop(
+    g: DefinitionGraph, fid: str, period: Period, groups: list[str], scope_filters_raw: Any
+) -> tuple[list[Any], bool]:
+    """Derive active joins and effective population presence per slice mirroring tsm/rules.py:176-199."""
     fact = g.facts[fid]
     terms: set[str] = {fact.day_term, *fact.grain_terms, *groups}
+    has_pop = (
+        g.evaluation_scope.population is not None
+        or fact.population is not None
+        or scope_filters_raw is not None
+    )
     if g.evaluation_scope.population is not None:
         terms.update(g.evaluation_scope.population.referenced_terms())
     if fact.population is not None:
@@ -183,7 +190,7 @@ def _active_fact_edges(g: DefinitionGraph, fid: str, period: Period, groups: lis
             layer.target_scope in g.operands and g.operands[layer.target_scope].fact_id == fid
         ):
             scopes_by_id.setdefault(layer.target_scope, []).append(layer)
-    for scope_layers in scopes_by_id.values():
+    for scope_name, scope_layers in scopes_by_id.items():
         points = {period.start, period.end}
         for layer in scope_layers:
             if layer.effective is not None:
@@ -204,6 +211,8 @@ def _active_fact_edges(g: DefinitionGraph, fid: str, period: Period, groups: lis
                     continue
                 key = (layer.effect == "exclude", digest(layer.predicate.wire()), tuple(c.layer_id for c in children))
                 decisions.setdefault(key, (layer, children, []))[2].append(layer.applies_to)
+            if decisions and scope_name == "population":
+                has_pop = True
             for layer, children, guards in decisions.values():
                 if None not in guards:
                     for guard in guards:
@@ -212,7 +221,8 @@ def _active_fact_edges(g: DefinitionGraph, fid: str, period: Period, groups: lis
                     if child.applies_to is not None:
                         terms.update(child.applies_to.referenced_terms())
                 terms.update(layer.predicate.referenced_terms())
-    return [e for _, e in sorted(g.binding.relations.items()) if e.from_fact == fid and terms & e.exposed_terms.keys()]
+    edges = [e for _, e in sorted(g.binding.relations.items()) if e.from_fact == fid and terms & e.exposed_terms.keys()]
+    return edges, has_pop
 
 
 def _parse_control_instant_ns(
@@ -932,10 +942,83 @@ class CompositeExecutionResultV3(Contract):
                     decision_obj = PushdownDecision.model_validate(decision_raw)
                     eng_name = decision_obj.engine
                     sorted_fids = sorted(g.facts)
+
+                    # Reconstruct exact per-branch logical node sequences mirroring tse/planner_v2.py:222-282!
+                    branch_plan: dict[str, tuple[list[Any], bool, bool, str, list[str], list[str], str | None, str]] = {}
+                    node_cursor = 0
+                    expected_pushed_all: set[str] = set()
+                    rule_sched_map = mat.get("rule_schedules")
+                    rule_dig_map = mat.get("rule_schedule_digests")
+                    for fact_idx, fid in enumerate(sorted_fids):
+                        fb = g.binding.facts[fid]
+                        fp_cur = res.assurance.fact_proofs[fid]
+                        active_edges, has_pop = _active_fact_edges_and_pop(g, fid, closure.period, p_groups, mat.get("scope_filters"))
+                        is_local = any(
+                            e.to_source_id != fb.source_id
+                            or e.temporal_mode != "static"
+                            or e.revision_col
+                            or e.cancelled_col
+                            or e.known_at_col
+                            or e.unmatched_policy == "unknown_member"
+                            for e in active_edges
+                        )
+                        scan_id = f"scan_{fact_idx}" if p_purpose == "explore" else f"scan_{fact_idx}.{p_purpose}"
+                        node_cursor += 1
+                        l_ids: list[str] = []
+                        j_ids: list[str] = []
+                        for _edge in active_edges:
+                            if is_local:
+                                l_ids.append(f"lookup_{node_cursor}")
+                                node_cursor += 1
+                            j_ids.append(f"join_{node_cursor}")
+                            node_cursor += 1
+                        pop_id: str | None = None
+                        if has_pop:
+                            pop_id = f"population_{fact_idx}"
+                            node_cursor += 1
+                        agg_id = f"aggregate_{fact_idx}"
+                        expected_scopes = sorted(
+                            {
+                                layer.target_scope
+                                for layer in g.rule_layers
+                                if layer.target_scope == "population"
+                                or (layer.target_scope in g.operands and g.operands[layer.target_scope].fact_id == fid)
+                            }
+                        )
+                        if expected_scopes:
+                            if (
+                                not isinstance(rule_sched_map, dict)
+                                or not isinstance(rule_sched_map.get(fid), dict)
+                                or not isinstance(rule_dig_map, dict)
+                                or not isinstance(rule_dig_map.get(fid), dict)
+                            ):
+                                raise ValueError(f"发布 {rid} 事实 {fid} 缺少规则计划回执 rule_schedules / rule_schedule_digests。")
+                            recv_scheds = rule_sched_map[fid]
+                            if sorted(recv_scheds) != expected_scopes:
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的 rule_schedules 作用域集合与定义图不一致。")
+                            computed_digs = {sc: digest(recv_scheds[sc]) for sc in expected_scopes}
+                            if fp_cur.rule_schedule_digests != computed_digs or rule_dig_map[fid] != computed_digs:
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的 rule_schedule_digests 与规则计划摘要不一致。")
+                            agg_id += "." + digest([computed_digs, mat.get("scope_filters")])
+                        elif fp_cur.rule_schedule_digests:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 无生效规则层但携带了非空 rule_schedule_digests。")
+                        node_cursor += 1
+                        branch_plan[fid] = (active_edges, is_local, has_pop, scan_id, l_ids, j_ids, pop_id, agg_id)
+                        if eng_name == "sql_pushdown":
+                            if l_ids:
+                                raise ValueError(f"发布 {rid} 事实 {fid} 存在本地关联查找时不得声称 sql_pushdown。")
+                            expected_pushed_all.update([scan_id, *j_ids, *([pop_id] if pop_id else []), agg_id])
+                        else:
+                            expected_pushed_all.update([scan_id, *l_ids, *([] if is_local else j_ids)])
+                    if (
+                        len(set(decision_obj.pushed_node_ids)) != len(decision_obj.pushed_node_ids)
+                        or set(decision_obj.pushed_node_ids) != expected_pushed_all
+                    ):
+                        raise ValueError(f"发布 {rid} 的 decision.pushed_node_ids 与规范分支节点集合不一致。")
+
                     for fid, fp in res.assurance.fact_proofs.items():
                         fb = g.binding.facts[fid]
-                        fact_idx = sorted_fids.index(fid)
-                        expected_scan_id = f"scan_{fact_idx}" if p_purpose == "explore" else f"scan_{fact_idx}.{p_purpose}"
+                        active_edges, is_local_join, has_pop_filter, expected_scan_id, expected_lookup_ids, expected_join_ids, expected_pop_id, expected_agg_id = branch_plan[fid]
                         if fp.source_pin != pins[fb.source_id]:
                             raise ValueError(f"发布 {rid} 事实 {fid} 的 fact_proof.source_pin 与 source_pins 不一致。")
                         if _ASSURANCE_RANK[fp.achieved_level] < achieved_rank:
@@ -976,19 +1059,20 @@ class CompositeExecutionResultV3(Contract):
                             raise ValueError(f"发布 {rid} 事实 {fid} 必须恰好对应一条规范标识 {expected_scan_id} 且指向事实来源的主扫描语句。")
                         if f_qs != [*assurance_qs, *lookup_qs, scan_qs[0]]:
                             raise ValueError(f"发布 {rid} 事实 {fid} 的 queries 读取分类或顺序非法（禁止伪造或折叠扫描/关联节点）。")
-                        lookup_nids = [q["nodes"][0] for q in lookup_qs]
-                        if len(set(lookup_nids)) != len(lookup_nids):
-                            raise ValueError(f"发布 {rid} 事实 {fid} 存在重复的 lookup 节点标识。")
+                        if [q["nodes"] for q in lookup_qs] != [[lid] for lid in expected_lookup_ids]:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的 lookup 节点序列与逻辑计划不一致。")
                         data_sds = [q["statement_digest"] for q in [*lookup_qs, scan_qs[0]]]
                         if len(set(data_sds)) != len(data_sds):
                             raise ValueError(f"发布 {rid} 事实 {fid} 的主扫描或关联查找语句摘要不得重复复用。")
-                        scan_nodes = scan_qs[0]["nodes"]
-                        if eng_name == "sql_pushdown":
-                            if len(scan_nodes) < 2 or not _AGG_NODE_RE.fullmatch(scan_nodes[-1]) or not scan_nodes[-1].startswith(f"aggregate_{fact_idx}"):
-                                raise ValueError(f"发布 {rid} 事实 {fid} 在 sql_pushdown 引擎下主扫描节点序列必须包含聚合节点。")
-                        else:
-                            if scan_nodes != [expected_scan_id]:
-                                raise ValueError(f"发布 {rid} 事实 {fid} 在非下推引擎下主扫描节点必须仅为 [{expected_scan_id}]。")
+                        expected_scan_nodes = (
+                            [expected_scan_id, *expected_join_ids, *([expected_pop_id] if expected_pop_id else []), expected_agg_id]
+                            if eng_name == "sql_pushdown"
+                            else ([expected_scan_id] if is_local_join else [expected_scan_id, *expected_join_ids])
+                        )
+                        if scan_qs[0]["nodes"] != expected_scan_nodes:
+                            raise ValueError(
+                                f"发布 {rid} 事实 {fid} 的主扫描节点序列 {scan_qs[0]['nodes']} 与规范序列 {expected_scan_nodes} 不一致。"
+                            )
                         expected_stmt_digests = [q["statement_digest"] for q in assurance_qs]
                         if lookup_qs:
                             expected_stmt_digests.append(scan_qs[0]["statement_digest"])
@@ -1039,26 +1123,10 @@ class CompositeExecutionResultV3(Contract):
                         if rec_idx != len(controls_list):
                             raise ValueError(f"发布 {rid} 事实 {fid} 的 proof_inputs.controls 包含多余或未登记控制记录。")
 
-                        # Derive active joins independently from graph + request terms!
-                        active_edges = _active_fact_edges(g, fid, closure.period, p_groups, mat.get("scope_filters"))
-                        is_local_join = any(
-                            e.to_source_id != fb.source_id
-                            or e.temporal_mode != "static"
-                            or e.revision_col
-                            or e.cancelled_col
-                            or e.known_at_col
-                            or e.unmatched_policy == "unknown_member"
-                            for e in active_edges
-                        )
                         if [jp.edge_id for jp in fp.join_proofs] != [e.edge_id for e in active_edges]:
                             raise ValueError(
                                 f"发布 {rid} 事实 {fid} 的 join_proofs 与请求实际激活的关联边不完全一致。"
                             )
-                        if is_local_join:
-                            if len(lookup_qs) != len(active_edges):
-                                raise ValueError(f"发布 {rid} 事实 {fid} 的关联 lookup 读取次数与激活边数不一致。")
-                        elif lookup_qs:
-                            raise ValueError(f"发布 {rid} 事实 {fid} 不应包含多余的 lookup 读取语句。")
 
                         # Reconstruct exact ordered assurance read sequence mirroring tse/assurance.py:254-262,658-696!
                         fact_spec = g.facts[fid]
@@ -1111,16 +1179,6 @@ class CompositeExecutionResultV3(Contract):
                             raise ValueError(f"发布 {rid} 事实 {fid} 的 raw_counts 或 parent_support 类型/计数与事实证明不符。")
                         if not ((g.policy.min_group_size <= n_sup <= rc_val) or (n_sup == rc_val == 0)):
                             raise ValueError(f"发布 {rid} 事实 {fid} 的 parent_support 超出允许支持度范围。")
-                        has_pop_filter = bool(
-                            g.evaluation_scope.population is not None
-                            or fact_spec.population is not None
-                            or mat.get("scope_filters") is not None
-                            or any(
-                                l.target_scope == "population"
-                                and (l.effective is None or not (l.effective.end <= closure.period.start or closure.period.end <= l.effective.start))
-                                for l in g.rule_layers
-                            )
-                        )
                         if not has_pop_filter and n_sup != rc_val:
                             raise ValueError(f"发布 {rid} 事实 {fid} 无生效总体筛选时 parent_support 必须等于实收行数。")
                         fact_ops = [op for op in g.operands.values() if op.fact_id == fid]
