@@ -142,38 +142,51 @@ def _sealed_result(
 ) -> ExecutionResultV2:
     g = rel.definition
     fact_proofs = {}
+    queries = []
+    daily_full = {(period.start + timedelta(days=i)).isoformat(): 1 for i in range(period.days)}
+    p_inputs = {}
     if g.facts:
         for fid, fb in g.binding.facts.items():
-            f_in = (proof_inputs or {}).get(fid, {})
-            if "controls" in f_in and "daily_counts" in f_in:
-                ctrls_s = {c.source_id for c in g.assurance.batch_controls if c.fact_id == fid}
-                ros_s = {r.source_id for r in g.assurance.effective_rosters() if r.fact_id == fid}
-                f_sources = sorted({fb.source_id} | ctrls_s | ros_s)
-                c_digest = digest([fid, {sid: pins[sid] for sid in f_sources}, f_in["controls"], f_in["daily_counts"]])
-            else:
-                c_digest = "f" * 32 if level != "L1" else None
+            raw_fin = (proof_inputs or {}).get(fid, {})
+            f_in = {**raw_fin, "daily_counts": raw_fin.get("daily_counts", daily_full), "controls": raw_fin.get("controls", [])}
+            p_inputs[fid] = f_in
+            ctrls_s = {c.source_id for c in g.assurance.batch_controls if c.fact_id == fid}
+            ros_s = {r.source_id for r in g.assurance.effective_rosters() if r.fact_id == fid}
+            f_sources = sorted({fb.source_id} | ctrls_s | ros_s)
+            stmt_digests = []
+            for s_idx, sid in enumerate(f_sources):
+                sd = digest([rel.release_id, fid, sid, s_idx])
+                stmt_digests.append(sd)
+                queries.append({"statement_digest": sd, "source_id": sid})
+            c_digest = digest([fid, {sid: pins[sid] for sid in f_sources}, f_in["controls"], f_in["daily_counts"]]) if level != "L1" else None
             fact_proofs[fid] = FactAssuranceProof(
                 fact_id=fid, achieved_level=level, raw_row_count=1,
-                control_digest=c_digest, source_pin=pins[fb.source_id], statement_digests=["s" * 32],
+                control_digest=c_digest, source_pin=pins[fb.source_id], statement_digests=stmt_digests,
             )
     outer_digest = digest({fid: p.control_digest for fid, p in fact_proofs.items()}) if fact_proofs and level != "L1" else ("f" * 32 if level != "L1" else None)
+    receipt = AssuranceReceipt(
+        requested_level=requested or level, achieved_level=level,
+        trust_label=f"{level} ok", control_digest=outer_digest, fact_proofs=fact_proofs,
+    )
     mat = {
         "release_id": rel.release_id, "release_fingerprint": rel.fingerprint,
         "graph_fingerprint": digest(g.wire()), "period": period.wire(),
         "actor_domain": "dom1", "groups": [], "side": "target", "purpose": purpose,
         "scope_filters": None, "source_pins": pins,
     }
-    if proof_inputs is not None:
-        mat["proof_inputs"] = proof_inputs
+    if g.facts:
+        mat["queries"] = queries
+        mat["statement_digests"] = [q["statement_digest"] for q in queries]
+        mat["fact_proofs"] = receipt.wire()["fact_proofs"]
+        mat["proof_inputs"] = p_inputs
     if dialects is not None:
         mat["source_dialects"] = dialects
+    plan_id = "p" * 32
+    if g.facts:
+        mat["proof_digest"] = digest([plan_id, mat, receipt.wire()])
     return ExecutionResultV2(
-        plan_id="p" * 32, parent_total=total, parent_operands=operands or {},
-        assurance=AssuranceReceipt(
-            requested_level=requested or level, achieved_level=level,
-            trust_label=f"{level} ok", control_digest=outer_digest, fact_proofs=fact_proofs,
-        ),
-        replay_material=mat,
+        plan_id=plan_id, parent_total=total, parent_operands=operands or {},
+        assurance=receipt, replay_material=mat,
     )
 
 
@@ -250,18 +263,16 @@ def test_composite_proof_validation_sqlite_9digit_pg_timestamptz_seals_and_floor
         rev, period, "100", {"src1": "snap_rev"}, operands={"m1": "100"},
         dialects={"src1": "sqlite"},
         proof_inputs={"f1": {
-            "daily_counts": {"2026-01-01": 1},
             "controls": [[ctrl_rev.wire(), "2026-02-01T00:00:00.000000000Z", "2026-02-01T00:00:00.000000000Z"]],
             "watermark_types": [{"wm": "TEXT"}],
             "knowledge_cutoff": "2026-02-02T00:00:00Z",
         }},
     )
-    # PostgreSQL TIMESTAMP WITHOUT TIME ZONE & TIMESTAMPTZ with offset pass; naive TIMESTAMPTZ MUST fail!
+    # PostgreSQL TIMESTAMPTZ with offset passes; naive TIMESTAMPTZ MUST fail!
     res_cost = _sealed_result(
         cost, period, "60", {"src2": "snap_cost"}, operands={"m1": "60"},
         dialects={"src2": "postgres"},
         proof_inputs={"f1": {
-            "daily_counts": {"2026-01-01": 1},
             "controls": [[ctrl_cost.wire(), "2026-02-01T02:00:00+08:00", "2026-02-01T02:00:00+08:00"]],
             "watermark_types": [{"wm": "TIMESTAMP WITH TIME ZONE"}],
             "knowledge_cutoff": "2026-02-02T00:00:00Z",
@@ -297,7 +308,6 @@ def test_composite_proof_validation_sqlite_9digit_pg_timestamptz_seals_and_floor
         cost, period, "60", {"src2": "snap_cost"}, operands={"m1": "60"},
         dialects={"src2": "postgres"},
         proof_inputs={"f1": {
-            "daily_counts": {"2026-01-01": 1},
             "controls": [[ctrl_cost.wire(), "2026-01-31T18:00:00", "2026-01-31T18:00:00"]],
             "watermark_types": [{"wm": "TIMESTAMPTZ"}],
             "knowledge_cutoff": "2026-02-02T00:00:00Z",
@@ -315,7 +325,6 @@ def test_composite_proof_validation_sqlite_9digit_pg_timestamptz_seals_and_floor
         cost, period, "60", {"src2": "snap_cost"}, operands={"m1": "60"},
         dialects={"src2": "sqlite"},
         proof_inputs={"f1": {
-            "daily_counts": {"2026-01-01": 1},
             "controls": [
                 [ctrl_cost.wire(), "2026-01-31T18:00:00.000000000Z", "2026-01-31T18:00:00.000000000Z"],
                 [ctrl_cost.wire(), "2026-02-01T00:00:00.000000000Z", "2026-02-01T00:00:00.000000000Z"],
@@ -328,6 +337,42 @@ def test_composite_proof_validation_sqlite_9digit_pg_timestamptz_seals_and_floor
         CompositeExecutionResultV3(
             dag=dag, parent_result=res_parent,
             child_results={"rel_rev": res_rev, "rel_cost": dup_ctrl_cost},
+            watermark_closure=closure,
+        )
+
+    # Deleting daily_counts & advancing watermark with stale proof_digest MUST fail!
+    tampered_mat = {
+        **res_rev.replay_material,
+        "proof_inputs": {
+            "f1": {
+                "controls": [[ctrl_rev.wire(), "2026-02-01T06:00:00.000000000Z", "2026-02-01T06:00:00.000000000Z"]],
+                "watermark_types": [{"wm": "TEXT"}],
+                "knowledge_cutoff": "2026-02-02T00:00:00Z",
+            }
+        },
+    }
+    tampered_rev = res_rev.model_copy(update={"replay_material": tampered_mat})
+    with pytest.raises(ValidationError, match="proof_digest"):
+        CompositeExecutionResultV3(
+            dag=dag, parent_result=res_parent,
+            child_results={"rel_rev": tampered_rev, "rel_cost": res_cost},
+            watermark_closure=closure.model_copy(update={"dependencies": [dep_rev.model_copy(update={"latest_closed_watermark": wm_rev_utc + timedelta(hours=6)}), dep_cost]}),
+        )
+
+    # Empty watermark_types map MUST fail!
+    empty_wt = _sealed_result(
+        cost, period, "60", {"src2": "snap_cost"}, operands={"m1": "60"},
+        dialects={"src2": "mysql"},
+        proof_inputs={"f1": {
+            "controls": [[ctrl_cost.wire(), "2026-01-31T18:00:00", "2026-01-31T18:00:00"]],
+            "watermark_types": [{}],
+            "knowledge_cutoff": "2026-02-02T00:00:00Z",
+        }},
+    )
+    with pytest.raises(ValidationError, match="watermark_types 必须精确包含"):
+        CompositeExecutionResultV3(
+            dag=dag, parent_result=res_parent,
+            child_results={"rel_rev": res_rev, "rel_cost": empty_wt},
             watermark_closure=closure,
         )
 

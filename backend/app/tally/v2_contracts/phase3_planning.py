@@ -754,20 +754,42 @@ class CompositeExecutionResultV3(Contract):
                         raise ValueError(f"发布 {rid} 声称 L2 但事实 {uncovered} 缺少批次控制或清单绑定。")
                 if res.assurance.achieved_level in ("L2", "L3") and not res.assurance.fact_proofs:
                     raise ValueError(f"发布 {rid} 签发 {res.assurance.achieved_level} 时必须保留完整的逐事实 fact_proofs。")
-                if res.assurance.fact_proofs:
+                if res.assurance.achieved_level in ("L2", "L3") or res.assurance.fact_proofs:
+                    # Verify outer TSE proof_digest seal BEFORE trusting any receipt metadata!
+                    if "proof_digest" not in mat or type(mat["proof_digest"]) is not str or len(mat["proof_digest"]) < 16:
+                        raise ValueError(f"发布 {rid} 缺少有效的 proof_digest 封缄摘要。")
+                    replay_body = {k: v for k, v in mat.items() if k != "proof_digest"}
+                    expected_seal = digest([res.plan_id, replay_body, res.assurance.wire()])
+                    if mat["proof_digest"] != expected_seal:
+                        raise ValueError(f"发布 {rid} 的 proof_digest 封缄校验失败，回执元数据已被篡改。")
                     if set(res.assurance.fact_proofs) != set(g.facts):
                         raise ValueError(f"发布 {rid} 的 fact_proofs 键集必须覆盖全部事实。")
+                    if "fact_proofs" in mat and digest(mat["fact_proofs"]) != digest(res.assurance.wire()["fact_proofs"]):
+                        raise ValueError(f"发布 {rid} 的 replay_material.fact_proofs 与 assurance.fact_proofs 不一致。")
                     if res.assurance.achieved_level != "L1":
                         expected_outer = digest({fid: p.control_digest for fid, p in res.assurance.fact_proofs.items()})
                         if res.assurance.control_digest != expected_outer:
                             raise ValueError(f"发布 {rid} 的外层 control_digest 封缄与逐事实 fact_proofs 不一致。")
                     queries_raw = mat.get("queries")
+                    if not isinstance(queries_raw, list) or not queries_raw:
+                        raise ValueError(f"发布 {rid} 缺少完整的 queries 读取回执列表。")
                     stmt_to_src: dict[str, str] = {}
-                    if isinstance(queries_raw, list):
-                        for q_item in queries_raw:
-                            if isinstance(q_item, dict) and isinstance(q_item.get("statement_digest"), str) and isinstance(q_item.get("source_id"), str):
-                                stmt_to_src[q_item["statement_digest"]] = q_item["source_id"]
+                    for q_item in queries_raw:
+                        if not isinstance(q_item, dict):
+                            raise ValueError(f"发布 {rid} 的 queries 条目格式非法。")
+                        q_sd = q_item.get("statement_digest")
+                        q_sid = q_item.get("source_id")
+                        if type(q_sd) is not str or not q_sd.strip() or type(q_sid) is not str or q_sid not in pins:
+                            raise ValueError(f"发布 {rid} 的 queries 包含未授权或未固定的来源 {q_sid!r}。")
+                        if q_sd in stmt_to_src and stmt_to_src[q_sd] != q_sid:
+                            raise ValueError(f"发布 {rid} 的 queries 语句摘要 {q_sd} 映射了冲突来源。")
+                        stmt_to_src[q_sd] = q_sid
+                    if "statement_digests" in mat and mat["statement_digests"] != [q["statement_digest"] for q in queries_raw]:
+                        raise ValueError(f"发布 {rid} 的 statement_digests 与 queries 序列不一致。")
                     p_inputs = mat.get("proof_inputs")
+                    if not isinstance(p_inputs, dict) or set(p_inputs) != set(g.facts):
+                        raise ValueError(f"发布 {rid} 缺少覆盖全部事实的 proof_inputs 完整证明材料。")
+                    expected_days = {(closure.period.start + timedelta(days=i)).isoformat() for i in range(closure.period.days)}
                     for fid, fp in res.assurance.fact_proofs.items():
                         fb = g.binding.facts[fid]
                         if fp.source_pin != pins[fb.source_id]:
@@ -776,23 +798,21 @@ class CompositeExecutionResultV3(Contract):
                             raise ValueError(f"发布 {rid} 的事实 {fid} 完整度低于总体完整度。")
                         if res.assurance.achieved_level == "L3" and fp.achieved_level != "L3":
                             raise ValueError(f"发布 {rid} 签发 L3 时事实 {fid} 必须达成 L3。")
-                        if fp.control_digest is not None and isinstance(p_inputs, dict) and isinstance(p_inputs.get(fid), dict):
-                            f_in = p_inputs[fid]
-                            if "controls" in f_in and "daily_counts" in f_in:
-                                if stmt_to_src and all(sd in stmt_to_src for sd in fp.statement_digests):
-                                    f_sources = sorted({stmt_to_src[sd] for sd in fp.statement_digests})
-                                else:
-                                    f_sources = sorted(
-                                        {fb.source_id}
-                                        | ({rosters_by_fact[fid].source_id} if fid in rosters_by_fact else set())
-                                        | {c.source_id for c in ctrls_by_fact[fid]}
-                                        | {e.to_source_id for e in g.binding.relations.values() if e.from_fact == fid and e.temporal_mode == "static"}
-                                    )
-                                expected_fp_digest = digest([
-                                    fid, {sid: pins[sid] for sid in f_sources}, f_in["controls"], f_in["daily_counts"]
-                                ])
-                                if fp.control_digest != expected_fp_digest:
-                                    raise ValueError(f"发布 {rid} 事实 {fid} 的 control_digest 封缄与 proof_inputs 不一致。")
+                        f_in = p_inputs.get(fid)
+                        if not isinstance(f_in, dict) or not isinstance(f_in.get("controls"), list) or not isinstance(f_in.get("daily_counts"), dict):
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的 proof_inputs 缺少必需的 controls 或 daily_counts。")
+                        daily = f_in["daily_counts"]
+                        if set(daily) != expected_days or any(type(v) is not int or v < 0 for v in daily.values()):
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的 daily_counts 日期范围或计数非法。")
+                        if any(sd not in stmt_to_src for sd in fp.statement_digests):
+                            raise ValueError(f"发布 {rid} 事实 {fid} 存在未登记在 queries 中的 statement_digest。")
+                        f_sources = sorted({stmt_to_src[sd] for sd in fp.statement_digests})
+                        if fp.control_digest is not None:
+                            expected_fp_digest = digest([
+                                fid, {sid: pins[sid] for sid in f_sources}, f_in["controls"], daily
+                            ])
+                            if fp.control_digest != expected_fp_digest:
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的 control_digest 封缄与 proof_inputs 不一致。")
 
             # Bottom-up bounded domain-checked arithmetic for EVERY non-scalar release!
             if not g.scalar_only:
@@ -901,9 +921,27 @@ class CompositeExecutionResultV3(Contract):
                                 if digest(entry[0]) != digest(ctrl.wire()) or not isinstance(col_types, dict):
                                     raise ValueError(f"子发布 {rid} 事实 {fid} 存在未登记或顺序不匹配的水位控制条目。")
                                 dialect = dialects[ctrl.source_id]
-                                mark_type = str(col_types.get(ctrl.watermark_column, ""))
                                 closed_col = ctrl.watermark_closed_at_col or ctrl.watermark_column
-                                closed_type = str(col_types.get(closed_col, mark_type))
+                                expected_cols = {ctrl.watermark_column, closed_col}
+                                if set(col_types) != expected_cols or any(type(v) is not str or not v.strip() for v in col_types.values()):
+                                    raise ValueError(
+                                        f"子发布 {rid} 事实 {fid} 的 watermark_types 必须精确包含已登记水位列及有效类型声明。"
+                                    )
+                                fb = g.binding.facts[fid]
+                                if ctrl.table is None or ctrl.table.split(".")[-1].casefold() == fb.table.split(".")[-1].casefold():
+                                    for c_name in expected_cols:
+                                        if c_name in fb.physical_types and col_types[c_name].strip().upper() != fb.physical_types[c_name].strip().upper():
+                                            raise ValueError(
+                                                f"子发布 {rid} 事实 {fid} 的水位列 {c_name} 类型与物理绑定声明冲突。"
+                                            )
+                                if dialect != "sqlite":
+                                    families = {_sql_storage_family(col_types[c]) for c in expected_cols}
+                                    if len(families) != 1 or not families <= {"date", "timestamp"}:
+                                        raise ValueError(f"子发布 {rid} 事实 {fid} 的非 SQLite 水位列类型族必须为一致的 date 或 timestamp。")
+                                    if len({_is_native_instant(dialect, col_types[c]) for c in expected_cols}) != 1:
+                                        raise ValueError(f"子发布 {rid} 事实 {fid} 的水位列必须使用一致的绝对时刻或墙钟语义。")
+                                mark_type = col_types[ctrl.watermark_column]
+                                closed_type = col_types[closed_col]
                                 mark_ns = _parse_control_instant_ns(entry[1], closure.calendar, dialect, mark_type, f"{rid}.{fid}.mark")
                                 closed_ns = _parse_control_instant_ns(entry[2], closure.calendar, dialect, closed_type, f"{rid}.{fid}.closed")
                                 deadline_ns = (boundary_utc + timedelta(minutes=ctrl.max_lateness_minutes), 0)
