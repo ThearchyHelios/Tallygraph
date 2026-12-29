@@ -96,7 +96,7 @@ class TrialMeter:
         if self.turn:
             read = self.turn.usage["reads"][-1]
             read.update(rows=sum(q["rows"] for q in self.receipts), receipts=len(self.receipts),
-                        truncated=kw["evidence"]["truncated"])
+                        truncated=kw["evidence"].get("truncated", False))
             await self.turn.persist()
             await self.turn.check()
 
@@ -221,6 +221,31 @@ def _validate_rules(prop, catalog, text, normalized, *, calendar=None):
     for role, link in (("fact", prop.fact), ("roster", prop.roster)):
         if link:
             learn_tasks.check_link(role, link, catalog)
+    if prop.extended():
+        for extra in prop.extra_facts:
+            learn_tasks.check_link("extra_facts", extra, catalog)
+        for i, item in enumerate(prop.variants):
+            learn_tasks._check_edges(prop.relations + item.relations, prop.facts(), prop.fact, catalog)
+            learn_tasks._check_layer_terms(prop, item, catalog)
+            at = text.find(item.quote)
+            if at < 0:
+                raise agent.Repair(f"variants[{i}].quote 候选依据未在原文定位，请逐字引用连续原文。")
+            locations.append([at, at + len(item.quote)])
+        if prop.extra_facts:
+            # The normalized manual wire already has typed DNF. Check every
+            # input against its own table instead of widening the base scope.
+            for item in prop.variants:
+                for op in item.inputs().values():
+                    parent = prop.facts()[op.fact_id] if op.fact_id else prop.fact
+                    term = op.model_copy(update={"fact_id": None})
+                    local = item.model_copy(update={"left": term, "right": None})
+                    basis = prop.model_copy(update={"fact": parent, "axes": {}, "types": {}, "roster": None}
+                                            if parent is not prop.fact else {})
+                    if not local.columns() <= catalog[parent.table]["columns"].keys():
+                        raise agent.Repair("计算项只能引用所选事实列。")
+                    graph.type_rule(basis, local, catalog, calendar=calendar)
+            return dict(proposal=prop.wire(), locations=locations, question=prop.question, factored_day=normalized)
+        locations.clear()
     columns = catalog[prop.fact.table]["columns"]
     learn_tasks.check_fields(prop.axes, prop.types, columns, prop.fact.day, prop.fact.keys)
     for index, item in enumerate(prop.variants):
@@ -535,6 +560,9 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
                 for item in decisions:
                     item.update(status="eliminated", reason="verified_registration", evidence=signed["registration_id"])
                 state["inquiry"] = dict(ask=False, decisions=decisions)
+            elif state["trial"]["feedback"].get("graph_trial"):
+                # TSE aggregate proofs do not assert member-level equivalence.
+                state["inquiry"] = dict(ask=False, decisions=[])
             else:
                 from .learn_inquiry import inspect
                 report = await inspect(state, turn)

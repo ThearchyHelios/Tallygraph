@@ -76,6 +76,8 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
                 and data.get("records", {}).get(row.id) == row.fingerprint
                 for _, name, _, data in sealed.events),
                 "run_reference_missing", "终态运行清单无法确认本次语义原件。", status=409)
+        if row.kind == "version" and row.body.get("bitemporal"):
+            await authorize(s, p, row.body["request"]["original_release_id"], historical=True)
         await current_sources(s, p, row.body.get("vector", {}))
         if row.body.get("workflow"):
             receipt = row.body["workflow"]
@@ -238,7 +240,7 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
     changes = await notices(s, graph, p=p, excluded=excluded)
     if row.kind == "analysis_v2":
         from ..v2_contracts import DefinitionGraph
-        from .access import check_release_labels
+        from .access import check_release_labels, public_observation
         analysis = data["analysis"]
         units = [c["payload"].get("unit") for c in (*data["claims"], *analysis["claims"])]
         units.append((analysis.get("comparison") or {}).get("unit"))
@@ -252,8 +254,14 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
             "parent_total", "parent_operands", "analysis", "claims", "displayed_rows", "hidden_net")}
         if data.get("origin"):
             public["origin"] = data["origin"]
-        return dict(**public, record_id=uid, release_id=row.release_id, action_id=row.action_id,
+        if isinstance(rel.d, DefinitionGraph):
+            public["release"] = descriptor(rel, p)
+        return dict(**public_observation(public), record_id=uid, release_id=row.release_id, action_id=row.action_id,
                     fingerprint=row.fingerprint, notices=changes)
+    if row.kind == "version" and data.get("bitemporal"):
+        return dict(id=uid, kind=row.kind, request=data["request"], version_analysis=data["version_analysis"],
+                    action_id=row.action_id, release=descriptor(rel, p), notices=changes, fingerprint=row.fingerprint,
+                    replay={"available": True, "edition": data["method_manifest"]["edition"]})
     out = {"id": uid, "kind": row.kind, "created_at": row.created_at.isoformat(), "actor": row.actor,
            "expires_at": row.expires_at.isoformat(), "parents": row.parents, "purpose": row.purpose,
            "fingerprint": row.fingerprint, "release": descriptor(rel, p), "action_id": row.action_id,

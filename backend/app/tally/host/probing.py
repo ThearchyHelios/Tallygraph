@@ -127,7 +127,7 @@ async def _open_chain(s, p, uid, *, writing, checking):
     chain = list(await s.scalars(rounds(p, uid).limit(probe_replay.MAX_ROUNDS + 1)
                                  .execution_options(populate_existing=True)))[::-1]
     require(len(chain) <= probe_replay.MAX_ROUNDS, "probe_limit", "调查轮数超出上限。")
-    analysis = bool(rel.d.program.domains) and editions.available(row.body)
+    analysis = bool(rel.d.program.domains) and (unified or editions.available(row.body))
     if writing and analysis:
         for point in sides.values():
             editions.check(graph[point].body)

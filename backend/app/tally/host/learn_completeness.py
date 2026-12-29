@@ -280,3 +280,165 @@ def replay(d, q, original, clock, receipts):
     point, rebuilt = endpoint(d, raw, clock, q, original["groups"])
     require(all(original.get(k) == v for k, v in rebuilt.items()), "scope_mismatch", "无法重建原件事实及资格。")
     return point
+
+
+def graph_for(state, index=0, *, owner="工作区", review=None, readers=(), overrides=None, trial=False):
+    """Resolve study-local tags and type each operand in its own fact's catalog."""
+    from ..tsm.binding import Calendar
+    from ..tsm.ir import compile_authoring, compile_expression
+    from ..tsm.knowledge import Proposal, fields, semantic_projection
+    from ..v2_contracts import DefinitionGraph, EntityRelation, GlossaryTerm, PredicateExpr
+    from .access import logical_id
+
+    proposal = Proposal.model_validate(state["proposal"])
+    variant = proposal.variants[index]
+    main = proposal.fact.fact_id or "base"
+    control = state.get("control") or {}
+    controls = control.get("by_fact", {})
+    tables = state["tables"]
+    calendar = Calendar(zone=state["zone"])
+    terms, paths, facts, edges, operands = {}, {}, {}, {}, {}
+    axes, types = proposal.axes, proposal.types
+    inputs = variant.inputs()
+    layers = [r.model_copy(deep=True) for r in proposal.rule_layers + variant.rule_layers]
+    ratio = bool(variant.right)
+    percent = ratio and proposal.unit == "%"
+    labels = {"dimension": "维度", "date": "业务日", "identity": "业务键", "measure": "度量", "attribute": "属性"}
+    private = {name.casefold() for t in tables.values() for name in (t["table"], *t["columns"])}
+    exposure = {}
+
+    def term(key, table, col, kind, value_kind, label=None):
+        meta = table.get("labels", {}).get(col, {})
+        name = (overrides or {}).get(key) or label or meta.get("display_name") or (labels[kind] + " #" + digest(key)[:6])
+        item = GlossaryTerm(term_id=key, kind=kind, display_name=name, value_kind=value_kind,
+                            codebook=meta.get("codebook", {}))
+        previous = terms.setdefault(key, item)
+        require((previous.kind, previous.value_kind) == (kind, value_kind),
+                "term_type", "共同词条在各个事实中必须有一致的业务类型。")
+
+    for edge in proposal.relations + variant.relations:
+        dim = tables[edge.dimension_table]
+        fid = edge.from_fact or main
+        keys = [(k.fact_col, k.dim_col) for k in edge.join_keys]
+        names = {b for _, b in keys} | set(edge.terms().values())
+        names.update(c for c in (edge.valid_from_col, edge.valid_to_col, edge.known_at_col,
+                                  edge.revision_col, edge.cancelled_col) if c)
+        require(edge.terms() and names <= dim["columns"].keys(), "role_binding", "关联角色须提供已授权的维度词条。")
+        exposed = {}
+        for role, col in edge.terms().items():
+            key = logical_id(role) if role.casefold() in private else role
+            exposure[fid, role] = key
+            exposed[key] = col
+            domain = predicates.domain(dim["columns"][col], None)
+            term(key, dim, col, "dimension", domain.kind, axes.get(role))
+        eid = edge.edge_id or edge.role
+        edges[eid] = EntityRelation(
+            edge_id=eid, from_fact=fid, role=edge.role, to_source_id=dim["source_id"], to_table=dim["table"],
+            snapshot_id=dim["snapshot_id"], join_keys=keys, exposed_terms=exposed,
+            physical_types={c: dim["columns"][c] for c in names}, cardinality=edge.cardinality,
+            temporal_mode=edge.temporal_mode, temporal_anchor=edge.temporal_anchor,
+            unmatched_policy=edge.unmatched_policy, valid_from_col=edge.valid_from_col, valid_to_col=edge.valid_to_col,
+            known_at_col=edge.known_at_col, revision_col=edge.revision_col, cancelled_col=edge.cancelled_col)
+
+    raw_layers = proposal.rule_layers + variant.rule_layers
+    for fid, fact in proposal.facts().items():
+        table = tables[fact.table]
+        schema = table["columns"]
+        local = {k: v for k, v in inputs.items() if (v.fact_id or main) == fid}
+        require(local, "unused_fact", "每个事实须绑定至少一个计算项。")
+        measures = {v.field for v in local.values() if v.field}
+        names = {fact.day, *fact.keys, *measures, *fields(variant.population), *(axes.keys() & schema.keys())}
+        for op in local.values():
+            names.update(fields(op.where))
+        for raw, layer in zip(raw_layers, layers, strict=True):
+            if layer.target_scope != "population" and layer.target_scope not in local:
+                continue
+            for attr in ("predicate", "applies_to"):
+                src, dest = getattr(raw, attr), getattr(layer, attr)
+                if src is None:
+                    continue
+                for atom, target in zip(src.leaves(), dest.leaves(), strict=True):
+                    col = atom.term_id
+                    key = exposure.get((fid, col))
+                    if not key:
+                        names.add(col)
+                    require(target.term_id in (col, key or logical_id(col)),
+                            "rule_binding", "共同规则词条在不同事实间含义不一致。")
+                    target.term_id = key or logical_id(col)
+        require(names <= schema.keys(), "rule_binding", "计算或限定字段未绑定到对应事实。")
+        ids, domains = {}, {}
+        for col in sorted(names):
+            kind = ("date" if col == fact.day else "identity" if col in fact.keys else "dimension" if col in axes
+                    else "measure" if col in measures else "attribute")
+            key = ids[col] = logical_id(col)
+            spec = domains[col] = predicates.domain(
+                schema[col], kind if kind in ("date", "identity") else types.get(col), calendar=calendar,
+                date_kind=fact.date_kind if col == fact.day else "business_date")
+            term(key, table, col, kind, spec.kind, axes.get(col))
+        if fid == main:
+            population = compile_expression(variant.population, ids, domains)
+        for slot, op in local.items():
+            operands[slot] = dict(operand_id=slot, fact_id=fid, op=op.op, measure_term=ids.get(op.field),
+                                  where=compile_expression(op.where, ids, domains), unit="" if ratio else proposal.unit,
+                                  label=("分子" if slot == "left" else "分母") if ratio else proposal.name)
+        physical = names | {c for c in (fact.known_at_col, fact.revision_col, fact.cancelled_col) if c}
+        physical.update(a for edge in edges.values() if edge.from_fact == fid for a, _ in edge.join_keys)
+        require(physical <= schema.keys(), "fact_binding", "生命周期或关联字段不在授权范围。")
+        paths[fid] = dict(fact_id=fid, table=table["table"], source_id=table["source_id"],
+                          snapshot_id=table["snapshot_id"], day_column=fact.day, day_kind=fact.date_kind,
+                          term_columns={v: k for k, v in ids.items()}, physical_types={c: schema[c] for c in physical},
+                          known_at_column=fact.known_at_col, revision_column=fact.revision_col,
+                          cancelled_column=fact.cancelled_col,
+                          effective_view_proof=control.get("effective_view_proofs", {}).get(fid, ""))
+        facts[fid] = dict(fact_id=fid, label="业务事实 " + str(len(facts) + 1), day_term=ids[fact.day],
+                          grain_terms=[ids[k] for k in fact.keys], revision_mode=fact.revision_mode or "unique",
+                          moved_day_policy=fact.moved_day_policy or "day_scoped", missing_group=fact.missing_group or "unknown")
+        if trial:
+            # A role need not be a common alignment axis. Force its lookup on its
+            # own branch with a total predicate, retaining even null members.
+            checks = [PredicateExpr(op="any", children=[
+                PredicateExpr(op="leaf", leaf=dict(term_id=key, op=op)) for op in ("is_null", "present")])
+                for (parent, _), key in exposure.items() if parent == fid]
+            if checks:
+                facts[fid]["population"] = checks[0] if len(checks) == 1 else PredicateExpr(op="all", children=checks)
+    require(not overrides or overrides.keys() <= terms.keys(), "unknown_term", "请使用已选业务词条。")
+    rosters, batches = [], []
+    for fid, ctl in sorted(controls.items()):
+        if ctl.get("batch"):
+            batches.append(ctl["batch"])
+        if r := ctl.get("roster"):
+            table = tables[ctl["tag"]]
+            # The draft runs the same independence checks as the signed trial.
+            # The review packet still requires a separate human attestation on
+            # each roster before this evidence can be registered or published.
+            independent = (table["snapshot_id"] and table["source_id"] != paths[fid]["source_id"]
+                           and table["snapshot_id"] != paths[fid]["snapshot_id"] and ctl.get("roster_digest"))
+            if review or control.get("fact_controls"):
+                independent = independent and control["fact_controls"][fid]["independent_attested"]
+            rosters.append(dict(fact_id=fid, source_id=table["source_id"], snapshot_id=table["snapshot_id"],
+                                table=table["table"], key_columns=r["keys"], day_column=r["day"],
+                                day_kind=r.get("date_kind", "business_date"), content_digest=ctl["roster_digest"],
+                                independent_attested=bool(independent)))
+    provenance = dict(evidence=review or {"control": control})
+    if review:
+        tags = learn_registration.bound_tags(proposal, control)
+        provenance.update(study=review["study"], revision=review["revision"], proposal=proposal.wire(),
+                          sources={t: {k: tables[t][k] for k in ("source_id", "table", "snapshot_id")} for t in tags},
+                          semantic_projection=semantic_projection(proposal, fact_controls=control["fact_controls"]).wire())
+    allowed = ["C01", "C02", "C03", "C04", "C10", *(["C06", "C07"] if ratio else ["C05"])]
+    if sum(t.kind == "dimension" for t in terms.values()) >= 2:
+        allowed.append("C08")
+    return compile_authoring(DefinitionGraph(
+        lifecycle="published" if review else "draft_explore", object_id=state["object"], owner=owner,
+        name=proposal.name, unit=proposal.unit, display_format="percent" if percent else "number",
+        space_id=state.get("space_id", "workspace"), glossary=dict(terms=terms), facts=facts, operands=operands,
+        evaluation_scope=dict(population=population, calendar_zone=calendar.zone), rule_layers=layers,
+        output="result" if ratio else "left", formulas={"result": dict(
+            node_id="result", label="比率", op="divide", inputs=["left", "right"], unit=proposal.unit)} if ratio else {},
+        binding=dict(facts=paths, calendar=calendar, relations=edges, readers=list(readers),
+                     uses=["explore", "workflow", "restate"], basis=(review or {}).get("basis", "")),
+        policy=dict(allowed=allowed, compare="percentage_points" if percent else "difference",
+                    ratio=("left", "right") if ratio else None, min_group_size=state.get("min_group_size", 1)),
+        assurance=dict(minimum_publish_level=control.get("level", "L2"), enterprise_floor=control.get("floor", "L2"),
+                       allow_empty_days=control.get("allow_empty_days", True), rosters=rosters, batch_controls=batches),
+        provenance=provenance))

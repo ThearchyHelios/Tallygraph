@@ -18,7 +18,7 @@ from ..tae import analysis
 from ..tae.analysis import METHODS, analyze
 from ..tae.requirements import contribution, requirements
 from ..tae.version import VersionEvidence
-from ..tse import aggregate, executor_v2, facts, planning, reader, rollup, materials as contracts
+from ..tse import aggregate, assurance, executor_v2, facts, planning, reader, rollup, materials as contracts
 from ..tse.request import Request, member_scope
 from ..tsm.binding import Tables
 from ..tsm.capabilities import restriction
@@ -28,8 +28,8 @@ from ..tsm.graph import Scoped
 from ..tsm.identity import restatement
 from ..tsm.ir import compile_authoring
 from ..tsm.model import ModelRevision
-from ..v2_contracts import ExecutionRequestV2, ExecutionResultV2, PhysicalPlan, ReleaseWrapperV2
-from . import actions, governance, learn_completeness, native, records, verification
+from ..v2_contracts import DefinitionGraph, ExecutionRequestV2, ExecutionResultV2, PhysicalPlan, ReleaseWrapperV2
+from . import access, actions, governance, learn_completeness, native, records, verification
 from .access import Release, authorize, check_release_labels, current_sources, grant_generation, identity, validate_actor
 
 
@@ -51,7 +51,7 @@ def options_of(q: Request) -> AnalysisOptions:
 
 def check_enabled(r: Release, operations: set[str]) -> None:
     for op in sorted(operations):
-        if reason := restriction(r.d.model, op, r.head.disabled):
+        if reason := restriction(r.d if isinstance(r.d, DefinitionGraph) else r.d.model, op, r.head.disabled):
             raise Refusal("operation_disabled", reason, status=409)
 
 
@@ -90,7 +90,7 @@ async def _previous(s, p, rel, q, *, historical=False, anchor=None):
     # TAE requires a common execution domain for the C04 pair. A refreshed
     # input cannot stand in for the preceding release's approved snapshot.
     if q.reference_period:
-        require(previous.definition.provenance["evidence"]["pins"] == rel.d.program.evidence["pins"],
+        require(previous.definition.provenance["evidence"]["pins"] == _wrapper(rel).definition.provenance["evidence"]["pins"],
                 "different_scope", "两次发布的来源快照不同，不能按同一输入重述。", status=409)
     return previous
 
@@ -112,12 +112,21 @@ def _restatement_origin(p, anchor, previous, release, q):
 async def _v2_sources(s, p, rel):
     # Recheck the exact catalog, connection identities and snapshot content
     # approved with the sealed trial. No SQL against business sources here.
-    meta = await reader.describe_sources(s, rel.d.program.links(), p)
+    graph = _wrapper(rel).definition
     approved = rel.row.manifest["contracts"]["paths"]
-    path, = rel.d.binding.implementations
+    if isinstance(rel.d, DefinitionGraph):
+        meta = await access.graph_metadata(s, p, graph)
+        key = graph.binding.key
+    else:
+        meta = await reader.describe_sources(s, rel.d.program.links(), p)
+        path, = rel.d.binding.implementations
+        key = path.key
     vector = meta["vector"]
-    require(governance.pin_metadata(meta) == approved[path.key] and all(
-        rel.d.program.evidence["pins"].get(sid) == digest([v["snapshot"], v["sha"], v["source"]])
+    required = planning.v2_source_requirements(graph)
+    require(vector.keys() == required.keys() and all(not pin or vector[sid]["snapshot"] == pin
+                                                    for sid, pin in required.items())
+            and governance.pin_metadata(meta) == approved[key] and all(
+        graph.provenance["evidence"]["pins"].get(sid) == digest([v["snapshot"], v["sha"], v["source"]])
         for sid, v in vector.items()), "binding_drift", "来源、字段或批次与发布依据不符。", status=409)
     return vector
 
@@ -169,7 +178,9 @@ async def _prepare_v2(s, p, rel, q, *, force_reference_engine=False, anchor=None
                   assurance=dict(target_level=target.logical.assurance_target,
                                  requested_level=q.requested_assurance,
                                  allow_empty_days=graph.assurance.allow_empty_days),
-                  engine=target.decision.engine, source_pins=pins, rendered_definition=definition,
+                  engine=target.decision.engine, source_pins=pins if p.at_least("builder") else {
+                      f"T{i}": digest([sid, pin]) for i, (sid, pin) in enumerate(sorted(pins.items()), 1)},
+                  rendered_definition=definition,
                   rendered_population=population,
                   dimensions={k: graph.glossary.label_of(k) for k in sorted(dimensions(graph))})
     if origin:
@@ -185,7 +196,7 @@ async def plan_v2(s: AsyncSession, p: Principal, q: ExecutionRequestV2, *, ancho
     return (await _prepare_v2(s, p, rel, q, anchor=anchor)).public
 
 
-def _analyze_v2(release, previous, q, results, disabled, label):
+def _analyze_v2(release, previous, q, results, disabled, label, edition=None):
     graph = release.definition
     target, reference = results["target"], results.get("reference")
     require(set(results) == ({"target", "reference"} if q.reference_period else {"target"}),
@@ -211,11 +222,16 @@ def _analyze_v2(release, previous, q, results, disabled, label):
             version = VersionEvidence(previous, {"10": reference, "11": target})
             operations.append("C10")
     options = AnalysisOptions(operations=[op for op in operations if not restriction(graph, op, disabled)])
-    result = analysis.analyze_v2(graph, q, target, reference, options=options, disabled=tuple(disabled),
-                                 release=release, version=version)
+    if edition is None:
+        edition = analysis.EDITION_V2_2 if q.groups and "C07" in options.operations else analysis.EDITION_V2
+    require(edition in (analysis.EDITION_V2, analysis.EDITION_V2_2), "method_unavailable", "无法核实原分析方法。")
+    analyze_graph = analysis.analyze_v2_2 if edition == analysis.EDITION_V2_2 else analysis.analyze_v2
+    result = analyze_graph(graph, q, target, reference, options=options, disabled=tuple(disabled),
+                           release=release, version=version)
     # A single-window share is not a two-window contribution. Mask D only
     # after C05/C06 has proved the full accounting identity.
-    view = result["views"].get("C06") or result["views"].get("C05")
+    views = result["views"]
+    view = views.get("C06") or views.get("C05") or (views.get("C07") or {}).get("drilldown")
     material = target.replay_material
     return dict(analysis=result, claims=result["claims"], trust_label=label, assurance=target.assurance.wire(),
                 parent_total=target.parent_total, parent_operands=target.parent_operands,
@@ -243,10 +259,9 @@ async def execute_v2(s: AsyncSession, p: Principal, q: ExecutionRequestV2, *, ke
     plan = await _prepare_v2(s, p, rel, q, force_reference_engine=force_reference_engine, anchor=anchor)
     require(plan_id is None or plan_id == plan.public["plan_id"], "stale_plan",
             "发布、输入、权限或快照发生变化，请重新预览。", status=409)
-    budget = dict(queries=q.query_budget, timeout_s=q.timeout_s, plan_id=plan.public["plan_id"],
+    budget = dict(queries=q.query_budget, timeout_s=q.timeout_s, plan_id=plan.public["plan_id"], fact_proofs=True,
                   grant_generation=plan.grant_generation,
-                  registrations=[r.definition.provenance["evidence"]["registration"]["id"]
-                                 for r in (plan.release, plan.previous) if r],
+                  **access.registration_budget((plan.release, plan.previous)),
                   scope=digest([plan.vector, plan.physical["target"].actor_domain, rel.head.disabled]))
     action = await actions.reserve(s, p, rel, kind="query_v2", purpose=q.purpose, key=key, intent=intent,
                                    vector=plan.vector, budget=budget)
@@ -256,10 +271,15 @@ async def execute_v2(s: AsyncSession, p: Principal, q: ExecutionRequestV2, *, ke
             await work.guard()
             remaining = q.query_budget - work.cost["queries"]
             require(remaining > 0, "query_budget", "两端核验与计算超过查询预算。")
-            result = await executor_v2.execute_request(
-                s, p, plan.release.definition, q, side=side, release_fingerprint=plan.release.fingerprint,
-                source_pins=physical.source_pins, force_reference_engine=force_reference_engine,
-                meter=work, query_budget=remaining)
+            try:
+                result = await executor_v2.execute_request(
+                    s, p, plan.release.definition, q, side=side, release_fingerprint=plan.release.fingerprint,
+                    source_pins=physical.source_pins, force_reference_engine=force_reference_engine,
+                    meter=work, query_budget=remaining)
+            except Refusal as exc:
+                if not p.at_least("builder"):
+                    exc.details = access.public_observation(exc.details)
+                raise
             require(result.replay_material["actor_domain"] == physical.actor_domain,
                     "scope_changed", "执行期间来源或授权发生变化。", status=409)
             results[side] = result
@@ -287,10 +307,13 @@ async def verify_v2(s: AsyncSession, p: Principal, record_id: str) -> Json:
     """Recheck sealed execution receipts without opening business databases."""
     records_by_id = await records.load(s, p, record_id)
     row = records_by_id[record_id]
+    if row.kind == "version" and row.body.get("bitemporal"):
+        from .versions import verify_bitemporal
+        return await verify_bitemporal(s, p, row)
     require(row.kind == "analysis_v2", "not_analysis", "请选择统一业务定义的分析原件。")
     rel = await authorize(s, p, row.release_id, historical=True)
     data = row.body
-    editions.check(data)
+    actions.check_graph_method(data)
     try:
         q = ExecutionRequestV2.model_validate(data["request"])
         results = {side: ExecutionResultV2.model_validate(value) for side, value in data["results"].items()}
@@ -311,8 +334,19 @@ async def verify_v2(s: AsyncSession, p: Principal, record_id: str) -> Json:
         release = _wrapper(rel)
         require(data.get("origin") == _restatement_origin(p, anchor, previous, release, q),
                 "wrong_anchor", "重述原件或谱系与封存时不符。")
+        for side, result in results.items():
+            graph = release.definition
+            mat = result.replay_material
+            require(mat["source_pins"] == _source_pins(data["vector"])
+                    and mat["actor_domain"] == material["actor_domain"], "scope_changed", "两侧输入或授权不符。")
+            # Original 2.0 single-fact actions predate per-fact receipts. A
+            # stripped proof from a newer action is never a legacy record.
+            if (action.reserved.get("fact_proofs") or result.assurance.fact_proofs or "proof_digest" in mat
+                    or data["analysis"]["edition"] != analysis.EDITION_V2 or isinstance(rel.d, DefinitionGraph)):
+                await asyncio.to_thread(assurance.verify_replay_proofs, graph, q, result, side=side,
+                                        release_fingerprint=release.fingerprint)
         replay = await asyncio.to_thread(_analyze_v2, release, previous, q, results, data["disabled"],
-                                         rel.row.manifest["trust_label"])
+                                         rel.row.manifest["trust_label"], data["method_manifest"]["edition"])
         require(digest(replay) == digest({key: data[key] for key in replay}),
                 "analysis_mismatch", "分析、保障标识、展示结果或声明与原件不符。")
     except (KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
@@ -325,6 +359,7 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
                   pins: dict[str, str] | None = None) -> Planned:
     rel = await authorize(s, p, q.release_id, purpose=purpose)
     d = rel.d
+    require(not isinstance(d, DefinitionGraph), "v2_required", "此发布须使用统一图查询。")
     context = {}
     if isinstance(d, Scoped):
         require(len(q.groups) <= 1, "axis_limit", "此版本每次只核验一个互斥分析轴。")

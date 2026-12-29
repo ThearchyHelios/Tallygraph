@@ -19,7 +19,8 @@ from app.tally.contracts import (
     AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, require,
 )
 from app.tally.host import learn_completeness, learn_library, learn_preflight, learn_registration
-from app.tally.v2_contracts.host_storage import RegistrationCommandV2, ReviewPacket
+from app.tally.v2_contracts import BiTemporalAttributionResult
+from app.tally.v2_contracts.host_storage import RegistrationCommandV2
 from app.tally.host import (
     actions, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
 )
@@ -159,6 +160,8 @@ async def model_schema(p: Actor) -> Json:
 async def model_template(uid: str, s: Session, p: Actor) -> Json:
     manager(p)
     rel = await authorize(s, p, uid, historical=True)
+    if isinstance(rel.d, DefinitionGraph):
+        return {"format": rel.d.format, "model": rel.d.wire()}
     if hasattr(rel.d, "program"):
         pg = rel.d.program
         return {"format": rel.row.manifest["format"], "model": rel.d.model.wire(),
@@ -257,6 +260,12 @@ async def execute_v2(body: ExecuteV2, s: Session, p: Actor) -> Json:
     return await service.execute_v2(s, p, body.request, key=body.key, plan_id=body.plan_id)
 
 
+@router.post("/v2/restate", tags=["TallyGraph 2.2"])
+async def restate_bitemporal(body: versions.BiTemporalRequest, s: Session, p: Actor,
+                            key: OperationKey = None) -> BiTemporalAttributionResult:
+    return await versions.restate_bitemporal(s, p, body, key=key)
+
+
 @router.post("/v2/records/{uid}/verify", tags=["TallyGraph 2.0"])
 async def verify_v2(uid: str, s: Session, p: Actor) -> Json:
     return await service.verify_v2(s, p, uid)
@@ -300,7 +309,7 @@ async def history(s: Session, p: Actor, limit: int = Query(80, ge=1, le=300), re
             data = row.body
             changes = await records.notices(s, graph)
             result.append({"id": row.id, "kind": row.kind, "created_at": row.created_at.isoformat(),
-                           "release_id": row.release_id, "name": rel.d.model.name, "version": rel.row.version,
+                           "release_id": row.release_id, "name": rel.d.name if isinstance(rel.d, DefinitionGraph) else rel.d.model.name, "version": rel.row.version,
                            "period": data.get("endpoint", {}).get("window") or data.get("request", {}).get("period"),
                            "comparison": data.get("analysis", {}).get("comparison"), "purpose": row.purpose,
                            "owned": row.actor_id == actor_id, "updated": any(c["kind"] != "reviewed" for c in changes)})
@@ -522,7 +531,7 @@ async def respond_learning(uid: str, s: Session, p: Actor, body: learning.Contin
 
 
 @router.post("/learning/{uid}/review-packet")
-async def build_review_packet(uid: str, body: learn_registration.PacketRequest, s: Session, p: Actor) -> ReviewPacket:
+async def build_review_packet(uid: str, body: learn_registration.PacketRequest, s: Session, p: Actor) -> learn_registration.ReviewPacketV2:
     return await learn_registration.build_review_packet(s, p, uid, body)
 
 

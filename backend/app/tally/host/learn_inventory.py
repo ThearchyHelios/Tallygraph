@@ -59,10 +59,42 @@ def _required(rule):
     return result
 
 
+def _graph_requirements(state, *, observed=False):
+    from . import access, learn_completeness
+    ctl = state.get("control") or {}
+    tags = {(t["source_id"], t["table"]): tag for tag, t in state["tables"].items()}
+    result = {}
+    for i, entry in enumerate(state["trial"]["feedback"]["results"]):
+        graph = learn_completeness.graph_for(state, i, trial=True, overrides=ctl.get("overrides"))
+        proof = entry["execution"]["replay_material"]["proof_inputs"]
+        for branch, (sid, table, names) in access.graph_fields(graph).items():
+            tag = tags[sid, table]
+            kind, key = branch.split("/", 1)
+            if observed:
+                if kind == "fact":
+                    names = names.intersection(proof[key]["fact_types"])
+                elif kind == "role":
+                    parent = graph.binding.relations[key].from_fact
+                    names = names.intersection(proof[parent]["lookup_types"][key])
+                # The roster and dated control statements, including the
+                # ordered columns, are reconstructed by verify_replay_proofs.
+            result[f"{i}/{branch}"] = tag, names
+    return result
+
+
 def _references(state, units):
     proposal = state.get("proposal") or {}
     index = {(u["source_id"], u["position"]["name"]): u for u in units if u["kind"] == "catalog"}
-    for receipt in state.get("trial", {}).get("receipts", []):
+    trial = state.get("trial") or {}
+    native = trial.get("feedback", {}).get("graph_trial")
+    if native:
+        for branch, (tag, names) in _graph_requirements(state, observed=True).items():
+            table = state["tables"][tag]
+            for name in sorted(names):
+                yield dict(item_id=branch, unit_id=index[tag, name]["id"], source_id=tag, version=digest(table),
+                           position=dict(table=table["table"], column=table["column_order"].index(name), name=name),
+                           value=dict(name=name, type=table["columns"][name]))
+    for receipt in ([] if native else trial.get("receipts", [])):
         layout = receipt["layout"]
         positions = []
         require(set(layout) == {str(i) for i in range(len(layout))},
@@ -120,7 +152,7 @@ def audit(task_id, state, verified=None):
         require(chosen, "option_missing", "缺少当前登记的执行定义。")
         dispositions = learn_dispositions.reviewed(state, chosen, verified["agreement"])
         index = {(u["source_id"], u["position"]["name"]): u["id"] for u in units if u["kind"] == "catalog"}
-        sources = _required(verified["rule"])
+        sources = (_graph_requirements(state) if verified["agreement"].get("fact_controls") else _required(verified["rule"]))
         if batch := (state.get("control") or {}).get("batch"):
             tag = state["control"].get("batch_tag", state["control"]["tag"])
             sources["batch"] = (tag, {batch["control_day_column"], batch["control_count_column"]})

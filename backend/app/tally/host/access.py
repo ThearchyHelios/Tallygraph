@@ -18,7 +18,7 @@ from app.db.models_tally import (
 )
 
 from ..contracts import Json, Refusal, digest, require
-from ..tse.reader import domain
+from ..tse.reader import domain, source_identity
 from ..tsm.binding import Definition
 from ..tsm.glossary import GlossaryRenderer
 from ..tsm import graph
@@ -67,7 +67,12 @@ async def catalog_identifiers(s, tables):
 
 
 async def check_release_labels(s, d, definition, *, labels=()):
-    tables = (link.wire() for link in d.program.links().values())
+    if isinstance(d, DefinitionGraph):
+        pins = graph_pins(d)
+        tables = (dict(source_id=sid, snapshot_id=pins[sid], table=table)
+                  for sid, table, _ in graph_fields(d).values())
+    else:
+        tables = (link.wire() for link in d.program.links().values())
     check_public_graph(definition, identifiers=await catalog_identifiers(s, tables), labels=labels)
 
 
@@ -77,7 +82,8 @@ def check_public_graph(g, *, identifiers=(), labels=()):
         private.update((path.table, path.day_column, path.revision_column, path.known_at_column,
                         path.cancelled_column, *path.term_columns.values(), *path.physical_types))
     for relation in g.binding.relations.values():
-        private.update((relation.to_table, relation.valid_from_col, relation.valid_to_col, relation.known_at_col,
+        private.update((relation.to_source_id, relation.to_table, relation.valid_from_col, relation.valid_to_col,
+                        relation.known_at_col, relation.revision_col, relation.cancelled_col, *relation.physical_types,
                         *relation.exposed_terms.values(), *(name for pair in relation.join_keys for name in pair)))
     for roster in g.assurance.effective_rosters():
         private.update((roster.table, roster.day_column, *roster.key_columns))
@@ -85,6 +91,12 @@ def check_public_graph(g, *, identifiers=(), labels=()):
         private.update((batch.table, batch.control_table, batch.control_day_column, batch.control_count_column,
                         batch.watermark_column, batch.watermark_closed_at_col))
     public = [g.name, g.unit, *g.aliases, *labels]
+    # Dimension identifiers are public query coordinates, including role terms.
+    public.extend(k for k, term in g.glossary.terms.items() if term.kind == "dimension")
+    if g.binding.relations or len(g.facts) > 1 or g.provenance.get("semantic_projection"):
+        public.extend(g.facts)
+        public.extend(g.binding.relations)
+        public.extend(edge.role for edge in g.binding.relations.values())
     for term in g.glossary.terms.values():
         public.extend((term.display_name, term.unit, *term.codebook.values()))
     for node in (*g.facts.values(), *g.operands.values(), *g.formulas.values()):
@@ -259,17 +271,38 @@ async def require_publishable(s, row):
     require(row.manifest.get("format") == "tallygraph/2" and row.manifest.get("trust_label") == label,
             "trust_label", "发布缺少有效的保障标识。", status=409)
     evidence = row.manifest["definition"]["provenance"]["evidence"]["registration"]
-    await require_active_registration(s, evidence["id"])
+    await require_active_registration(s, evidence["id"], controls_digest=_registered_controls(evidence))
 
 
-async def require_active_registration(s, uid):
+def _registered_controls(registration):
+    if "semantic_projection" not in registration:
+        return None
+    controls = registration.get("fact_controls")
+    require(controls and digest(controls) == registration["semantic_projection"]["controls_digest"],
+            "registration_changed", "逐事实核对依据与已签认的执行定义不符。", status=409)
+    return digest(controls)
+
+
+def registration_budget(releases):
+    receipts = [r.definition.provenance["evidence"]["registration"] for r in releases if r]
+    budget = {"registrations": [reg["id"] for reg in receipts]}
+    controls = {reg["id"]: _registered_controls(reg) for reg in receipts if "semantic_projection" in reg}
+    if controls:
+        budget["control_digests"] = controls
+    return budget
+
+
+async def require_active_registration(s, uid, *, controls_digest=None):
     """Only a live decision, sealed trial and complete obligation set permit a fresh read."""
     reg, trial = TallyRegistration, TallyLearningAction
-    sealed = await s.scalar(select(trial.revision).join(reg, reg.sealed_trial_id == trial.id).where(
+    active = (await s.execute(select(trial.revision, reg.fact_controls).join(reg, reg.sealed_trial_id == trial.id).where(
         reg.id == uid, reg.status == "active", reg.re_review_required.is_(False), reg.sealed_trial_id != "",
         trial.study_id == reg.study_id, trial.actor_id == reg.actor_id, trial.revision > reg.revision,
-        trial.kind == "trial", trial.status == "saved"))
-    require(sealed, "registration_revoked", "原登记已失效，请重新登记、试算并发布。", status=409)
+        trial.kind == "trial", trial.status == "saved"))).one_or_none()
+    require(active, "registration_revoked", "原登记已失效，请重新登记、试算并发布。", status=409)
+    sealed, controls = active
+    require(controls_digest is None or digest(controls) == controls_digest,
+            "registration_changed", "逐事实核对依据已更改，请重新登记。", status=409)
     edge, proof = TallyDependencyEdge, TallyObligation
     expected = set(await s.scalars(select(edge.downstream_id).where(
         edge.upstream_kind == "registration", edge.upstream_id == uid,
@@ -296,6 +329,11 @@ def decode(data):
     meta = g.provenance
     evidence = {**meta["evidence"], "glossary": g.glossary.wire()}
     ctl = evidence["control"]
+    if (meta.get("semantic_projection") or g.binding.relations or g.rule_layers or set(g.facts) != {"base"}
+            or any(b.known_at_column or b.revision_column or b.cancelled_column for b in g.binding.facts.values())):
+        # Native V2 graphs cannot be losslessly expressed by the historical scoped projection.
+        from ..tsm.ir import compile_authoring
+        return compile_authoring(g)
     fact, path = g.facts["base"], g.binding.facts["base"]
     columns = path.term_columns
 
@@ -398,7 +436,7 @@ def definition(row: TallyRelease) -> Definition:
 class Release:
     row: TallyRelease
     head: TallyHead
-    d: Definition
+    d: Definition | DefinitionGraph
 
     @property
     def context(self) -> Json:
@@ -437,6 +475,8 @@ async def current_sources(s: AsyncSession, p: Principal, vector: Json) -> None:
 
 def descriptor(release: Release, p: Principal) -> Json:
     d, row, head = release.d, release.row, release.head
+    if isinstance(d, DefinitionGraph):
+        return _graph_descriptor(release)
     m, b = d.model, d.binding
     description, population = describe(d)
     item = {**release.context, "learned": isinstance(d, graph.Scoped),
@@ -460,7 +500,7 @@ def descriptor(release: Release, p: Principal) -> Json:
             "measures": {k: v.wire() for k, v in m.measures.items()},
             "formulas": {k: v.wire() for k, v in m.formulas.items()}}
     if row.manifest.get("trust_label"):
-        item.update(trust_label=row.manifest["trust_label"])
+        item.update(trust_label=row.manifest["trust_label"], graph_format=row.manifest["format"])
     if p.at_least("builder"):
         item.update(approved_by=row.actor, verified=row.verified, binding_basis=b.basis)
     elif isinstance(d, graph.Scoped):
@@ -483,3 +523,107 @@ async def resolve_person(s: AsyncSession, *, uid: str | None = None, name: str |
                           .execution_options(populate_existing=True))
     require(user and not user.disabled and user.kind == "person", "person_unavailable", "无法使用指定账号。", status=403)
     return await principal_of(s, user, mode)
+
+
+def graph_pins(g):
+    from ..tse.planning import v2_source_requirements
+    pins = v2_source_requirements(g)
+    # A dated batch control has no snapshot slot on BatchControlRef.
+    for ctl in g.provenance.get("evidence", {}).get("control", {}).get("by_fact", {}).values():
+        if batch := ctl.get("batch"):
+            sid = batch["source_id"]
+            fixed = ctl.get("batch_snapshot", ctl["snapshot_id"])
+            require(sid in pins and pins[sid] in (None, fixed), "version_conflict", "控制快照与来源不一致。")
+            pins[sid] = fixed
+    return pins
+
+
+def graph_fields(g):
+    """Enumerate actual physical dependencies, including both sides of every role."""
+    fields = {}
+    for fid, path in g.binding.facts.items():
+        names = {path.day_column, *path.term_columns.values()}
+        names.update(c for c in (path.revision_column, path.known_at_column, path.cancelled_column) if c)
+        fields["fact/" + fid] = path.source_id, path.table, names
+    for eid, edge in g.binding.relations.items():
+        fields["fact/" + edge.from_fact][2].update(left for left, _ in edge.join_keys)
+        names = {right for _, right in edge.join_keys} | set(edge.exposed_terms.values())
+        names.update(c for c in (edge.valid_from_col, edge.valid_to_col, edge.known_at_col,
+                                  edge.revision_col, edge.cancelled_col) if c)
+        fields["role/" + eid] = edge.to_source_id, edge.to_table, names
+    for roster in g.assurance.effective_rosters():
+        fields["roster/" + roster.fact_id] = roster.source_id, roster.table, {roster.day_column, *roster.key_columns}
+    for i, batch in enumerate(g.assurance.batch_controls):
+        if batch.control_table:
+            fields[f"batch/{i}"] = batch.source_id, batch.control_table, {
+                batch.control_day_column, batch.control_count_column}
+        if batch.watermark_column:
+            fields[f"watermark/{i}"] = batch.source_id, batch.table, {
+                c for c in (batch.watermark_column, batch.watermark_closed_at_col) if c}
+    return fields
+
+
+async def graph_metadata(s, p, g):
+    """Authorize the complete V2 catalog without opening a business connection."""
+    from app.data.engine import masked_columns
+    from ..tse.executor_v2 import PlanExecutor
+
+    fixed = graph_pins(g)
+    vector = {}
+    for sid, pin in fixed.items():
+        source = await s.get(DataSource, sid, populate_existing=True)
+        require(source and source.enabled and source.readonly and source.origin in ("upload", "manual"),
+                "source_unavailable", "来源不可用。")
+        snapshot = pin or source.current_snapshot_id
+        sha = None
+        if snapshot:
+            snap = await s.get(SourceSnapshot, snapshot, populate_existing=True)
+            require(source.origin == "upload" and snap and not snap.retired_at and snap.source_id == sid
+                    and snap.db_sha256, "snapshot_expired", "来源快照不可用。")
+            sha = snap.db_sha256
+        vector[sid] = dict(snapshot=snapshot, sha=sha, source=source_identity(source), kind=source.kind,
+                           domain=domain(source, p), schemas={})
+    pins = {sid: v["snapshot"] or v["source"] for sid, v in vector.items()}
+    executor = await PlanExecutor.from_session(s, p, g, source_pins=pins)
+    for branch, (sid, table, names) in graph_fields(g).items():
+        source = executor.sources[sid]
+        hidden = {k.split(".")[-1].casefold() for k in masked_columns(source.options)}
+        schema = (source.schema_cache or {}).get("tables", {}).get(table, {})
+        columns = {c["name"]: c for c in schema.get("columns", ()) if c["name"].casefold() not in hidden}
+        require(names <= columns.keys(), "masked_input", "绑定列不可用或当前受到遮罩保护。")
+        vector[sid]["schemas"][branch] = digest([table, [columns[c] for c in sorted(names)]])
+    return {"vector": vector}
+
+
+def _graph_descriptor(release):
+    from ..tsm.evaluation import dimensions
+    g, row, head = release.d, release.row, release.head
+    description, population = describe(g)
+    available = [k for k in sorted(dimensions(g)) if all(
+        k in g.binding.facts[f].term_columns or any(e.from_fact == f and k in e.exposed_terms
+                                                    for e in g.binding.relations.values()) for f in g.facts)]
+    return dict(**release.context, graph_format=g.format, learned=True, needs_types=False,
+                active=head.release_id == row.id, paused=head.paused, space_id=g.space_id, object_id=g.object_id,
+                binding_key=g.binding.key, name=g.name, aliases=g.aliases, description=description, population=population,
+                owner=g.owner, unit=g.unit, format=g.display_format, digits=g.digits, output=g.output, basis=description,
+                dimensions={k: dict(label=g.glossary.label_of(k), role=k, entity=k) for k in available},
+                calendar=g.binding.calendar.wire(), created_at=row.created_at.isoformat(), uses=g.binding.uses,
+                operations=[op for op in g.policy.allowed if not restriction(g, op, head.disabled)],
+                references={}, hypotheses={}, inquiry_scopes={}, paths=[], scalar=g.scalar_only, ratio=g.policy.ratio,
+                additive=g.is_linear_additive(g.output), formula=bool(g.formulas), comparison=g.policy.compare,
+                direction=g.policy.direction, measures={k: dict(label=v.label, unit=v.unit) for k, v in g.operands.items()},
+                formulas={k: dict(label=v.label, inputs=v.inputs, op=v.op) for k, v in g.formulas.items()},
+                trust_label=row.manifest["trust_label"], supports_as_of=all(
+                    b.known_at_column for b in g.binding.facts.values()))
+
+
+def public_observation(value):
+    """Never return physical fact or dimension coordinates in nested claim receipts."""
+    if isinstance(value, list):
+        return [public_observation(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    private = {"to_table", "to_source_id", "to_source_pin", "to_snapshot_id", "source_pin", "source_pins",
+               "join_keys", "valid_from_col", "valid_to_col", "known_at_col", "revision_col", "cancelled_col",
+               "known_at_column", "revision_column", "cancelled_column", "physical_types", "exposed_terms"}
+    return {k: public_observation(v) for k, v in value.items() if k not in private}

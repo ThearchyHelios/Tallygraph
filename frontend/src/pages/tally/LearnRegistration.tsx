@@ -1,9 +1,10 @@
 import { useState } from 'react'
-import type { TallyPacketRequest, TallyReviewPacket } from '@agentlab/sdk'
+import type { TallyBatchSelection, TallyPacketRequest, TallyReviewPacket, TallyRosterBinding, TallyRosterSelection } from '@agentlab/sdk'
+import { Instant, TrustBadge } from './Temporal'
 import { send, useJob, type Data, type Period } from './api'
 import { ErrorLine, Field, Table } from './common'
 import {
-  controlTables, packetCommand, selectionRequest, type Option, type Registration, type Signature,
+  controlTables, factsOf, packetCommand, selectionRequest, type Option, type Registration, type Signature,
 } from './LearnSelection'
 
 type Submit = (body: Data) => void
@@ -15,19 +16,40 @@ function contribution(value: unknown) {
   return Object.values(value).map(v => v == null ? '未计入' : String(v)).join(' / ') || '未计入'
 }
 
-function Review({ item, packet, submit }: { item: Data; packet: TallyReviewPacket; submit: Submit }) {
+function Bindings({ controls }: { controls: Record<string, TallyRosterBinding> }) {
+  return <Table title="各事实核对依据" headers={['事实', '保障', '核对依据', '快照', '实收条数']}>
+    {Object.entries(controls).map(([id, b]) => <tr key={id}>
+      <th scope="row">{id}</th><td><TrustBadge label={b.mode} /></td><td>{b.table}</td>
+      <td>{b.snapshot_id ?? '按日核对'}</td><td>{b.row_count.toLocaleString()}</td>
+    </tr>)}
+  </Table>
+}
+
+export function Review({ item, packet, submit }: { item: Data; packet: TallyReviewPacket; submit: Submit }) {
   const [input, set] = useState<Signature>({ dispositions: {}, independent: false, semantics: false, authority: false })
   const binding = packet.recommended_roster
-  const l3 = packet.achieved_assurance === 'L3'
+  const l3 = packet.achieved_assurance === 'L3' ||
+    Object.values(packet.fact_controls ?? {}).some(b => b.mode === 'L3_roster_snapshot')
   const command = packetCommand(item, packet, input)
   return <section className="tg-stack" aria-label="登记审核包">
     <div className="tg-note tg-stack" aria-live="polite">
       <h3>解释 {packet.selected_variant_index + 1} · {packet.rendered_definition}</h3>
       <p>适用范围　{packet.rendered_population}</p>
-      <p>{packet.period.start} 至 {packet.period.end}（不含截止日） · {l3 ? 'L3 独立清单逐键核对' : 'L2 仅核对每日总数，未核实每个对象'}</p>
-      {binding && <p>依据　{binding.table} · 应报 {binding.row_count.toLocaleString()} 条
+      <p>{packet.period.start} 至 {packet.period.end}（不含截止日） · <TrustBadge label={packet.achieved_assurance} /></p>
+      {packet.as_of && <p>知识时点　{packet.as_of}</p>}
+      {packet.fact_controls && <Bindings controls={packet.fact_controls} />}
+      {binding && !packet.fact_controls && <p>依据　{binding.table} · 应报 {binding.row_count.toLocaleString()} 条
         {binding.snapshot_id && <> · 快照 <code>{binding.snapshot_id}</code></>}</p>}
     </div>
+    {!!packet.rule_conflicts?.length && <div className="tg-warn tg-stack" role="alert">
+      <strong>规则冲突 · 请调整规则后重新核对</strong>
+      {packet.rule_conflicts.map(c => <div key={c.overlapping_domain_digest + c.left_layer_id + c.right_layer_id}>
+        <p>{c.left_layer_id} 与 {c.right_layer_id} · {c.target_scope} · {c.proof_status === 'counterexample_proved' ? '已找到反例' : '无法证明一致'}</p>
+        {c.overlap_window && <p>重叠期间　{c.overlap_window.start} 至 {c.overlap_window.end}（不含截止日）</p>}
+        <p>{c.witness_description}</p>
+        {c.typed_witness && <code>{JSON.stringify(c.typed_witness)}</code>}
+      </div>)}
+    </div>}
     {packet.contrasts.map(c => <div className="tg-stack" key={c.contrast_id}>
       <h4>{c.summary} · {c.affected_row_count.toLocaleString()} 条受影响</h4>
       <div className="tg-line">{Object.entries(c.variant_values).map(([name, value]) =>
@@ -39,6 +61,7 @@ function Review({ item, packet, submit }: { item: Data; packet: TallyReviewPacke
         </tr>)}
       </Table>}
     </div>)}
+    {!packet.rule_conflicts?.length && <>
     <h4>{packet.exceptions.length ? '请处理以下 ' + packet.exceptions.length + ' 项例外' : '没有待处理的例外'}</h4>
     {packet.exceptions.map(ex => <div key={ex.item_id} className="tg-path tg-stack">
       <p>{ex.summary}</p><blockquote>{ex.source_span}</blockquote>
@@ -58,6 +81,7 @@ function Review({ item, packet, submit }: { item: Data; packet: TallyReviewPacke
     <div className="tg-line"><button type="button" className="btn btn-primary" disabled={!command}
       onClick={() => command && submit(command)}>登记并重新试算</button>
       <span>通过本次试算后方可送审。</span></div>
+    </>}
   </section>
 }
 
@@ -65,34 +89,72 @@ function Preview({ item, view, option, submit }: { item: Data; view: Registratio
   const job = useJob()
   const [packet, show] = useState<TallyReviewPacket>()
   const [period, setPeriod] = useState<Period>(view.period ?? item.trial?.feedback?.period ?? { start: '', end: '' })
-  const suggested = option.execution.roster
-  const keys: string[] = option.execution.fact.keys
-  const [level, setLevel] = useState<'L2' | 'L3'>(suggested || view.enterprise_floor === 'L3' ? 'L3' : 'L2')
-  const tables = controlTables(item, option, level)
-  const [picked, choose] = useState('')
-  const table = picked || (tables.includes(suggested?.table) ? suggested.table : tables[0])
-  const columns: string[] = item.tables[table]?.column_order || []
-  const [mapping, setMapping] = useState<Record<string, string>>({})
-  const value = (id: string, hint: string) => mapping[id] ?? (columns.includes(hint) ? hint : '')
-  const suggestedTable = level === 'L3' && table === suggested?.table
-  const day = value('day', suggestedTable ? suggested.day : option.execution.fact.day)
-  const joinKeys = keys.map((key, i) => value(String(i), suggestedTable ? suggested.keys[i] : key))
-  const count = value('count', '')
-  const fields = [day, ...(level === 'L3' ? joinKeys : [count])]
-  const ready = table && fields.every(Boolean) && new Set(fields).size === fields.length &&
-    period.start && period.end && period.start < period.end
-  const column = (label: string, id: string, current: string) =>
-    <Field label={label} key={id}><select className="field" value={current}
-      onChange={e => setMapping({ ...mapping, [id]: e.target.value })}>
-      <option value="">请选择列</option>{columns.map(c => <option key={c} value={c}>
-        {item.tables[table].labels?.[c]?.display_name || c}</option>)}
-    </select></Field>
+  const [at, setAt] = useState('')
+  const [proofs, setProofs] = useState<Record<string, string>>({})
+  const [mappings, setMappings] = useState<Record<string, { level?: 'L2' | 'L3'; table?: string; fields?: Record<string, string> }>>({})
+  const facts = factsOf(option)
+  const extended = !!option.execution.semantic_projection
+  const needsTime = option.execution.relations?.some((r: Data) => r.temporal_mode === 'as_of' || r.temporal_anchor === 'as_of_date')
+  const controls = facts.map(({ id, fact }, index) => {
+    const suggested = !index && option.execution.roster
+    const keys: string[] = fact.keys
+    const mapping = mappings[id] || {}
+    const level = mapping.level ?? (suggested || view.enterprise_floor === 'L3' ? 'L3' : 'L2')
+    const tables = controlTables(item, option, level, fact.table)
+    const table = mapping.table || (tables.includes(suggested?.table) ? suggested.table : tables[0])
+    const columns: string[] = item.tables[table]?.column_order || []
+    const value = (key: string, hint: string) => mapping.fields?.[key] ?? (columns.includes(hint) ? hint : '')
+    const useSuggestion = level === 'L3' && suggested && table === suggested.table
+    const day = value('day', useSuggestion ? suggested.day : fact.day)
+    const joinKeys = keys.map((key, i) => value(String(i), useSuggestion ? suggested.keys[i] : key))
+    const count = value('count', '')
+    const fields = [day, ...(level === 'L3' ? joinKeys : [count])]
+    const effective = fact.revision_mode === 'effective_view'
+    const valid = table && fields.every(Boolean) && new Set(fields).size === fields.length && (!effective || proofs[id]?.trim())
+    const selection: TallyBatchSelection | TallyRosterSelection = level === 'L2' ? { table, day, count } :
+      { table, day, keys: joinKeys, date_kind: useSuggestion ? suggested.date_kind : 'business_date' }
+    const update = (next: typeof mapping) => setMappings({ ...mappings, [id]: next })
+    const column = (label: string, key: string, current: string) =>
+      <Field label={label} key={key}><select className="field" value={current}
+        onChange={e => update({ ...mapping, fields: { ...mapping.fields, [key]: e.target.value } })}>
+        <option value="">请选择列</option>{columns.map(c => <option key={c} value={c}>
+          {item.tables[table].labels?.[c]?.display_name || c}</option>)}
+      </select></Field>
+    const panel = <div key={id} className="tg-stack">
+      {extended && <h4>事实 {id} · {item.tables[fact.table]?.name}</h4>}
+      {effective && <Field label="上游生效视图闭合依据"><input className="field" value={proofs[id] || ''}
+        onChange={e => setProofs({ ...proofs, [id]: e.target.value })} /></Field>}
+      <div className="tg-line">
+        <Field label="核对方式"><select className="field" value={level}
+          onChange={e => update({ level: e.target.value as 'L2' | 'L3' })}>
+          <option value="L3">L3 · 独立清单快照</option>
+          {view.enterprise_floor !== 'L3' && <option value="L2">L2 · 每日批次总数</option>}
+        </select></Field>
+        {!!tables.length && <Field label={level === 'L3' ? '已授权的固定快照' : '已授权的控制表'}>
+          <select className="field" value={table} onChange={e => update({ level, table: e.target.value })}>
+            {tables.map(k => <option key={k} value={k}>
+              {item.tables[k].name} · {item.tables[k].table} {item.tables[k].snapshot_id?.slice(0, 8)}
+            </option>)}
+          </select></Field>}
+      </div>
+      {table ? <div className="tg-line">
+        {column('业务日', 'day', day)}
+        {level === 'L2' ? column('当日应报总数', 'count', count) :
+          keys.map((_, i) => column('第 ' + (i + 1) + ' 个业务键', String(i), joinKeys[i]))}
+      </div> : <p role="status">当前任务没有符合条件的表。请在新任务中同时选择明细和核对依据。</p>}
+      <p>{level === 'L2' ? '每天都须有控制记录，休息日请提供零值。' : '按日期和业务键核对。仅清单覆盖期内、清单和明细均无记录的日期可为空。'}</p>
+    </div>
+    return { id, selection, valid, panel }
+  })
+  const ready = controls.every(c => c.valid) && period.start && period.end && period.start < period.end && (!needsTime || at)
   const preview = () => job.run(async () => {
     show(undefined)
+    const primary = controls[0].selection
     const body: TallyPacketRequest = {
       revision: item.revision, variant_index: option.index, period, allow_empty_days: true,
-      ...(level === 'L2' ? { batch: { table, day, count } } :
-        { roster: { table, day, keys: joinKeys, date_kind: suggestedTable ? suggested.date_kind : 'business_date' } }),
+      ...(at && { as_of: new Date(at).toISOString() }),
+      ...(extended ? { fact_controls: Object.fromEntries(controls.map(c => [c.id, c.selection])), effective_view_proofs: proofs }
+        : 'count' in primary ? { batch: primary } : { roster: primary }),
     }
     show(await send<TallyReviewPacket>('/learning/' + encodeURIComponent(item.id) + '/review-packet', body))
   })
@@ -105,25 +167,9 @@ function Preview({ item, view, option, submit }: { item: Data; view: Registratio
         <Field label="截止日（不含）"><input className="field" type="date" value={period.end}
           onChange={e => setPeriod({ ...period, end: e.target.value })} /></Field>
       </div>
-      <div className="tg-line">
-        <Field label="核对方式"><select className="field" value={level}
-          onChange={e => { setLevel(e.target.value as 'L2' | 'L3'); choose(''); setMapping({}) }}>
-          <option value="L3">L3 · 独立清单快照</option>
-          {view.enterprise_floor !== 'L3' && <option value="L2">L2 · 每日批次总数</option>}
-        </select></Field>
-        {!!tables.length && <Field label={level === 'L3' ? '已授权的固定快照' : '已授权的控制表'}>
-          <select className="field" value={table} onChange={e => { choose(e.target.value); setMapping({}) }}>
-            {tables.map(k => <option key={k} value={k}>
-              {item.tables[k].name} · {item.tables[k].table} {item.tables[k].snapshot_id?.slice(0, 8)}
-            </option>)}
-          </select></Field>}
-      </div>
-      {table ? <div className="tg-line">
-        {column('业务日', 'day', day)}
-        {level === 'L2' ? column('当日应报总数', 'count', count) :
-          keys.map((_, i) => column('第 ' + (i + 1) + ' 个业务键', String(i), joinKeys[i]))}
-      </div> : <p role="status">当前任务没有符合条件的表。请在新任务中同时选择明细和核对依据。</p>}
-      <p>{level === 'L2' ? '每天都须有控制记录，休息日请提供零值。' : '按日期和业务键核对。仅清单覆盖期内、清单和明细均无记录的日期可为空。'}</p>
+      {extended && (needsTime || facts.every(f => f.fact.known_at_col)) &&
+        <Instant label={needsTime ? '知识时点（必填）' : '知识时点（选填）'} value={at} onChange={setAt} required={needsTime} />}
+      {controls.map(c => c.panel)}
       <div className="tg-line"><button type="button" className="btn" disabled={!ready}
         onClick={preview}>{job.busy ? '正在核对…' : '查看影响与例外'}</button><ErrorLine message={job.error} /></div>
     </fieldset>
@@ -142,6 +188,8 @@ export function LearnRegistration({ item, view, blocked, submit }: {
   return <fieldset disabled={blocked} className="tg-panel tg-stack">
     <legend>本任务登记 · {status[view.status]}</legend>
     {view.period && <p>{view.period.start} 至 {view.period.end}（不含截止日） · {item.trust_label}</p>}
+    {view.as_of && <p>已登记知识时点　{view.as_of}</p>}
+    {view.fact_controls && <Bindings controls={view.fact_controls} />}
     {view.re_review_required ? <p role="alert">试算发现新的差异。请重新查看影响与例外并登记，再按登记期间试算。</p> :
       view.lifecycle === 'pending_trial' && <p role="status">等待按登记期间重新试算，暂不能送审。</p>}
     {view.actions.includes('register') && <details className="tg-details" open={view.re_review_required || view.status !== 'confirmed'}>

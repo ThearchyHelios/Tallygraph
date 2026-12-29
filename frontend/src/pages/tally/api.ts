@@ -15,15 +15,15 @@ export const operations: Record<string, string> = {
   C06: '组内与结构', C07: '公式分解', C08: '多维排查', C09: '业务调查', C10: '跨版对照',
 }
 export const kinds: Record<string, string> = {
-  analysis: '分析', investigation: '调查', version: '跨版对照', observation: '观测',
-  report: '报告', correction: '更正', supplement: '补证', query: '取数', reanalyze: '重新分析', monitor: '监控',
+  analysis: '分析', analysis_v2: '统一定义分析', investigation: '调查', version: '跨版对照', observation: '观测',
+  bitemporal: '双时间重述', query_v2: '统一定义取数', report: '报告', correction: '更正', supplement: '补证', query: '取数', reanalyze: '重新分析', monitor: '监控',
 }
 export const refKinds: Record<string, string> = { actual: '实际', target: '目标', statistical: '统计基线', forecast: '预测', scenario: '情景' }
 export const uses: Record<string, string> = { explore: '问数', report: '报告', monitor: '监控', workflow: '工作流', investigation: '调查', restate: '跨版重述' }
 export const tiers: Record<string, string> = { formal: '通过核验', degraded: '受限出具', withheld: '暂缓出具' }
 export const assessments: Record<string, string> = { supported: '有支持', contradicted: '有反证', conflict: '存在冲突', unresolved: '未决' }
 export type Release = {
-  learned?: boolean; needs_types?: boolean; trust_label?: string
+  learned?: boolean; needs_types?: boolean; trust_label?: string; supports_as_of?: boolean; graph_format?: string
   release_id: string; name: string; version: number; generation: number; active: boolean; paused: boolean
   object_id: string; space_id: string; binding_key: string; description: string; population: string
   model_revision: string; binding_revision: string; manifest: string; owner: string; basis: string

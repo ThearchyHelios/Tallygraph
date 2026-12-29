@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import CheckConstraint, ForeignKey, Index, String, Text, UniqueConstraint, event
 from sqlalchemy.orm import Mapped, mapped_column, synonym
 
-from app.db.base import Base, TimestampMixin, UTCDateTime, new_id, utcnow
+from app.db.base import Base, TimestampMixin, UTCDateTime, _COLUMN_MIGRATIONS, new_id, utcnow
 
 
 class Immutable:
@@ -217,6 +217,10 @@ class TallyLearningEvent(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
 
 
+# Existing Phase 1 rows have one roster_binding and no per-fact overrides.
+_COLUMN_MIGRATIONS.append(("tally_registrations", "fact_controls", "JSON DEFAULT '{}'"))
+
+
 class TallyRegistration(Base):
     __tablename__ = "tally_registrations"
     __table_args__ = (
@@ -241,6 +245,7 @@ class TallyRegistration(Base):
     authority_digest: Mapped[str] = mapped_column(String(64))
     definition_digest: Mapped[str] = mapped_column(String(64))
     roster_binding: Mapped[dict[str, Any]]
+    fact_controls: Mapped[dict[str, Any]] = mapped_column(default=dict, server_default="{}")
     period: Mapped[dict[str, Any]]
     re_review_required: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
@@ -254,7 +259,7 @@ def _validate_registration(mapper, connection, row):
                        actor_id=row.actor_id, action_id=row.action_id, sealed_trial_id=row.sealed_trial_id,
                        status=row.status or "pending_trial", assurance_level=row.assurance_level,
                        authority_digest=row.authority_digest, definition_digest=row.definition_digest,
-                       period=row.period, roster_binding=row.roster_binding,
+                       period=row.period, roster_binding=row.roster_binding, fact_controls=row.fact_controls or {},
                        re_review_required=row.re_review_required or False)
 
 

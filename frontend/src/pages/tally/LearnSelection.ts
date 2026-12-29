@@ -1,6 +1,6 @@
 import type { Data, Period } from './api'
 
-import type { TallyExceptionDisposition, TallyRegistrationCommandV2, TallyReviewPacket } from '@agentlab/sdk'
+import type { TallyRosterBinding, TallyExceptionDisposition, TallyRegistrationCommandV2, TallyReviewPacket } from '@agentlab/sdk'
 export type Option = {
   id: string
   index: number
@@ -12,6 +12,8 @@ export type Registration = {
   lifecycle?: 'pending_trial' | 'active'
   re_review_required?: boolean
   enterprise_floor?: 'L2' | 'L3'
+  as_of?: string | null
+  fact_controls?: Record<string, TallyRosterBinding>
   assurance_level?: 'L2' | 'L3'
   issue_id: string
   version: string
@@ -86,13 +88,19 @@ export function selectionRequest(item: Data, action: 'withdraw' | 'restore' | 'd
     selection: { action, version: view.version, ...(action === 'defer' ? {} : { registration_id: reg }) } }
 }
 
-export function controlTables(item: Data, option: Option, level: 'L2' | 'L3') {
-  const fact = option.execution.fact?.table
+export function factsOf(option: Option): { id: string; fact: Data }[] {
+  const main = option.execution.fact
+  return [{ id: main?.fact_id || 'base', fact: main },
+    ...(option.execution.extra_facts || []).map((fact: Data) => ({ id: fact.fact_id || fact.table, fact }))]
+}
+
+export function controlTables(item: Data, option: Option, level: 'L2' | 'L3', fact = option.execution.fact?.table) {
+  const facts = new Set(factsOf(option).map(x => x.fact?.table))
   const tables = item.tables
   if (!fact || !tables?.[fact]) return []
   return Object.keys(tables).filter(k => {
     const t = tables[k]
-    return k !== fact && (level === 'L2' || (id(t.snapshot_id) && t.source_id !== tables[fact].source_id))
+    return !facts.has(k) && (level === 'L2' || (id(t.snapshot_id) && t.source_id !== tables[fact].source_id))
   })
 }
 
@@ -108,6 +116,27 @@ export function packetCommand(item: Data, packet: TallyReviewPacket, input: Sign
   if (level === 'L3') {
     if (binding.mode !== 'L3_roster_snapshot' || !id(binding.snapshot_id) || input.independent !== true) return
   } else if (level !== 'L2' || view.enterprise_floor === 'L3' || binding.mode !== 'L2_batch_control') return
+  const option = view.options.find(o => o.index === packet.selected_variant_index)!
+  const controls = packet.fact_controls
+  const signed: Record<string, TallyRosterBinding> = Object.create(null)
+  if (packet.rule_conflicts?.length) return
+  if (controls || option.execution.semantic_projection || option.execution.extra_facts?.length) {
+    const facts = factsOf(option)
+    if (!controls || !id(packet.semantic_projection?.combined_digest) || !distinct(facts.map(f => f.id)) ||
+        Object.keys(controls).length !== facts.length) return
+    for (const fact of facts) {
+      const b = controls[fact.id]
+      if (!b || ![b.source_id, b.table, b.content_digest].every(id) || !Number.isSafeInteger(b.row_count) || b.row_count < 0) return
+      const independent = b.mode === 'L3_roster_snapshot'
+      if (independent ? !id(b.snapshot_id) || input.independent !== true : b.mode !== 'L2_batch_control' || level === 'L3') return
+      const { mode, source_id, table, snapshot_id, row_count, content_digest, allow_empty_days } = b
+      signed[fact.id] = { mode, source_id, table, snapshot_id, row_count, content_digest, allow_empty_days,
+        independent_attested: independent }
+    }
+    if (!Object.values(signed).some(b => b.mode === binding.mode && b.source_id === binding.source_id &&
+        b.table === binding.table && b.content_digest === binding.content_digest && b.snapshot_id === binding.snapshot_id &&
+        b.allow_empty_days === binding.allow_empty_days && b.row_count === binding.row_count)) return
+  }
   const keys = packet.exceptions.map(x => x.item_id)
   if (!distinct(keys) || keys.length !== Object.keys(input.dispositions).length ||
       !keys.every(k => id(k) && ['apply', 'exclude'].includes(input.dispositions[k]))) return
@@ -116,6 +145,7 @@ export function packetCommand(item: Data, packet: TallyReviewPacket, input: Sign
     study_id: item.id, packet_id: packet.packet_id, expected_head_revision: item.revision,
     option_digest: packet.option_digest, variant_index: packet.selected_variant_index,
     period: { start: packet.period.start, end: packet.period.end }, assurance_level: level,
+    ...(controls && { fact_controls: signed }),
     roster_binding: { mode, source_id, table, snapshot_id, row_count, content_digest, allow_empty_days,
       independent_attested: level === 'L3' },
     exception_dispositions: keys.map(item_id => ({ item_id, action: input.dispositions[item_id] })),
