@@ -221,6 +221,30 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         effect = impact(row, self.state["trial"]["feedback"]["period"])
         self.assertEqual((effect["changed_rows"], effect["eligibility"], effect["values"]), (2, 0, 2))
 
+    async def test_overlapping_changes_do_not_double_count_or_justify_a_question(self):
+        from app.tally.host.learn_effort import impact
+
+        await self.reserve()
+        # All four keys switch denominator eligibility. Two of those same
+        # keys also change numerator input from 1 to 2. There are no controls
+        # with just one of the two changes, so neither effect is isolated.
+        first = variant(right=atom("y", "c"))
+        second = variant(right=atom("y", "e"))
+        second["left"].update(op="sum", field="n")
+        self.propose([first, second])
+        self.state["trial"] = await trials.evaluate(self.s, self.p, self.state, self.turn)
+        feedback = self.state["trial"]["feedback"]
+        delta = consequences._pair(feedback, 0, 1)
+        self.assertEqual(delta["status"], "different")
+        self.assertEqual(delta["inputs"]["left"]["changed"], 2)
+        self.assertEqual(delta["inputs"]["right"]["removed"], 2)
+        self.assertEqual(delta["inputs"]["right"]["added"], 2)
+        effect = impact(delta, feedback["period"])
+        self.assertEqual((effect["changed_rows"], effect["eligibility"], effect["values"]), (4, 4, 2))
+        report = await inquiry.inspect(self.state, self.turn)
+        self.assertEqual([d["status"] for d in report["decisions"]], ["unknown", "unknown"])
+        self.assertFalse(report["ask"])
+
     async def test_different_denominator_structures_cannot_defer(self):
         await self.reserve()
         self.propose([variant(), variant(right=atom("y", "e"))])

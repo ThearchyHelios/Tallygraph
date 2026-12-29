@@ -982,6 +982,27 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("unsupported-source", str(caught.exception))
         self.assertIn('"table": "T1"', str(caught.exception))
 
+    async def test_repair_categories_are_per_step_and_do_not_grant_a_trial_or_count_as_an_interview(self):
+        raw = proposed()
+        raw["roster"] = None
+        bad_source = dict(raw, grounding=dict(version=1, claims=[
+            dict(kind="source", quote="αβ", slot="fact", table="untrusted-table")]))
+        replies = iter([bad_source, dict(raw, axes=[]), raw])
+        with self.transport(lambda _: next(replies)):
+            item = await learning.begin(self.s, self.actor, self.request())
+        steps = item["audit"]["steps"]
+        self.assertEqual([s["action"] for s in steps], ["repair", "repair", "submit"])
+        self.assertEqual([s.get("repair_kind") for s in steps], ["source_binding", "proposal_schema", None])
+        self.assertNotIn("untrusted-table", json.dumps(steps))
+        self.assertEqual(item["resources"]["used"]["model_dispatches"], 3)
+        self.assertEqual(item["resources"]["used"]["interviews"], 0)
+        self.assertEqual(item["progress"]["effort"]["observations"], 0)
+        self.assertNotIn("trial", item)
+        self.assertFalse(item["progress"]["can_submit"])
+        reread = learning.view(await learning.study(self.s, self.actor, item["id"]))
+        self.assertEqual(reread["audit"]["steps"], steps)
+        self.assertFalse(reread["progress"]["can_submit"])
+
     async def test_broken_json_does_not_repeat_indefinitely_or_echo_untrusted_text(self):
         async def handle(transport, request):
             if str(request.url) != "https://local.invalid/v1/chat/completions":
@@ -997,6 +1018,7 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(item["proposal_failed"])
         self.assertEqual(item["resources"]["used"]["model_dispatches"], 2)
         self.assertTrue(item["audit"]["steps"][-1]["repeated"])
+        self.assertEqual([s["repair_kind"] for s in item["audit"]["steps"]], ["json_syntax", "json_syntax"])
         self.assertNotIn("private-notice", json.dumps(item["audit"]))
 
     async def test_format_retry_cannot_rewrite_answers_or_reset_usage(self):
@@ -1139,6 +1161,7 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         first, second = item["audit"]["steps"]
         self.assertEqual(first["reason"], second["reason"])
         self.assertTrue(second["repeated"])
+        self.assertEqual([first["repair_kind"], second["repair_kind"]], ["proposal_schema", "proposal_schema"])
         self.assertIn("axes dict_type", first["reason"])
         self.assertIn("variants.0.left value_error", first["reason"])
         self.assertNotIn("untrusted-raw-name", first["reason"])

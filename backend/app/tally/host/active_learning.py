@@ -174,6 +174,10 @@ def _locate(text, quote, start=None):
     return [at, at + len(quote)]
 
 
+class _SourceMismatch(agent.Repair):
+    """The declared source role does not address the proposed table."""
+
+
 def candidate(state, obj):
     """Parse only typed fields and literal locations. No model-supplied approval fields."""
     if not isinstance(obj, dict):
@@ -214,7 +218,7 @@ def candidate(state, obj):
                         or not answer["proposal"][slot] or claim.table != answer["proposal"][slot]["table"]):
                     choices = [{"slot": role, "table": answer["proposal"][role]["table"]}
                                for role in ("fact", "roster") if answer["proposal"].get(role)]
-                    raise agent.Repair(
+                    raise _SourceMismatch(
                         f"grounding.claims.{ordinal} 的来源绑定与提议不符。"
                         f"kind=source 必须同时写 slot 和 table，当前映射仅有 {json.dumps(choices)}。"
                         "来源不存在不构成来源证据，相关要求要保留为 requirement，不能据此声称覆盖。")
@@ -364,7 +368,13 @@ async def run(s, p, state, consent, turn):
             if "proposal" not in parsed and turn.steps_left > 0:
                 raise agent.Repair("单问缺少可核对的候选。请先查阅未读材料或核对获准来源，列出可试算的具体解释。")
             return parsed
+        except _SourceMismatch:
+            if trace:
+                trace[-1]["repair_kind"] = "source_binding"
+            raise
         except ValidationError as error:
+            if trace:
+                trace[-1]["repair_kind"] = "proposal_schema"
             hint = repair_hint(error)
             key = json.dumps(obj, sort_keys=True, ensure_ascii=True)
             if key in rejected:

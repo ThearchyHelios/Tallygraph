@@ -169,6 +169,9 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
                 message = (f"JSON 第 {exc.lineno} 行第 {exc.colno} 列 {exc.msg}。"
                            "请修正引号和括号，仅返回一个完整 JSON 对象。")
                 if accept_named_calls.get():
+                    # A parse failure is not a tool observation. Keep the
+                    # classification even for a duplicate that ends the turn.
+                    event["repair_kind"] = "json_syntax"
                     if text in malformed:
                         event.update(action="repair", reason=message, repeated=True)
                         raise Repair("重复返回相同的无效 JSON，本次停止。") from None
