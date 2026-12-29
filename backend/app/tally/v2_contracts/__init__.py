@@ -67,6 +67,7 @@ from .phase3_planning import (
     MultiDimSearchResult,
     ObservationReuseRef,
     PlannedMethodStep,
+    local_fact_subgraph,
 )
 from .proofs import (
     CompiledRuleSchedule,
@@ -236,4 +237,5 @@ __all__ = [
     "MultiDimSearchResult",
     "ObservationReuseRef",
     "PlannedMethodStep",
+    "local_fact_subgraph",
 ]
