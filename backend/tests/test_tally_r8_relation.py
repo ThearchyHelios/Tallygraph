@@ -68,7 +68,7 @@ async def study(request, scratch_source, tmp_path, monkeypatch, wire):
         for i, tables in enumerate(uploads):
             sources.extend(await upload(session, scratch_source, tmp_path / f"{i}.sqlite", tables))
 
-        async def begin(case, *, grounded=False):
+        async def begin(case, *, grounded=False, counter_notice=False):
             mapping = f"T1 {x} 对应 T2 {y}。"
             opposite = f"T2 {x} 不对应 T1 {y}。"
             direct = f"T1 {x} 不对应 T2 {y}。"
@@ -102,10 +102,20 @@ async def study(request, scratch_source, tmp_path, monkeypatch, wire):
             plan = dict(name=title, unit="", axes={}, fact=dict(table="T1", day="stamp", keys=fact),
                         roster=dict(table="T2", day="stamp", keys=control),
                         variants=[dict(quote=quote, meaning=title, left=term)])
+            control_text = "T2 是应报清单" if case == "no_origin" else ROSTER
+            shared = "双方采用业务日 stamp"
+            day_a = "T1 业务日 stamp" if case in {"separate", "missing_day"} else shared
+            day_b = "T2 业务日 stamp" if case == "separate" else day_a
+
+            def calendar_claim(alias, literal):
+                return dict(kind="identity", slot="time", table=alias, field="stamp",
+                            start=text.index(literal), quote=literal)
+
             if grounded:
                 plan["grounding"] = dict(version=1, claims=[
                     dict(kind="source", slot="fact", table="T1", quote=FACT),
-                    dict(kind="source", slot="roster", table="T2", quote=FACT if case == "wrong_ref" else ROSTER),
+                    dict(kind="source", slot="roster", table="T2", quote=FACT if case == "wrong_ref" else control_text),
+                    calendar_claim("T1", day_a), calendar_claim("T2", day_b),
                     dict(kind="measure", slot="left", quote=quote),
                 ])
             body = learning.Begin(sources=sources, consent=consent, zone="UTC", materials=text, request_id=new_id())
@@ -117,8 +127,14 @@ async def study(request, scratch_source, tmp_path, monkeypatch, wire):
             if grounded:
                 alternative["grounding"] = dict(version=1, claims=[
                     dict(kind="source", slot="fact", table="T1", quote=FACT),
-                    dict(kind="source", slot="roster", table="T2", quote=ROSTER),
+                    dict(kind="source", slot="roster", table="T2", quote=control_text),
+                    calendar_claim("T1", day_a),
                     dict(kind="measure", slot="left", quote=quote)])
+                # Independently scripted alternatives, not an interpretation of the prose by Host.
+                if case != "missing_day":
+                    alternative["grounding"]["claims"].append(calendar_claim("T2", day_b))
+                if case in {"copy", "no_origin"} or counter_notice:
+                    alternative["issues"] = [dict(kind="material", slot="roster", quote=counter or control_text)]
             wire.responses.extend(reply(json.dumps(p, ensure_ascii=False)) for p in (plan, alternative))
             saved = await learning.begin(session, person, body)
             assert not saved["progress"]["can_submit"] and not wire.responses
@@ -195,6 +211,23 @@ async def test_counterevidence_is_specific_to_the_endpoints(study, case, grounde
         check_result(saved, members, amounts)
     if grounded:
         assert bool(checks["differences"]) is (case == "wrong_ref")
+        if case == "wrong_ref":
+            delta, = checks["differences"]
+            assert (delta["path"], delta["kind"]) == ("grounding.claims", "different")
+            for key, quoted in (("first", FACT), ("second", ROSTER)):
+                ref, = [r for r in delta[key] if r["slot"] == "roster"]
+                a, b = ref["position"]
+                assert ref["table"] == "T2" and saved["materials"][a:b] == quoted
+        if case == "conflict":
+            # Both transports can miss a contradiction. A literal match never resolves it.
+            changed, _ = await begin(case, grounded=True, counter_notice=True)
+            assert changed["materials"] == saved["materials"]
+            other = await check_unsigned(person, changed)
+            delta, = other["differences"]
+            assert delta["path"] == "notices" and delta["kind"] == "unresolved"
+            notice, = delta["second"]
+            assert not delta["first"] and notice["slot"] == "roster"
+            assert notice["quote"] == f'T1 {plan["fact"]["keys"][-1]} 不对应 T2 {plan["roster"]["keys"][-1]}。'
     else:
         assert any(d["path"] == "grounding.claims" for d in checks["differences"])
 
@@ -202,10 +235,34 @@ async def test_counterevidence_is_specific_to_the_endpoints(study, case, grounde
 @pytest.mark.parametrize("case", ["separate", "missing_day", "no_origin", "copy", "substitution"])
 async def test_endpoint_and_set_guards(study, case):
     begin, person, _, _, members, amounts = study
-    saved, _ = await begin(case)
+    saved, _ = await begin(case, grounded=True)
     checks = await check_unsigned(person, saved)
-    assert checks["paragraphs"][0]["text"] == saved["materials"]
-    assert checks["differences"] and not saved["progress"]["registration"]["actions"]
+    text = saved["materials"]
+    assert checks["paragraphs"][0]["text"] == text
+    assert checks["independent"] == "compared" and not checks["missing"]
+    assert not saved["progress"]["registration"]["actions"]
+    if case == "missing_day":
+        delta, = checks["differences"]
+        assert (delta["path"], delta["kind"]) == ("grounding.claims", "different")
+        lost, = [a for a in delta["first"] if a not in delta["second"]]
+        assert (lost["table"], lost["slot"], lost["field"]) == ("T2", "time", "stamp")
+        a, b = lost["position"]
+        assert text[a:b] == "T1 业务日 stamp"
+        assert all(r in delta["first"] for r in delta["second"])
+    elif case in {"copy", "no_origin"}:
+        delta, = checks["differences"]
+        assert delta["path"] == "notices" and delta["kind"] == "unresolved"
+        notice, = delta["second"]
+        assert not delta["first"] and notice["slot"] == "roster" and notice["kind"] == "material"
+        assert notice["quote"] == ("T2 是 T1 的副本。" if case == "copy" else "T2 是应报清单")
+        assert notice["quote"] in text
+    else:
+        # Matching transports can both miss a substituted required member.
+        assert not checks["differences"]
+        if case == "separate":
+            entries = [c for c in saved["grounding"]["claims"] if c["slot"] == "time"]
+            assert [(c["table"], c["start"], c["quote"]) for c in entries] == [
+                (t, text.index(t + " 业务日 stamp"), t + " 业务日 stamp") for t in ("T1", "T2")]
     check_result(saved, members, amounts, substitution=case == "substitution")
 
 
