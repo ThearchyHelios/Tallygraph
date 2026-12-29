@@ -12,6 +12,36 @@ from .model import ModelRevision
 Model = ModelRevision | DefinitionGraph
 
 
+def checked_unit(model: Model, *, ordered: list[str] | None = None) -> str:
+    """A unit annotation can supply missing metadata but never convert a quantity."""
+    scalar = model.scalar_only if isinstance(model, DefinitionGraph) else model.scalar
+    if scalar:
+        return model.unit
+    units = {}
+    for key, op in measures(model).items():
+        unit = op.unit
+        if isinstance(model, DefinitionGraph) and op.measure_term and op.op not in ("count", "distinct"):
+            source = model.glossary.terms[op.measure_term].unit
+            require(not unit or not source or unit == source, "unit_mismatch", "计量字段与操作数单位不同。")
+            unit = unit or source
+        units[key] = unit
+    for key in ordered or order(model):
+        if key in units:
+            continue
+        formula = model.formulas[key]
+        unit = formula.unit
+        if formula.op in ("add", "subtract"):
+            inputs = {units[k] for k in formula.inputs}
+            require(len(inputs) == 1 and (not unit or inputs == {unit}),
+                    "unit_mismatch", "加减节点须保持输入单位。")
+            unit = inputs.pop()
+        units[key] = unit
+    derived = units[model.output]
+    require(not model.unit or not derived or model.unit == derived,
+            "unit_mismatch", "输出单位与计算结果不符，不能隐式换算。")
+    return model.unit or derived
+
+
 def measures(model: Model):
     return model.operands if isinstance(model, DefinitionGraph) else model.measures
 
@@ -43,7 +73,10 @@ def evaluate(model: Model, values: Mapping[str, Fraction], *,
              substitute: Mapping[str, Fraction] | None = None) -> dict[str, Fraction]:
     state: dict[str, Fraction] = {}
     primitives = measures(model)
-    for key in order(model):
+    ordered = order(model)
+    if isinstance(model, DefinitionGraph):
+        checked_unit(model, ordered=ordered)
+    for key in ordered:
         if substitute and key in substitute:
             value = substitute[key]
         elif key in primitives:
@@ -83,4 +116,5 @@ def delta_scale(model: Model) -> int:
 
 
 def delta_unit(model: Model) -> str:
-    return {"percentage_points": "个百分点", "relative": "%", "difference": model.unit}[model.policy.compare]
+    unit = checked_unit(model)
+    return {"percentage_points": "个百分点", "relative": "%", "difference": unit}[model.policy.compare]

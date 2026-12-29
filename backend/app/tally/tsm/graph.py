@@ -62,7 +62,8 @@ class Scoped(Definition):
 
 def decode(data: Json) -> Definition | DefinitionGraph:
     if data.get("format") == FORMAT_V2:
-        return DefinitionGraph.model_validate(data)
+        from .ir import compile_authoring
+        return compile_authoring(data)
     return (Scoped if "program" in data else Definition).model_validate(data)
 
 

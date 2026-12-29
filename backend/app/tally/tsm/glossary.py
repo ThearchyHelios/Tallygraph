@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from ..contracts import exact, number, require
+from ..contracts import digest, exact, number, require
 from ..v2_contracts.tsm_ir import BusinessGlossary, DefinitionGraph, GlossaryTerm, PredicateExpr
 
 _COMPARISON = {"eq": "=", "ne": "≠", "gt": ">", "ge": "≥", "lt": "<", "le": "≤",
@@ -27,7 +27,20 @@ def _value(term: GlossaryTerm, raw) -> str:
     if term.value_kind == "boolean":
         return "真" if raw else "假"
     # Do not silently turn private source literals into public vocabulary.
-    return "（成员名称待核准）"
+    return "成员#" + digest([term.term_id, raw])[:12] + "（名称待核准）"
+
+
+def _calendar(graph: DefinitionGraph) -> str:
+    calendar = graph.binding.calendar
+    parts = [f"时区 {calendar.zone}", f"切日 {calendar.cutoff.isoformat()}"]
+    for name, start in sorted(calendar.shifts.items(), key=lambda entry: entry[1]):
+        parts.append(f"班次#{digest(name)[:12]} 始于 {start.isoformat()}")
+    for day, start in sorted(calendar.exceptions.items()):
+        parts.append(f"{day.isoformat()} 例外切日 {start.isoformat()}")
+    parts.append("要求闭账" if calendar.require_closed else "不要求闭账")
+    if calendar.closed_through:
+        parts.append(f"闭账至 {calendar.closed_through.isoformat()}")
+    return "，".join(parts)
 
 
 def _assurance(graph: DefinitionGraph) -> str:
@@ -118,33 +131,35 @@ class GlossaryRenderer:
 
     def render_definition(self, graph: DefinitionGraph) -> tuple[str, str]:
         population = self._population(graph)
-        description = f"共同总体为{population}。{self._calculation(graph)}。{_precision(graph)}。{_assurance(graph)}。"
+        description = (f"共同总体为{population}。{self._calculation(graph)}。{_calendar(graph)}。"
+                       f"{_precision(graph)}。{_assurance(graph)}。")
         return description, population
 
     def render_diff(self, before: DefinitionGraph, after: DefinitionGraph) -> str:
         changes = []
-        for label, render, changed in (
-            ("总体", self._population, before.evaluation_scope != after.evaluation_scope or
-             before.facts != after.facts or before.rule_layers != after.rule_layers),
-            ("计算", self._calculation, before.operands != after.operands or before.formulas != after.formulas or
-             before.output != after.output),
-            ("完整性", _assurance, before.assurance != after.assurance),
-            ("精度", _precision, before.numeric != after.numeric),
+        left, right = before.wire(), after.wire()
+
+        def identify(label, old, new):
+            if old != new:
+                # Same-shaped, unlabelled changes still need distinct review
+                # coordinates. Never interpolate their source strings.
+                changes.append(f"{label}由 #{digest(old)[:12]} 改为 #{digest(new)[:12]}")
+
+        for label, render, keys in (
+            ("总体", self._population, ("evaluation_scope", "facts", "rule_layers")),
+            ("计算", self._calculation, ("operands", "formulas", "output")),
+            ("业务日历", _calendar, ()),
+            ("完整性", _assurance, ("assurance",)),
+            ("精度", _precision, ("numeric",)),
         ):
             old, new = render(before), render(after)
             if old != new:
                 changes.append(f"{label}由「{old}」改为「{new}」")
-            elif changed:
-                # Equal labels cannot establish identity, especially for a re-bound
-                # measure, an unlabelled code or a newly pinned assurance snapshot.
-                changes.append({"总体": "总体的条件、适用范围或日历已变更", "计算": "计算字段、操作数或限定值已变更",
-                                "完整性": "完整性控制依据已变更", "精度": "数值精度规则已变更"}[label])
-        if before.binding.facts != after.binding.facts or before.binding.relations != after.binding.relations:
-            changes.append("事实字段或关联映射已变更")
-        if before.binding.workflow != after.binding.workflow:
-            changes.append("固定工作流版本或输入已变更")
+            else:
+                identify(label, [left[k] for k in keys], [right[k] for k in keys])
+        for label, key in (("事实字段映射", "facts"), ("关联映射", "relations"), ("工作流", "workflow")):
+            identify(label, left["binding"][key], right["binding"][key])
         if (before.unit, before.display_format, before.digits) != (after.unit, after.display_format, after.digits):
             changes.append(f"结果单位或显示精度由 {before.unit}（{before.digits} 位）改为 {after.unit}（{after.digits} 位）")
-        if before.policy != after.policy:
-            changes.append("分析或比较策略已变更")
+        identify("分析或比较策略", left["policy"], right["policy"])
         return "。".join(changes) + "。" if changes else "计算口径未变更。"

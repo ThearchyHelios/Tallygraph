@@ -5,11 +5,11 @@ from typing import Callable
 
 from ..contracts import AnalysisOptions, Json, Period, Refusal, condition, digest, exact, number, require
 from ..tsm.capabilities import restriction
-from ..tsm.evaluation import Model, additive, delta_scale, delta_unit, ratio_of
-from ..v2_contracts import DefinitionGraph, ExecutionRequestV2, ExecutionResultV2
-from .contributions import contributions, validate_partition
+from ..tsm.evaluation import Model, additive, checked_unit, delta_scale, delta_unit, ratio_of
+from ..v2_contracts import DefinitionGraph, ExecutionRequestV2, ExecutionResultV2, ReleaseWrapperV2
+from .contributions import apply_display_mask, contributions, validate_partition
 from .formula import formula
-from .requirements import execution_endpoint, requirements, same_execution_domain
+from .requirements import execution_domain, execution_endpoint, requirements, same_execution_domain
 from .search import search
 from .version import VersionEvidence, allocate_v2
 
@@ -81,7 +81,8 @@ def claim(kind: str, scope: str, basis: list[str], payload: Json, *, limit: str 
 
 def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | None, *,
             disabled: tuple[str, ...] = (), reference_issue: Json | None = None,
-            needs: list[Json], receipts: Json, rollups: Json, version: VersionEvidence | None = None) -> Json:
+            needs: list[Json], receipts: Json, rollups: Json, version: VersionEvidence | None = None,
+            release: ReleaseWrapperV2 | None = None) -> Json:
     checks, views, claims, failures = [], {}, [], {}
     comparison = None
     table = None
@@ -98,14 +99,17 @@ def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | 
                 raise Refusal(gap["code"], gap["message"])
             if op == "C01":
                 claims.append(claim("C01", target["scope"], [target["id"]],
-                                    {"value": target["parent"]["value"], "unit": m.unit, "window": target["window"]}))
+                                    {"value": target["parent"]["value"], "unit": checked_unit(m),
+                                     "window": target["window"]}))
             if op == "C02":
                 for point in actual:
                     issue_data = point.get("partition_issue", {})
                     require(options.groups and point["groups"] == options.groups and point["cells"],
                             issue_data.get("code", "no_cells"), issue_data.get("message", "缺少所需粒度的完整分组。"))
-                claims.append(claim(op, target["scope"], [p["id"] for p in actual],
-                                    {"groups": options.groups, "counts": [len(p["cells"]) for p in actual]},
+                payload = {"groups": options.groups}
+                if not options.display or options.display.include_hidden_summary:
+                    payload["counts"] = [len(p["cells"]) for p in actual]
+                claims.append(claim(op, target["scope"], [p["id"] for p in actual], payload,
                                     limit="分组展示不证明各组数值可以直接相加。"))
             if op == "C03":
                 require(rollups, "no_rollup", "缺少所需分区或可合并状态。")
@@ -143,11 +147,11 @@ def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | 
                     required_op = "C06" if ratio else "C05"
                     require(required_op in m.policy.allowed, "basis_not_allowed", "贡献基准未获授权。")
                     if table is None:
-                        table = contributions(m, reference, target, ratio=ratio, display=options.display)
+                        table = contributions(m, reference, target, ratio=ratio)
                     if op == "C08":
-                        result = search(m, table, options.search, base=reference, target=target)
+                        result = search(m, table, options.search, base=reference, target=target, display=options.display)
                     else:
-                        result = table
+                        result = apply_display_mask(table, options.display) if options.display else table
                 if op != "C08":
                     require(result["delta"] == comparison["value"], "different_quantity", "计算量与比较差额不同。")
                 view_id = digest([comparison["id"], op, result["method"], result])
@@ -158,7 +162,8 @@ def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | 
                                      "view": view_id}, limit="联合群体可重叠，排名不表示因果。" if op == "C08"
                                     else "仅解释本视角的会计贡献，不能推定业务原因。"))
             if op == "C10" and isinstance(m, DefinitionGraph) and version is not None:
-                result = allocate_v2(version.previous, m, version.cells, version.mode)
+                require(release is not None and release.definition == m, "version_material", "缺少当前发布身份。")
+                result = allocate_v2(version.previous, release, version.cells, version.mode)
                 view_id = digest([target["id"], op, result])
                 views[op] = {"id": view_id, **result}
                 claims.append(claim(op, target["scope"], [target["id"], view_id],
@@ -173,7 +178,7 @@ def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | 
                                 issue.message if issue else "已按原件核对。", stage="verify",
                                 limit="不得出具本项结论" if issue else ""))
     # A C08-only request still needs the exact joint table to audit a later union.
-    if "C08" in views and not {"C06", "C05"} & views.keys():
+    if "C08" in views and not options.display and not {"C06", "C05"} & views.keys():
         views["C08"]["basis_table"] = table
     required = [n["operation"] for n in needs if n["required"] and n["operation"] in failures]
     edition = EDITION_V2 if isinstance(m, DefinitionGraph) else EDITION
@@ -182,19 +187,22 @@ def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | 
             "status": "partial" if required else "complete"}
 
 
-def analyze_v2(graph: DefinitionGraph, request: ExecutionRequestV2, target: ExecutionResultV2,
+def analyze_v2(graph: DefinitionGraph | ReleaseWrapperV2, request: ExecutionRequestV2, target: ExecutionResultV2,
                reference: ExecutionResultV2 | None = None, *, options: AnalysisOptions | None = None,
                disabled: tuple[str, ...] = (), version: VersionEvidence | None = None) -> Json:
     """Discharge the analysis requirements against the two sealed V2 outputs."""
+    release = graph if isinstance(graph, ReleaseWrapperV2) else None
+    if release is not None:
+        graph = release.definition
     options = options or AnalysisOptions()
     require(not options.groups or options.groups == request.groups, "different_grain", "分析与执行的维度不同。")
     require(not options.display or not request.display or options.display == request.display,
             "different_display", "分析和执行的展示规则不同。")
     options = options.model_copy(update={"groups": request.groups, "display": request.display or options.display})
     if version is not None:
+        require(release and request.purpose == "restate", "version_material", "跨版分析须固定发布并获重述授权。")
         require(version.cells.get("11") == target, "diagonal_mismatch", "跨版求值的新口径本期原件不匹配。")
-    scope = digest([request.release_id, graph.space_id, graph.object_id, request.purpose,
-                    request.scope_filters.wire() if request.scope_filters else None, request.wire()["as_of"]])
+    scope = execution_domain(target)
     points = {}
     rollups = {}
     for side, result, period in (("target", target, request.period),
@@ -202,13 +210,9 @@ def analyze_v2(graph: DefinitionGraph, request: ExecutionRequestV2, target: Exec
         if result is None:
             continue
         require(period, "reference_required", "参照端点缺少获准业务窗。")
-        material = result.replay_material
-        require(material.get("release_id", request.release_id) == request.release_id
-                and material.get("period", period.wire()) == period.wire()
-                and material.get("side", side) == side, "different_scope", "执行回执与请求坐标不一致。")
         require(result.assurance.achieved_level >= request.requested_assurance,
                 "insufficient_assurance", "执行完整性未达到请求门槛。")
-        point = execution_endpoint(graph, result, request.groups)
+        point = execution_endpoint(graph, result, request.groups, request=request, side=side, release=release)
         point.update(release=request.release_id, scope=scope, window={**period.wire(), "days": period.days})
         points[side] = point
     if reference:
@@ -233,7 +237,7 @@ def analyze_v2(graph: DefinitionGraph, request: ExecutionRequestV2, target: Exec
                     issue = exc.wire()
         receipts[need["operation"]] = {"need": digest(need), "observed": observed, "issue": issue}
     result = analyze(graph, options, points["target"], points.get("reference"), disabled=disabled,
-                     needs=needs, receipts=receipts, rollups=rollups, version=version)
+                     needs=needs, receipts=receipts, rollups=rollups, version=version, release=release)
     for statement in result["claims"]:
         evidence = receipts[statement["kind"]]["observed"]
         statement["payload"] = {**statement["payload"],

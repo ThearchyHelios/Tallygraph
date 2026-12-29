@@ -5,7 +5,17 @@ witnesses. Older definitions have release-local slots until reviewed.
 """
 from . import predicates
 from ..contracts import digest, exact, require
+from ..v2_contracts.tse_plan import ExecutionRequestV2
 from ..v2_contracts.tsm_ir import DefinitionGraph
+
+
+def execution_coordinates(graph: DefinitionGraph, request: ExecutionRequestV2, side: str) -> dict:
+    """Wire fields to seal at dispatch. Display and presentation limits do not change the population."""
+    wire = request.wire()
+    period = wire["reference_period"] if side == "reference" else wire["period"]
+    require(period and side in ("target", "reference", "trial"), "missing_period", "缺少获准的执行期间。")
+    return {**{k: wire[k] for k in ("release_id", "purpose", "scope_filters", "as_of", "groups")},
+            "side": side, "period": period, "graph_fingerprint": digest(graph.wire())}
 
 
 def version_domain(graph: DefinitionGraph):

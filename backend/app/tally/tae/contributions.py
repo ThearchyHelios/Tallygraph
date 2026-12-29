@@ -34,15 +34,19 @@ def validate_partition(m: Model, ep: Json, needed: tuple[str, ...]) -> dict[tupl
             "缺少可追溯的联合分区。")
     parent = ep["parent"]
     verify_cell(m, parent)
-    if isinstance(m, DefinitionGraph) and "assurance" in ep:
-        proof = ep["partition"]
-        require(proof.get("full_partition") and proof.get("assurance") == ep["assurance"] and
-                ep["coverage"]["execution"]["complete"], "membership_gap", "执行缺少全量分区或完整性证明。")
+    if isinstance(m, DefinitionGraph):
+        proof = ep.get("partition", {})
+        counts = proof.get("parent_support")
+        material = {k: v for k, v in proof.items() if k != "verified_cells"}
+        require(proof.get("full_partition") and isinstance(counts, dict) and counts.keys() == m.facts.keys()
+                and proof.get("graph_fingerprint") == digest(m.wire())
+                and proof.get("verified_cells") == digest([material, parent, ep["groups"], ep["cells"]])
+                and ep.get("assurance") and proof.get("assurance") == ep["assurance"]
+                and ep["coverage"]["execution"]["complete"], "membership_gap", "执行缺少全量分区或完整性证明。")
     else:
         require(set(ep["partition"]) == set(m.facts), "no_partition", "缺少可追溯的联合分区。")
-        if not isinstance(m, DefinitionGraph):
-            require(all(m.dimensions[g].membership == "exclusive" for g in ep["groups"]),
-                    "overlapping_roles", "成员不是互斥分区。")
+        require(all(m.dimensions[g].membership == "exclusive" for g in ep["groups"]),
+                "overlapping_roles", "成员不是互斥分区。")
         for fact, proof in ep["partition"].items():
             p = parent["proofs"][fact]
             require(ep["coverage"][fact]["complete"] and proof["complete"] and proof["exclusive"]
@@ -84,12 +88,18 @@ def contributions(model: Model, base: Json | ExecutionResultV2, target: Json | E
         require(isinstance(model, DefinitionGraph) and isinstance(base, ExecutionResultV2)
                 and isinstance(target, ExecutionResultV2), "different_scope", "两端须使用相同的执行契约。")
         same_execution_domain(base, target)
-        groups = groups if groups is not None else base.replay_material.get("groups", [])
-        base, target = (execution_endpoint(model, result, groups) for result in (base, target))
+        groups = groups if groups is not None else base.replay_material["groups"]
+        base = execution_endpoint(model, base, groups, side="reference")
+        target = execution_endpoint(model, target, groups, side="target")
     require(base["groups"] == target["groups"], "different_grain", "两端使用了不同的角色粒度。")
     keys = ratio_of(model) if ratio else (model.output,)
     require(keys, "no_ratio", "该指标没有获准的比率表示。")
     left, right = (validate_partition(model, e, keys) for e in (base, target))
+    if isinstance(model, DefinitionGraph):
+        b, t = base["partition"], target["partition"]
+        require(b.get("domain") and b["domain"] == t.get("domain")
+                and (b.get("side"), t.get("side")) == ("reference", "target"),
+                "different_scope", "两端分区的执行范围或方向不一致。")
     scale = delta_scale(model)
     items, segments = [], []
     for key in sorted(set(left) | set(right)):
@@ -162,6 +172,15 @@ def _ratios(m: Model, base: Json, target: Json, items: list[Json], segments: lis
     return table
 
 
+def display_indices(groups: list[str], rows: list[Json], display: DisplaySpec) -> set[int]:
+    """Rows matching D's member filters, before the view-specific ordering and limit."""
+    require(all(f.dimension in groups for f in display.filters),
+            "display_dimension", "展示筛选须引用已分组的维度。")
+    filters = [(groups.index(f.dimension), frozenset(f.members), f.op == "in") for f in display.filters]
+    return {j for j, r in enumerate(rows)
+            if all((r["members"][i] in allowed) == include for i, allowed, include in filters)}
+
+
 def apply_display_mask(full_contribution_result: Json, display: DisplaySpec) -> Json:
     """Project D after accounting. Preserve global totals, evidence and parent coordinates."""
     table = full_contribution_result
@@ -169,10 +188,7 @@ def apply_display_mask(full_contribution_result: Json, display: DisplaySpec) -> 
     require(table.get("check") == "verified" and "display" not in table and
             sum((number(r["net"]) for r in rows), ZERO) == number(table["total"]) == number(table["delta"]),
             "not_conserved", "展示前须核对未经筛选的全量贡献和两期父量。")
-    require(all(f.dimension in groups for f in display.filters),
-            "display_dimension", "展示筛选须引用已分组的维度。")
-    filters = [(groups.index(f.dimension), frozenset(f.members), f.op == "in") for f in display.filters]
-    visible = [r for r in rows if all((r["members"][i] in allowed) == include for i, allowed, include in filters)]
+    visible = [rows[i] for i in display_indices(groups, rows, display)]
 
     def sort_key(row):
         members = tuple(row["members"])
@@ -187,8 +203,11 @@ def apply_display_mask(full_contribution_result: Json, display: DisplaySpec) -> 
     visible = sorted(visible, key=sort_key)[:display.limit]
     visible_net = sum((number(row["net"]) for row in visible), ZERO)
     hidden_net = number(table["total"]) - visible_net
-    view = {**table, "rows": visible, "display": display.wire(),
-            "visible_net": exact(visible_net), "hidden_net": exact(hidden_net)}
+    view = {**table, "rows": visible, "display": display.wire(), "visible_net": exact(visible_net)}
     if display.include_hidden_summary:
-        view["hidden_count"] = len(rows) - len(visible)
+        view.update(hidden_count=len(rows) - len(visible), hidden_net=exact(hidden_net))
+    else:
+        # Global component totals and paired offsets would disclose masked contributions.
+        for key in ("positive", "negative", "offset", "totals", "hidden_net", "hidden_count"):
+            view.pop(key, None)
     return view

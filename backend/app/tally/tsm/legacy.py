@@ -47,7 +47,8 @@ def _scoped(d: Scoped) -> DefinitionGraph:
                 for atom in row:
                     if atom.values and type(atom.values[0]) in (int, bool):
                         types[atom.field] = "boolean" if type(atom.values[0]) is bool else "number"
-    proposal = Proposal(name=m.name, unit=m.unit, fact=pg.fact, axes={c: m.dimensions[k].label for c, k in roles.items()},
+    proposal = Proposal(name=m.name, unit=m.unit, fact=pg.fact,
+                        axes={c: f"维度#{i}" for i, c in enumerate(sorted(roles), 1)},
                         types=types, variants=[pg.rule])
     tables = {pg.fact.table: {**pg.sources[pg.fact.table].wire(), "columns": physical}}
     graph = compile_proposal(proposal, tables=tables, object_id=m.object_id, owner=m.owner, term_ids=ids,
@@ -57,8 +58,6 @@ def _scoped(d: Scoped) -> DefinitionGraph:
     graph.aliases = list(m.aliases)
     graph.digits = m.digits
     graph.display_format = m.format
-    for col, role in roles.items():
-        graph.glossary.terms[role].display_name = m.dimensions[role].label
     if not pg.domains:
         graph.binding.facts["base"].physical_types = {}
     return DefinitionGraph.model_validate(graph.wire())
@@ -66,8 +65,10 @@ def _scoped(d: Scoped) -> DefinitionGraph:
 
 def _manual(d: Definition) -> DefinitionGraph:
     m, b = d.model, d.binding
-    terms = {key: GlossaryTerm(term_id=key, display_name=v.label, kind="dimension", value_kind="code")
-             for key, v in m.dimensions.items()}
+    # Historical labels, including mapping labels, may be SQL fragments or
+    # physical identifiers. Only a separately approved glossary may name them.
+    terms = {key: GlossaryTerm(term_id=key, display_name=f"维度#{i}", kind="dimension", value_kind="code")
+             for i, key in enumerate(sorted(m.dimensions), 1)}
     facts, links, operands, formulas = {}, {}, {}, {}
     workflow = None
     if m.scalar:
@@ -84,12 +85,9 @@ def _manual(d: Definition) -> DefinitionGraph:
     else:
         path = next((p for p in b.implementations if isinstance(p, Tables)), None)
         require(path, "legacy_binding", "旧版口径缺少可解码的事实绑定。")
-        for i, (fid, fact) in enumerate(m.facts.items(), 1):
+        for i, (fid, fact) in enumerate(sorted(m.facts.items()), 1):
             link = path.facts[fid]
             columns = {k: role.column for k, role in link.roles.items() if role.column}
-            for key, role in link.roles.items():
-                for entry in role.mapping:
-                    terms[key].codebook[entry.member_id] = entry.label
 
             def register(key, column, label, kind, value_kind, unit=""):
                 if key in terms:
@@ -107,18 +105,15 @@ def _manual(d: Definition) -> DefinitionGraph:
                 # A rows/effective_view binding has no uniqueness claim. Describe
                 # the row grain without manufacturing an identity or a new column.
                 grain = [register(f"row_{i}", link.date_column, "来源行所属日", "date", "date")]
-            for j, (key, measure) in enumerate(m.measures.items(), 1):
+            for j, (key, measure) in enumerate(sorted(m.measures.items()), 1):
                 if measure.fact != fid:
                     continue
                 term = None
                 if measure.state != "count":
-                    # Imported metric labels can be SQL expressions. They are
-                    # historical evidence, never an approved public vocabulary.
-                    label = f"计量项 {j}" if path.native_metric or measure.label == link.fields[key] else measure.label
-                    term = register(key, link.fields[key], label, "measure",
+                    term = register(key, link.fields[key], f"字段#{j}", "measure",
                                     "identity" if measure.state == "distinct" else "number", measure.unit)
                 operands[key] = OperandSpec(
-                    operand_id=key, label=measure.label, fact_id=fid, op=measure.state, measure_term=term,
+                    operand_id=key, label=f"计量项#{j}", fact_id=fid, op=measure.state, measure_term=term,
                     unit=measure.unit, missing=measure.missing, domain=measure.domain,
                 )
             conditions = []
@@ -130,12 +125,17 @@ def _manual(d: Definition) -> DefinitionGraph:
                 conditions.append(PredicateExpr(op="leaf", leaf=PredicateLeaf(term_id=key, op="in", values=members)))
             for j, predicate in enumerate(link.predicates, 1):
                 values = predicate.values
+                # Source predicates choose text vs numeric comparison per literal.
+                # V2 does not have lexical ordering or a mixed per-literal domain.
+                text = {isinstance(v, str) for v in values}
+                require(len(text) <= 1 and not (True in text and predicate.op in ("gt", "ge", "lt", "le")),
+                        "manifest_only", "历史源条件需按原始清单回放，无法无损转换为统一谓词。")
                 numeric = values and not isinstance(values[0], str)
                 term = register(f"condition_{i}_{j}", predicate.column, f"条件项 {j}", "attribute",
                                 "number" if numeric else "text")
                 conditions.append(PredicateExpr(op="leaf", leaf=PredicateLeaf(
                     term_id=term, op=predicate.op, values=[int(v) if isinstance(v, bool) else v for v in values])))
-            facts[fid] = FactSpec(fact_id=fid, label=fact.label, grain_terms=grain, day_term=day,
+            facts[fid] = FactSpec(fact_id=fid, label=f"事实#{i}", grain_terms=grain, day_term=day,
                                   missing_group=fact.missing_group, revision_mode=fact.revision,
                                   population=_connect("all", conditions))
             links[fid] = FactBindingV2(
@@ -144,8 +144,9 @@ def _manual(d: Definition) -> DefinitionGraph:
                 revision_column=link.revision, cancelled_column=link.cancelled, known_at_column=link.known_at,
                 effective_view_proof=link.proof[:300],
             )
-        formulas = {key: FormulaNode(node_id=key, constant_value=node.value, **node.model_dump(exclude={"value"}))
-                    for key, node in m.formulas.items()}
+        formulas = {key: FormulaNode(node_id=key, label=f"计算项#{i}", constant_value=node.value,
+                                     **node.model_dump(exclude={"value", "label"}))
+                    for i, (key, node) in enumerate(sorted(m.formulas.items()), 1)}
     return DefinitionGraph(
         lifecycle="draft_explore", object_id=m.object_id, name=m.name, aliases=m.aliases, owner=m.owner,
         space_id=b.space_id, unit=m.unit, display_format=m.format, digits=m.digits, scalar_only=m.scalar,
@@ -161,8 +162,7 @@ class LegacyDecoder:
     """Accept raw definitions, manifests or release rows serialized as JSON."""
 
     @staticmethod
-    def _parts(payload: Json):
-        manifest = payload.get("manifest", payload)
+    def _parts(manifest: Json):
         raw = manifest.get("definition", manifest)
         kind = manifest.get("format", raw.get("format", SCOPED_FORMAT if "program" in raw else FORMAT))
         require(kind in (FORMAT, SCOPED_FORMAT) and ("program" in raw) == (kind == SCOPED_FORMAT)
@@ -174,22 +174,38 @@ class LegacyDecoder:
 
     def can_decode(self, payload: Json) -> bool:
         try:
-            self._parts(payload)
+            self.decode(payload)
             return True
-        except (Refusal, ValueError, TypeError, AttributeError):
+        except (Refusal, ValueError, TypeError, AttributeError, KeyError, StopIteration):
             return False
 
     def to_definition_graph(self, payload: Json) -> DefinitionGraph:
-        _, _, definition = self._parts(payload)
-        return _scoped(definition) if isinstance(definition, Scoped) else _manual(definition)
+        return self.decode(payload).definition
 
     def decode(self, payload: Json, *, release_id: str | None = None, version: int | None = None,
                fingerprint: str | None = None) -> ReleaseWrapperV2:
-        manifest, kind, d = self._parts(payload)
+        # Hash the original JSON, before validation fills defaults or changes
+        # spelling. A flat envelope carries its seal outside the hashed body.
+        if "manifest" in payload:
+            manifest = payload["manifest"]
+            require(isinstance(manifest, dict) and "fingerprint" in payload and all(
+                outer in payload and inner in manifest and payload[outer] == manifest[inner]
+                for outer, inner in (("id", "release_id"), ("family", "family"), ("version", "version"))),
+                "manifest_mismatch", "历史发布行与清单身份不符。")
+        else:
+            manifest = {k: v for k, v in payload.items() if k != "fingerprint"}
+        original = digest(manifest)
+        require(all(obj.get("fingerprint", original) == original for obj in (payload, manifest))
+                and (fingerprint is None or fingerprint == original),
+                "manifest_mismatch", "历史发布指纹与原始清单不符。")
+        require((release_id is None or manifest.get("release_id", release_id) == release_id)
+                and (version is None or manifest.get("version", version) == version),
+                "manifest_mismatch", "不可覆盖历史清单中的发布身份。")
+        manifest, kind, d = self._parts(manifest)
         graph = _scoped(d) if isinstance(d, Scoped) else _manual(d)
-        original = fingerprint or payload.get("fingerprint") or manifest.get("fingerprint") or digest(manifest)
         return ReleaseWrapperV2(
-            release_id=release_id or manifest.get("release_id") or payload.get("id") or graph.object_id,
-            space_id=graph.space_id, version=version or manifest.get("version", 1), definition=graph,
+            release_id=manifest.get("release_id", release_id if release_id is not None else graph.object_id),
+            space_id=graph.space_id, version=manifest.get("version", version if version is not None else 1),
+            definition=graph,
             fingerprint=original, legacy_format=kind, legacy_fingerprint=original, legacy_manifest=deepcopy(manifest),
         )

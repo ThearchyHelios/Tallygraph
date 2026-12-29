@@ -3,8 +3,9 @@ from __future__ import annotations
 
 from ..contracts import AnalysisOptions, Json, Refusal, digest, exact, number, require
 from ..tsm.capabilities import dependencies
-from ..tsm.evaluation import Model, additive, dimensions, evaluate, measures, ratio_of
-from ..v2_contracts import DefinitionGraph, ExecutionResultV2
+from ..tsm.evaluation import Model, additive, checked_unit, dimensions, evaluate, measures, ratio_of
+from ..tsm.identity import execution_coordinates
+from ..v2_contracts import DefinitionGraph, ExecutionRequestV2, ExecutionResultV2, ReleaseWrapperV2
 
 MATERIALS = {
     "C01": ["精确原值", "合法执行坐标"],
@@ -80,7 +81,7 @@ def requirements(model: Model, options: AnalysisOptions, comparing: bool, *,
     return needs
 
 
-def _verified_values(graph: DefinitionGraph, raw: Json, *, parent=False) -> Json:
+def _verified_values(graph: DefinitionGraph, raw: Json, support: dict[str, int], *, parent=False) -> Json:
     """Aggregates are exact wire values. Never round them a second time in TAE."""
     states, values = {}, {}
     for key, op in graph.operands.items():
@@ -90,6 +91,11 @@ def _verified_values(graph: DefinitionGraph, raw: Json, *, parent=False) -> Json
             v = v.get("value")
         require(type(v) in (int, str), "no_state", "缺少精确的操作数原值。")
         values[key] = number(v)
+        n = support[op.fact_id]
+        require(n or not values[key], "membership_gap", "零样本事实不能有非零聚合值。")
+        if op.op in ("count", "distinct"):
+            require(values[key].denominator == 1 and 0 <= values[key] <= n,
+                    "invalid_count", "计数须为不超过对应事实样本量的非负整数。")
         states[key] = {"value": exact(values[key]), "operation": op.op}
     for key, node in graph.formulas.items():
         if node.op == "metric_ref":
@@ -105,7 +111,50 @@ def _verified_values(graph: DefinitionGraph, raw: Json, *, parent=False) -> Json
     return {"value": formula[graph.output], "states": states, "formula": formula}
 
 
-def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2) -> Json:
+def _verify_coordinates(graph: DefinitionGraph, material: Json, *, request: ExecutionRequestV2 | None,
+                        side: str, release: ReleaseWrapperV2 | None, inputs: DefinitionGraph | None) -> None:
+    """Check the dispatch coordinates, including explicit null scope and as-of, before any claim."""
+    if request is None:
+        # Direct accounting and C10 have sealed observations but no separate query object.
+        # Validate the recorded coordinates without deriving absent fields from defaults.
+        try:
+            request = ExecutionRequestV2(
+                **{k: material[k] for k in ("release_id", "purpose", "scope_filters", "as_of", "groups", "period")},
+                reference_period=material["period"] if side == "reference" else None)
+        except (KeyError, ValueError):
+            raise Refusal("different_scope", "执行回执缺少有效的请求坐标。") from None
+    expected = execution_coordinates(graph, request, side)
+    require(expected.keys() <= material.keys() and digest({k: material[k] for k in expected}) == digest(expected),
+            "different_scope", "执行回执与请求坐标或口径不一致。")
+    if release is not None:
+        require(release.definition == graph and release.space_id == graph.space_id
+                and release.release_id == request.release_id, "release_mismatch", "执行发布身份不一致。")
+    fingerprint = release.fingerprint if release else expected["graph_fingerprint"]
+    require(material.get("release_fingerprint") == fingerprint, "release_mismatch", "执行发布指纹不一致。")
+    require(not graph.provenance.get("replay_only") and request.purpose in graph.binding.uses
+            and (graph.lifecycle == "published" or request.purpose == "explore"),
+            "not_approved", "本口径未获准用于该用途。")
+    actor, pins = material.get("actor_domain"), material.get("source_pins")
+    require(isinstance(actor, str) and actor.strip(), "different_scope", "缺少执行授权域。")
+    # Restatement crosses rule and input versions. The input axis owns the snapshots.
+    inputs = inputs or graph
+    bound = [*inputs.binding.facts.values(), *inputs.assurance.effective_rosters()]
+    sources = ({ref.source_id for ref in bound} | {c.source_id for c in inputs.assurance.batch_controls}
+               | {r.to_source_id for r in inputs.binding.relations.values()})
+    require(isinstance(pins, dict) and pins.keys() == sources
+            and all(isinstance(pin, str) and pin.strip() for pin in pins.values())
+            and all(not ref.snapshot_id or pins[ref.source_id] == ref.snapshot_id for ref in bound),
+            "different_scope", "执行来源或快照与口径绑定不一致。")
+
+
+def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2, *, side: str | None = None,
+                     request: ExecutionRequestV2 | None = None, release: ReleaseWrapperV2 | None = None,
+                     inputs: DefinitionGraph | None = None) -> Json:
+    checked_unit(graph)
+    if side is None:
+        side = result.replay_material.get("side")
+        require(side in ("reference", "target", "trial"), "different_scope", "执行回执缺少端点坐标。")
+    _verify_coordinates(graph, result.replay_material, request=request, side=side, release=release, inputs=inputs)
     receipt = result.assurance
     level = receipt.achieved_level
     require(receipt.numeric_mode == graph.numeric.mode, "numeric_policy", "回执数值精度与口径不同。")
@@ -122,40 +171,46 @@ def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2) -> Json:
         require(not result.full_partitions and not result.parent_operands, "scalar_only", "固定标量没有分区或操作数。")
         return parent
     parents = result.replay_material.get("parent_support")
-    require(parents is not None or graph.policy.min_group_size == 1,
-            "small_population", "缺少父级最小样本量依据。")
-    if parents is not None:
-        require(isinstance(parents, dict) and parents.keys() == graph.facts.keys() and all(
-            type(n) is int and (n >= graph.policy.min_group_size or n == 0 and receipt.verified_empty_days)
-            for n in parents.values()), "small_population", "父级支持度未达到批准的最小样本量。")
-    parent = _verified_values(graph, result.parent_operands, parent=True)
+    require(isinstance(parents, dict) and parents.keys() == graph.facts.keys(),
+            "membership_gap", "缺少各事实的独立父级计数。")
+    require(all(type(n) is int and (n >= graph.policy.min_group_size or n == 0 and receipt.verified_empty_days)
+                for n in parents.values()), "small_population", "父级支持度未达到批准的最小样本量。")
+    parent = _verified_values(graph, result.parent_operands, parents, parent=True)
     require(number(parent["value"]) == number(result.parent_total), "endpoint_mismatch",
             "独立父级操作数不能还原原值。")
     return parent
 
 
+def execution_domain(result: ExecutionResultV2) -> str:
+    keys = ("actor_domain", "release_id", "release_fingerprint", "graph_fingerprint", "purpose",
+            "scope_filters", "source_pins", "as_of", "groups")
+    material = result.replay_material
+    require(all(k in material for k in keys), "different_scope", "执行回执缺少授权、发布或筛选坐标。")
+    return digest({k: material[k] for k in keys})
+
+
 def same_execution_domain(base: ExecutionResultV2, target: ExecutionResultV2) -> None:
-    for key in ("actor_domain", "release_id", "release_fingerprint", "scope_filters", "source_pins", "as_of"):
-        require(target.replay_material.get(key) == base.replay_material.get(key),
-                "different_scope", "两端执行的授权、发布或筛选范围不同。")
+    require(execution_domain(base) == execution_domain(target),
+            "different_scope", "两端执行的授权、发布或筛选范围不同。")
 
 
-def execution_endpoint(graph: DefinitionGraph, result: ExecutionResultV2, groups: list[str]) -> Json:
+def execution_endpoint(graph: DefinitionGraph, result: ExecutionResultV2, groups: list[str], *, side: str | None = None,
+                       request: ExecutionRequestV2 | None = None, release: ReleaseWrapperV2 | None = None) -> Json:
     """Adapt *only* independent parent aggregates and the full partition.
 
     The frozen wire supports flat logical columns or separate members/operands.
     Keep the actual assurance receipt and full-partition digest. Group totals
     alone are never represented as a key-level L3 membership proof.
     """
-    parent = execution_parent(graph, result)
+    parent = execution_parent(graph, result, side=side, request=request, release=release)
     require(len(groups) == len(set(groups)) and set(groups) <= dimensions(graph),
             "different_grain", "执行维度须为不重复的已核准角色。")
     require(len(result.full_partitions) <= graph.policy.max_groups, "too_many_groups", "实收分区超过批准上限。")
     replay = result.replay_material
-    require(replay.get("groups", groups) == groups and (groups or not result.full_partitions),
+    require(replay["groups"] == groups and (groups or not result.full_partitions),
             "different_grain", "实收分区与请求维度不同。")
     partition_digest = digest(result.full_partitions)
-    require(replay.get("partition_digest", partition_digest) == partition_digest,
+    require((not groups and "partition_digest" not in replay) or replay.get("partition_digest") == partition_digest,
             "membership_gap", "分区摘要与原始完整分区不同。")
     parents = replay.get("parent_support")
     counts = dict.fromkeys(graph.facts, 0)
@@ -174,35 +229,31 @@ def execution_endpoint(graph: DefinitionGraph, result: ExecutionResultV2, groups
                     "membership_gap", "分区成员与维度坐标不一致。")
         values = row.get("operands", row.get("states", row))
         require(isinstance(values, dict), "no_state", "执行分区缺少操作数。")
-        cell = _verified_values(graph, values)
+        support = row.get("support")
+        if type(support) is int and len(counts) == 1:
+            support = {next(iter(counts)): support}
+        require(isinstance(support, dict) and support.keys() == counts.keys() and all(
+            type(n) is int and (n >= graph.policy.min_group_size or
+                                n == 0 and graph.facts[fid].missing_group == "structural_zero")
+            for fid, n in support.items()), "small_group", "事实分区样本量不足或缺少样本量证明。")
+        for fid, n in support.items():
+            counts[fid] += n
+        cell = _verified_values(graph, values, support)
         if "value" in row and ("value" not in graph.operands or values is not row):
             supplied = row["value"]
             require((supplied is None and cell["value"] is None) or
                     (type(supplied) in (int, str) and cell["value"] is not None
                      and number(supplied) == number(cell["value"])), "endpoint_mismatch", "分区原值与操作数不符。")
-        support = row.get("support")
-        if isinstance(support, dict):
-            require(support.keys() == counts.keys() and all(
-                type(n) is int and (n >= graph.policy.min_group_size or
-                                    n == 0 and graph.facts[fid].missing_group == "structural_zero")
-                for fid, n in support.items()), "small_group", "事实分区样本量不足或缺少样本量证明。")
-            for fid, n in support.items():
-                counts[fid] += n
-            support = min(support.values())
-        else:
-            require((support is None and graph.policy.min_group_size == 1)
-                    or type(support) is int and support >= graph.policy.min_group_size,
-                    "small_group", "分区样本量不足或缺少样本量证明。")
-            if parents is not None:
-                require(len(counts) == 1 and type(support) is int, "membership_gap", "缺少事实级分区计数。")
-                counts[next(iter(counts))] += support
         labels = [graph.glossary.value_label(g, v) for g, v in zip(groups, key, strict=True)]
-        cells.append({**cell, "members": list(key), "labels": labels, "support": support})
-    require(not groups or parents is None or parents == counts,
+        cells.append({**cell, "members": list(key), "labels": labels, "support": min(support.values())})
+    require(not groups or parents == counts,
             "membership_gap", "全量分区计数与独立父级计数不符。")
     receipt = result.assurance
     proof = {"plan_id": result.plan_id, "assurance": receipt.wire(), "full_partition": partition_digest,
-             "parent_support": parents}
+             "parent_support": parents, "graph_fingerprint": replay["graph_fingerprint"],
+             "domain": execution_domain(result), "side": replay["side"]}
+    # Keep the normalized evidence linked to the verified wire digest and coordinates.
+    proof["verified_cells"] = digest([proof, parent, groups, cells])
     return {"id": result.plan_id, "kind": "actual", "parent": parent, "groups": groups, "cells": cells,
             "partition": proof, "coverage": {"execution": {"complete": receipt.achieved_level != "L1"}},
             "assurance": receipt.wire(), "parent_origin": "independent_reduction"}

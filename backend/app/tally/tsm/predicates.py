@@ -224,10 +224,10 @@ def compare(atom, raw, spec):
         # A source WHERE on NULL never attempts numeric conversion.
         return None
     values = atom.constants if isinstance(atom, _Term) and atom.domain is spec else literals(atom, spec)
-    if atom.op == "is_null":
-        return raw is None
-    if atom.op == "present":
-        return raw is not None
+    if atom.op in ("is_null", "present"):
+        if raw is not None and isinstance(spec, Domain) and spec.kind == "number":
+            spec.read(raw)  # Invalid numeric material cannot establish even a presence claim.
+        return (raw is None) == (atom.op == "is_null")
     value = spec.read(raw)
     if value is None:
         return None

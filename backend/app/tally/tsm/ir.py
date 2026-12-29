@@ -15,6 +15,7 @@ from ..v2_contracts.tsm_ir import (
     OperandSpec, PhysicalBindingV2, PredicateExpr, PredicateLeaf, RuleLayer,
 )
 from .binding import Calendar
+from .evaluation import checked_unit
 from .graph import type_rule
 from .knowledge import Expression, Proposal
 from .predicates import Domain, literals
@@ -26,6 +27,7 @@ def compile_authoring(authoring: DefinitionGraph | Json) -> DefinitionGraph:
     graph = DefinitionGraph.model_validate(wire)
     require(not graph.provenance.get("replay_only") or graph.lifecycle == "draft_explore",
             "legacy_replay", "历史回放口径须重新建模后才能发布。")
+    checked_unit(graph)
     return graph
 
 
@@ -90,11 +92,11 @@ def compile_proposal(
         elif col in fact.keys:
             kind, label = "identity", f"业务键 {fact.keys.index(col) + 1}"
         elif col in proposal.axes:
-            kind, label = "dimension", f"维度 {i}"
+            kind, label = "dimension", f"维度#{i}"
         elif col in measures:
-            kind, label = "measure", f"计量项 {i}"
+            kind, label = "measure", f"字段#{i}"
         else:
-            kind, label = "attribute", f"属性 {i}"
+            kind, label = "attribute", f"属性#{i}"
         term_id = ids.setdefault(col, col if col in terms else "t_" + digest([object_id, col])[:24])
         if term_id not in terms:
             terms[term_id] = GlossaryTerm(term_id=term_id, display_name=label, kind=kind, value_kind=domain.kind)
@@ -131,7 +133,7 @@ def compile_proposal(
     link = FactBindingV2(fact_id="base", source_id=asset["source_id"], table=asset["table"],
                          snapshot_id=asset.get("snapshot_id"), day_column=fact.day, day_kind=fact.date_kind,
                          term_columns=columns, physical_types={col: asset["columns"][col] for col in columns.values()})
-    return DefinitionGraph(
+    graph = DefinitionGraph(
         lifecycle=lifecycle, object_id=object_id, owner=owner, name=proposal.name, space_id=space_id,
         unit=proposal.unit, display_format="percent" if percent else "number",
         glossary=BusinessGlossary(version=glossary.version, terms=terms),
@@ -144,3 +146,4 @@ def compile_proposal(
                                   relations=dict(relations or {}), readers=list(readers),
                                   reader_groups=list(reader_groups), uses=list(uses)),
     )
+    return compile_authoring(graph)
