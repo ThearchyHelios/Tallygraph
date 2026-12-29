@@ -19,8 +19,8 @@ from app.data import table_versions
 from app.tally.contracts import Refusal, digest
 from app.tally.tse import database
 from app.tally.tse.executor_v2 import PlanExecutor, execute_request
-from app.tally.tse.planner_v2 import build_logical_plan
-from app.tally.tse.pushdown import compile_physical_plan
+from app.tally.tse.planner_v2 import branches, build_logical_plan
+from app.tally.tse.pushdown import FactSQL, compile_physical_plan
 from app.tally.v2_contracts import (
     AggregateNode, AlignNode, DefinitionGraph, ExecutionRequestV2, FilterNode, NumericPolicy,
     PlanExecutor as PlanProtocol, PredicateExpr, TypedParam,
@@ -490,3 +490,404 @@ async def test_prompt_and_pins_cannot_bypass_masks_or_scope(tmp_path):
     with pytest.raises(Refusal) as disabled:
         await ex.run(graph(), request())
     assert disabled.value.code == "readonly_unavailable"
+
+
+# Adversarial regression cases. Positive paths and single mutations use the same
+# graph, read transaction and controls as the flagship above.
+@pytest.mark.parametrize("bad,policy,code", [
+    (0.25, None, "binary_precision"),
+    (float("inf"), dict(mode="bounded_decimal", decimal_scale=4), "not_numeric"),
+    (float("-inf"), dict(mode="bounded_decimal", decimal_scale=4), "not_numeric"),
+    ("NaN", None, "not_numeric"),
+])
+@pytest.mark.parametrize("excluded", ["population", "operand"])
+async def test_pre_population_numeric_validation(tmp_path, bad, policy, code, excluded):
+    sales = source(tmp_path)
+    definition = graph(numeric=policy)
+    if excluded == "operand":
+        definition.operands["den"].where = PredicateExpr.model_validate(leaf("channel", "eq", "ONLINE"))
+    ex = executor(sales)
+    await ex.run(definition, request())
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE orders SET amount=? WHERE id=?", (bad, 5 if excluded == "population" else 2))
+    for ref in (True, False):
+        with pytest.raises(Refusal) as rejected:
+            await ex.run(definition, request(), force_reference_engine=ref)
+        assert rejected.value.code == code
+        assert rejected.value.details["assurance"]["achieved_level"] == "L1"
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+def test_postgres_numeric_proof_sees_nonfinite_spellings_before_population(tmp_path, value):
+    definition = graph()
+    definition.binding.facts["orders"].physical_types["amount"] = "NUMERIC"
+    branch, = branches(build_logical_plan(definition, request()))
+    builder = FactSQL(definition, branch, "postgres")
+    proof = builder.source(proof=True).select(*builder.validation_counts())
+    stmt = builder.statement(proof, "sales", ["assurance"])
+    parsed = sqlglot.parse_one(stmt.sql, read="postgres")
+    params = {p.name: p.value for p in stmt.params}
+    assert not parsed.find(exp.Literal)
+    assert {"NaN", "Infinity", "-Infinity"} <= set(params.values())
+    assert {"PAID", "STORE"}.isdisjoint(params.values())
+    # The portable CAST AS TEXT + IN proof can also run on SQLite with the
+    # spellings emitted by PostgreSQL's NUMERIC output function.
+    with sqlite3.connect(source(tmp_path).database) as db:
+        assert db.execute(stmt.sql, params).fetchone() == (0, 0)
+        db.execute("UPDATE orders SET amount=? WHERE status='VOID'", (value,))
+        assert db.execute(stmt.sql, params).fetchone() == (1, 0)
+
+
+@pytest.mark.parametrize("path", ["join", "roster"])
+async def test_pre_filter_validation_also_covers_joined_and_roster_stages(tmp_path, path):
+    sales = source(tmp_path)
+    roster, snapshot = independent(tmp_path)
+    if path == "join":
+        data = graph(joins=True).wire()
+        data["binding"]["relations"]["location"]["exposed_terms"]["amount"] = "price"
+        del data["binding"]["facts"]["orders"]["term_columns"]["amount"]
+        definition = DefinitionGraph.model_validate(data)
+        ex = executor(sales)
+        with sqlite3.connect(sales.database) as db:
+            db.execute("ALTER TABLE locations ADD COLUMN price INTEGER DEFAULT 1")
+            db.execute("INSERT INTO locations VALUES ('VOID_LOCATION','WEST',0.25)")
+            db.execute("UPDATE orders SET region='VOID_LOCATION' WHERE status='VOID'")
+    else:
+        definition = graph(roster=roster)
+        ex = executor(sales, snapshot)
+        with sqlite3.connect(sales.database) as db:
+            db.execute("UPDATE orders SET amount=0.25 WHERE status='VOID'")
+    for ref in (False, True):
+        with pytest.raises(Refusal) as rejected:
+            await ex.run(definition, request(), force_reference_engine=ref)
+        assert rejected.value.code == "binary_precision"
+
+
+def _boolean_graph(physical=None):
+    data = graph().wire()
+    data["glossary"]["terms"]["flag"] = dict(term_id="flag", kind="attribute", value_kind="boolean", display_name="Flag")
+    binding = data["binding"]["facts"]["orders"]
+    binding["term_columns"]["flag"] = "active"
+    if physical:
+        binding["physical_types"] = {"active": physical}
+    data["operands"]["num"]["where"] = leaf("flag", "eq", False)
+    return DefinitionGraph.model_validate(data)
+
+
+def _compile(definition, dialect):
+    return compile_physical_plan(definition, build_logical_plan(definition, request()), dialect=dialect,
+                                 actor_domain="finance", source_pins={"sales": "sales-pin"})
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+@pytest.mark.parametrize("physical,kind,value", [
+    ("TEXT", "text", "false"), ("VARCHAR(20)", "text", "false"),
+    ("INT4", "int", 0), ("TINYINT(1)", "int", 0), ("BOOLEAN", "boolean", False),
+])
+def test_native_boolean_type_safety(dialect, physical, kind, value):
+    plan = _compile(_boolean_graph(physical), dialect)
+    assert plan.decision.engine == "sql_pushdown"
+    stmt, = plan.statements
+    parsed = sqlglot.parse_one(stmt.sql, read=dialect)
+    parameters = {p.name: p for p in stmt.params}
+    if dialect == "mysql":
+        # A native prepared statement assigns each occurrence a distinct slot.
+        # ONLY_FULL_GROUP_BY must see identical SELECT/GROUP BY expressions.
+        assert not parsed.args["group"].find(exp.Placeholder)
+    tests = [eq for eq in parsed.find_all(exp.EQ)
+             if any(c.name == "active" for c in eq.this.find_all(exp.Column))]
+    assert tests
+    for test in tests:
+        param = parameters[test.expression.name]
+        assert param.kind == kind and type(param.value) is type(value) and param.value == value
+        if kind == "text":
+            assert test.this.find(exp.Lower)
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+@pytest.mark.parametrize("physical", [None, "BIT", "UUID"])
+def test_unknown_boolean_binding_requires_explicit_reference(dialect, physical):
+    plan = _compile(_boolean_graph(physical), dialect)
+    assert plan.decision.engine == "hybrid_streaming" and "boolean" in plan.decision.fallback_reason
+    assert "SUM(" not in plan.statements[0].sql
+
+
+async def test_boolean_text_flags_case_insensitive_without_implicit_numeric_coercion(tmp_path):
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.execute("ALTER TABLE orders ADD COLUMN active TEXT")
+        db.execute("UPDATE orders SET active=CASE WHEN id=1 THEN 'FaLSe' WHEN id=3 THEN NULL ELSE 'TRUE' END")
+    ex, definition = executor(sales), _boolean_graph("TEXT")
+    result = await ex.run(definition, request())
+    equal(result, await ex.run(definition, request(), force_reference_engine=True))
+    assert result.parent_operands["num"] == "50"
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE orders SET active='0' WHERE id=5")
+    for ref in (False, True):
+        with pytest.raises(Refusal) as invalid:
+            await ex.run(definition, request(), force_reference_engine=ref)
+        assert invalid.value.code == "boolean_type"
+
+
+def _revised(mode, *, roster=None):
+    data = graph(roster=roster, controls=[] if roster else [CONTROL]).wire()
+    data["facts"]["orders"]["revision_mode"] = mode
+    data["binding"]["facts"]["orders"].update(revision_column="revision")
+    if mode == "latest":
+        data["binding"]["facts"]["orders"].update(cancelled_column="cancelled")
+    return DefinitionGraph.model_validate(data)
+
+
+@pytest.mark.parametrize("level", ["L2", "L3"])
+async def test_latest_tie_survives_cancellation_only_to_refuse_it(tmp_path, level):
+    sales = source(tmp_path)
+    roster, snapshot = independent(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.execute("ALTER TABLE orders ADD COLUMN revision INTEGER DEFAULT 1")
+        db.execute("ALTER TABLE orders ADD COLUMN cancelled INTEGER DEFAULT 0")
+        db.execute("UPDATE orders SET revision=2 WHERE id=5")
+        db.execute("INSERT INTO orders VALUES (?,5,'WEST','ONLINE','VOID',999,1,1,1)", (FRIDAY,))
+    ex = executor(sales, snapshot) if level == "L3" else executor(sales)
+    definition = _revised("latest", roster=roster if level == "L3" else None)
+    assert (await ex.run(definition, request())).assurance.achieved_level == level
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE orders SET revision=2 WHERE cancelled=1")
+    for ref in (False, True):
+        with pytest.raises(Refusal) as rejected:
+            await ex.run(definition, request(), force_reference_engine=ref)
+        assert rejected.value.code == "revision_conflict"
+        receipt = rejected.value.details["assurance"]
+        assert receipt["achieved_level"] == "L1" and receipt["duplicate_keys_count"] == 1
+
+
+def _text_key_graph(sales, kind, ids, *, roster=None, numeric=None):
+    with sqlite3.connect(sales.database) as db:
+        db.execute("ALTER TABLE orders ADD COLUMN business_key TEXT")
+        db.executemany("UPDATE orders SET business_key=? WHERE id=?", [(v, i+1) for i, v in enumerate(ids)])
+    data = graph(roster=roster, controls=[] if roster else [CONTROL], numeric=numeric).wire()
+    data["glossary"]["terms"]["id"]["value_kind"] = kind
+    data["binding"]["facts"]["orders"]["term_columns"]["id"] = "business_key"
+    return DefinitionGraph.model_validate(data)
+
+
+@pytest.mark.parametrize("kind", ["identity", "code", "text", "number"])
+@pytest.mark.parametrize("level", ["L2", "L3"])
+async def test_grain_and_roster_obey_the_group_key_domain(tmp_path, kind, level):
+    sales = source(tmp_path, rows=FACTS[:2])
+    roster, snapshot = independent(tmp_path, ["01", "1"])
+    definition = _text_key_graph(sales, kind, ["01", "1"], roster=roster if level == "L3" else None)
+    ex = executor(sales, snapshot) if level == "L3" else executor(sales)
+    req = request(groups=["id"], display=None)
+    if kind == "number":
+        for ref in (False, True):
+            with pytest.raises(Refusal) as duplicate:
+                await ex.run(definition, req, force_reference_engine=ref)
+            assert duplicate.value.details["assurance"]["duplicate_keys_count"] == (2 if level == "L3" else 1)
+    else:
+        result = await ex.run(definition, req)
+        equal(result, await ex.run(definition, req, force_reference_engine=True))
+        assert [row["id"] for row in result.full_partitions] == ["01", "1"]
+
+
+@pytest.mark.parametrize("kind", ["number", "identity"])
+async def test_l3_anti_join_canonicalizes_but_seals_original_roster(tmp_path, kind):
+    sales = source(tmp_path, rows=FACTS[:2])
+    roster, snapshot = independent(tmp_path, ["02", "10"])
+    definition = _text_key_graph(sales, kind, ["2", "10"], roster=roster)
+    ex, req = executor(sales, snapshot), request(groups=["id"], display=None)
+    if kind == "number":
+        result = await ex.run(definition, req)
+        equal(result, await ex.run(definition, req, force_reference_engine=True))
+        assert result.assurance.achieved_level == "L3"
+        assert [row["id"] for row in result.full_partitions] == ["10", "2"]
+    else:
+        with pytest.raises(Refusal) as err:
+            await ex.run(definition, req)
+        receipt = err.value.details["assurance"]
+        assert receipt["missing_keys_count"] == receipt["extra_keys_count"] == 1
+
+
+@pytest.mark.parametrize("kind,expected", [("number", ["1"]), ("code", ["01", "1"])])
+async def test_physical_grouping_uses_logical_key_equivalence(tmp_path, kind, expected):
+    sales = source(tmp_path, rows=FACTS[:2])
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE orders SET region=CASE WHEN id=1 THEN '01' ELSE '1' END")
+    data = graph().wire()
+    data["glossary"]["terms"]["region"]["value_kind"] = kind
+    ex, definition, req = executor(sales), DefinitionGraph.model_validate(data), request(display=None)
+    result = await ex.run(definition, req)
+    equal(result, await ex.run(definition, req, force_reference_engine=True))
+    assert [row["region"] for row in result.full_partitions] == expected
+
+
+async def test_l3_numeric_keys_share_ingest_rounding_with_grouping(tmp_path):
+    sales = source(tmp_path, rows=FACTS[:2])
+    roster, snapshot = independent(tmp_path, ["01.23440", "10.0000"])
+    definition = _text_key_graph(sales, "number", ["1.23444", "10"], roster=roster,
+                                 numeric=dict(mode="bounded_decimal", decimal_scale=4))
+    ex, req = executor(sales, snapshot), request(groups=["id"], display=None)
+    result = await ex.run(definition, req)
+    equal(result, await ex.run(definition, req, force_reference_engine=True))
+    assert {row["id"] for row in result.full_partitions} == {"1543/1250", "10"}
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE orders SET business_key='1.23443' WHERE id=2")
+    with pytest.raises(Refusal) as rejected:
+        await ex.run(definition, req)
+    assert rejected.value.details["assurance"]["duplicate_keys_count"] == 1
+
+
+async def test_roster_obligation_overrules_a_zero_control_on_a_missing_day(tmp_path):
+    sales = source(tmp_path)
+    roster, snapshot = independent(tmp_path)
+    with sqlite3.connect(snapshot.database) as db:
+        db.execute("INSERT INTO roster VALUES ('2026-01-03', '7')")
+    with open(snapshot.database, "rb") as handle:
+        snapshot.expected_sha256 = roster["content_digest"] = hashlib.file_digest(handle, "sha256").hexdigest()
+    weekend = request(period=dict(start=FRIDAY, end="2026-01-05"))
+    with pytest.raises(Refusal) as error:
+        await executor(sales, snapshot).run(graph(roster=roster), weekend)
+    receipt = error.value.details["assurance"]
+    assert receipt["verified_empty_days"] == ["2026-01-04"]
+    assert receipt["missing_days"] == ["2026-01-03"]
+    assert receipt["missing_keys_count"] == 1
+
+
+@pytest.mark.parametrize("table", [None, "orders", "main.orders"])
+async def test_fact_day_cannot_certify_its_own_closure(tmp_path, table):
+    ex = executor(source(tmp_path))
+    self_control = dict(fact_id="orders", source_id="sales", table=table, watermark_column="day")
+    with pytest.raises(Refusal) as err:
+        await ex.run(graph(controls=[self_control]), request())
+    assert err.value.code == "invalid_control"
+
+
+async def test_dedicated_closure_on_fact_must_cover_the_exclusive_end(tmp_path):
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.execute("ALTER TABLE orders ADD COLUMN closed TEXT DEFAULT '2026-01-03T00:00:00Z'")
+    control = dict(fact_id="orders", source_id="sales", watermark_column="closed")
+    ex, definition = executor(sales), graph(controls=[control])
+    assert (await ex.run(definition, request())).assurance.achieved_level == "L2"
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE orders SET closed='2026-01-02T23:59:59.999999999Z'")
+    with pytest.raises(Refusal) as err:
+        await ex.run(definition, request())
+    assert err.value.code == "open_watermark"
+
+
+@pytest.mark.parametrize("as_of,closure", [
+    (None, "2999-01-01T00:00:00Z"),
+    ("2026-01-03T01:00:00Z", "2026-01-03T01:00:00.000000001Z"),
+])
+async def test_watermark_must_be_known_at_dispatch_or_explicit_as_of(tmp_path, as_of, closure):
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.execute("ALTER TABLE orders ADD COLUMN knowledge TEXT DEFAULT '2026-01-02T12:00:00Z'")
+    definition = graph(controls=[WATERMARK])
+    definition.binding.facts["orders"].known_at_column = "knowledge"
+    ex = executor(sales)
+    assert (await ex.run(definition, request(as_of=as_of))).assurance.achieved_level == "L2"
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE batches SET closed_at=?", (closure,))
+    with pytest.raises(Refusal) as err:
+        await ex.run(definition, request(as_of=as_of))
+    assert err.value.code == "open_watermark"
+
+
+@pytest.mark.parametrize("scale", [15, 17, 18])
+async def test_high_decimal_scale_falls_back_before_sqlite_integer_overflow(tmp_path, scale):
+    sales = source(tmp_path, rows=[(1, "EAST", "ONLINE", "PAID", 98765.125, 1)], data_type="REAL")
+    definition = graph(numeric=dict(mode="bounded_decimal", decimal_scale=scale))
+    ex = executor(sales)
+    result = await ex.run(definition, request())
+    decision = result.replay_material["decision"]
+    assert decision["engine"] == "hybrid_streaming" and "scale" in decision["fallback_reason"]
+    reference = await ex.run(definition, request(), force_reference_engine=True)
+    assert result.parent_operands == reference.parent_operands == dict(num="790121/8", den="790121/8")
+
+
+@pytest.mark.parametrize("broken", [0, 1, 3, 2.5, None])
+async def test_increments_require_gap_free_positive_sequence_before_p(tmp_path, broken):
+    sales = source(tmp_path)
+    definition = _revised("increments")
+    with sqlite3.connect(sales.database) as db:
+        db.execute("ALTER TABLE orders ADD COLUMN revision INTEGER DEFAULT 1")
+        db.execute("INSERT INTO orders VALUES (?,5,'WEST','ONLINE','VOID',999,1,2)", (FRIDAY,))
+        db.execute("UPDATE totals SET n=7 WHERE d=?", (FRIDAY,))
+    ex = executor(sales)
+    assert (await ex.run(definition, request())).assurance.achieved_level == "L2"
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE orders SET revision=? WHERE revision=2", (broken,))
+    for ref in (False, True):
+        with pytest.raises(Refusal) as err:
+            await ex.run(definition, request(), force_reference_engine=ref)
+        assert err.value.code == "revision_sequence"
+
+
+def test_increments_cannot_claim_l3_from_one_key_per_grain(tmp_path):
+    ref, _ = independent(tmp_path)
+    with pytest.raises(Refusal) as err:
+        build_logical_plan(_revised("increments", roster=ref), request())
+    assert err.value.code == "roster_grain"
+
+
+@pytest.mark.parametrize("level", ["L2", "L3"])
+async def test_failed_dated_control_retains_confirmed_and_unexplained_empty_days(tmp_path, level):
+    sales = source(tmp_path)
+    roster, snapshot = independent(tmp_path)
+    ex = executor(sales, snapshot) if level == "L3" else executor(sales)
+    definition = graph(roster=roster if level == "L3" else None)
+    weekend = request(period=dict(start=FRIDAY, end="2026-01-05"))
+    assert len((await ex.run(definition, weekend)).assurance.verified_empty_days) == 2
+    with sqlite3.connect(sales.database) as db:
+        db.execute("DELETE FROM totals WHERE d='2026-01-04'")
+    with pytest.raises(Refusal) as err:
+        await ex.run(definition, weekend)
+    receipt = err.value.details["assurance"]
+    assert receipt["verified_empty_days"] == ["2026-01-03"]
+    assert receipt["missing_days"] == ["2026-01-04"]
+    assert receipt["achieved_level"] == "L1"
+
+
+@pytest.mark.parametrize("physical,family", [
+    ("INT2", "number"), ("INT4", "number"), ("INT8", "number"), ("UUID", "text"),
+    ("BPCHAR(8)", "text"), ("CHARACTER(24)", "text"), ("MONEY", "number"), ("TIME(6)", "text"),
+    ("DEC(16,4)", "number"), ("FIXED(12,2) UNSIGNED", "number"),
+])
+def test_storage_aliases_match_tsm(physical, family):
+    assert database.storage(physical) == family
+    if family == "number":
+        assert database._wire(Decimal("1.25"), physical, "postgres") == "1.25"
+
+
+@pytest.mark.parametrize("declared,reflected", [
+    ("INT2", "SMALLINT"), ("INT4", "INTEGER"), ("INT8", "BIGINT"), ("BPCHAR(7)", "CHAR(7)"),
+    ("CHARACTER(7)", "CHAR(7)"), ("DEC(12,4)", "DECIMAL(12, 4)"), ("FIXED(12,4)", "DECIMAL(12,4)"),
+])
+def test_storage_aliases_verify_without_losing_declared_width(declared, reflected):
+    assert database._normalized(declared) == database._normalized(reflected)
+    assert database._normalized(declared) != database._normalized("DECIMAL(12,2)")
+
+
+@pytest.mark.parametrize("reference", [False, True])
+def test_postgres_money_decodes_as_numeric_before_sql_or_reference_math(reference):
+    definition = graph()
+    definition.binding.facts["orders"].physical_types["amount"] = "MONEY"
+    plan = compile_physical_plan(definition, build_logical_plan(definition, request()), dialect="postgres",
+                                 actor_domain="finance", source_pins={"sales": "v"}, force_reference_engine=reference)
+    query = sqlglot.parse_one(plan.statements[0].sql, read="postgres")
+    assert any(c.this.name == "amount" and c.to.is_type(exp.DataType.Type.DECIMAL)
+               for c in query.find_all(exp.Cast))
+
+
+@pytest.mark.parametrize("rounding,expected", [("HALF_UP", "-1.235"), ("HALF_EVEN", "-1.234")])
+def test_decimal_ties_ignore_process_decimal_traps(rounding, expected):
+    from decimal import Inexact, Rounded, localcontext
+    from app.tally.tse.aggregate import ingest_numeric
+
+    policy = NumericPolicy(mode="bounded_decimal", decimal_scale=3, rounding=rounding)
+    with localcontext() as ctx:
+        ctx.prec = 3
+        ctx.traps[Inexact] = ctx.traps[Rounded] = True
+        assert ingest_numeric(-1.2345, policy) == Fraction(expected)
+        assert ingest_numeric("1/3", policy) == Fraction("0.333")

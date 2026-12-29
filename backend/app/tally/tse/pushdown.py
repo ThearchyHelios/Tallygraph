@@ -17,6 +17,7 @@ from ..v2_contracts import (
 from .calendar import cut, instant_key
 from .planner_v2 import Branch, branches, verify_logical_plan
 from .planning import v2_source_requirements
+from .projection import boolean_encoding, integer_type, storage
 
 Dialect = Literal["sqlite", "postgres", "mysql", "oracle"]
 _TABLE = TypeAdapter(Table)
@@ -111,6 +112,18 @@ class SQL:
         # Guard only the complete tree. Guarding leaves would turn NOT UNKNOWN into TRUE.
         return choose(expression, self.bind(1), self.bind(0)).eq(self.bind(1))
 
+    def key(self, value, kind):
+        """Use one equivalence relation for revision partitions, assurance and GROUP BY."""
+        if self.dialect == "sqlite":
+            if kind == "number":
+                # Canonical exact text has no SQLite integer width or REAL rounding.
+                return func("TG_KEY_NUM", value)
+            if kind == "boolean":
+                return func("TG_KEY_BOOL", value)
+        if kind in {"text", "code", "identity"}:
+            return self.text(value)
+        return value
+
 
 class FactSQL(SQL):
     def __init__(self, graph: DefinitionGraph, branch: Branch, dialect: Dialect):
@@ -154,15 +167,95 @@ class FactSQL(SQL):
         return day, sql.and_(clock >= boundary(period.start), clock < boundary(period.end))
 
     def term(self, term):
-        value = self.fields[term].copy()
+        value = self.source_value(term)
         kind = self.graph.glossary.terms[term].value_kind
         if kind == "number" and self.dialect == "sqlite":
             return func("TG_NUM", value)
-        if kind == "boolean" and self.dialect == "sqlite":
-            return func("TG_BOOL", value)
+        if kind == "boolean":
+            return self.boolean_column(value, self.binding.term_columns.get(term))
         if kind in {"text", "code", "identity"}:
             return self.text(value)
         return value
+
+    def source_value(self, term):
+        """PostgreSQL MONEY has locale-formatted driver output. Decode it losslessly in SQL."""
+        value = self.fields[term].copy()
+        if (self.dialect == "postgres" and self.graph.glossary.terms[term].value_kind == "number"
+                and self.physical(term).upper() == "MONEY"):
+            return sql.cast(value, "DECIMAL")
+        return value
+
+    def physical(self, term):
+        return self.binding.physical_types.get(self.binding.term_columns.get(term), "")
+
+    def boolean_column(self, value, column):
+        if self.dialect == "sqlite":
+            return func("TG_BOOL", value)
+        encoding = boolean_encoding(self.binding.physical_types.get(column))
+        require(encoding, "boolean_type", "布尔字段缺少可核验的物理类型。")
+        return self.text(func("LOWER", value)) if encoding == "text" else value
+
+    def boolean_param(self, column, value):
+        encoding = "int" if self.dialect == "sqlite" else boolean_encoding(self.binding.physical_types.get(column))
+        require(encoding, "boolean_type", "布尔字段缺少可核验的物理类型。")
+        return self.bind({"boolean": value, "int": int(value), "text": str(value).lower()}[encoding])
+
+    def group_key(self, term):
+        kind = self.graph.glossary.terms[term].value_kind
+        if self.dialect == "sqlite" or kind in {"identity", "code", "text"}:
+            return self.key(self.fields[term], kind)
+        return self.term(term)
+
+    def grain_keys(self):
+        return [self.group_key(t) for t in self.fact.grain_terms]
+
+    def needs_key_stream(self):
+        """Native equality cannot implement decimal-text parsing or policy rounding."""
+        if self.dialect == "sqlite":
+            return False  # TG_KEY_* already uses the exact ingest functions
+        for term in self.fact.grain_terms:
+            kind = self.graph.glossary.terms[term].value_kind
+            physical = self.physical(term)
+            if kind == "boolean" and not boolean_encoding(physical):
+                return True
+            if kind == "number":
+                if self.graph.numeric.mode == "bounded_decimal":
+                    if not integer_type(physical):
+                        return True
+                elif physical and storage(physical) == "text":
+                    return True
+        return False
+
+    def validation_counts(self):
+        """Force checks on all effective inputs before P, even if no operand uses that row.
+
+        An aggregate over the unfiltered grain cannot be optimized away like an
+        unused projection in a subquery. SQLite uses the same parser as reference
+        ingest. PostgreSQL NUMERIC admits non-finite values and even NaN = NaN.
+        """
+        numeric, flags = [], []
+        for term in sorted(set(self.detail_terms()) | set(self.fact.grain_terms)):
+            kind = self.graph.glossary.terms[term].value_kind
+            raw = self.fields[term]
+            if kind == "number":
+                if self.dialect == "sqlite":
+                    numeric.append(func("TG_VALIDATE_NUM", raw).eq(self.bind(0)))
+                elif self.dialect == "postgres":
+                    numeric.append(sql.In(this=sql.cast(raw, "TEXT"),
+                                          expressions=[self.bind(v) for v in ("NaN", "Infinity", "-Infinity")]))
+            elif kind == "boolean":
+                if self.dialect != "sqlite" and not boolean_encoding(self.physical(term)):
+                    continue  # unknown native representations use exact streaming
+                col = self.binding.term_columns.get(term)
+                allowed = [self.boolean_param(col, v) for v in (False, True)]
+                flags.append(negate(sql.In(this=self.term(term), expressions=allowed)))
+
+        def violations(tests):
+            if not tests:
+                return self.bind(0)
+            return sql.Count(this=choose(sql.or_(*tests), self.bind(1)))
+
+        return violations(numeric), violations(flags)
 
     def predicate(self, expr):
         if expr.op == "not":
@@ -177,6 +270,11 @@ class FactSQL(SQL):
             return negate(test) if atom.op == "present" else test
         kind = self.graph.glossary.terms[atom.term_id].value_kind
         op = atom.op if atom.op in _COMPARE else "eq"
+
+        def param(value):
+            if kind == "boolean":
+                return self.boolean_param(self.binding.term_columns.get(atom.term_id), value)
+            return self.bind(value, "date" if kind == "date" else "text")
 
         def comparison(value):
             left = column.copy()
@@ -198,19 +296,18 @@ class FactSQL(SQL):
                     else:
                         right = parameter
             else:
-                right = self.bind(value, kind if kind in {"date", "boolean"} else "text")
+                right = param(value)
             return _COMPARE[op](this=left, expression=right)
 
         if atom.op in {"in", "not_in"}:
             if kind == "number":
                 test = sql.or_(*(comparison(value) for value in atom.values))
             else:
-                test = sql.In(this=column, expressions=[self.bind(v, kind if kind in {"date", "boolean"} else "text")
-                                                        for v in atom.values])
+                test = sql.In(this=column, expressions=[param(v) for v in atom.values])
             return negate(test) if atom.op == "not_in" else test
         return comparison(atom.values[0])
 
-    def source(self, *, joins=False, proof=False):
+    def source(self, *, joins=False, proof=False, before_cancellation=False):
         """The same revision and period population feeds proofs and observations."""
         binding, scan = self.binding, self.branch.scan
         source = self.table(binding.table)
@@ -235,11 +332,12 @@ class FactSQL(SQL):
             value = instant_key(at, self.graph.binding.calendar) if self.dialect == "sqlite" else at.isoformat()
             where.append(known <= self.bind(value, "timestamp"))
         if self.fact.revision_mode == "latest":
-            # Retain ties for the pre-P duplicate check.
+            # DENSE_RANK keeps every tied winner for the separate pre-cancel proof.
             rank = sql.Window(this=sql.DenseRank(), partition_by=[
-                self.fields[self.fact.day_term], *(self.fields[k] for k in self.fact.grain_terms)],
+                self.fields[self.fact.day_term], *self.grain_keys()],
                 order=sql.Order(expressions=[self.col(binding.revision_column).desc()]))
             projected = {binding.term_columns[t] for t in scan.projected_terms}
+            projected.add(binding.revision_column)
             projected.update(k for _, edge in self.edges for k, _ in edge.join_keys)
             if binding.cancelled_column:
                 projected.add(binding.cancelled_column)
@@ -247,8 +345,9 @@ class FactSQL(SQL):
                              rank.as_("tg_revision_rank", quoted=True)).from_(source).where(*where)
             source = sub.subquery(sql.to_identifier("f", quoted=True))
             where = [sql.column("tg_revision_rank", table="f", quoted=True).eq(self.bind(1))]
-            if binding.cancelled_column:
-                where.append(self.col(binding.cancelled_column).eq(self.bind(False)))
+            if binding.cancelled_column and not before_cancellation:
+                col = binding.cancelled_column
+                where.append(self.boolean_column(self.col(col), col).eq(self.boolean_param(col, False)))
         query = sql.select().from_(source)
         if joins:
             for alias, edge in self.edges:
@@ -301,7 +400,11 @@ class FactSQL(SQL):
             both = levels[0].union(levels[1], distinct=False).subquery(sql.to_identifier("levels", quoted=True))
             query = query.join(both, join_type="CROSS")
             level = sql.column("lvl", table="levels", quoted=True)
-            keys = [level, *(choose(level.eq(self.bind(1)), self.term(t)) for t in node.group_terms)]
+            # MySQL native prepared statements assign different parameter slots
+            # to SELECT and GROUP BY occurrences. Test the 0/1 level directly
+            # there so ONLY_FULL_GROUP_BY recognizes the identical expression.
+            child = level if self.dialect == "mysql" else level.eq(self.bind(1))
+            keys = [level, *(choose(child, self.group_key(t)) for t in node.group_terms)]
             query = query.group_by(*keys)
         values = [v for spec in node.accumulators for v in self.accumulator(spec)]
         return query.select(*keys, sql.Count(this=sql.Star()), *values)
@@ -321,8 +424,11 @@ class FactSQL(SQL):
         return sorted(terms)
 
     def compile(self, *, reference=False):
+        if self.fact.revision_mode in {"latest", "increments"}:
+            require(not self.needs_key_stream(), "revision_grain",
+                    "修订键必须能在来源端无损分组，请绑定已规范化的业务键或生效视图。")
         if reference:
-            fields = [self.fields[t] for t in self.detail_terms()] or [self.bind(1)]
+            fields = [self.source_value(t) for t in self.detail_terms()] or [self.bind(1)]
             query = self.source(joins=True).select(*fields)
             nodes = [self.branch.scan.node_id, *(j.node_id for j in self.branch.joins)]
         else:
@@ -330,17 +436,22 @@ class FactSQL(SQL):
         return self.statement(query, self.branch.scan.source_id, nodes)
 
 
-def _streaming_reason(graph, dialect):
+def _streaming_reason(graph, dialect, paths):
+    if dialect == "sqlite" and (graph.numeric.decimal_scale or 0) >= 15:
+        return "SQLite decimal scale >= 15 risks scaled integer overflow"
     if any(op.op == "latest" for op in graph.operands.values()):
         return "latest requires an exact tie check"
     if dialect != "sqlite" and graph.numeric.mode == "bounded_decimal":
         # Native ROUND(float) is neither portable nor an implementation of Decimal.quantize.
         return "driver decimal quantization before predicates"
-    for binding in graph.binding.facts.values():
-        if any(graph.glossary.terms[t].value_kind == "number" and
-               binding.physical_types.get(col, "").upper().startswith(("TEXT", "CHAR", "VARCHAR"))
-               for t, col in binding.term_columns.items() if t in graph.glossary.terms):
-            return "lossless decimal text"
+    for path in paths:
+        builder = FactSQL(graph, path, dialect)
+        for term in sorted(set(builder.detail_terms()) | set(builder.fact.grain_terms)):
+            kind, physical = graph.glossary.terms[term].value_kind, builder.physical(term)
+            if dialect != "sqlite" and kind == "boolean" and not boolean_encoding(physical):
+                return "boolean physical encoding requires exact streaming"
+            if kind == "number" and physical and graph.numeric.mode == "strict_exact" and storage(physical) == "text":
+                return "lossless decimal text"
     return None
 
 
@@ -352,8 +463,9 @@ def compile_physical_plan(graph: DefinitionGraph, logical: LogicalPlan, *, diale
     require(expected.keys() == source_pins.keys(), "source_changed", "事实或完整性依据的来源向量不符。")
     require(all(not pin or pin == source_pins[sid] for sid, pin in expected.items()),
             "snapshot_changed", "事实或独立清单快照不符。")
-    reason = "explicit exact reference" if force_reference_engine else _streaming_reason(graph, dialect)
-    statements = [FactSQL(graph, b, dialect).compile(reference=bool(reason)) for b in branches(logical)]
+    paths = branches(logical)
+    reason = "explicit exact reference" if force_reference_engine else _streaming_reason(graph, dialect, paths)
+    statements = [FactSQL(graph, b, dialect).compile(reference=bool(reason)) for b in paths]
     pushed = [nid for statement in statements for nid in statement.node_ids]
     decision = PushdownDecision(
         engine=("python_exact_ref" if force_reference_engine else "hybrid_streaming") if reason else "sql_pushdown",

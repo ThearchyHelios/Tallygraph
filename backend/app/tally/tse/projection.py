@@ -1,9 +1,10 @@
 """Compile a typed, pinned source projection. Business SQL has no caller-supplied fragments."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import UTC
-import re
+from functools import lru_cache
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -20,17 +21,44 @@ Link = FactBinding | EvidenceBinding
 _identifier = TypeAdapter(Column)
 
 
+@lru_cache(maxsize=256)
 def storage(physical):
     """Driver aliases absent from older semantic declarations. TIME is never a date."""
     if isinstance(physical, str):
         spec = " ".join(physical.upper().split())
-        if spec in {"INT2", "INT4", "INT8"}:
+        if spec == "MONEY" or re.fullmatch(
+            r"INT[248](?:\(\d+\))?(?: UNSIGNED)?|(?:DEC|FIXED)(?:\(\d+(?:, *-?\d+)?\))?(?: UNSIGNED)?", spec
+        ):
             return "number"
         if re.fullmatch(r"TIMESTAMP\([7-9]\)(?: WITH(?:OUT)? TIME ZONE)?", spec):
             return "timestamp"
-        if re.fullmatch(r"UUID|BPCHAR(?:\(\d+\))?|TIME(?:\([0-9]\))?(?: WITH(?:OUT)? TIME ZONE)?", spec):
+        if re.fullmatch(r"UUID|(?:BPCHAR|CHARACTER)(?:\(\d+(?: CHAR| BYTE)?\))?|"
+                        r"TIME(?:\([0-6]\))?(?: WITH(?:OUT)? TIME ZONE)?", spec):
             return "text"
     return semantic_storage(physical)
+
+
+def integer_type(physical: str | None) -> bool:
+    spec = " ".join((physical or "").upper().split())
+    return bool(re.fullmatch(r"(?:INT[248]?|INTEGER|SMALLINT|BIGINT|TINYINT|MEDIUMINT)"
+                             r"(?:\(\d+\))?(?: UNSIGNED)?", spec))
+
+
+def boolean_encoding(physical: str | None) -> str | None:
+    """Only compile booleans when the release fixes an unambiguous physical encoding."""
+    spec = " ".join((physical or "").upper().split())
+    if spec in {"BOOLEAN", "BOOL"}:
+        return "boolean"
+    if integer_type(spec):
+        return "int"
+    try:
+        if spec and storage(spec) == "text" and spec != "UUID" and not spec.startswith("TIME"):
+            return "text"
+    except Refusal:
+        # Compilation may choose the reference evaluator. Dispatch still has to
+        # verify the live column against the storage whitelist before reading it.
+        return None
+    return None
 
 
 def columns(link: Link) -> list[str]:

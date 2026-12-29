@@ -130,6 +130,16 @@ def materialize(model: ModelRevision, fact_id: str, link: FactBinding, records: 
     return collected
 
 
+def boolean_value(value):
+    if type(value) is bool:
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    raise Refusal("boolean_type", "布尔字段只接受布尔值、整数 0/1 或 true/false 文本。")
+
+
 def normalized_value(value, kind, numeric):
     """Reference ingest is deliberately independent of SQL comparisons and aggregation."""
     from .aggregate import ingest_numeric
@@ -140,8 +150,7 @@ def normalized_value(value, kind, numeric):
         return ingest_numeric(value, numeric)
     pred.reject_float(value)
     if kind == "boolean":
-        require(value in (True, False, "true", "false"), "boolean_type", "无效的布尔值。")
-        return value in (True, "true")
+        return boolean_value(value)
     if kind == "date":
         try:
             require(type(value) is date or type(value) is str and date.fromisoformat(value).isoformat() == value,

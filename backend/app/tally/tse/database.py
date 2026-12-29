@@ -294,8 +294,12 @@ async def verify_table(batch, table, required, *, declared=None, numeric=None, a
 
 def _normalized(t):
     t = "".join(t.upper().split())
-    return {"INT": "INTEGER", "INT4": "INTEGER", "INT8": "BIGINT",
-            "FLOAT8": "DOUBLEPRECISION", "DOUBLE": "DOUBLEPRECISION"}.get(t, t)
+    name, paren, suffix = t.partition("(")
+    aliases = {"INT": "INTEGER", "INT2": "SMALLINT", "INT4": "INTEGER", "INT8": "BIGINT",
+               "FLOAT8": "DOUBLEPRECISION", "DOUBLE": "DOUBLEPRECISION", "BOOL": "BOOLEAN",
+               "BPCHAR": "CHAR", "CHARACTER": "CHAR", "CHARACTERVARYING": "VARCHAR",
+               "DEC": "DECIMAL", "FIXED": "DECIMAL"}
+    return aliases.get(name, name) + paren + suffix
 
 
 async def register_v2_functions(batch, graph):
@@ -303,6 +307,8 @@ async def register_v2_functions(batch, graph):
     from functools import lru_cache
     from .aggregate import ingest_numeric
     from .calendar import cut, instant_key
+    from .facts import boolean_value
+    from ..contracts import exact
 
     conn = batch.checked_connection(batch.source.id, "sqlite")
     driver = await engine._driver(conn)
@@ -321,9 +327,10 @@ async def register_v2_functions(batch, graph):
         right = number(literal) * scale
         return int(value > right) - int(value < right)
 
-    def boolean(raw):
-        require(raw in (0, 1, "true", "false"), "boolean_type", "布尔字段的取值不合法。")
-        return int(raw in (1, "true"))
+    def validate_number(raw):
+        if type(raw) is not int:
+            ingest_numeric(raw, graph.numeric)
+        return 1
 
     def closure(raw):
         if isinstance(raw, str) and len(raw) == 10:
@@ -343,7 +350,10 @@ async def register_v2_functions(batch, graph):
         return lru_cache(maxsize=2048, typed=True)(call)
 
     for name, size, function in (
-        ("tg_num", 1, numeric), ("tg_cmp", 2, compare), ("tg_bool", 1, boolean),
+        ("tg_num", 1, numeric), ("tg_cmp", 2, compare), ("tg_bool", 1, boolean_value),
+        ("tg_validate_num", 1, validate_number),
+        ("tg_key_num", 1, lambda raw: exact(ingest_numeric(raw, graph.numeric))),
+        ("tg_key_bool", 1, lambda raw: str(boolean_value(raw)).lower()),
         ("tg_instant", 1, lambda raw: locate(raw, "instant", cal)[0].isoformat()),
         ("tg_local_time", 1, lambda raw: locate(raw, "local_time", cal)[0].isoformat()),
         ("tg_known", 1, lambda raw: instant_key(raw, cal, offset=True)),

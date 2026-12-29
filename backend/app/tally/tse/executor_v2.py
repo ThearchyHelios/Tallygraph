@@ -51,7 +51,7 @@ def _empty(branch):
     return 0, {op.operand_id: Fraction() for op in branch.aggregate.accumulators}
 
 
-def _native_key(graph, terms, raw, scale):
+def _native_key(graph, terms, raw):
     values = []
     for term, value in zip(terms, raw, strict=True):
         kind = graph.glossary.terms[term].value_kind
@@ -59,9 +59,9 @@ def _native_key(graph, terms, raw, scale):
             value = value.decode("utf-8")
         if value is not None:
             if kind == "number":
-                value = number(value) / scale
+                value = number(value)
             elif kind == "boolean":
-                value = bool(value)
+                value = facts.boolean_value(value)
         values.append(value)
     return facts.group_key(values)
 
@@ -74,7 +74,7 @@ async def _pushed(graph, branch, cursor, dialect):
     async for row in cursor:
         require(len(row) == width + 1 + 4 * len(node.accumulators), "invalid_shape", "聚合列数不符。")
         require(not groups or row[0] in (0, 1), "invalid_shape", "分区标记无效。")
-        key = _native_key(graph, groups, row[1:width], scale) if groups and row[0] else None
+        key = _native_key(graph, groups, row[1:width]) if groups and row[0] else None
         require(key not in cells, "partition_gap", "重复分区。")
         values = {}
         for i, spec in enumerate(node.accumulators):
@@ -205,7 +205,7 @@ class PlanExecutor:
                                      source_pins=self.source_pins, actor_domain=self.actor_domain,
                                      force_reference_engine=physical.decision.engine == "python_exact_ref")
         require(plan == physical, "projection_changed", "派发计划或参数已发生变化。")
-        failures = []
+        failures = {}
         try:
             async with asyncio.timeout(timeout_s), AsyncExitStack() as stack:
                 batches = {}
@@ -213,8 +213,8 @@ class PlanExecutor:
                     batch = await stack.enter_async_context(ro.batch(source, timeout_s))
                     batches[sid] = batch
                     if ro.dialect(source) == "sqlite":
-                        failures.append(await database.register_v2_functions(batch, graph))
-                dispatch = reader.V2Dispatch(batches, query_budget)
+                        failures[sid] = await database.register_v2_functions(batch, graph)
+                dispatch = reader.V2Dispatch(batches, query_budget, failures)
                 builders = [FactSQL(graph, path, plan.decision.dialect) for path in branches(plan.logical)]
                 for builder in builders:
                     await _prepare(builder, dispatch)
@@ -232,9 +232,6 @@ class PlanExecutor:
         except engine.SnapshotTampered:
             raise Refusal("snapshot_changed", "快照完整性核验失败。") from None
         except (SQLAlchemyError, ro.ReadUnavailable, SqlRejected, OSError, ValueError, OverflowError):
-            for errors in failures:
-                if errors:
-                    raise errors[0] from None
             raise Refusal("read_unavailable", "未能完成只读事务或精确计算。") from None
         groups = builders[0].branch.aggregate.group_terms
         total, operands, rows, supports = rollup.align_v2(graph, reduced, groups, dispatch.raw_counts)

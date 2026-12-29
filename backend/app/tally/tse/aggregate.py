@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
+from decimal import Context, Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
 from fractions import Fraction
 from typing import Any
 
@@ -21,8 +21,9 @@ def ingest_numeric(raw: Any, policy: NumericPolicy) -> Fraction:
         reject_float(raw)
         return number(raw)
     value = number(raw)  # validates range and finiteness, using the driver's decimal spelling
-    with localcontext() as ctx:
-        ctx.prec = 1100  # includes the numerator + denominator bounds in number()
+    # Isolate ingest from application precision, rounding and Inexact/Rounded
+    # traps. 1100 covers number()'s bounded numerator + denominator and scale.
+    with localcontext(Context(prec=1100)):
         quantum = Decimal(1).scaleb(-policy.decimal_scale)
         rounding = ROUND_HALF_UP if policy.rounding == "HALF_UP" else ROUND_HALF_EVEN
         decimal = Decimal(value.numerator) / Decimal(value.denominator)

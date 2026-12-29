@@ -89,6 +89,13 @@ def build_logical_plan(graph: DefinitionGraph, request: ExecutionRequestV2, *,
     target = request.requested_assurance
     if graph.lifecycle == "published":
         target = max(target, graph.assurance.minimum_publish_level)
+    # The frozen roster contract has one column per business key. An increment
+    # has a further revision coordinate that such a roster cannot attest.
+    roster_facts = {r.fact_id for r in graph.assurance.effective_rosters()}
+    for fid, fact in graph.facts.items():
+        if fact.revision_mode == "increments":
+            require(target != "L3" and fid not in roster_facts, "roster_grain",
+                    "增量事实必须同时核对修订序列，单粒度清单不能证明 L3。")
 
     nodes: dict[str, LogicalNode] = {}
 
