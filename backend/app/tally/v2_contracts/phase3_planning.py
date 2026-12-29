@@ -16,7 +16,7 @@ from pydantic import Field, StrictBool, StrictInt, field_validator, model_valida
 
 from ..contracts import Contract, Json, Key, Label, Member, Operation, Period, Refusal, digest, exact, number
 from ..tsm.binding import Calendar
-from .tse_plan import ExecutionResultV2
+from .tse_plan import ExecutionResultV2, PushdownDecision
 from .tsm_ir import _ASSURANCE_RANK, AssuranceLevel, DefinitionGraph, LiteralStr, PredicateExpr, ReleaseWrapperV2
 
 EDITION_V3 = "tae.graph/3.0.0"
@@ -117,6 +117,8 @@ _TEXT_TYPE_RE = re.compile(
     r"BPCHAR|CHARACTER(?: VARYING)?)(?:\([0-9]+(?: CHAR| BYTE)?\))?$"
 )
 _TIME_TYPE_RE = re.compile(r"^TIME(?:\([0-6]\))?(?: WITH(?:OUT)? TIME ZONE)?$")
+_LOOKUP_NODE_RE = re.compile(r"^lookup_[1-9]\d*$")
+_AGG_NODE_RE = re.compile(r"^aggregate_[0-9]+(?:\.[0-9a-f]{16,128})?$")
 
 
 def _is_text_storage(spec: str) -> bool:
@@ -924,8 +926,16 @@ class CompositeExecutionResultV3(Contract):
                         raise ValueError(f"发布 {rid} 缺少覆盖全部事实的 proof_inputs 完整证明材料。")
                     expected_days = {(closure.period.start + timedelta(days=i)).isoformat() for i in range(closure.period.days)}
                     target_level = res.assurance.requested_level
+                    decision_raw = mat.get("decision")
+                    if not isinstance(decision_raw, dict):
+                        raise ValueError(f"发布 {rid} 的 replay_material 缺少有效的 PushdownDecision decision。")
+                    decision_obj = PushdownDecision.model_validate(decision_raw)
+                    eng_name = decision_obj.engine
+                    sorted_fids = sorted(g.facts)
                     for fid, fp in res.assurance.fact_proofs.items():
                         fb = g.binding.facts[fid]
+                        fact_idx = sorted_fids.index(fid)
+                        expected_scan_id = f"scan_{fact_idx}" if p_purpose == "explore" else f"scan_{fact_idx}.{p_purpose}"
                         if fp.source_pin != pins[fb.source_id]:
                             raise ValueError(f"发布 {rid} 事实 {fid} 的 fact_proof.source_pin 与 source_pins 不一致。")
                         if _ASSURANCE_RANK[fp.achieved_level] < achieved_rank:
@@ -954,18 +964,31 @@ class CompositeExecutionResultV3(Contract):
 
                         f_qs = fact_queries[fid]
                         assurance_qs = [q for q in f_qs if q["nodes"] == ["assurance"]]
-                        lookup_qs = [q for q in f_qs if len(q["nodes"]) == 1 and q["nodes"][0].startswith("lookup_")]
+                        lookup_qs = [q for q in f_qs if len(q["nodes"]) == 1 and _LOOKUP_NODE_RE.fullmatch(q["nodes"][0])]
                         scan_qs = [
                             q for q in f_qs
-                            if any(n.startswith("scan_") for n in q["nodes"])
-                            and not any(n.startswith("lookup_") or n == "assurance" for n in q["nodes"])
+                            if q["nodes"][0] == expected_scan_id
+                            and not any(_LOOKUP_NODE_RE.fullmatch(n) or n == "assurance" for n in q["nodes"])
                         ]
                         if not assurance_qs:
                             raise ValueError(f"发布 {rid} 事实 {fid} 缺少 assurance 核验读取记录。")
                         if len(scan_qs) != 1 or scan_qs[0]["source_id"] != fb.source_id:
-                            raise ValueError(f"发布 {rid} 事实 {fid} 必须恰好对应一条指向事实来源的主扫描语句。")
+                            raise ValueError(f"发布 {rid} 事实 {fid} 必须恰好对应一条规范标识 {expected_scan_id} 且指向事实来源的主扫描语句。")
                         if f_qs != [*assurance_qs, *lookup_qs, scan_qs[0]]:
-                            raise ValueError(f"发布 {rid} 事实 {fid} 的 queries 读取分类或顺序非法（禁止将扫描折入关联读取）。")
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的 queries 读取分类或顺序非法（禁止伪造或折叠扫描/关联节点）。")
+                        lookup_nids = [q["nodes"][0] for q in lookup_qs]
+                        if len(set(lookup_nids)) != len(lookup_nids):
+                            raise ValueError(f"发布 {rid} 事实 {fid} 存在重复的 lookup 节点标识。")
+                        data_sds = [q["statement_digest"] for q in [*lookup_qs, scan_qs[0]]]
+                        if len(set(data_sds)) != len(data_sds):
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的主扫描或关联查找语句摘要不得重复复用。")
+                        scan_nodes = scan_qs[0]["nodes"]
+                        if eng_name == "sql_pushdown":
+                            if len(scan_nodes) < 2 or not _AGG_NODE_RE.fullmatch(scan_nodes[-1]) or not scan_nodes[-1].startswith(f"aggregate_{fact_idx}"):
+                                raise ValueError(f"发布 {rid} 事实 {fid} 在 sql_pushdown 引擎下主扫描节点序列必须包含聚合节点。")
+                        else:
+                            if scan_nodes != [expected_scan_id]:
+                                raise ValueError(f"发布 {rid} 事实 {fid} 在非下推引擎下主扫描节点必须仅为 [{expected_scan_id}]。")
                         expected_stmt_digests = [q["statement_digest"] for q in assurance_qs]
                         if lookup_qs:
                             expected_stmt_digests.append(scan_qs[0]["statement_digest"])
@@ -1092,10 +1115,14 @@ class CompositeExecutionResultV3(Contract):
                             g.evaluation_scope.population is not None
                             or fact_spec.population is not None
                             or mat.get("scope_filters") is not None
-                            or any(l.target_scope == "population" for l in g.rule_layers)
+                            or any(
+                                l.target_scope == "population"
+                                and (l.effective is None or not (l.effective.end <= closure.period.start or closure.period.end <= l.effective.start))
+                                for l in g.rule_layers
+                            )
                         )
                         if not has_pop_filter and n_sup != rc_val:
-                            raise ValueError(f"发布 {rid} 事实 {fid} 无总体筛选时 parent_support 必须等于实收行数。")
+                            raise ValueError(f"发布 {rid} 事实 {fid} 无生效总体筛选时 parent_support 必须等于实收行数。")
                         fact_ops = [op for op in g.operands.values() if op.fact_id == fid]
 
                         def _zero_ops(vals_map: Any) -> bool:
@@ -1108,9 +1135,17 @@ class CompositeExecutionResultV3(Contract):
                             raise ValueError(f"发布 {rid} 事实 {fid} 的零父量缺少逐日零控制或合法零操作数。")
                         part_sizes: list[int] = []
                         structural = fact_spec.missing_group == "structural_zero"
+                        expected_group_keys = set(p_groups)
+                        expected_fact_keys = set(g.facts)
                         for prow in res.full_partitions:
-                            if not isinstance(prow, dict) or not isinstance(prow.get("support"), dict) or fid not in prow["support"]:
-                                raise ValueError(f"发布 {rid} 事实 {fid} 分区行缺少有效 support 映射。")
+                            if (
+                                not isinstance(prow, dict)
+                                or not isinstance(prow.get("groups"), dict)
+                                or set(prow["groups"]) != expected_group_keys
+                                or not isinstance(prow.get("support"), dict)
+                                or set(prow["support"]) != expected_fact_keys
+                            ):
+                                raise ValueError(f"发布 {rid} 事实 {fid} 分区行缺少完整且精确的 groups 或 support 键集。")
                             sz = prow["support"][fid]
                             if type(sz) is not int or not (
                                 sz >= g.policy.min_group_size or (sz == 0 and structural and _zero_ops(prow.get("operands")))
@@ -1120,8 +1155,6 @@ class CompositeExecutionResultV3(Contract):
                         if (sum(part_sizes) != n_sup) if p_groups else bool(part_sizes):
                             raise ValueError(f"发布 {rid} 事实 {fid} 的分区支持度总和与 parent_support 不一致。")
                         groups_pos = sum(1 for v in part_sizes if v > 0)
-                        dec_obj = mat.get("decision")
-                        eng_name = dec_obj.get("engine") if isinstance(dec_obj, dict) else None
                         expected_scan_rows = (
                             groups_pos + int(bool(fp.raw_row_count) or not p_groups)
                             if eng_name == "sql_pushdown"

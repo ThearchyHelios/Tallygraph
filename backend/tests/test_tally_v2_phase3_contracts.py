@@ -204,6 +204,8 @@ def _sealed_result(
         mat["partition_digest"] = digest([])
         mat["raw_counts"] = {fid: fp.raw_row_count for fid, fp in fact_proofs.items()}
         mat["parent_support"] = {fid: fp.raw_row_count for fid, fp in fact_proofs.items()}
+        first_dialect = next(iter((dialects or {}).values()), "sqlite")
+        mat["decision"] = {"engine": "python_exact_ref", "dialect": first_dialect, "pushed_node_ids": ["scan_0"], "fallback_reason": "fixture"}
         mat["proof_inputs"] = p_inputs
     if dialects is not None:
         mat["source_dialects"] = dialects
