@@ -64,7 +64,15 @@ def proposal_diagnostic(error: ValidationError, item, *, recoverable=True) -> Mo
         elif prefix and problem["loc"] == ("version",):
             reason += " grounding.version 必须为整数 1"
         elif reason == "extra_forbidden":
-            reason += " 删除协议外字段"
+            parent = location[:-1]
+            if parent in (("fact",), ("roster",)):
+                reason += " 只允许 " + ", ".join(Relation.model_fields) + "。axes、types、variants、grounding 放在顶层"
+            elif len(parent) == 2 and parent[0] == "variants" and isinstance(parent[1], int):
+                reason += " 每项只允许 " + ", ".join(Interpretation.model_fields)
+            elif prefix and len(parent) == 2 and parent[0] == "claims" and isinstance(parent[1], int):
+                reason += " 每条声明只允许 " + ", ".join(Claim.model_fields)
+            else:
+                reason += " 删除协议外字段"
         elif reason == "dict_type":
             reason += " 必须是 JSON 对象，空对象写 {}"
         elif reason == "value_error" and problem["loc"][-1:] in (("left",), ("right",)):

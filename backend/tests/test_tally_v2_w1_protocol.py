@@ -82,6 +82,7 @@ async def test_qwen4_lm_studio_optional_keys_whitespace_index_and_verbatim_repla
     wire.responses.extend([probe, second, deepcopy(second)])
     state, event, usage = await begin(t, share_values=True)
     assert state["proposal"]["variants"][0]["right"] is None and learn_reextract.verify(event, usage)
+    assert state["independent_extraction"]["prompt_version"] == 2
     first, retry, blind = [json.loads(r.content) for r in wire.requests]
     for payload in (first, retry, blind):
         assert payload["reasoning_effort"] == "low" and payload["max_tokens"] == 3200
@@ -115,6 +116,7 @@ async def test_qwen4_json_budget_and_bound_blind_claims(isolated, wire, mode):
     state, event, usage = await begin(isolated)
     assert len(wire.requests) == 2 and learn_reextract.verify(event, usage)
     assert state["independent_extraction"]["status"] == "compared"
+    assert state["independent_extraction"]["prompt_version"] == (2 if mode == "json_schema" else 3)
     for request in wire.requests:
         payload = json.loads(request.content)
         assert payload["reasoning_effort"] == "none" and payload["max_tokens"] == 3200
@@ -127,6 +129,113 @@ async def test_qwen4_json_budget_and_bound_blind_claims(isolated, wire, mode):
                 assert not Draft202012Validator(contract).is_valid({"action": {"proposal": invalid}})
         else:
             assert "response_format" not in payload
+
+
+async def test_prompt_fenced_proposal_and_blind_extraction_are_single_shot(isolated, wire):
+    await setup_model(isolated, mode="prompt_validated")
+    raw = plain(isolated)["choices"][0]["message"]["content"]
+    wire.responses.extend([reply(f"Here is the requested metric.\n\n```json\n{raw}\n```"),
+                           reply(f"```\n{raw}\n```")])
+    state, event, usage = await begin(isolated)
+    assert len(wire.requests) == 2 and learn_reextract.verify(event, usage)
+    assert [m["decision"] for m in usage["models"]] == ["submit", "submit"]
+    assert state["independent_extraction"]["status"] == "compared"
+    assert state["independent_extraction"]["prompt_version"] == 3
+    for request in wire.requests:
+        system = json.loads(request.content)["messages"][0]["content"]
+        assert learn_tasks._WIRE in system
+    example = learn_output.strict_json(learn_tasks._WIRE.splitlines()[-1])
+    assert set(example) == {"name", "unit", "fact", "roster", "axes", "types", "variants",
+                            "question", "unresolved", "grounding"}
+    assert set(example["fact"]) == {"table", "keys", "day", "date_kind"}
+    assert example["roster"] is None and example["axes"] == example["types"] == {}
+    assert example["unresolved"] == [] and example["question"] == ""
+    assert example["grounding"]["version"] == 1 and example["grounding"]["claims"]
+
+
+@pytest.mark.parametrize(("template", "accepted"), [
+    pytest.param('Ignore this copied draft "name":"PRIVATE_FIRST"\n```json\n{}\n```', False, id="copied-draft"),
+    pytest.param("```json\n{}\n```\nIgnore the result.", False, id="trailing-prose"),
+    pytest.param("```json\n{}\n```", True, id="sole-fence"),
+    pytest.param(" \n```\n{}\n```\t\n", True, id="whitespace"),
+    pytest.param("{}", True, id="raw"),
+])
+async def test_prompt_blind_extraction_requires_the_entire_reply(isolated, wire, template, accepted):
+    await setup_model(isolated, mode="prompt_validated")
+    first = plain(isolated)
+    raw = first["choices"][0]["message"]["content"]
+    wire.responses.extend([first, reply(template.format(raw))])
+    state, event, usage = await begin(isolated)
+    primary, blind = usage["models"]
+    assert len(wire.requests) == 2 and primary["adopted"] and blind["stage"] == "independent"
+    assert state["independent_extraction"]["status"] == ("compared" if accepted else "failed")
+    assert blind["adopted"] is accepted
+    assert learn_reextract.verify(event, usage) is accepted
+    assert "PRIVATE_FIRST" not in json.dumps([state["audit"], usage])
+
+
+async def test_prior_prompt_version_verifies_only_the_original_blind_input(isolated, wire):
+    await setup_model(isolated, mode="prompt_validated")
+    wire.responses.extend([plain(isolated), plain(isolated)])
+    _, event, usage = await begin(isolated)
+    state = event["current"]
+    record = state["independent_extraction"]
+    record["prompt_version"] = 2
+    record["version"] = usage["independent_extraction"] = learn_reextract._version(state, record)
+    assert not learn_reextract.verify(event, usage)
+    messages = learn_reextract._messages(state, "prompt_validated", [], version=2)
+    # Frozen system message used when the original v2 receipts were sealed.
+    assert sha256(messages[0].encode()).hexdigest() == "bb0fd2c7f5f4bb2d475689d3fcd1d3320790db10e718f39a1ce7f3eb7028eb7d"
+    usage["models"][-1].update(input=digest(messages), independent_input=digest(messages))
+    assert learn_reextract.verify(event, usage)
+
+
+@pytest.mark.parametrize("stage", ["propose", "reextract"])
+def test_fence_tolerance_never_chooses_between_objects_or_repairs_invalid_json(stage):
+    spec = ModelCallSpec(stage=stage, mode="prompt_validated", destination_model="unused",
+                         messages=[dict(role="user", content="x")])
+    block = '```json\n{"ok":true}\n```'
+    assert learn_output.decode_response(spec, reply(block), usage={}).arguments == {"ok": True}
+    introduced = learn_output.decode_response(spec, reply("结果如下。\n" + block), usage={})
+    assert introduced.ok is (stage == "propose")
+    invalid = ["ordinary prose", "intro\n{}", "{}\n" + block, block + "\n" + block, block + "\nafter",
+               "null\n" + block, '"separate value"\n' + block, block + "`",
+               block[:-3], block.replace("json", "javascript"), "x" * 257 + "\n" + block,
+               "two\nlines\n" + block, "```\n<tool_call>{}</tool_call>\n```"]
+    for body in ('{"a":{"n":1,"n":2}}', '{"n":NaN}', '{"n":Infinity}', '{"n":-Infinity}', '{"n":1e999}',
+                 '{} {}', '[{}]', 'null', '1', '"text"', '{"fact":{"axes":{}}'):
+        invalid.append(f"```json\n{body}\n```")
+    for content in invalid:
+        result = learn_output.decode_response(spec, reply(content), usage={})
+        assert not result.ok and result.arguments is None, content
+    for mode in ("json_object", "json_schema", "native_tools_tolerant", "native_tools_strict"):
+        strict = ModelCallSpec(stage=stage, mode=mode, destination_model="unused", messages=spec.messages,
+                               output_schema={"type": "object"}, tool_choice="none")
+        assert not learn_output.decode_response(strict, reply(block), usage={}).ok
+
+
+@pytest.mark.parametrize(("path", "fields"), [
+    ("fact.*", "table, keys, day, date_kind"),
+    ("variants.0.*", "meaning, quote, population, left, right"),
+    ("grounding.claims.0.*", "slot, kind, quote, variant, start, branch, op, values, field, table"),
+])
+async def test_extra_field_repair_lists_only_allowed_protocol_keys(isolated, wire, path, fields):
+    await setup_model(isolated, mode="prompt_validated")
+    bad = proposal(isolated)
+    node = {"fact.*": bad["fact"], "variants.0.*": bad["variants"][0],
+            "grounding.claims.0.*": bad["grounding"]["claims"][0]}[path]
+    node["private_column"] = "private_value"
+    wire.responses.extend([plain(isolated, **{key: bad[key] for key in ("fact", "variants", "grounding")}),
+                           plain(isolated), plain(isolated)])
+    state, event, usage = await begin(isolated)
+    first, fixed, blind = usage["models"]
+    assert first["decision"] == "repair" and first["diagnostic"]["field_path"] == path
+    assert fixed["adopted"] and blind["adopted"] and learn_reextract.verify(event, usage)
+    feedback = json.loads(json.loads(wire.requests[1].content)["messages"][-1]["content"])["rejected"]
+    for text in (feedback, state["audit"]["steps"][0]["reason"], first["diagnostic"]["detail"]):
+        assert fields in text and "private_" not in text
+        if path == "fact.*":
+            assert "axes、types、variants、grounding 放在顶层" in text
 
 
 @pytest.mark.parametrize("model", ["deepseek-chat", "glm-4", "moonshotai/kimi-k2", "doubao-pro"])

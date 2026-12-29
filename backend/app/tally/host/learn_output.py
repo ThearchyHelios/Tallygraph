@@ -232,6 +232,23 @@ def truncated(reason):
     )
 
 
+def _prompt_json(text: str, *, allow_intro: bool) -> str:
+    """Blind extraction may unwrap a sole fence but must account for the entire reply."""
+    raw = text.strip()
+    parts = raw.split("```", 2)
+    if len(parts) != 3 or parts[2]:
+        return raw
+    intro = parts[0].strip()
+    if intro and (not allow_intro or len(intro) > 256 or len(intro.splitlines()) > 1
+                  or any(c in intro for c in "{}[]<>`")
+                  or not intro[0].isalpha() or intro in {"true", "false", "null", "NaN", "Infinity"}):
+        return raw
+    language, _, body = parts[1].partition("\n")
+    if language.strip().lower() not in ("", "json") or not body.lstrip().startswith("{"):
+        return raw
+    return body.strip()
+
+
 def decode_response(spec: ModelCallSpec, data: dict, *, usage: dict) -> ModelResponseEnvelope:
     """Normalize a single assistant response before exposing an action to any tool."""
     policy = spec.policy
@@ -305,11 +322,8 @@ def decode_response(spec: ModelCallSpec, data: dict, *, usage: dict) -> ModelRes
         if stop not in ("stop", "end_turn", "stop_sequence", "completed"):
             return outcome("finish_reason_mismatch", "finish_reason", "回复未正常结束。", repair=True)
         raw, contract = content, spec.output_schema
-        if spec.mode == "prompt_validated" and spec.stage != "reextract":
-            # The harness also handles a complete, tagged action in prompt mode.
-            raw = raw.strip()
-            if raw.startswith("```") and raw.endswith("```"):
-                raw = raw.split("\n", 1)[-1][:-3].strip()
+        if spec.mode == "prompt_validated":
+            raw = _prompt_json(raw, allow_intro=spec.stage != "reextract")
     result["raw_text"] = raw
     try:
         if spec.mode == "prompt_validated" and spec.stage != "reextract" and raw.startswith("<tool_call>"):

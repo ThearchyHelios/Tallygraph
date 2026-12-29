@@ -61,10 +61,10 @@ _TOLERANT = ('无问题时用 "question":"" 或省略 question，禁止填 null�
 _NATIVE_FIELDS = """映射用 key、value 对象数组，空映射一律用 "axes":[],"types":[],"basis":[]。默认日期类型 business_date。
 grounding 参考结构（按原文替换占位符，仅列实际涉及的声明）：
 {"version":1,"claims":[{"kind":"source","slot":"fact","table":"T1","quote":"事实表原文"},{"kind":"identity","slot":"time","table":"T1","field":"日期列","quote":"日期原文"},{"kind":"identity","slot":"identity","table":"T1","field":"键列","quote":"键原文"},{"kind":"measure","slot":"left","op":"sum","field":"金额列","quote":"计量原文"},{"kind":"requirement","slot":"scope","quote":"范围原文"}]}"""
-_WIRE = ("候选含 name、unit、fact、roster、axes、types、variants、question、unresolved、grounding。"
-         "axes、types、basis 是 JSON 对象，空映射写 {}。无问题时 question 为空串。"
-         '必须包含 "grounding":{"version":1,"claims":[{"kind":"identity","slot":"time","table":"T1","field":"实际日期列","quote":"逐字原文"},...]}。'
-         'source 一定要写 table，identity 一定要写 table 和 field，measure 写 op 和 field。')
+_WIRE = """只输出一个纯 JSON 对象，不要前后说明或代码块标记。fact 在 date_kind 后闭合，roster、axes、types、variants、question、unresolved、grounding 都与 fact 同级。
+keys 数组只用于 fact 或 roster。grounding.claims 中每个唯一键单独一条 identity 声明，用 field 写一个列名，禁止写 keys。
+按下列结构提交，不加字段。axes、types 为空时写 {}。这是单项求和示例，请按原文替换占位符、运算、条件、候选和声明，每条 quote 逐字复制连续原文。
+{"name":"指标名","unit":"单位","fact":{"table":"T1","keys":["键列"],"day":"日期列","date_kind":"business_date"},"roster":null,"axes":{},"types":{},"variants":[{"meaning":"业务口径","quote":"连续原文","population":null,"left":{"op":"sum","field":"金额列","where":null},"right":null}],"question":"","unresolved":[],"grounding":{"version":1,"claims":[{"kind":"source","slot":"fact","table":"T1","quote":"事实原文"},{"kind":"identity","slot":"time","table":"T1","field":"日期列","quote":"日期原文"},{"kind":"identity","slot":"identity","table":"T1","field":"键列","quote":"键原文"},{"kind":"measure","slot":"left","op":"sum","field":"金额列","quote":"计量原文"}]}}"""
 _SCHEMA_LINKS = ('\n提交前检查 grounding.claims。若 roster=null，source 只能有一条，slot 必须为 fact。'
                  '控制总数表不是名册；提及它只能写 {"kind":"requirement","slot":"scope","quote":"逐字原文",'
                  '"variant":null,"start":null,"branch":null,"op":null,"values":null,"field":null,"table":null}。')
@@ -86,12 +86,12 @@ def native_hint(model, mode, function="submit_proposal"):
 
 def prompt(stage, *, structured=False):
     """No operation includes a transcript of the other task prompts."""
+    wire = "" if structured else "\nvariants 每项的 quote 只摘录计算规则的最短连续原文，最多 180 字符。\n" + _WIRE
     if stage == "amend":
         return ("仅根据本次已获查证结果修正受影响的规则。保留未受影响的身份、字段、限定和引文。"
-                "查证不能覆盖业务决定。提交修订后的完整候选。\n" + _LINK + "\n" + _RULE + "\n" + _SOURCE
-                + ("" if structured else "\n" + _WIRE))
+                "查证不能覆盖业务决定。提交修订后的完整候选。\n" + _LINK + "\n" + _RULE + "\n" + _SOURCE + wire)
     if stage == "rules":
-        return "\n".join([PROMPTS["rules"], _LINK, _RULE, _SOURCE] + ([] if structured else [_WIRE]))
+        return "\n".join((PROMPTS["rules"], _LINK, _RULE, _SOURCE)) + wire
     return PROMPTS[stage]
 
 

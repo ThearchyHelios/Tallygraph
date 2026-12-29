@@ -462,18 +462,34 @@ async def check_independent(flow, revision, *, preview=False):
         return checks
 
 
+def _guard_study_sockets(monkeypatch, db_url):
+    """Allow only the test app DB's TCP endpoints for PostgreSQL advisory locks."""
+    import socket
+
+    connect = socket.socket.connect
+    allowed = set()
+    if db_url.get_backend_name() == "postgresql" and db_url.host:
+        for family, _, _, _, address in socket.getaddrinfo(
+                db_url.host, db_url.port or 5432, type=socket.SOCK_STREAM):
+            allowed.add((family, address))
+
+    def offline(sock, address):
+        if sock.type == socket.SOCK_STREAM and (sock.family, address) in allowed:
+            return connect(sock, address)
+        pytest.fail("Unexpected connection from an isolated study")
+
+    monkeypatch.setattr(socket.socket, "connect", offline)
+
+
 async def runtime_pair(task, plan, monkeypatch):
     """Use the runtime fixture's local tables and a transport with no socket fallback."""
-    import socket
     from types import SimpleNamespace
 
     import httpx2
+    from app.db.base import engine
     from app.providers import factory
     from app.tally.host import active_learning
     from tests.m6_interviews import Interview
-
-    def offline(*args, **kwargs):
-        pytest.fail("Unexpected connection from an isolated study")
 
     wire = SimpleNamespace(requests=[], responses=[])
 
@@ -481,7 +497,7 @@ async def runtime_pair(task, plan, monkeypatch):
         wire.requests.append(request)
         return httpx2.Response(200, json=wire.responses.pop(0), request=request)
 
-    monkeypatch.setattr(socket.socket, "connect", offline)
+    _guard_study_sockets(monkeypatch, engine.url)
     monkeypatch.setattr(factory, "_resolve_key", lambda _: "synthetic")
     monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", handle)
     flow = Interview(task.sessions, None, wire, task.p, task.body.consent)
