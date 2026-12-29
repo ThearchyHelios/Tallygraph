@@ -346,7 +346,7 @@ class MetricDependencyPin(Contract):
 
 
 class CommonWatermarkClosure(Contract):
-    """Cross-source settlement & assurance floor across all unique pinned `metric_ref` releases."""
+    """Cross-source settlement & assurance floor across all unique pinned `metric_ref` releases (and hybrid root local facts)."""
 
     parent_release_id: Member
     parent_fingerprint: str = Field(min_length=16, max_length=128)
@@ -354,11 +354,14 @@ class CommonWatermarkClosure(Contract):
     as_of: datetime | None = None
     calendar: Calendar = Field(default_factory=Calendar)
     dependencies: list[MetricDependencyPin] = Field(min_length=1, max_length=_MAX_METRIC_RELEASES)
+    parent_has_local_facts: StrictBool = Field(default=False, exclude_if=lambda v: not v)
+    parent_local_watermark: datetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    parent_local_achieved_level: AssuranceLevel | None = Field(default=None, exclude_if=lambda v: v is None)
     common_watermark: datetime | None = None
     minimum_achieved_level: AssuranceLevel
-    incomplete_watermarks: list[Member] = Field(default_factory=list, max_length=_MAX_METRIC_RELEASES)
+    incomplete_watermarks: list[Member] = Field(default_factory=list, max_length=_MAX_METRIC_RELEASES + 1)
 
-    @field_validator("as_of", "common_watermark", mode="before")
+    @field_validator("as_of", "common_watermark", "parent_local_watermark", mode="before")
     @classmethod
     def _validate_dt(cls, v: Any, info: Any) -> datetime | None:
         return None if v is None else _parse_strict_tz_datetime(v, info.field_name)
@@ -369,6 +372,8 @@ class CommonWatermarkClosure(Contract):
         as_of_utc = self.as_of.astimezone(UTC) if self.as_of is not None else None
         seen_rids: set[str] = set()
         for dep in self.dependencies:
+            if dep.release_id == self.parent_release_id:
+                raise ValueError(f"CommonWatermarkClosure 中父发布 {self.parent_release_id} 不得作为自身依赖出现。")
             if dep.release_id in seen_rids:
                 raise ValueError(f"CommonWatermarkClosure 中存在重复依赖发布 {dep.release_id}。")
             seen_rids.add(dep.release_id)
@@ -383,26 +388,50 @@ class CommonWatermarkClosure(Contract):
                     raise ValueError(
                         f"依赖发布 {dep.release_id} 的闭合水位晚于知识截止时点 as_of（{as_of_utc.isoformat()}）。"
                     )
-        min_rank = min(_ASSURANCE_RANK[d.achieved_level] for d in self.dependencies)
+        all_levels: list[AssuranceLevel] = [d.achieved_level for d in self.dependencies]
+        missing_wm: list[str] = [d.release_id for d in self.dependencies if d.latest_closed_watermark is None]
+        closed_wms: list[datetime] = [
+            d.latest_closed_watermark.astimezone(UTC)
+            for d in self.dependencies
+            if d.latest_closed_watermark is not None
+        ]
+        if not self.parent_has_local_facts:
+            if self.parent_local_watermark is not None or self.parent_local_achieved_level is not None:
+                raise ValueError("纯复合发布（无局部事实）不得声明 parent_local_watermark 或 parent_local_achieved_level。")
+        else:
+            if self.parent_local_achieved_level is None:
+                raise ValueError("混合复合发布（parent_has_local_facts=True）必须声明 parent_local_achieved_level。")
+            all_levels.append(self.parent_local_achieved_level)
+            if self.parent_local_watermark is None:
+                missing_wm.append(self.parent_release_id)
+            else:
+                pwm_utc = self.parent_local_watermark.astimezone(UTC)
+                if pwm_utc < boundary_utc:
+                    raise ValueError(
+                        f"混合父发布 {self.parent_release_id} 的局部闭合水位 {self.parent_local_watermark.isoformat()} "
+                        f"早于期间截止边界 {boundary_utc.isoformat()}，不能声称该期间已闭合。"
+                    )
+                if as_of_utc is not None and pwm_utc > as_of_utc:
+                    raise ValueError(
+                        f"混合父发布 {self.parent_release_id} 的局部闭合水位晚于知识截止时点 as_of（{as_of_utc.isoformat()}）。"
+                    )
+                closed_wms.append(pwm_utc)
+        missing_wm.sort()
+        min_rank = min(_ASSURANCE_RANK[lv] for lv in all_levels)
         if _ASSURANCE_RANK[self.minimum_achieved_level] != min_rank:
-            raise ValueError("minimum_achieved_level 必须严格等于所有依赖发布实际完整度的最小值。")
-        missing_wm = sorted(d.release_id for d in self.dependencies if d.latest_closed_watermark is None)
+            raise ValueError("minimum_achieved_level 必须严格等于全部依赖与混合父发布局部事实完整度的最小值。")
         if (
             len(set(self.incomplete_watermarks)) != len(self.incomplete_watermarks)
             or sorted(self.incomplete_watermarks) != missing_wm
         ):
-            raise ValueError("incomplete_watermarks 必须无重复且严格匹配缺少闭合水位的依赖发布集合。")
+            raise ValueError("incomplete_watermarks 必须无重复且严格匹配缺少闭合水位的发布集合。")
         if missing_wm:
             if self.common_watermark is not None:
-                raise ValueError("存在缺少闭合水位的依赖发布时，common_watermark 必须为 None。")
+                raise ValueError("存在缺少闭合水位的发布时，common_watermark 必须为 None。")
         else:
-            earliest = min(
-                d.latest_closed_watermark.astimezone(UTC)
-                for d in self.dependencies
-                if d.latest_closed_watermark is not None
-            )
+            earliest = min(closed_wms)
             if self.common_watermark is None or self.common_watermark.astimezone(UTC) != earliest:
-                raise ValueError("common_watermark 必须严格等于全部依赖发布闭合水位的最早 UTC 时点。")
+                raise ValueError("common_watermark 必须严格等于全图闭合水位的最早 UTC 时点。")
         return self
 
 
@@ -696,6 +725,8 @@ class CompositeExecutionResultV3(Contract):
             raise ValueError("watermark_closure 的父发布坐标与 MetricDagBundle 不一致。")
         if closure.calendar != parent_def.binding.calendar:
             raise ValueError("watermark_closure 的业务日历与父发布不一致。")
+        if closure.parent_has_local_facts != bool(parent_def.facts):
+            raise ValueError("watermark_closure.parent_has_local_facts 必须与父发布是否包含局部事实严格一致。")
 
         expected_rids = set(self.dag.topological_releases)
         dep_by_rid = {d.release_id: d for d in closure.dependencies}
@@ -867,6 +898,149 @@ class CompositeExecutionResultV3(Contract):
                             raise ValueError(f"未知公式算子 {fn.op}。")
                         row_vals[nid] = None if out is None else _safe_number(out, f"{label}.{nid}")
             return row_vals[target_g.output]
+
+        def _parse_latest_at_key(raw: Any, label: str) -> tuple[str, Any]:
+            if type(raw) is not str or not raw.strip():
+                raise ValueError(f"{label} 的 latest 终态时间标记必须为非空 ISO 字符串。")
+            s = raw.strip()
+            if "T" in s or " " in s:
+                return ("dt", _parse_strict_tz_datetime(s, label).astimezone(UTC))
+            try:
+                return ("date", date.fromisoformat(s))
+            except ValueError as exc:
+                raise ValueError(f"{label} 的 latest 终态日期格式非法：{exc}") from None
+
+        def _verify_grouped_operand_reconciliation(
+            target_g: DefinitionGraph, target_res: ExecutionResultV2, label: str
+        ) -> None:
+            tmat = target_res.replay_material
+            if "parent_digest" in tmat:
+                expected_pd = digest(
+                    [target_res.parent_total, target_res.parent_operands, target_res.displayed_rows, target_res.hidden_net]
+                )
+                if tmat["parent_digest"] != expected_pd:
+                    raise ValueError(f"{label} 的 parent_digest 与父值或展示输出摘要不一致。")
+            red_states = tmat.get("reduction_states")
+            if red_states is not None:
+                if not isinstance(red_states, dict) or not set(red_states) <= set(target_g.operands):
+                    raise ValueError(f"{label} 的 reduction_states 格式或操作数键集非法。")
+            if not p_groups:
+                if isinstance(red_states, dict):
+                    parent_sup_map = tmat.get("parent_support") if isinstance(tmat.get("parent_support"), dict) else None
+                    for oid, st in red_states.items():
+                        op = target_g.operands[oid]
+                        if not isinstance(st, dict) or not isinstance(st.get("parent"), dict) or st.get("groups", []) != []:
+                            raise ValueError(f"{label} 未分组时操作数 {oid} 的 reduction_states 格式非法。")
+                        pq, pv = st["parent"].get("qualified"), st["parent"].get("valid")
+                        if type(pq) is not int or type(pv) is not int or not (0 <= pv <= pq):
+                            raise ValueError(f"{label} 操作数 {oid} 的父级 reduction_states 计入数非法。")
+                        psup = parent_sup_map.get(op.fact_id) if parent_sup_map is not None else None
+                        if type(psup) is int and pq > psup:
+                            raise ValueError(f"{label} 操作数 {oid} 的父级 qualified 大于 parent_support。")
+                        if op.op == "latest":
+                            _parse_latest_at_key(st["parent"].get("at"), f"{label}.{oid}.parent.at")
+                return
+            parts = target_res.full_partitions
+            parent_sup_map = tmat.get("parent_support") if isinstance(tmat.get("parent_support"), dict) else None
+            if not parts:
+                for oid, op in target_g.operands.items():
+                    pv = _safe_number(target_res.parent_operands[oid], f"{label}.{oid}")
+                    if op.op in {"sum", "count", "distinct"}:
+                        if pv != 0:
+                            raise ValueError(f"{label} 分区为空但 {oid} 父操作数非零（{pv}）。")
+                    else:
+                        raise ValueError(f"{label} 分区为空，聚合操作数 {oid}（{op.op}）不可能存在已证父值。")
+                return
+            for oid, op in target_g.operands.items():
+                parent_val = _safe_number(target_res.parent_operands[oid], f"{label}.{oid}")
+                part_vals = [_safe_number(row["operands"][oid], f"{label}.part.{oid}") for row in parts]
+                part_sups = [
+                    row["support"].get(op.fact_id) if isinstance(row.get("support"), dict) else None
+                    for row in parts
+                ]
+                parent_sup = parent_sup_map.get(op.fact_id) if parent_sup_map is not None else None
+                st = red_states.get(oid) if isinstance(red_states, dict) else None
+                p_q = p_v = None
+                g_qs: list[int] | None = None
+                g_vs: list[int] | None = None
+                p_st = None
+                g_sts = None
+                if st is not None:
+                    if not isinstance(st, dict):
+                        raise ValueError(f"{label} 操作数 {oid} 的 reduction_states 条目必须为字典。")
+                    p_st = st.get("parent")
+                    g_sts = st.get("groups")
+                    if not isinstance(p_st, dict) or not isinstance(g_sts, list) or len(g_sts) != len(parts):
+                        raise ValueError(f"{label} 操作数 {oid} 的 reduction_states 父/分组状态数量与分区不一致。")
+                    p_q, p_v = p_st.get("qualified"), p_st.get("valid")
+                    if type(p_q) is not int or type(p_v) is not int or not (0 <= p_v <= p_q):
+                        raise ValueError(f"{label} 操作数 {oid} 的父级 reduction_states 计入数非法。")
+                    if type(parent_sup) is int and p_q > parent_sup:
+                        raise ValueError(f"{label} 操作数 {oid} 的父级 qualified 大于 parent_support。")
+                    g_qs, g_vs = [], []
+                    for idx, (gs, gsup) in enumerate(zip(g_sts, part_sups, strict=True)):
+                        if not isinstance(gs, dict):
+                            raise ValueError(f"{label} 操作数 {oid} 的分组 reduction_states[{idx}] 必须为字典。")
+                        gq, gv = gs.get("qualified"), gs.get("valid")
+                        if type(gq) is not int or type(gv) is not int or not (0 <= gv <= gq):
+                            raise ValueError(f"{label} 操作数 {oid} 的分组 reduction_states[{idx}] 计入数非法。")
+                        if type(gsup) is int and gq > gsup:
+                            raise ValueError(f"{label} 操作数 {oid} 的分组 qualified 大于分区 support。")
+                        g_qs.append(gq)
+                        g_vs.append(gv)
+                    if sum(g_qs) != p_q or sum(g_vs) != p_v:
+                        raise ValueError(f"{label} 操作数 {oid} 的分组 reduction_states 计入数与父级不守恒。")
+                if op.op in {"sum", "count"}:
+                    p_sum = sum(part_vals, Fraction())
+                    if exact(_safe_number(p_sum, f"{label}.part_sum.{oid}")) != exact(parent_val):
+                        raise ValueError(f"{label} 的分组 {oid} 汇总与父操作数不守恒。")
+                elif op.op == "min":
+                    if exact(min(part_vals)) != exact(parent_val):
+                        raise ValueError(f"{label} 的分组 {oid}（min）与父操作数不一致。")
+                elif op.op == "max":
+                    if exact(max(part_vals)) != exact(parent_val):
+                        raise ValueError(f"{label} 的分组 {oid}（max）与父操作数不一致。")
+                elif op.op == "avg":
+                    if not (min(part_vals) <= parent_val <= max(part_vals)):
+                        raise ValueError(f"{label} 的分组 {oid}（avg）父操作数超出分组值域范围。")
+                    if p_q is not None and p_v is not None and g_qs is not None and g_vs is not None:
+                        p_denom = p_v if op.missing == "skip" else p_q
+                        g_denoms = [gv if op.missing == "skip" else gq for gq, gv in zip(g_qs, g_vs, strict=True)]
+                        if p_denom <= 0 or any(gd <= 0 for gd in g_denoms):
+                            raise ValueError(f"{label} 的分组 {oid}（avg）reduction_states 有效分母必须为正。")
+                        weighted_sum = sum((pv * gd for pv, gd in zip(part_vals, g_denoms, strict=True)), Fraction())
+                        if exact(_safe_number(weighted_sum, f"{label}.avg_sum.{oid}")) != exact(
+                            _safe_number(parent_val * p_denom, f"{label}.avg_parent.{oid}")
+                        ):
+                            raise ValueError(f"{label} 的分组 {oid}（avg）加权汇总与父操作数不守恒。")
+                elif op.op == "latest":
+                    if not any(exact(pv) == exact(parent_val) for pv in part_vals):
+                        raise ValueError(f"{label} 的分组 {oid}（latest）父操作数不属于任何分组成员值。")
+                    if p_st is not None and g_sts is not None:
+                        p_at = _parse_latest_at_key(p_st.get("at"), f"{label}.{oid}.parent.at")
+                        g_ats = [_parse_latest_at_key(gs.get("at"), f"{label}.{oid}.group[{i}].at") for i, gs in enumerate(g_sts)]
+                        if any(ga[0] != p_at[0] for ga in g_ats):
+                            raise ValueError(f"{label} 的分组 {oid}（latest）终态时间类型与父级不一致。")
+                        max_at = max(ga[1] for ga in g_ats)
+                        if p_at[1] != max_at:
+                            raise ValueError(f"{label} 的分组 {oid}（latest）父级终态时间与分组最大时间不一致。")
+                        if any(exact(pv) != exact(parent_val) for pv, ga in zip(part_vals, g_ats, strict=True) if ga[1] == max_at):
+                            raise ValueError(f"{label} 的分组 {oid}（latest）最新时点存在与父级不一致的分组值。")
+                elif op.op == "distinct":
+                    if parent_val.denominator != 1 or parent_val < 0 or any(pv.denominator != 1 or pv < 0 for pv in part_vals):
+                        raise ValueError(f"{label} 的分组 {oid}（distinct）基数必须为非负整数。")
+                    part_total = sum(part_vals, Fraction())
+                    if not (max(part_vals) <= parent_val <= part_total):
+                        raise ValueError(f"{label} 的分组 {oid}（distinct）父基数超出分组上下界 [max, sum]。")
+                    if type(parent_sup) is int and parent_val > parent_sup:
+                        raise ValueError(f"{label} 的分组 {oid}（distinct）父基数大于 parent_support。")
+                    if sum(1 for pv in part_vals if pv > 0) <= 1 and exact(parent_val) != exact(part_total):
+                        raise ValueError(f"{label} 的单非空分组 {oid}（distinct）父基数必须等于该分组基数。")
+                    if p_q is not None and p_v is not None and g_qs is not None and g_vs is not None:
+                        p_denom = p_v if op.missing == "skip" else p_q
+                        g_denoms = [gv if op.missing == "skip" else gq for gq, gv in zip(g_qs, g_vs, strict=True)]
+                        if parent_val > p_denom or any(pv > gd for pv, gd in zip(part_vals, g_denoms, strict=True)):
+                            raise ValueError(f"{label} 的分组 {oid}（distinct）基数超过有效计入行数。")
 
         def _verify_fact_backed_tse(
             target_rid: str,
@@ -1073,20 +1247,11 @@ class CompositeExecutionResultV3(Contract):
                                 _safe_number(lrow_sum, f"{rid}.local.part.sum")
                             ):
                                 raise ValueError(f"混合复合发布 {rid} 的局部回执分区行 value 与操作数汇总不一致。")
-                        for oid, op in g.operands.items():
-                            if op.op in {"sum", "count"}:
-                                p_sum = sum(
-                                    (_safe_number(lrow["operands"][oid], f"{rid}.local.part.{oid}") for lrow in local_res.full_partitions),
-                                    Fraction(),
-                                )
-                                if exact(_safe_number(p_sum, f"{rid}.local.part_sum.{oid}")) != exact(
-                                    _safe_number(local_res.parent_operands[oid], f"{rid}.local.{oid}")
-                                ):
-                                    raise ValueError(f"混合复合发布 {rid} 的局部回执分组 {oid} 汇总与父操作数不守恒。")
                     local_pins = local_mat.get("source_pins")
                     if not isinstance(local_pins, dict) or any(pins.get(sid) != pin for sid, pin in local_pins.items()):
                         raise ValueError(f"混合复合发布 {rid} 的局部回执 source_pins 与合并来源向量冲突。")
                     _verify_fact_backed_tse(rid, local_g, local_fp, local_res, local_as_of)
+                    _verify_grouped_operand_reconciliation(g, local_res, f"混合复合发布 {rid} 的局部回执")
                     proof_mat = local_mat
                 else:
                     _verify_fact_backed_tse(rid, g, rel.fingerprint, res, c_as_of)
@@ -1095,16 +1260,7 @@ class CompositeExecutionResultV3(Contract):
                             pops = prow.get("operands") if isinstance(prow, dict) else None
                             if not isinstance(pops, dict) or set(pops) != set(g.operands):
                                 raise ValueError(f"发布 {rid} 的分区行操作数键集与定义图不一致。")
-                        for oid, op in g.operands.items():
-                            if op.op in {"sum", "count"}:
-                                p_sum = sum(
-                                    (_safe_number(prow["operands"][oid], f"{rid}.part.{oid}") for prow in res.full_partitions),
-                                    Fraction(),
-                                )
-                                if exact(_safe_number(p_sum, f"{rid}.part_sum.{oid}")) != exact(
-                                    _safe_number(res.parent_operands[oid], f"{rid}.{oid}")
-                                ):
-                                    raise ValueError(f"发布 {rid} 的分组 {oid} 汇总与父操作数不守恒。")
+                    _verify_grouped_operand_reconciliation(g, res, f"发布 {rid}")
 
             # Bottom-up bounded domain-checked arithmetic for EVERY non-scalar release!
             rule_scheds_map = proof_mat.get("rule_schedules") if isinstance(proof_mat.get("rule_schedules"), dict) else None
@@ -1252,25 +1408,33 @@ class CompositeExecutionResultV3(Contract):
             verified_totals[rid] = res_total
 
             # Verify watermark provenance matching tse/assurance.py:_verify_watermark exactly!
-            if not is_parent:
-                dep = dep_by_rid[rid]
-                if (
-                    dep.object_id != g.object_id
-                    or dep.version != rel.version
-                    or dep.release_fingerprint != rel.fingerprint
-                    or dep.graph_fingerprint != g_fp
-                ):
-                    raise ValueError(f"依赖凭据 {rid} 与 MetricDagBundle 身份或图摘要不匹配。")
-                if dep.unit != resolved_units[rid]:
-                    raise ValueError(f"依赖凭据 {rid} 的单位 {dep.unit!r} 与已解析单位 {resolved_units[rid]!r} 不一致。")
-                if set(dep.referenced_nodes) != edges_by_target[rid]:
-                    raise ValueError(f"依赖凭据 {rid} 的 referenced_nodes 与 DAG 实际引用边不一致。")
-                if res.assurance.achieved_level != dep.achieved_level:
-                    raise ValueError(f"子发布 {rid} 的实际完整度与 watermark_closure 记录不一致。")
-                if exact(res_total) != exact(_safe_number(dep.parent_total, f"dep.{rid}.parent_total")):
-                    raise ValueError(f"子发布 {rid} 的 parent_total 与 watermark_closure 记录不一致。")
-                if pins != dep.source_pins:
-                    raise ValueError(f"子发布 {rid} 的 source_pins 与 watermark_closure 记录不一致。")
+            if not is_parent or g.facts:
+                if not is_parent:
+                    dep = dep_by_rid[rid]
+                    if (
+                        dep.object_id != g.object_id
+                        or dep.version != rel.version
+                        or dep.release_fingerprint != rel.fingerprint
+                        or dep.graph_fingerprint != g_fp
+                    ):
+                        raise ValueError(f"依赖凭据 {rid} 与 MetricDagBundle 身份或图摘要不匹配。")
+                    if dep.unit != resolved_units[rid]:
+                        raise ValueError(f"依赖凭据 {rid} 的单位 {dep.unit!r} 与已解析单位 {resolved_units[rid]!r} 不一致。")
+                    if set(dep.referenced_nodes) != edges_by_target[rid]:
+                        raise ValueError(f"依赖凭据 {rid} 的 referenced_nodes 与 DAG 实际引用边不一致。")
+                    if res.assurance.achieved_level != dep.achieved_level:
+                        raise ValueError(f"子发布 {rid} 的实际完整度与 watermark_closure 记录不一致。")
+                    if exact(res_total) != exact(_safe_number(dep.parent_total, f"dep.{rid}.parent_total")):
+                        raise ValueError(f"子发布 {rid} 的 parent_total 与 watermark_closure 记录不一致。")
+                    if pins != dep.source_pins:
+                        raise ValueError(f"子发布 {rid} 的 source_pins 与 watermark_closure 记录不一致。")
+                    claimed_wm = dep.latest_closed_watermark
+                    wm_label = f"子发布 {rid}"
+                else:
+                    if closure.parent_local_achieved_level != self.hybrid_local_results[rid].assurance.achieved_level:
+                        raise ValueError(f"混合父发布 {rid} 的 parent_local_achieved_level 与局部回执实际完整度不一致。")
+                    claimed_wm = closure.parent_local_watermark
+                    wm_label = f"混合父发布 {rid}"
 
                 proven_wms: list[tuple[datetime, int]] = []
                 wm_ctrls_by_fact: dict[str, list[Any]] = {}
@@ -1278,21 +1442,20 @@ class CompositeExecutionResultV3(Contract):
                     for ctrl in g.assurance.batch_controls:
                         if ctrl.watermark_column:
                             wm_ctrls_by_fact.setdefault(ctrl.fact_id, []).append(ctrl)
-                has_missing_wm = (
-                    any(verified_watermarks[c] is None for c in direct_children[rid])
-                    or any(fid not in wm_ctrls_by_fact for fid in g.facts)
-                )
+                has_missing_wm = any(fid not in wm_ctrls_by_fact for fid in g.facts)
+                if not is_parent and any(verified_watermarks[c] is None for c in direct_children[rid]):
+                    has_missing_wm = True
                 if wm_ctrls_by_fact:
                     proof_inputs = proof_mat.get("proof_inputs")
                     dialects = proof_mat.get("source_dialects")
                     local_expected_pins = proof_mat.get("source_pins") if isinstance(proof_mat.get("source_pins"), dict) else pins
                     if not isinstance(proof_inputs, dict) or not isinstance(dialects, dict):
-                        if dep.latest_closed_watermark is not None:
-                            raise ValueError(f"子发布 {rid} 声称闭合水位但缺少 proof_inputs 或 source_dialects 证明。")
+                        if claimed_wm is not None:
+                            raise ValueError(f"{wm_label} 声称闭合水位但缺少 proof_inputs 或 source_dialects 证明。")
                         has_missing_wm = True
                     else:
                         if set(dialects) != set(local_expected_pins) or any(type(v) is not str or v not in _VALID_DIALECTS for v in dialects.values()):
-                            raise ValueError(f"子发布 {rid} 的 source_dialects 键集或方言非法。")
+                            raise ValueError(f"{wm_label} 的 source_dialects 键集或方言非法。")
                         for fid, expected_ctrls in sorted(wm_ctrls_by_fact.items()):
                             f_in = proof_inputs.get(fid)
                             if not isinstance(f_in, dict):
@@ -1302,30 +1465,30 @@ class CompositeExecutionResultV3(Contract):
                             wm_types_list = f_in.get("watermark_types")
                             kc_raw = f_in.get("knowledge_cutoff")
                             if not isinstance(ctrls_raw, list) or not isinstance(wm_types_list, list) or kc_raw is None:
-                                if dep.latest_closed_watermark is not None:
-                                    raise ValueError(f"子发布 {rid} 事实 {fid} 缺少完整的 controls / watermark_types / knowledge_cutoff。")
+                                if claimed_wm is not None:
+                                    raise ValueError(f"{wm_label} 事实 {fid} 缺少完整的 controls / watermark_types / knowledge_cutoff。")
                                 has_missing_wm = True
                                 continue
                             cutoff_utc = _parse_strict_tz_datetime(kc_raw, f"{rid}.{fid}.knowledge_cutoff").astimezone(UTC)
                             if as_of_utc is not None and cutoff_utc > as_of_utc:
-                                raise ValueError(f"子发布 {rid} 的水位 knowledge_cutoff 晚于 as_of。")
+                                raise ValueError(f"{wm_label} 的水位 knowledge_cutoff 晚于 as_of。")
                             wm_entries = [
                                 e for e in ctrls_raw
                                 if isinstance(e, list) and len(e) == 3 and isinstance(e[0], dict) and e[0].get("watermark_column")
                             ]
                             if len(wm_entries) != len(expected_ctrls) or len(wm_types_list) != len(expected_ctrls):
                                 raise ValueError(
-                                    f"子发布 {rid} 事实 {fid} 的水位控制条目或类型数与已登记 BatchControlRef 不一一对应。"
+                                    f"{wm_label} 事实 {fid} 的水位控制条目或类型数与已登记 BatchControlRef 不一一对应。"
                                 )
                             for entry, ctrl, col_types in zip(wm_entries, expected_ctrls, wm_types_list, strict=True):
                                 if digest(entry[0]) != digest(ctrl.wire()) or not isinstance(col_types, dict):
-                                    raise ValueError(f"子发布 {rid} 事实 {fid} 存在未登记或顺序不匹配的水位控制条目。")
+                                    raise ValueError(f"{wm_label} 事实 {fid} 存在未登记或顺序不匹配的水位控制条目。")
                                 dialect = dialects[ctrl.source_id]
                                 closed_col = ctrl.watermark_closed_at_col or ctrl.watermark_column
                                 expected_cols = {ctrl.watermark_column, closed_col}
                                 if set(col_types) != expected_cols or any(type(v) is not str or not v.strip() for v in col_types.values()):
                                     raise ValueError(
-                                        f"子发布 {rid} 事实 {fid} 的 watermark_types 必须精确包含已登记水位列及有效类型声明。"
+                                        f"{wm_label} 事实 {fid} 的 watermark_types 必须精确包含已登记水位列及有效类型声明。"
                                     )
                                 fb = g.binding.facts[fid]
                                 if ctrl.source_id == fb.source_id and (
@@ -1334,14 +1497,14 @@ class CompositeExecutionResultV3(Contract):
                                     for c_name in expected_cols:
                                         if c_name in fb.physical_types and col_types[c_name].strip().upper() != fb.physical_types[c_name].strip().upper():
                                             raise ValueError(
-                                                f"子发布 {rid} 事实 {fid} 的水位列 {c_name} 类型与物理绑定声明冲突。"
+                                                f"{wm_label} 事实 {fid} 的水位列 {c_name} 类型与物理绑定声明冲突。"
                                             )
                                 if dialect != "sqlite":
                                     families = {_sql_storage_family(col_types[c]) for c in expected_cols}
                                     if len(families) != 1 or not families <= {"date", "timestamp"}:
-                                        raise ValueError(f"子发布 {rid} 事实 {fid} 的非 SQLite 水位列类型族必须为一致的 date 或 timestamp。")
+                                        raise ValueError(f"{wm_label} 事实 {fid} 的非 SQLite 水位列类型族必须为一致的 date 或 timestamp。")
                                     if len({_is_native_instant(dialect, col_types[c]) for c in expected_cols}) != 1:
-                                        raise ValueError(f"子发布 {rid} 事实 {fid} 的水位列必须使用一致的绝对时刻或墙钟语义。")
+                                        raise ValueError(f"{wm_label} 事实 {fid} 的水位列必须使用一致的绝对时刻或墙钟语义。")
                                 mark_type = col_types[ctrl.watermark_column]
                                 closed_type = col_types[closed_col]
                                 mark_ns = _parse_control_instant_ns(entry[1], closure.calendar, dialect, mark_type, f"{rid}.{fid}.mark")
@@ -1350,26 +1513,27 @@ class CompositeExecutionResultV3(Contract):
                                 boundary_ns = (boundary_utc, 0)
                                 cutoff_ns = (cutoff_utc, 0)
                                 if not (boundary_ns <= mark_ns <= closed_ns and closed_ns >= deadline_ns):
-                                    raise ValueError(f"子发布 {rid} 事实 {fid} 的水位 mark/closed 未满足期间边界与迟报窗口要求。")
+                                    raise ValueError(f"{wm_label} 事实 {fid} 的水位 mark/closed 未满足期间边界与迟报窗口要求。")
                                 if closed_ns > cutoff_ns:
-                                    raise ValueError(f"子发布 {rid} 事实 {fid} 的水位 closed 晚于 knowledge_cutoff。")
+                                    raise ValueError(f"{wm_label} 事实 {fid} 的水位 closed 晚于 knowledge_cutoff。")
                                 if as_of_utc is not None and closed_ns > (as_of_utc, 0):
-                                    raise ValueError(f"子发布 {rid} 事实 {fid} 的水位 closed 晚于 as_of。")
+                                    raise ValueError(f"{wm_label} 事实 {fid} 的水位 closed 晚于 as_of。")
                                 proven_wms.append(closed_ns)
-                for child_rid in sorted(direct_children[rid]):
-                    c_wm = verified_watermarks[child_rid]
-                    if c_wm is not None:
-                        proven_wms.append(c_wm)
+                if not is_parent:
+                    for child_rid in sorted(direct_children[rid]):
+                        c_wm = verified_watermarks[child_rid]
+                        if c_wm is not None:
+                            proven_wms.append(c_wm)
 
                 if has_missing_wm or not proven_wms:
-                    if dep.latest_closed_watermark is not None:
-                        raise ValueError(f"子发布 {rid} 缺少完整控制水位证明，不得声称 latest_closed_watermark。")
+                    if claimed_wm is not None:
+                        raise ValueError(f"{wm_label} 缺少完整控制水位证明，不得声称闭合水位。")
                     verified_watermarks[rid] = None
                 else:
                     expected_wm_dt, _ = min(proven_wms)
-                    if dep.latest_closed_watermark is None or dep.latest_closed_watermark.astimezone(UTC) != expected_wm_dt:
+                    if claimed_wm is None or claimed_wm.astimezone(UTC) != expected_wm_dt:
                         raise ValueError(
-                            f"子发布 {rid} 的 latest_closed_watermark 与控制证明回执中的闭合水位 {expected_wm_dt.isoformat()} 不一致。"
+                            f"{wm_label} 的闭合水位与控制证明回执中的闭合水位 {expected_wm_dt.isoformat()} 不一致。"
                         )
                     verified_watermarks[rid] = min(proven_wms)
 
