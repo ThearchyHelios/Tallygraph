@@ -29,12 +29,14 @@ function Draft({ item, admin, reload, revise }: { item: Data; admin: boolean; re
   const closed = approvals.reject || approvals.published
   return <div className="tg-stack">
     <div className="tg-line"><h2>{item.name}</h2>
-      {!item.definition.program && <button className="btn btn-xs btn-ghost" type="button" onClick={() => revise(item.definition)}><SquarePen size={14} aria-hidden />复制修订</button>}
+      {!item.definition.program && !item.definition.provenance && <button className="btn btn-xs btn-ghost" type="button" onClick={() => revise(item.definition)}><SquarePen size={14} aria-hidden />复制修订</button>}
     </div>
     <p className="tg-meta">{item.author} · {stamp(item.created_at)} · {short(item.fingerprint)}</p>
+    {item.trust_label && <strong>{item.trust_label}</strong>}
+    {item.rendered_definition && <p>{item.rendered_definition}</p>}
     <Impact item={item.impact} />
     {item.definition.program && <Compiled program={item.definition.program} />}
-    <Raw title={'业务模型 · ' + short(item.model_revision)} data={item.definition.model} />
+    <Raw title={'业务模型 · ' + short(item.model_revision)} data={item.definition.model ?? item.definition} />
     <Raw title={'本地绑定 · ' + short(item.binding_revision)} data={item.definition.binding} />
     {Object.entries({ model: '业务定义', binding: '本地绑定', reject: '退回', published: '发布' }).map(([k, v]) =>
       approvals[k] && <div className="tg-line" key={k}>

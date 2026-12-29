@@ -23,7 +23,7 @@ export const uses: Record<string, string> = { explore: '问数', report: '报告
 export const tiers: Record<string, string> = { formal: '通过核验', degraded: '受限出具', withheld: '暂缓出具' }
 export const assessments: Record<string, string> = { supported: '有支持', contradicted: '有反证', conflict: '存在冲突', unresolved: '未决' }
 export type Release = {
-  learned?: boolean; needs_types?: boolean
+  learned?: boolean; needs_types?: boolean; trust_label?: string
   release_id: string; name: string; version: number; generation: number; active: boolean; paused: boolean
   object_id: string; space_id: string; binding_key: string; description: string; population: string
   model_revision: string; binding_revision: string; manifest: string; owner: string; basis: string
@@ -66,6 +66,7 @@ export type Analysis = {
   views: Record<string, Data>; claims: Data[]
 }
 export type Result = {
+  trust_label?: string
   superseded?: { current: string; reason: string }
   id: string; kind: string; request: Query; action_id: string; created_at: string; expires_at: string; actor: string
   release: Release; owned: boolean; fingerprint: string; run_id?: string; observations: Record<string, Point>

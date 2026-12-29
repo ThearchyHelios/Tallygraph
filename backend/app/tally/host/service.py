@@ -14,13 +14,13 @@ from app.engine.issuance import decide_tier
 
 from .. import editions
 from ..contracts import AnalysisOptions, Json, Refusal, digest, exact, number, require
-from ..tse.request import Request, obligations, member_scope
+from ..tse.request import Request, member_scope
 from ..tae.analysis import METHODS, analyze
 from ..tae.requirements import requirements
 from ..tse import aggregate, facts, planning, reader, materials as contracts
 from ..tsm.binding import Tables
 from ..tsm.graph import Scoped
-from ..tse import qualified
+from . import learn_completeness
 from ..tsm.capabilities import restriction
 from ..tsm.model import ModelRevision
 from . import actions, governance, native, records, verification
@@ -56,7 +56,7 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
     context = {}
     if isinstance(d, Scoped):
         require(len(q.groups) <= 1, "axis_limit", "此版本每次只核验一个互斥分析轴。")
-        context["obligations"] = obligations(d, q)
+        context["obligations"] = learn_completeness.query_obligations(d, q)
     if q.question:
         from .intent import lookup
         trace = await lookup(s, p, q)
@@ -243,7 +243,7 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
                                               if isinstance(rel.d, Scoped) else None)
             if isinstance(rel.d, Scoped):
                 endpoints, materials, reference_issue = await asyncio.to_thread(
-                    qualified.compute, planned.bound, choice["groups"], raw)
+                    learn_completeness.compute, planned.bound, choice["groups"], raw)
                 if choice["axes"]:
                     from ..tae.axes import select_axis
                     search, selected_points = await asyncio.to_thread(select_axis, rel.d, materials, endpoints, choice["axes"])
@@ -350,7 +350,7 @@ async def _replay(s: AsyncSession, row: TallyRecord, graph: dict[str, TallyRecor
             original = await records.materials(s, record)
             if scoped:
                 binding = record.body.get("binding", {})
-                require(obligations(rel.d, q) == binding.get("obligations"),
+                require(learn_completeness.query_obligations(rel.d, q) == binding.get("obligations"),
                         "obligation_drift", "原件求值条件或适用输入不一致。")
                 expected = rel.d.program.links(binding["projection"])
                 require(all(set(item["row"]) == set(reader.columns(expected[name]))
@@ -360,7 +360,7 @@ async def _replay(s: AsyncSession, row: TallyRecord, graph: dict[str, TallyRecor
                 if row.kind == "analysis":
                     require(member_scope(q, rel.d.program) == member_scope(request, rel.d.program),
                             "logic_drift", "分析和实际观测的逻辑范围不一致。")
-                rebuilt = await asyncio.to_thread(qualified.replay, rel.d, q, original, bound.windows[point["side"]],
+                rebuilt = await asyncio.to_thread(learn_completeness.replay, rel.d, q, original, bound.windows[point["side"]],
                                                   {r["query_id"]: r for r in record.body["receipts"]})
             else:
                 rebuilt = await asyncio.to_thread(aggregate.aggregate, rel.d.model, original["facts"],

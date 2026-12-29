@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.tally.contracts import Refusal, digest
-from app.tally.host import execution_view, intent, probing
+from app.tally.host import access, intent, probing
 from app.tally.tsm.graph import compile_rule
 from tests.test_tally_m3_intent import parts
 
@@ -37,14 +37,14 @@ def preview(rel, *, legacy=False):
 def test_scoped_explanations_are_not_public_population_rules():
     compiled = release().d
     original = deepcopy(compiled.wire())
-    text, population = execution_view.describe(compiled)
-    assert "求和" in text and "1 项条件" in text and population == "无附加限制"
-    assert execution_view.describe(release(meaning="completely different").d) == (text, population)
-    assert "2 组" in execution_view.describe(release(extra_filter=True).d)[1]
+    text, population = access.describe(compiled)
+    assert "求和" in text and "等于" in text and population == "无附加限制"
+    assert access.describe(release(meaning="completely different").d) == (text, population)
+    assert "或" in access.describe(release(extra_filter=True).d)[1]
     assert not any(s in text for s in ("private_status", "private_amount", "PRIVATE_"))
     assert compiled.wire() == original
     manual = SimpleNamespace(model=SimpleNamespace(description="owner text", population="owner definition"))
-    assert execution_view.describe(manual) == ("owner text", "owner definition")
+    assert access.describe(manual) == ("owner text", "owner definition")
 
 
 def test_new_and_historical_preview_are_rebuilt_in_their_own_format():
@@ -52,18 +52,18 @@ def test_new_and_historical_preview_are_rebuilt_in_their_own_format():
     q, trace = preview(rel)
     old_request, old = preview(rel, legacy=True)
     assert q == old_request
-    assert trace["preview"]["execution_view"] == execution_view.VERSION
+    assert trace["preview"]["glossary_version"] == access.GLOSSARY_VERSION
     assert trace["preview"]["execution"]["population"] == "无附加限制"
     assert "private_amount" not in str(trace["preview"]) and "PRIVATE_" not in str(trace["preview"])
-    assert "execution_view" not in old["preview"] and old["preview"]["execution"]["population"] == "PRIVATE_MISLEADING"
+    assert "glossary_version" not in old["preview"] and old["preview"]["execution"]["population"] == "PRIVATE_MISLEADING"
     for value in (trace, old):
         assert intent._restore(value, rel, []) == q
     for version in (None, "unknown", "missing"):
         edited = deepcopy(trace)
         if version == "missing":
-            edited["preview"].pop("execution_view")
+            edited["preview"].pop("glossary_version")
         else:
-            edited["preview"]["execution_view"] = version
+            edited["preview"]["glossary_version"] = version
         with pytest.raises(Refusal, match="问"):
             intent._restore(edited, rel, [])
 
@@ -75,5 +75,5 @@ def test_investigation_context_uses_current_or_explicitly_archived_display():
     _, goal = probing.context(state, rel, dict(table="scope", columns=[]), "")
     _, archived = probing.context(state, rel, dict(table="scope", columns=[]), "", legacy=True)
     assert archived["正式定义"] == "PRIVATE_MISLEADING"
-    assert goal["正式定义"] == execution_view.describe(rel.d)[0]
+    assert goal["正式定义"] == access.describe(rel.d)[0]
     assert "PRIVATE_" not in str(goal) and "private_amount" not in str(goal)

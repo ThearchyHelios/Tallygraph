@@ -107,7 +107,7 @@ def projection(task):
     resources = state.get("resources", {})
     remaining = resources.get("remaining", {})
     ready = not getattr(task, "in_flight", False)
-    has_basis = bool(proposal.get("roster") and getattr(task, "learning_head", None))
+    has_basis = bool((state.get("control") or proposal.get("roster")) and getattr(task, "learning_head", None))
     if has_basis and not ready and getattr(task, "waiting_for", None):
         report["trial_after"] = task.waiting_for
     report.update(

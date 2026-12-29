@@ -17,7 +17,213 @@ from ..tse.reader import domain
 from ..tsm.binding import Definition
 from ..tsm import graph
 from ..tsm.capabilities import restriction
-from . import execution_view
+from ..v2_contracts.tsm_ir import BusinessGlossary, DefinitionGraph, GlossaryTerm, PredicateExpr
+
+GLOSSARY_VERSION = "tally.business-glossary/2"
+
+
+class _LocalRenderer:
+    """Deterministic contract bridge for staged installations without tsm.glossary."""
+    def render_predicate(self, expr, glossary):
+        if expr is None:
+            return "无附加限制"
+        if expr.op == "leaf":
+            a = expr.leaf
+            op = {"eq": "等于", "ne": "不等于", "gt": "大于", "lt": "小于", "ge": "不小于", "le": "不大于",
+                  "in": "属于", "not_in": "不属于", "is_null": "为空", "present": "非空"}[a.op]
+            values = "、".join(f"「{glossary.value_label(a.term_id, v)}」" for v in a.values)
+            return glossary.label_of(a.term_id) + op + values
+        if expr.op == "not":
+            return "非（" + self.render_predicate(expr.children[0], glossary) + "）"
+        join = " 且 " if expr.op == "all" else " 或 "
+        return "（" + join.join(self.render_predicate(c, glossary) for c in expr.children) + "）"
+
+    def render_definition(self, g):
+        if g.scalar_only:
+            return g.name + "（工作流输出）", "按批准的工作流范围"
+        def render(expr):
+            return self.render_predicate(expr, g.glossary)
+        names = {"sum": "求和", "count": "计数", "distinct": "去重计数", "min": "最小值",
+                 "max": "最大值", "latest": "最新值", "avg": "均值"}
+        values = {}
+        for key, op in g.operands.items():
+            measure = g.glossary.label_of(op.measure_term) if op.measure_term else "业务记录"
+            values[key] = measure + names[op.op] + ("（" + render(op.where) + "）" if op.where else "")
+        symbols = {"divide": " ÷ ", "multiply": " × ", "subtract": " − ", "add": " + "}
+        for key in g.topological_order():
+            if key in g.formulas:
+                node = g.formulas[key]
+                values[key] = (node.constant_value or node.label if node.op not in symbols else
+                               "（" + symbols[node.op].join(values[n] for n in node.inputs) + "）")
+        population = [render(g.evaluation_scope.population)] if g.evaluation_scope.population else []
+        population.extend(f.label + "：" + render(f.population) for f in g.facts.values() if f.population)
+        summary = " 且 ".join(population) or render(None)
+        return values[g.output] + "。总体" + summary + "。", summary
+
+    def render_diff(self, before, after):
+        return " → ".join(self.render_definition(g)[0] for g in (before, after))
+
+
+try:
+    from ..tsm.glossary import GlossaryRenderer
+except ModuleNotFoundError as exc:
+    if exc.name != "app.tally.tsm.glossary":
+        raise
+    GlossaryRenderer = _LocalRenderer
+
+
+def logical_id(column):
+    return "t_" + digest(column)[:16]
+
+
+def vocabulary(d, labels=None):
+    """Prefer reviewed catalog terms. Never disclose a raw private column as a fallback."""
+    p = d.program
+    if p.evidence.get("glossary"):
+        return BusinessGlossary.model_validate(p.evidence["glossary"])
+    names = {"revenue": "收入", "cost": "成本", "status": "业务状态", "amount": "金额"}
+    roles = {field: d.model.dimensions[k].label for k, field in p.roles.items()}
+    literals = {}
+    for expr in [p.rule.population, *(i.where for i in p.rule.inputs().values())]:
+        for branch in expr:
+            for atom in branch:
+                literals.setdefault(atom.field, []).extend(atom.values)
+    terms = {}
+    measures = {i.field for i in p.rule.inputs().values()}
+    for field, spec in p.domains.items():
+        key = logical_id(field)
+        kind = ("measure" if field in measures else "date" if field == p.fact.day else
+                "identity" if field in p.fact.keys else "dimension" if field in roles else "attribute")
+        fallback = {"measure": "度量", "identity": "业务键", "attribute": "属性",
+                    "date": "业务日", "dimension": "维度"}[kind] + " " + key[2:8]
+        metadata = (labels or {}).get(field, {})
+        name = metadata.get("display_name") or roles.get(field) or names.get(field.casefold())
+        codes = dict(metadata.get("codebook", {}))
+        for v in literals.get(field, []):
+            if isinstance(v, str) and spec.kind in ("identity", "text", "code") and v not in codes:
+                codes[v] = "编码 " + digest(v)[:8]
+        terms[key] = GlossaryTerm(term_id=key, display_name=name if name and name != field else fallback,
+                                  kind=kind, value_kind=spec.kind, codebook=codes)
+    return BusinessGlossary(terms=terms)
+
+
+def business_graph(d, *, published=False, glossary=None):
+    """Translate approved logical occurrences into a graph without carrying model prose."""
+    p, m = d.program, d.model
+    book = glossary or vocabulary(d)
+
+    def predicate(expr):
+        if not expr:
+            return None
+        groups = []
+        for branch in expr:
+            leaves = []
+            for a in branch:
+                key = logical_id(a.field)
+                values = [str(v) for v in a.values] if book.terms[key].value_kind in ("code", "identity") else a.values
+                leaves.append(PredicateExpr(op="leaf", leaf=dict(term_id=key, op=a.op, values=values)))
+            groups.append(PredicateExpr(op="all", children=leaves))
+        return PredicateExpr(op="any", children=groups)
+
+    fact = p.fact
+    operands = {key: dict(operand_id=key, fact_id="base", op=item.op, label=m.measures[key].label,
+                          unit=m.measures[key].unit, where=predicate(item.where),
+                          measure_term=logical_id(item.field) if item.field else None)
+                for key, item in p.rule.inputs().items()}
+    formulas = {k: dict(node_id=k, op=v.op, label=v.label, inputs=v.inputs) for k, v in m.formulas.items()}
+    source = p.sources[fact.table]
+    path = dict(fact_id="base", **source.wire(), day_column=fact.day, day_kind=fact.date_kind,
+                term_columns={logical_id(k): k for k in p.domains},
+                physical_types={k: v.physical for k, v in p.domains.items()})
+    assurance = {}
+    if published:
+        ctl, reg = p.evidence["control"], p.evidence["registration"]
+        assurance = dict(minimum_publish_level=ctl["level"], enterprise_floor=ctl["floor"],
+                         allow_empty_days=ctl["allow_empty_days"])
+        if ctl.get("batch"):
+            assurance["batch_controls"] = [ctl["batch"]]
+        else:
+            r = p.roster
+            assurance["roster"] = dict(fact_id="base", **p.sources[r.table].wire(), day_column=r.day,
+                                       day_kind=r.date_kind, key_columns=r.keys,
+                                       content_digest=reg["keys"], independent_attested=True)
+    return DefinitionGraph(lifecycle="published" if published else "draft_explore", object_id=m.object_id,
+                           owner=m.owner, name=m.name, unit=m.unit, digits=m.digits, display_format=m.format,
+                           glossary=book, evaluation_scope=dict(population=predicate(p.rule.population),
+                                                               calendar_zone=d.binding.calendar.zone),
+                           facts={"base": dict(fact_id="base", label=m.name, day_term=logical_id(fact.day),
+                                               grain_terms=[logical_id(k) for k in fact.keys])},
+                           operands=operands, formulas=formulas, output=m.output, assurance=assurance,
+                           policy=dict(allowed=m.policy.allowed, compare=m.policy.compare,
+                                       ratio=("left", "right") if p.rule.right else None),
+                           binding=dict(calendar=d.binding.calendar, facts={"base": path}, readers=d.binding.readers,
+                                        key=d.binding.key, uses=d.binding.uses, basis=d.binding.basis),
+                           provenance=dict(study=p.study, revision=p.revision, quote=p.rule.quote, slots=p.slots,
+                                           axes=list(p.roles.values()), fact_tag=fact.table,
+                                           evidence={k: v for k, v in p.evidence.items() if k != "glossary"}))
+
+
+def describe(d):
+    if isinstance(d, DefinitionGraph):
+        return GlossaryRenderer().render_definition(d)
+    if not isinstance(d, graph.Scoped):
+        return d.model.description, d.model.population
+    if not d.program.domains:
+        return "历史定义缺少已审核字段类型，请重新核对。", "总体尚未核实"
+    return GlossaryRenderer().render_definition(business_graph(d))
+
+
+def encode(d):
+    if isinstance(d, graph.Scoped) and d.program.evidence.get("control"):
+        return business_graph(d, published=True).wire()
+    return d.wire()
+
+
+def decode(data):
+    """Project the single persisted graph to the installed scoped execution kernels."""
+    if data.get("format") != "tallygraph/2":
+        return graph.decode(data)
+    from types import SimpleNamespace
+    from .learn_completeness import controlled
+    g = DefinitionGraph.model_validate(data)
+    meta = g.provenance
+    evidence = {**meta["evidence"], "glossary": g.glossary.wire()}
+    ctl = evidence["control"]
+    fact, path = g.facts["base"], g.binding.facts["base"]
+    columns = path.term_columns
+
+    def expr(tree):
+        if tree is None:
+            return []
+        return [[dict(field=columns[node.leaf.term_id], op=node.leaf.op, values=node.leaf.values)
+                 for node in group.children] for group in tree.children]
+
+    def operand(key):
+        if key not in g.operands:
+            return None
+        op = g.operands[key]
+        return dict(field=columns.get(op.measure_term), op=op.op, where=expr(op.where))
+
+    rule = dict(meaning=describe(g)[0][:180], quote=meta["quote"], population=expr(g.evaluation_scope.population),
+                left=operand("left"), right=operand("right"))
+    source = meta["fact_tag"]
+    tables = {source: dict(source_id=path.source_id, table=path.table, snapshot_id=path.snapshot_id,
+                           columns=path.physical_types)}
+    if roster := g.assurance.roster:
+        tables[ctl["tag"]] = dict(source_id=roster.source_id, table=roster.table, snapshot_id=roster.snapshot_id,
+                                  columns=ctl["physical"])
+    proposal = dict(name=g.name, unit=g.unit, variants=[rule], roster=ctl.get("roster"),
+                    axes={col: g.glossary.label_of(logical_id(col)) for col in meta["axes"]},
+                    types={col: g.glossary.terms[key].value_kind for key, col in columns.items()},
+                    fact=dict(table=source, day=path.day_column, date_kind=path.day_kind,
+                              keys=[columns[t] for t in fact.grain_terms]))
+    state = dict(object=g.object_id, zone=g.binding.calendar.zone, proposal=proposal, tables=tables)
+    task = SimpleNamespace(id=meta["study"], revision=meta["revision"], state=state)
+    result = graph.compile_rule(task, 0, g.owner, readers=g.binding.readers, review=evidence, inherited=meta["slots"])
+    result.binding.calendar = g.binding.calendar
+    result = controlled(result, ctl)
+    require(encode(result) == data, "definition_drift", "执行结构与已核对的业务定义不一致。")
+    return result
 
 
 def identity(p: Principal) -> str:
@@ -77,7 +283,7 @@ def definition(row: TallyRelease) -> Definition:
     require(row and digest(row.manifest) == row.fingerprint and row.id == row.manifest["release_id"]
             and row.family == row.manifest["family"] and row.version == row.manifest["version"],
             "manifest_mismatch", "发布清单内容或身份不一致，已阻止使用。", status=409)
-    return graph.decode(row.manifest["definition"])
+    return decode(row.manifest["definition"])
 
 
 @dataclass(frozen=True)
@@ -122,7 +328,7 @@ async def current_sources(s: AsyncSession, p: Principal, vector: Json) -> None:
 def descriptor(release: Release, p: Principal) -> Json:
     d, row, head = release.d, release.row, release.head
     m, b = d.model, d.binding
-    description, population = execution_view.describe(d)
+    description, population = describe(d)
     item = {**release.context, "learned": isinstance(d, graph.Scoped),
             "needs_types": isinstance(d, graph.Scoped) and not d.program.domains, "active": head.release_id == row.id, "paused": head.paused, "space_id": row.space_id,
             "object_id": m.object_id, "binding_key": b.key, "name": m.name, "aliases": m.aliases,
@@ -143,6 +349,8 @@ def descriptor(release: Release, p: Principal) -> Json:
             "comparison": m.policy.compare, "direction": m.policy.direction,
             "measures": {k: v.wire() for k, v in m.measures.items()},
             "formulas": {k: v.wire() for k, v in m.formulas.items()}}
+    if row.manifest.get("trust_label"):
+        item.update(trust_label=row.manifest["trust_label"])
     if p.at_least("builder"):
         item.update(approved_by=row.actor, verified=row.verified, binding_basis=b.basis)
     return item

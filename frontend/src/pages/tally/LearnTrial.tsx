@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import { actionKey, submitDraft, periodText, send, type Data } from './api'
 import { Field, Raw, Table } from './common'
-import { ExecutionSummary } from './ExecutionSummary'
 import { registrationView, type Option } from './LearnSelection'
 
 export function Types({ domains }: { domains?: Data }) {
@@ -77,6 +76,8 @@ function Result({ result: r, name }: { result: Data; name: string }) {
       <span>{r.inputs.left.value}{r.inputs.right && ' ÷ ' + r.inputs.right.value}</span></div>
     <p>{r.proof.expected == null ? '无独立清单' : '应报 ' + r.proof.expected} · 实收 {r.proof.observed} · 实际计入 {r.proof.qualified.left}
       {r.inputs.right && ' / ' + r.proof.qualified.right} 条</p>
+    {r.proof.assurance?.verified_empty_days?.length > 0 &&
+      <p>已核实零业务日　{r.proof.assurance.verified_empty_days.join('、')}</p>}
     {r.proof.batch && <p>每日控制数覆盖 {r.proof.batch.received} / {r.proof.batch.days} 天 · {r.proof.batch.matched ? '逐日相符' : '存在差异，按探索结果处理'}</p>}
     {r.proof.zeros && <p>总体 {r.proof.population} · 各项均无资格 {r.proof.ineligible} · 各输入实际零值 {Object.values(r.proof.zeros).join(' / ')}</p>}
     <Types domains={r.types} />
@@ -136,7 +137,7 @@ function Explore({ item, option, version, blocked, submit }: {
         <option value="">请选择数量列</option>{columns.map(c => <option key={c}>{c}</option>)}
       </select></Field>
     </div>}
-    <Raw title="核对本次执行项及绑定" data={option.items} />
+    <p>{option.label}</p>
     <label className="tg-pick"><input type="checkbox" checked={signed} disabled={!ready}
       onChange={e => sign(e.target.checked)} />我已核对执行定义、期间和来源用途，仅用于本次探索。</label>
     <div><button type="button" className="btn" disabled={!signed || !ready} onClick={() =>
@@ -280,11 +281,13 @@ function Decision({ item, run, review }: Pick<Props, 'item' | 'run' | 'review'>)
     [k, matches[k] || null])) : undefined
   const pending = continuity && Object.keys(continuity).some(k => !Object.hasOwn(matches, k))
   const path = '/learning/' + item.id
-  const decision = { revision: item.revision, basis, independent, continuity, readers: readers.split(/[,，]/).map(v => v.trim()).filter(Boolean), index: 0 }
+  const decision = { revision: item.revision, basis, independent: independent && item.progress.registration.assurance_level === 'L3',
+    continuity, readers: readers.split(/[,，]/).map(v => v.trim()).filter(Boolean), index: 0 }
   return <section className="tg-path tg-stack" aria-label="选择解释并送审" onChange={() => preview(undefined)}>
     <h2>核对执行稿与送审</h2>
+    <strong>{item.trust_label}</strong>
     <p>本次送审对应第 {item.revision} 版、{periodText(f.period)} 的试算。提交后，业务定义与本地绑定仍需分别审核。</p>
-    <ExecutionSummary rule={item.proposal.variants[0]} />
+    <p>{registrationView(item)?.options.find(o => o.id === item.progress.registration.confirmed_option)?.label}</p>
     <label className="tg-pick"><input name="learn_choice" type="checkbox" checked={selected}
       onChange={e => { pick(e.target.checked); affirm(false); match({}); explain('') }} />
       我确认送审以上登记执行条件和对应的试算结果 · {f.results[0]?.display}</label>
@@ -303,7 +306,8 @@ function Decision({ item, run, review }: Pick<Props, 'item' | 'run' | 'review'>)
       <Field label="选择依据与同批数据的确认说明"><input className="field" maxLength={180} value={basis} onChange={e => explain(e.target.value)} /></Field>
       <Field label="开放给这些用户名（逗号分隔，默认仅搭建者和管理员）"><input className="field" value={readers} onChange={e => allow(e.target.value)} /></Field>
       <label className="tg-pick"><input type="checkbox" checked={independent} disabled={pending} onChange={e => affirm(e.target.checked)} />
-        我已核对业务身份及成员等价关系、字段类型及转换、总体与各项计入规则、业务日期与范围。应报清单来自独立依据，与明细属于同一批次。</label>
+        我已核对业务身份、字段类型、总体和计入规则。{item.progress.registration.assurance_level === 'L2'
+          ? '已核对按日控制总数，未核验逐键完整性。' : '应报清单来自独立依据，与明细属于同一批次。'}</label>
       {impact && <><p>预计保留 {impact.preserved_records} 份历史记录。变动项　{impact.changed.join('、')}</p>
         <Raw title="查看绑定与影响范围" data={impact} /></>}
       <div><button className="btn btn-primary" disabled={pending || !basis.trim() || !independent}

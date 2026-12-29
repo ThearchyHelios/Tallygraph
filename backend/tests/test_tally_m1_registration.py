@@ -57,12 +57,29 @@ def offer(state, raw, uid="task", actor="owner"):
     return list(registry.options(state["mandate"]))[0]
 
 
-def confirmation(version, option, member="b"):
-    return dict(action="register", version=version, option_id=option["id"],
-                registration=dict(item_ids=[r["id"] for r in option["items"]],
+def confirmation(version, option):
+    return dict(action="register", version=version,
+                registration=dict(study_id="task", packet_id="packet01", expected_head_revision=1,
+                                  option_digest=option["id"], variant_index=option["index"], assurance_level="L3",
                                   period=dict(start="2026-01-01", end="2026-01-02"),
-                                  members=[["2026-01-01", ["a"]], ["2026-01-01", [member]]],
-                                  independent=True, complete=True))
+                                  roster_binding=dict(mode="L3_roster_snapshot", source_id="T2", table="T2",
+                                                      snapshot_id="s", content_digest="a"*64, independent_attested=True),
+                                  confirm_semantics=True, confirm_authority=True))
+
+
+def packet_command(packet):
+    return registry.RegistrationCommandV2(
+        study_id=packet.study_id, packet_id=packet.packet_id, expected_head_revision=packet.head_revision,
+        option_digest=packet.option_digest, variant_index=packet.selected_variant_index, period=packet.period,
+        assurance_level=packet.achieved_assurance, confirm_semantics=True, confirm_authority=True,
+        roster_binding=packet.recommended_roster.model_copy(update={"independent_attested": packet.achieved_assurance == "L3"}),
+        exception_dispositions=[dict(item_id=item.item_id, action="apply") for item in packet.exceptions])
+
+
+async def review_command(s, actor, item, index=0):
+    packet = await registry.build_review_packet(s, actor, item["id"], registry.PacketRequest(
+        revision=item["revision"], variant_index=index, period=Period(start="2026-01-01", end="2026-01-02")))
+    return packet_command(packet)
 
 
 class Structural(unittest.TestCase):
@@ -165,18 +182,20 @@ class Structural(unittest.TestCase):
             registry.apply_selection(state, m["issue_id"], registry.Selection(**body), task_id="task",
                                      revision=2, action_id="r", actor="owner", authority=None)
         self.assertIsNone(registry.confirmed(state))
-        for k in ("complete", "independent"):
-            with self.assertRaises(Refusal):
-                registry.validate_agreement(option, dict(body["registration"], **{k: False}))
+        for k in ("confirm_authority", "confirm_semantics"):
+            with self.assertRaises(ValidationError):
+                registry.RegistrationCommandV2(**dict(body["registration"], **{k: False}))
         with self.assertRaises(ValidationError):
-            registry.Selection(**confirmation(m["version"], option, member="a"))
+            registry.RegistrationCommandV2(**body["registration"], members=[])
+        body["registration"]["roster_binding"]["independent_attested"] = False
         with self.assertRaises(ValidationError):
-            registry.Selection(**confirmation(m["version"], option, member=" "))
+            registry.Selection(**body)
 
-    def test_unresolved_is_not_a_choice(self):
+    def test_unresolved_requires_explicit_disposition(self):
         state = structural()
         offer(state, dict(proposed(), unresolved=["?"]))
-        self.assertEqual(["defer"], registry.actions(state, state["mandate"]))
+        self.assertEqual(["register", "defer"], registry.actions(state, state["mandate"]))
+        self.assertIsNone(registry.confirmed(state))
 
     def test_old_display_is_read_only(self):
         row = SimpleNamespace(id="t", revision=1, state={"progress": {"status": "review", "can_submit": True}})
@@ -235,17 +254,14 @@ class Offline(unittest.IsolatedAsyncioTestCase):
                                           destination=agent.destination(self.provider), approved=True))
 
     async def signed_inputs(self):
-        actor = self.actor
-        state = self.state
-        option = offer(state, proposed(), actor=actor.user_id)
-        m = state["mandate"]
-        grant = await learn_signing.authority(self.s, actor, state)
-        self.assertIsNotNone(grant)
-        body = confirmation(m["version"], option)
-        choice = registry.Selection.model_validate(body)
-        registry.apply_selection(state, m["issue_id"], choice, task_id="task", revision=2,
-                                 action_id=new_id(), actor=actor.user_id, authority=grant)
-        return registry.confirmed(state)
+        with self.transport(proposed()):
+            fresh = await learning.begin(self.s, self.actor, self.request())
+        cmd = await review_command(self.s, self.actor, fresh)
+        await registry.register_v2(self.s, self.actor, cmd)
+        task = await learning.study(self.s, self.actor, fresh["id"])
+        self.state.clear()
+        self.state.update(deepcopy(task.state))
+        return registry.confirmed(self.state)
 
     async def test_issued_scope_withdrawal_and_regrant(self):
         signed = await self.signed_inputs()
@@ -254,7 +270,7 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         old_id = signed["registration_id"]
         for kind in ("withdraw", "restore"):
             choice = registry.Selection(version=m["version"], registration_id=old_id, action=kind)
-            registry.apply_selection(state, m["issue_id"], choice, task_id="task", revision=3 if kind == "withdraw" else 4,
+            registry.apply_selection(state, m["issue_id"], choice, task_id=m["task_id"], revision=3 if kind == "withdraw" else 4,
                                      action_id=new_id(), actor=self.actor.user_id,
                                      authority=await learn_signing.authority(self.s, self.actor, state))
             if kind == "withdraw":
@@ -263,7 +279,9 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("trial", state)
         self.s.add(AuditEvent(action="user.update", subject_kind="user", subject_id=self.actor.user_id))
         await self.s.commit()
-        self.assertNotEqual(signed["authority"], await learn_signing.authority(self.s, self.actor, state))
+        self.assertEqual(signed["authority"], await learn_signing.authority(self.s, self.actor, state))
+        with patch.dict("os.environ", {"AGENTLAB_TALLY_GRANT_GENERATION": "2"}):
+            self.assertNotEqual(signed["authority"], await learn_signing.authority(self.s, self.actor, state))
 
     async def test_structured_trial_dependencies(self):
         signed = await self.signed_inputs()
@@ -285,7 +303,7 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         report = registry.prove(state, signed)
         self.assertTrue(report["ready"], report["gaps"])
         self.assertTrue(all(r["witness"] for r in report["proofs"]))
-        self.assertEqual({"fact", "assumption", "norm", "derivation"}, set(report["claims"].values()))
+        self.assertEqual({"factual", "hypothetical", "normative", "derived"}, set(report["claims"].values()))
         self.assertEqual(report["plan"]["version"], registry.review_receipt(state)["obligations"])
         self.assertNotIn("members", registry.review_receipt(state))
         with patch.object(active_learning, "hint_offset", return_value=-1) as disabled:
@@ -319,9 +337,9 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         copy = deepcopy(state)
         copy["locations"] = [[3, 5]]
         self.assertIsNone(registry.confirmed(copy))
-        for item in signed["agreement"]["item_ids"]:
+        for field in ("packet_id", "option_digest", "confirm_semantics"):
             without = deepcopy(state)
-            without["mandate"]["signed"]["agreement"]["item_ids"].remove(item)
+            del without["mandate"]["signed"]["agreement"][field]
             self.assertIsNone(registry.confirmed(without))
 
     async def test_transport_and_diagnostic_read(self):
@@ -411,16 +429,15 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         other = dict(meaning="op2", quote="γδ", population=dict(field="x", op="eq", values=["x"]),
                      left=dict(op="count", field=None, where=None), right=None)
         raw["variants"].append(other)
-        state = self.state
-        offer(state, raw, actor=self.actor.user_id)
-        m = state["mandate"]
-        options = list(registry.options(m))
+        with self.transport(raw):
+            item = await learning.begin(self.s, self.actor, self.request())
         ids = []
-        for i, option in enumerate(options):
-            command = registry.Selection(**confirmation(m["version"], option))
-            registry.apply_selection(state, m["issue_id"], command, task_id="task", revision=i+2,
-                                     action_id=new_id(), actor=self.actor.user_id,
-                                     authority=await learn_signing.authority(self.s, self.actor, state))
+        for i in range(2):
+            cmd = await review_command(self.s, self.actor, item, i)
+            item = await registry.register_v2(self.s, self.actor, cmd)
+            state = deepcopy((await learning.study(self.s, self.actor, item["id"])).state)
+            m = state["mandate"]
+            option = list(registry.options(m))[i]
             signed = registry.confirmed(state)
             ids.append(signed["registration_id"])
             self.assertEqual(state["proposal"]["variants"], [m["original"]["variants"][i]])
@@ -428,35 +445,33 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(*ids)
         self.assertEqual(signed["replaces"], ids[0])
         state["materials"] += " ε"
-        registry.propose(state, "task", 4, self.actor.user_id)
+        registry.propose(state, item["id"], 4, self.actor.user_id)
         self.assertIsNone(registry.confirmed(state))
         with self.assertRaises(Refusal):
-            registry.apply_selection(state, m["issue_id"], command, task_id="task", revision=5,
-                                     action_id=new_id(), actor=self.actor.user_id,
-                                     authority=await learn_signing.authority(self.s, self.actor, state))
+            await registry.register_v2(self.s, self.actor, cmd)
 
-    async def test_non_admin_cannot_sign(self):
+    async def test_builder_grant_follows_policy(self):
         user = User(username="builder-test", role="builder", kind="person")
         self.s.add(user)
         await self.s.commit()
         other = await principal_of(self.s, user, current_mode())
-        self.assertIsNone(await learn_signing.authority(self.s, other, self.state))
+        self.assertIsNotNone(await learn_signing.authority(self.s, other, self.state))
+        with patch.dict("os.environ", {"AGENTLAB_TALLY_REGISTRATION_ROLE": "admin"}):
+            self.assertIsNone(await learn_signing.authority(self.s, other, self.state))
 
     async def test_same_size_wrong_members(self):
+        signed = await self.signed_inputs()
         state = self.state
-        option = offer(state, proposed(), actor=self.actor.user_id)
-        m = state["mandate"]
-        selection = registry.Selection(**confirmation(m["version"], option, member="c"))
-        registry.apply_selection(state, m["issue_id"], selection, task_id="task", revision=2, action_id=new_id(),
-                                 actor=self.actor.user_id, authority=await learn_signing.authority(self.s, self.actor, state))
         task = SimpleNamespace(state=state, revision=3, id="task")
         definitions, links, _ = await trials._plan(self.s, self.actor, task)
         raw, _, _ = await learning.read_trial(self.s, self.actor, links)
-        period = selection.registration.period
+        period = Period.model_validate(signed["agreement"]["period"])
         result, members = trials._result(definitions[0], raw, period)
         self.assertTrue(result["proof"]["complete"])
-        checked, _ = registry.compare_external(registry.coverage(state), period.wire(), result, members)
-        self.assertFalse(checked["proof"]["external"]["complete"])
+        raw["expected"][1]["row"]["id"] = "c"
+        other, members = trials._result(definitions[0], raw, period)
+        self.assertIsNone(members)
+        self.assertEqual(other["issue"]["code"], "population_gap")
 
 
 class Joined(unittest.IsolatedAsyncioTestCase):
@@ -478,7 +493,14 @@ class Joined(unittest.IsolatedAsyncioTestCase):
     async def command(self, current, action, member="b"):
         r = current["progress"]["registration"]
         if action == "register":
-            selection = confirmation(r["version"], r["options"][0], member)
+            cmd = await review_command(self.s, self.actor, current)
+            if member != "b":
+                cmd.roster_binding.content_digest = digest(member)
+            result = await registry.register_v2(self.s, self.actor, cmd)
+            self.assertFalse(result["progress"]["can_submit"])
+            self.assertNotIn("trial", result)
+            self.assertEqual(result["revision"], current["revision"] + 1)
+            return result
         elif action == "defer":
             selection = dict(action=action, version=r["version"])
         else:
@@ -502,14 +524,14 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         from app.db.models_tally import TallyLearningAction as Action
         signed = await self.command(await self.start(), "register")
         trial = await self.compute(signed)
-        # Include a real cache hit: later actions may not supply their own
-        # copy of a previous read when the original can no longer be proven.
+        # Post-registration trials always dispatch a fresh read.
         again = await self.compute(trial)
         uid = again["id"]
         action = await self.s.get(Action, again["resources"]["action"])
         read, = [r for r in action.usage["reads"] if r["kind"] == "trial"]
-        self.assertEqual(read["status"], "reused")
-        origin = await self.s.get(Action, read["source"])
+        self.assertEqual(read["status"], "received")
+        self.assertNotEqual(action.id, trial["resources"]["action"])
+        origin = action
         original = deepcopy(origin.evidence)
         altered = deepcopy(original)
         record = next(r for r in altered.values() if r["digest"] == read["digest"])
@@ -562,7 +584,9 @@ class Joined(unittest.IsolatedAsyncioTestCase):
     async def test_missing_event_chain_in_this_version_is_not_an_old_method(self):
         first = await self.start()
         task = await learning.study(self.s, self.actor, first["id"])
-        task.state = {k: v for k, v in task.state.items() if k != "learning_events"}
+        from app.db.models_tally import TallyLearningEvent
+        self.assertNotIn("learning_events", task.state)
+        await self.s.delete(await self.s.scalar(select(TallyLearningEvent).where(TallyLearningEvent.study_id == task.id)))
         await self.s.commit()
         blocked = learning.view(await learning.study(self.s, self.actor, first["id"]))
         progress = blocked["progress"]
@@ -674,10 +698,10 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         same = await trials.decide(self.s, self.actor, uid, body)
         self.assertEqual(draft.id, same.id)
         self.assertEqual(await self.s.scalar(select(func.count()).select_from(TallyDraft)), 1)
-        await governance._current_learning(self.s, graph.decode(draft.definition), pending=True)
+        await governance._current_learning(self.s, governance.decode(draft.definition), pending=True)
         withdrawn = await self.command(repeated, "withdraw")
         with self.assertRaises(Refusal):
-            await governance._current_learning(self.s, graph.decode(draft.definition), pending=True)
+            await governance._current_learning(self.s, governance.decode(draft.definition), pending=True)
         with self.assertRaises(Refusal):
             await trials.decide(self.s, self.actor, uid, self.send_body(withdrawn), preview=True)
         restored = await self.command(withdrawn, "restore")
@@ -686,22 +710,20 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         current = await self.compute(restored)
         self.assertTrue(current["progress"]["can_submit"])
         with self.assertRaises(Refusal):
-            await governance._current_learning(self.s, graph.decode(draft.definition), pending=True)
-        self.assertEqual(current["resources"]["used"]["model_dispatches"], 1)
+            await governance._current_learning(self.s, governance.decode(draft.definition), pending=True)
+        self.assertEqual(current["resources"]["used"]["model_dispatches"], 2)
 
     async def test_incomplete_or_wrong_external_evidence(self):
         fresh = await self.start()
-        r = fresh["progress"]["registration"]
-        bad = confirmation(r["version"], r["options"][0])
-        bad["registration"]["item_ids"].pop()
-        request = learning.Continue(issue_id=r["issue_id"], request_id=new_id(), revision=1, selection=bad)
-        with self.assertRaises(Refusal):
-            await learning.respond(self.s, self.actor, fresh["id"], request)
-        signed = await self.command(fresh, "register", member="c")
-        checked = await self.compute(signed)
-        self.assertFalse(checked["progress"]["can_submit"])
-        with self.assertRaises(Refusal):
-            await trials.decide(self.s, self.actor, fresh["id"], self.send_body(checked))
+        bad = await review_command(self.s, self.actor, fresh)
+        self.assertTrue(bad.exception_dispositions)
+        bad.exception_dispositions.pop()
+        with self.assertRaises(Refusal) as err:
+            await registry.register_v2(self.s, self.actor, bad)
+        self.assertEqual(err.exception.code, "exception_coverage")
+        with self.assertRaises(Refusal) as err:
+            await self.command(fresh, "register", member="c")
+        self.assertEqual(err.exception.code, "packet_changed")
         self.assertEqual(await self.s.scalar(select(func.count()).select_from(TallyDraft)), 0)
 
     async def test_auth_change_and_forged_projection(self):
@@ -717,9 +739,10 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.s.add(AuditEvent(action="user.update", subject_kind="user", subject_id=self.actor.user_id))
         await self.s.commit()
         reopened = learning.view(await learning.study(self.s, self.actor, checked["id"]))
-        self.assertFalse(reopened["progress"]["can_submit"])
-        with self.assertRaises(Refusal):
-            await trials.decide(self.s, self.actor, checked["id"], self.send_body(checked))
+        self.assertTrue(reopened["progress"]["can_submit"])
+        with patch.dict("os.environ", {"AGENTLAB_TALLY_GRANT_GENERATION": "2"}):
+            with self.assertRaises(Refusal):
+                await trials.decide(self.s, self.actor, checked["id"], self.send_body(checked))
 
     async def test_search_disabled_does_not_promote_any_checkpoint(self):
         from contextlib import nullcontext
@@ -748,6 +771,12 @@ class Joined(unittest.IsolatedAsyncioTestCase):
                 for member in ("b", "c"):
                     fresh = await self.start()
                     results.append(await verdict(fresh))
+                    if member != "b":
+                        with self.assertRaises(Refusal) as err:
+                            await self.command(fresh, "register", member)
+                        self.assertEqual(err.exception.code, "packet_changed")
+                        await self.s.refresh(self.provider)
+                        continue
                     signed = await self.command(fresh, "register", member)
                     results.append(await verdict(signed))
                     trial = await self.compute(signed)
@@ -755,7 +784,7 @@ class Joined(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(results[-1], member == "b")
                     results.append(await verdict(await self.command(trial, "withdraw")))
                 outcomes.append(results)
-        self.assertEqual(outcomes[0], [False, False, True, False, False, False, False, False])
+        self.assertEqual(outcomes[0], [False, False, True, False, False])
         self.assertEqual(*outcomes)
 
     async def test_supplement_cannot_extend_original_or_act_as_registration(self):
@@ -882,10 +911,12 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.s.scalar(select(func.count()).select_from(TallyDraft)), 0)
 
     async def test_independent_keys_require_matching_evidence_for_l3(self):
-        for key, expected in (("b", "L3"), ("c", "L1")):
-            trial = await self.compute(await self.command(await self.start(), "register", key))
-            self.assertEqual(trial["progress"]["can_submit"], expected == "L3")
-            self.assertEqual(trial["progress"]["verification"]["levels"], [expected])
+        trial = await self.compute(await self.command(await self.start(), "register"))
+        self.assertTrue(trial["progress"]["can_submit"])
+        self.assertEqual(trial["progress"]["verification"]["levels"], ["L3"])
+        with self.assertRaises(Refusal) as exc:
+            await self.command(await self.start(), "register", "c")
+        self.assertEqual(exc.exception.code, "packet_changed")
 
     async def test_reverse_inventory_does_not_disappear_with_a_shorter_quote(self):
         from app.tally.host import learn_inventory
@@ -921,7 +952,7 @@ class Joined(unittest.IsolatedAsyncioTestCase):
             return {"question": "?"} if len(calls) == 1 else proposed()
         with self.transport(respond):
             task = await learning.begin(self.s, self.actor, self.request())
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertEqual(task["question"], "")
         self.assertFalse(task["progress"]["can_submit"])
         self.assertEqual(task["resources"]["used"]["interviews"], 0)
@@ -956,16 +987,16 @@ class Joined(unittest.IsolatedAsyncioTestCase):
             model.assert_not_called()
             read.assert_not_called()
 
-    async def test_one_model_call_and_metered_diagnostic_do_not_replace_registration(self):
+    async def test_model_calls_and_metered_diagnostic_do_not_replace_registration(self):
         task = await self.start()
-        self.assertEqual(task["resources"]["used"]["model_dispatches"], 1)
+        self.assertEqual(task["resources"]["used"]["model_dispatches"], 2)
         self.assertEqual(task["resources"]["used"]["reads"], 1)
         self.assertNotIn("approved", task)
         confirmed = await self.command(task, "register")
-        self.assertEqual(confirmed["resources"]["used"]["model_dispatches"], 1)
+        self.assertEqual(confirmed["resources"]["used"]["model_dispatches"], 2)
         renewed = await self.compute(confirmed)
         self.assertTrue(renewed["progress"]["can_submit"])
-        self.assertEqual(renewed["resources"]["used"]["model_dispatches"], 1)
+        self.assertEqual(renewed["resources"]["used"]["model_dispatches"], 2)
         self.assertEqual(renewed["trial"]["feedback"]["results"][0]["value"], "2")
         withdrawn = await self.command(renewed, "withdraw")
         self.assertFalse(withdrawn["progress"]["can_submit"])
@@ -987,14 +1018,14 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         raw["roster"] = None
         bad_source = dict(raw, grounding=dict(version=1, claims=[
             dict(kind="source", quote="αβ", slot="fact", table="untrusted-table")]))
-        replies = iter([bad_source, dict(raw, axes=[]), raw])
+        replies = iter([bad_source, dict(raw, axes=[]), raw, raw])
         with self.transport(lambda _: next(replies)):
             item = await learning.begin(self.s, self.actor, self.request())
         steps = item["audit"]["steps"]
-        self.assertEqual([s["action"] for s in steps], ["repair", "repair", "submit"])
-        self.assertEqual([s.get("repair_kind") for s in steps], ["source_binding", "proposal_schema", None])
+        self.assertEqual([s["action"] for s in steps], ["repair", "repair", "submit", "independent"])
+        self.assertEqual([s.get("repair_kind") for s in steps], ["source_binding", "proposal_schema", None, None])
         self.assertNotIn("untrusted-table", json.dumps(steps))
-        self.assertEqual(item["resources"]["used"]["model_dispatches"], 3)
+        self.assertEqual(item["resources"]["used"]["model_dispatches"], 4)
         self.assertEqual(item["resources"]["used"]["interviews"], 0)
         self.assertEqual(item["progress"]["effort"]["observations"], 0)
         self.assertNotIn("trial", item)
@@ -1044,7 +1075,7 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.get("answers", []), [])
         self.assertEqual(second["materials"], first["materials"])
         self.assertEqual(second["resources"]["used"]["model_dispatches"],
-                         first["resources"]["used"]["model_dispatches"] + 1)
+                         first["resources"]["used"]["model_dispatches"] + 2)
         self.assertEqual(second["resources"]["used"]["interviews"], 0)
         self.assertEqual(second["resources"]["used"]["turns"], 2)
         self.assertEqual((await learning.study(self.s, self.actor, first["id"])).revision, second["revision"])
@@ -1106,7 +1137,7 @@ class Joined(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(progress["observation_allowed"], mode)
             self.assertFalse(progress["can_submit"])
             reg = progress["registration"]
-            self.assertNotIn("register", reg["actions"])
+            self.assertEqual("register" in reg["actions"], not mode)
             option, = reg["options"]
             offer = dict(version=reg["version"], option_id=option["id"], item_ids=[i["id"] for i in option["items"]])
             pending = [i["id"] for i in progress["retained"]]
@@ -1162,8 +1193,7 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["reason"], second["reason"])
         self.assertTrue(second["repeated"])
         self.assertEqual([first["repair_kind"], second["repair_kind"]], ["proposal_schema", "proposal_schema"])
-        self.assertIn("axes dict_type", first["reason"])
-        self.assertIn("variants.0.left value_error", first["reason"])
+        self.assertIn("dict_type", first["reason"])
         self.assertNotIn("untrusted-raw-name", first["reason"])
         self.assertNotIn("unexpected_property_1234", first["reason"])
         self.assertNotIn("sensitive_text", first["reason"])
@@ -1184,7 +1214,7 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         with self.transport(reply):
             item = await learning.begin(self.s, self.actor, self.request())
         self.assertIn("grounding.claims.0 value_error", seen[1])
-        self.assertEqual(len(seen), 2)
+        self.assertEqual(len(seen), 3)
         self.assertTrue(item["progress"]["observation_allowed"])
         self.assertFalse(item["progress"]["can_submit"])
 
@@ -1203,10 +1233,10 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         req = self.request().model_copy(update={"share_values": True, "share_trial": True})
         with self.transport(respond):
             task = await learning.begin(self.s, self.actor, req)
-        self.assertEqual(len(seen), 3)
-        self.assertIn("summary", seen[-1]["本次查证"])
+        self.assertEqual(len(seen), 4)
+        self.assertIn("summary", seen[2]["本次查证"])
         self.assertEqual(task["probes"][0]["status"], "observed")
-        self.assertEqual(task["resources"]["used"]["model_dispatches"], 3)
+        self.assertEqual(task["resources"]["used"]["model_dispatches"], 4)
         self.assertEqual(task["trial"]["feedback"]["results"][0]["value"], "2")
         self.assertFalse(task["progress"]["can_submit"])
         step, = task["investigations"]

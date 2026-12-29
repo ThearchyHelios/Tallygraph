@@ -12,7 +12,7 @@ from ..editions import active
 from ..tse import calendar, qualified, reader
 from ..tsm.binding import Calendar
 from ..tsm.graph import compile_rule
-from . import governance, learn_eligibility, learn_omissions, learn_registration, learning
+from . import governance, learn_completeness, learn_eligibility, learn_omissions, learn_registration, learning
 from .access import authorize, validate_actor
 from .learning_checks import read_projection
 from .learn_completeness import Observation
@@ -45,7 +45,8 @@ async def trial(s, p, uid, body):
 async def _plan(s, p, task):
     state = task.state
     require(state.get("proposal"), "no_proposal", "请先补充业务材料。")
-    defs = [compile_rule(task, i, p.username or "工作区") for i in range(len(state["proposal"]["variants"]))]
+    defs = [learn_completeness.controlled(compile_rule(task, i, p.username or "工作区"), state.get("control"))
+            for i in range(len(state["proposal"]["variants"]))]
     if state.get("zone"):
         for d in defs:
             d.binding.calendar = Calendar(zone=state["zone"])
@@ -53,7 +54,7 @@ async def _plan(s, p, task):
     if state.get("previous"):
         old = (await authorize(s, p, state["previous"])).d
         before, after = old.program, defs[0].program
-        if (before.domains and before.control and before.sources == after.sources
+        if (not state.get("control") and before.domains and before.control and before.sources == after.sources
                 and before.fact == after.fact and before.roster == after.roster
                 and old.binding.calendar == defs[0].binding.calendar
                 and (before.rule.columns() | set(before.roles.values()))
@@ -124,7 +125,10 @@ def _short(key):
 def _result(d, raw, period, *, observed=False, batch=None):
     try:
         clock = calendar.resolve(period, d.binding.calendar)
-        if observed:
+        if d.program.evidence.get("control"):
+            rows, proof, members = learn_completeness.prove_window(d, raw, clock)
+            parent = qualified.reduce(d, clock, rows, proof, [])["parent"]
+        elif observed:
             parent, proof, members = qualified.observe(d, raw, clock, batch=batch)
         else:
             rows, proof, members = qualified.qualify(d, raw, clock)
@@ -241,20 +245,6 @@ def _trial_key(state, period, method, links):
     return key
 
 
-def single_result(value, index):
-    feedback = value["feedback"]
-    require(type(index) is int and 0 <= index < len(feedback["results"]),
-            "invalid_evidence", "没有该项试算记录。")
-    result = feedback["results"][index]
-    require(not feedback.get("prior") and result.get("proof", {}).get("complete") is True
-            and result.get("value") is not None, "invalid_evidence", "未能核实所选解释的完整试算。")
-    # A projected diagnostic has no witnesses for another candidate. Never
-    # transfer its effect summary, changed fields or earlier comparison.
-    return {**value, "feedback": {"period": feedback["period"], "results": [result],
-                                  "comparisons": [], "examples": [], "different": None,
-                                  "prior": None, "previous_fields": {}, "changed_batch_or_mapping": False}}
-
-
 async def evaluate(s, p, state, turn, period=None):
     """Evaluate even an unsettled proposal. Only the host persists a study revision."""
     task = SimpleNamespace(id=turn.uid, revision=turn.revision, state=state)
@@ -263,8 +253,14 @@ async def evaluate(s, p, state, turn, period=None):
     basis = learn_registration.coverage(state)
     key = _trial_key(state, period.wire() if period else None, method, links)
 
+    if basis:
+        key["post_registration_action"] = turn.action_id
+
     async def read():
-        raw, receipts, vector = await read_projection(s, p, links)
+        if basis:
+            raw, receipts, vector = await learning.read_trial(s, p, links, turn=turn, period=period)
+        else:
+            raw, receipts, vector = await read_projection(s, p, links)
         try:
             window = period or _period(defs[0], links, raw)
         except Refusal as exc:
@@ -286,7 +282,15 @@ async def evaluate(s, p, state, turn, period=None):
             feedback = _feedback(defs, old, list(results), witnesses, window)
         return {"feedback": feedback, "receipts": receipts, "vector": vector}
 
-    evidence = await turn.evidence("trial", key, read)
+    try:
+        evidence = await turn.evidence("trial", key, read)
+    except Refusal as exc:
+        # A diagnostic performed before the user chose a period may exceed its
+        # read limit. Keep the proposal available for a period-bound review.
+        if basis or turn.kind == "trial" or exc.code not in ("row_budget", "truncated"):
+            raise
+        feedback = _feedback(defs, old, [{"issue": exc.wire()} for _ in defs], [None] * len(defs), None)
+        evidence = dict(feedback=feedback, vector={}, receipts=[])
     result = {**evidence, "method": method, "rule": digest(state["proposal"])}
     return {**result, "binding": _binding(task, result)}
 
@@ -347,23 +351,25 @@ async def decide(s, p, uid, body, *, preview=False):
     state = task.state
     trial = state.get("trial")
     require(learn_eligibility.current(task), "pending_knowledge",
-            "本版缺少有效的登记、原件、独立清单或同版试算，不能送审。", status=409)
+            "本版缺少有效的登记、原件、完整性依据或同版试算，不能送审。", status=409)
     results = trial["feedback"]["results"]
     require(body.index == 0, "trial_failed", "须先解决当前候选选择。")
     vector = trial["vector"]
-    require(body.independent and vector and all(x.get("snapshot") and x.get("sha") for x in vector.values()), "no_control",
-            "请确认独立应报依据与同批次快照，正式发布要求可固定版本。")
+    signed = learn_registration.confirmed(state)
+    level = signed["agreement"]["assurance_level"]
+    require(vector and (level == "L2" or body.independent), "no_control", "请确认独立应报依据与同批次快照。")
     # Re-resolve exactly the union projection used in the trial, including the
     # prior if compared. Never run another customer query at decision time.
     _, links, old = await _plan(s, p, task)
-    current = await reader.describe_sources(s, links, p)
+    current = await reader.describe_sources(s, links, p, windowed=True)
     await validate_actor(s, p)
     require(current["vector"] == vector, "trial_changed", "来源、快照或可见范围已变化，请重新核对。", status=409)
     task = await learning.study(s, p, uid, body.revision)
     require(learn_eligibility.current(task) and task.state["review_basis"] == state["review_basis"],
             "pending_knowledge", "本版依据失效或历史记录不完整，请重新核对。")
     evidence = {"review_basis": state["review_basis"], "method": trial["method"], "choice": body.index,
-                "basis": body.basis, "material": digest(state["materials"]),
+                "basis": body.basis, "material": digest(state["materials"]), "control": signed["control"],
+                "glossary": signed["glossary"], "trust_label": learn_completeness.label(level),
                 "registration": learn_registration.review_receipt(state),
                 "pins": {k: digest([v["snapshot"], v["sha"], v["source"]]) for k, v in vector.items()},
                 "location": state["locations"][body.index], "feedback": trial["feedback"],
@@ -378,6 +384,7 @@ async def decide(s, p, uid, body, *, preview=False):
         evidence["investigation"] = state.get("feedback")
         evidence["previous"] = state["previous"]
     d = compile_rule(task, body.index, owner, review=evidence, readers=body.readers, inherited=inherited)
+    learn_completeness.controlled(d, signed["control"])
     if state.get("zone"):
         d.binding.calendar = Calendar(zone=state["zone"])
     if preview:

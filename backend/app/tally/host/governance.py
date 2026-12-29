@@ -22,7 +22,8 @@ from ..tsm.binding import Definition, Tables
 from ..tsm.importer import signature
 from ..tsm import graph
 from . import learn_eligibility, learn_registration, learn_signing, native
-from .access import Release, definition, event, identity, manager, signer, validate_actor
+from .access import Release, decode, definition, encode, event, identity, manager, signer, validate_actor
+from . import learn_completeness
 
 
 def family(d: Definition) -> str:
@@ -52,11 +53,12 @@ async def validate_bindings(s: AsyncSession, d: Definition, p: Principal, *, pub
             await check_native(s, path, publishing=publishing)
             if isinstance(d, graph.Scoped):
                 from ..editions import active
-                require(d.program.domains and d.program.control and
+                control = d.program.evidence.get("control")
+                require(d.program.domains and (d.program.control or control) and
                         (not publishing or d.program.evidence.get("method") == active("observation", True)["fingerprint"]), "untyped_release", "旧草稿须按已核对的字段类型重新试算。")
                 meta = await describe_sources(s, d.program.links(), p)
                 for sid, material in meta["vector"].items():
-                    require(material["snapshot"] and not rls.has_rls_policies(await s.get(DataSource, sid)),
+                    require((material["snapshot"] or control) and not rls.has_rls_policies(await s.get(DataSource, sid)),
                             "control_visibility", "当前版本需使用范围完整、已获准且版本固定的输入。")
                     require(d.program.evidence["pins"].get(sid) == digest([
                         material["snapshot"], material["sha"], material["source"]]),
@@ -71,6 +73,10 @@ async def validate_bindings(s: AsyncSession, d: Definition, p: Principal, *, pub
         meta = await describe_sources(s, {str(i): link for i, link in enumerate(links)}, p)
         evidence[key] = pin_metadata(meta)
     return {"paths": paths, "evidence": evidence}
+
+
+def _study(data):
+    return (data.get("provenance") or data.get("program") or {}).get("study")
 
 
 def _changes(old: Json, new: Json, prefix: str = "") -> list[str]:
@@ -90,9 +96,9 @@ async def impact(s: AsyncSession, d: Definition, p: Principal) -> Json:
     key = family(d)
     head = await s.get(TallyHead, key, populate_existing=True)
     old = (await s.get(TallyRelease, head.release_id)) if head else None
-    require(not old or isinstance(d, graph.Scoped) == ("program" in old.manifest["definition"]),
+    require(not old or isinstance(d, graph.Scoped) == bool(_study(old.manifest["definition"])),
             "format_change", "学习发布只能从原知识与绑定发起修订。")
-    paths = _changes(definition(old).wire() if old else {}, d.wire())
+    paths = _changes(old.manifest["definition"] if old else {}, encode(d))
     count, watches = 0, []
     if old:
         count = await s.scalar(select(func.count()).select_from(TallyRecord).where(TallyRecord.release_id == old.id))
@@ -107,14 +113,14 @@ async def impact(s: AsyncSession, d: Definition, p: Principal) -> Json:
     if isinstance(d, graph.Scoped):
         from ..tsm.identity import projections
         before = projections(definition(old), old.manifest["contracts"]) if old else {}
-        after = projections(d, checked)
+        after = projections(decode(encode(d)), checked)
         identities = {k: digest(v) for k, v in after.items()}
         paths = _changes(before, after)
         if old:
             risk = next((k for k in after if before[k] != after[k]), "republish")
     return {"identities": identities, "family": key, "previous": head.release_id if head else None, "generation": head.generation if head else 0,
             "risk": risk, "changed": paths, "preserved_records": count, "pinned_watches": watches,
-            "contracts": checked, "definition_hash": digest(d.wire())}
+            "contracts": checked, "definition_hash": digest(encode(d))}
 
 
 async def _current_learning(s, d, *, pending=False):
@@ -144,6 +150,9 @@ async def _current_learning(s, d, *, pending=False):
             "busy_study", "学习操作尚未结束或结果不明，请先核对操作记录。", status=409)
     require(learn_eligibility.current(task) and evidence.get("review_basis") == state["review_basis"]
             and evidence.get("registration") == learn_registration.review_receipt(state)
+            and evidence.get("control") == state["control"]
+            and evidence.get("glossary") == state["mandate"]["signed"]["glossary"]
+            and evidence.get("trust_label") == learn_completeness.label(state["control"]["level"])
             and evidence.get("choice") == 0 and evidence.get("location") == state["locations"][0]
             and evidence.get("previous") == state.get("previous")
             and evidence.get("pins") == {k: digest([v["snapshot"], v["sha"], v["source"]])
@@ -160,14 +169,14 @@ async def _current_learning(s, d, *, pending=False):
         if state.get("source_log") and state["source_log"][0].get("kind") == "release":
             require(state["source_log"][0].get("fingerprint") == previous.fingerprint,
                     "stale_learning", "原发布与批次更新依据不符。", status=409)
-        old = graph.decode(previous.manifest["definition"])
+        old = decode(previous.manifest["definition"])
         owner = old.model.owner
         inherited = inherit(old.program, trial["feedback"]["results"][0]["types"], evidence.get("continuity"))
     compiled = graph.compile_rule(task, 0, owner, review=evidence, readers=d.binding.readers, inherited=inherited)
     if state.get("zone"):
         from ..tsm.binding import Calendar
         compiled.binding.calendar = Calendar(zone=state["zone"])
-    require(compiled.wire() == d.wire(), "stale_learning", "审批内容与原候选的实际执行条件不符。", status=409)
+    require(encode(compiled) == encode(d), "stale_learning", "审批内容与原候选的实际执行条件不符。", status=409)
 
 
 def submission(p, target, body):
@@ -215,15 +224,15 @@ async def submit(s: AsyncSession, d: Definition, p: Principal, *, expected: str 
 
 async def _submit(s, d, p, expected, operation):
     if isinstance(d, graph.Scoped):
-        require(d.program.evidence.get("actor") == p.username
+        require(d.program.evidence.get("actor") == (p.username or "工作区")
                 and await s.scalar(select(TallyStudy.actor_id).where(TallyStudy.id == d.program.study)) == identity(p),
                 "identity_changed", "只能由当前学习任务的登记人送审。", status=403)
     await _current_learning(s, d, pending=True)
     report = await impact(s, d, p)
     require(report["previous"] == expected, "stale_head", "当前生效版本已改变，请重新预览影响。", status=409)
     old = (await s.get(TallyRelease, expected)).manifest if expected else {}
-    data = d.wire()
-    same_model = old.get("definition", {}).get("model") == data["model"]
+    data = encode(d)
+    same_model = old.get("definition", {}).get("model") == data.get("model")
     same_binding = (old.get("definition", {}).get("binding") == data["binding"]
                     and old.get("contracts") == report["contracts"])
     if isinstance(d, graph.Scoped):
@@ -255,8 +264,8 @@ async def approval_copy(s, p, row):
     manager(p)
     await validate_actor(s, p)
     require(row.fingerprint == digest(row.definition), "draft_changed", "审批副本与送审原件不符。", status=409)
-    if "program" in row.definition:
-        d = graph.decode(row.definition)
+    if _study(row.definition):
+        d = decode(row.definition)
         current = await validate_bindings(s, d, p, publishing=False)
         require(current == row.impact.get("contracts"), "binding_changed", "无法核实审批副本的来源范围。", status=403)
 
@@ -275,7 +284,7 @@ async def review(s: AsyncSession, p: Principal, draft_id: str, *, step: Literal[
         row = await s.get(TallyDraft, draft_id, populate_existing=True, with_for_update=True)
         require(row and row.fingerprint == fingerprint == digest(row.definition), "draft_changed",
                 "草案不存在或审核内容不一致。", status=409)
-        uid = row.definition.get("program", {}).get("study") if step != "reject" else None
+        uid = _study(row.definition) if step != "reject" else None
         async with learn_eligibility.reservation(uid):
             return await _review(s, p, row, step, reason, fingerprint)
 
@@ -284,12 +293,12 @@ async def _review(s, p, row, step, reason, fingerprint):
     history = await reviews(s, row.id)
     require(not {"published", "reject", step} & history.keys(), "review_closed", "该审核步骤已经完成。", status=409)
     if step != "reject":
-        await _current_learning(s, graph.decode(row.definition), pending=True)
-    if step == "model" and "program" in row.definition:
+        await _current_learning(s, decode(row.definition), pending=True)
+    if step == "model" and _study(row.definition):
         await approval_copy(s, p, row)
     if step == "binding":
         await validate_actor(s, p)
-        current = await validate_bindings(s, graph.decode(row.definition), p)
+        current = await validate_bindings(s, decode(row.definition), p)
         require(current == row.impact["contracts"], "binding_changed", "来源环境已改变，请重新审阅。", status=409)
     s.add(event(p, row.id, step, reason, definition=fingerprint, contracts=digest(row.impact["contracts"])))
     await s.commit()
@@ -300,14 +309,14 @@ async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
     manager(p, admin=True)
     draft = await s.get(TallyDraft, draft_id)
     require(draft, "draft_missing", "未找到此草案。", status=404)
-    uid = draft.definition.get("program", {}).get("study")
+    uid = _study(draft.definition)
     async with (lock("tally-release:" + draft.family), lock("tally-review:" + draft_id),
                 learn_eligibility.reservation(uid), pin_lock()):
         draft = await s.get(TallyDraft, draft_id, populate_existing=True, with_for_update=True)
         history = await reviews(s, draft_id)
         require({"model", "binding"} <= history.keys() and not {"reject", "published"} & history.keys(),
                 "unapproved", "请先分别确认业务定义与本地绑定。", status=409)
-        d = graph.decode(draft.definition)
+        d = decode(draft.definition)
         await _current_learning(s, d, pending=True)
         head = await s.get(TallyHead, draft.family, populate_existing=True)
         require((head.release_id if head else None) == draft.previous_id
@@ -321,7 +330,7 @@ async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
         version = (await s.scalar(select(func.max(TallyRelease.version)).where(
             TallyRelease.family == draft.family)) or 0) + 1
         uid = new_id()
-        manifest = {"format": graph.FORMAT if isinstance(d, graph.Scoped) else FORMAT, "release_id": uid, "family": draft.family, "version": version,
+        manifest = {"format": draft.definition.get("format", FORMAT), "release_id": uid, "family": draft.family, "version": version,
                     "model_revision": draft.model_revision, "binding_revision": draft.binding_revision,
                     "definition": draft.definition, "contracts": checked, "approvals": history,
                     "previous": draft.previous_id, "published_by": signer(p)}
@@ -329,7 +338,22 @@ async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
             from ..tsm.identity import projections
             ids = {k: digest(v) for k, v in projections(d, checked).items()}
             require(ids == draft.impact.get("identities"), "identity_drift", "语义或映射已变更，请重新预览。")
-            manifest.update(identities=ids, evidence_revision=digest([ids["evidence"], history]))
+            manifest.update(identities=ids, evidence_revision=digest([ids["evidence"], history]),
+                            trust_label=d.program.evidence["trust_label"])
+            registration = d.program.evidence["registration"]["id"]
+            learn_registration.edge(s, "registration", registration, "release", uid)
+            for obligation in (await learn_registration._obligations(s, registration)).values():
+                learn_registration.edge(s, "obligation", obligation.id, "release", uid, "attests")
+        if draft.previous_id:
+            learn_registration.edge(s, "release", draft.previous_id, "release", uid)
+        sources = set()
+        for path in d.binding.implementations:
+            if isinstance(path, Tables):
+                links = d.program.links() if isinstance(d, graph.Scoped) else path.facts
+                sources.update((key, ref) for link in links.values()
+                               for key, ref in [("source", link.source_id), ("snapshot", link.snapshot_id)] if ref)
+        for kind, key in sources:
+            learn_registration.edge(s, kind, key, "release", uid, "reads")
         release = TallyRelease(**signer(p), id=uid, family=draft.family, space_id=d.binding.space_id,
                                object_id=d.model.object_id, binding_key=d.binding.key, version=version,
                                manifest=manifest, fingerprint=digest(manifest), draft_id=draft_id)

@@ -1,7 +1,15 @@
 """Coverage grades describe evidence. They cannot grant submission or publication."""
 from __future__ import annotations
 
+from collections import Counter
+from datetime import timedelta
+
 from pydantic import Field
+
+from ..tsm.graph import Program
+from ..tse import calendar, qualified
+from ..tse.request import tree
+from ..v2_contracts.tse_plan import AssuranceReceipt
 from ..tsm.binding import DayBinding, TableRef
 from ..tsm import predicates
 
@@ -112,7 +120,7 @@ def levels(task, report):
     if not getattr(task, "learning_head", None) or getattr(task, "in_flight", False):
         return []
     if report["ready"]:
-        return ["L3"]  # assess() already proved exactly one result with independent day keys.
+        return [state["control"]["level"]]
     output = ["L1" if value.get("value") is not None and not value.get("issue") else None for value in results]
     observation = state.get("observation")
     if not observation or output != ["L1"] or not getattr(task, "observation_verified", False):
@@ -120,3 +128,143 @@ def levels(task, report):
     if _matched_control(state, observation, feedback, results[0].get("proof")):
         return ["L2"]
     return output
+
+
+def label(level):
+    return {"L1": "L1 · 仅探索，未验证完整性", "L2": "L2 · 已核对批次，未验证逐键完整性",
+            "L3": "L3 · 已核对独立清单与逐日业务键"}[level]
+
+
+class ControlledProgram(Program):
+    """Compatibility projection for the existing TSE reader while the plan executor lands."""
+    def links(self, axes=None):
+        links = super().links(axes)
+        control = self.evidence.get("control") or {}
+        if control.get("batch"):
+            batch = control["batch"]
+            day, total = batch["control_day_column"], batch["control_count_column"]
+            link = DayBinding(source_id=batch["source_id"], table=batch["control_table"],
+                              snapshot_id=control["snapshot_id"], date_column=day, fields={"total": total})
+            link._physical = control["physical"]
+            links["batch"] = link
+        return links
+
+
+def controlled(d, control):
+    if control:
+        p = d.program
+        d.program = ControlledProgram.model_validate({**p.wire(), "evidence": {**p.evidence, "control": control}})
+    return d
+
+
+def query_obligations(d, request):
+    from ..tse.request import obligations
+    result = obligations(d, request)
+    if control := d.program.evidence.get("control"):
+        result["trust_label"] = label(control["level"])
+        if control["level"] == "L2":
+            result["roster"] = "dated_control_totals"
+    return result
+
+
+def prove_window(d, raw, window, filters=(), logic=None):
+    """Compare the unfiltered day/identity projection first. Only then evaluate P and U/Q."""
+    pg = d.program
+    ctl = pg.evidence["control"]
+    level = ctl["level"]
+    period = Period(start=window["start"], end=window["end"])
+    require(calendar.resolve(period, d.binding.calendar) == window, "window_drift", "业务期间与日历不符。")
+    days = {(period.start + timedelta(days=i)).isoformat() for i in range(period.days)}
+    actual, duplicates = qualified.index_rows(raw["base"], pg.fact, window, d.binding.calendar, pg.domains)
+    require(not duplicates, "duplicate_fact", "未筛选的事实中存在重复业务日键。")
+    counts = Counter(k[0] for k in actual)
+    empty = sorted(days - counts.keys())
+    require(not empty or ctl["allow_empty_days"], "missing_days", "当前登记不允许无业务记录日。")
+    if level == "L3":
+        expected, conflicts = qualified.index_rows(raw["expected"], pg.roster, window, d.binding.calendar, pg.control)
+        require(not conflicts and actual.keys() == expected.keys(), "population_gap",
+                "过滤前实收与独立应报清单不一致。", missing=len(expected.keys() - actual.keys()),
+                extra=len(actual.keys() - expected.keys()), duplicates=len(conflicts))
+        proof_digest = digest(sorted(expected))
+        expected_count = len(expected)
+    else:
+        batch = pg.links()["batch"]
+        day, count = batch.date_column, batch.fields["total"]
+        date_value = predicates.domain(batch._physical[day], "date").read
+        amount = predicates.domain(batch._physical[count], "number").read
+        totals = {}
+        for item in raw["batch"]:
+            row = item["row"]
+            date = date_value(row[day])
+            require(date is not None, "invalid_control", "控制记录必须注明日期。")
+            key = date.isoformat()
+            if key not in days:
+                continue
+            value = amount(row[count])
+            require(value is not None and value >= 0 and value == int(value) and key not in totals,
+                    "invalid_control", "每日须有唯一非负整数控制总数。")
+            totals[key] = int(value)
+        require(totals.keys() == days and all(counts[k] == totals[k] for k in days),
+                "batch_mismatch", "缺少日期控制或实收行数不符。零业务日也需提供零控制数。",
+                missing_days=sorted(days - totals.keys()))
+        proof_digest = digest(totals)
+        expected_count = sum(totals.values())
+    assurance = AssuranceReceipt(achieved_level=level, requested_level=level, trust_label=label(level),
+                                 control_digest=proof_digest, verified_empty_days=empty,
+                                 allow_empty_days=ctl["allow_empty_days"])
+    proof = dict(expected=expected_count, observed=len(actual), complete=True, differences={},
+                 keys=digest(sorted(actual)), assurance=assurance.wire())
+    if not actual and not filters:
+        names = dict.fromkeys(pg.rule.inputs(), 0)
+        proof.update(population=0, in_scope=0, participants=0, ineligible=0, qualified=names,
+                     zeros=names, membership=digest([]), contexts={"empty": digest(window)})
+        return [], proof, {}
+    return qualified._members(d, actual, window, proof, filters, logic)
+
+
+def endpoint(d, raw, clock, request, groups):
+    rows, proof, states = prove_window(d, raw, clock, request.filters, tree(request))
+    point = qualified.reduce(d, clock, rows, proof, groups)
+    if d.program.evidence["control"]["level"] == "L2":
+        point["coverage"]["base"]["rule"] = "dated_control_totals"
+    point.update(assurance=proof["assurance"], trust_label=proof["assurance"]["trust_label"])
+    materials = dict(raw=raw, raw_hash=digest(raw), eligibility=[[list(k), v] for k, v in states.items()],
+                     facts={"base": rows}, clock=clock, groups=groups)
+    return point, materials
+
+
+def compute(bound, groups, raw):
+    d = bound.definition
+    if not d.program.evidence.get("control"):
+        return qualified.compute(bound, groups, raw)
+    points, materials, issue = {}, {}, None
+    for side, clock in bound.windows.items():
+        try:
+            selected = {}
+            for name, link in d.program.links().items():
+                selected[name] = [item for item in raw[name] if clock["start"] <= calendar.locate(
+                    item["row"][link.date_column], link.date_kind, d.binding.calendar)[0].isoformat() < clock["end"]]
+            points[side], materials[side] = endpoint(d, selected, clock, bound.request, groups)
+        except Refusal as exc:
+            if side != "reference":
+                raise
+            issue = exc.wire()
+    return points, materials, issue
+
+
+def replay(d, q, original, clock, receipts):
+    if not d.program.evidence.get("control"):
+        return qualified.replay(d, q, original, clock, receipts)
+    raw, links = original["raw"], d.program.links()
+    require(raw.keys() == links.keys() and clock == original["clock"], "window_drift", "原始范围不一致。")
+    for name, link in links.items():
+        found = [r for r in receipts.values() if r["source_id"] == link.source_id]
+        key = digest([clock["start"], clock["end"]])
+        require(len(found) == 1 and found[0]["snapshot"] == link.snapshot_id and not found[0]["truncated"]
+                and all(item["query_id"] == found[0]["query_id"] and 0 <= item["index"] < found[0]["row_count"]
+                        for item in raw[name])
+                and found[0]["windows"][name][key] == digest([[r["index"], r["row"]] for r in raw[name]]),
+                "receipt_mismatch", "原件的来源与期间回执不符。")
+    point, rebuilt = endpoint(d, raw, clock, q, original["groups"])
+    require(all(original.get(k) == v for k, v in rebuilt.items()), "scope_mismatch", "无法重建原件事实及资格。")
+    return point
