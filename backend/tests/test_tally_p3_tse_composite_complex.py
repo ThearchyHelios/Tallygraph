@@ -735,6 +735,41 @@ async def test_mixed_lookup_union_replays_current_and_legacy(db, groups, cross, 
                 verify(_without_reductions(bad, legacy=True))
 
 
+@pytest.mark.parametrize("term, missing", [(None, "reject"), ("amount", "zero"), ("amount", "reject")])
+@pytest.mark.parametrize("reference", [False, True], ids=["native", "reference"])
+async def test_legacy_mixed_lookup_uses_filtered_sibling_count(db, term, missing, reference, monkeypatch):
+    data = (await _mixed_lookup(db, False, "code")).wire()
+    await db.execute(
+        "INSERT INTO {departments} (emp, dept) VALUES (14, 'HQ')",
+        "INSERT INTO {orders} (d, k, staff, region, amount) VALUES ('2026-01-01', 4, 14, 'A', 40)",
+        "UPDATE {orders_n} SET n=2 WHERE d='2026-01-01'",
+    )
+    where = leaf("region", "present")
+    data["operands"]["distinct"]["where"] = where
+    data["operands"]["count"] = _op("count", term, missing=missing, where=where)
+    data.update(formulas={"total": _formula("total", "add", "distinct", "count")}, output="total")
+    definition = DefinitionGraph.model_validate(data)
+    q = request(groups=["day", "dept"])
+    ex = await db.executor()
+    result = await ex.run(definition, q, force_reference_engine=reference)
+    proof = result.assurance.fact_proofs["orders"].join_proofs[0]
+    assert (proof.input_fact_rows, proof.unmatched_rows) == (4, 1)
+    assert result.parent_total == "7" and result.parent_operands == {"distinct": "3", "count": "4"}
+    assert [(r["dept"], r["count"], r["distinct"]) for r in result.full_partitions] == [
+        ("HQ", "2", "1"),
+        ("__unknown__", "1", "1"),
+        ("__unknown__", "1", "1"),
+    ]
+    _offline(monkeypatch)
+    legacy = _without_reductions(result, legacy=True)
+    verify_replay_proofs(definition, q, legacy)
+    # COUNT proves all four rows qualified, so exactly one of the unknowns is a literal.
+    legacy.parent_operands["distinct"] = "2"
+    legacy.parent_total = "6"
+    with pytest.raises(Refusal, match="关联证明可行范围"):
+        verify_replay_proofs(definition, q, legacy)
+
+
 @pytest.mark.parametrize(
     "predicate, qualified, valid",
     [(leaf("id", "ne", "3"), 1, 0), (leaf("id", "ne", "2"), 1, 1), (leaf("id", "eq", "1"), 0, 0)],

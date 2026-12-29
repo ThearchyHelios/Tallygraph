@@ -261,7 +261,7 @@ def _unknown_distinct_keys(parts, unknown, missing, state, joins):
     return keys
 
 
-def _legacy_unknown_union(delta, parts, unknown, supports, missing, unfiltered, joins):
+def _legacy_unknown_union(delta, parts, unknown, supports, missing, proven_qualified, joins):
     """Check the union without assigning a literal or a matched NULL to each singleton."""
     zero = missing == "zero"
     active = [i for i in unknown if parts[i]]
@@ -273,11 +273,16 @@ def _legacy_unknown_union(delta, parts, unknown, supports, missing, unfiltered, 
     if delta == 2 and not pairs and len(active) < 2:
         return False
 
-    # Supports include the parent first. With a filter, only the observed
-    # cardinalities give a lower bound on the number of qualifying rows.
-    active_support = sum(supports[i + 1] for i in active)
-    qualified_min = supports[0] if unfiltered else sum(map(int, parts))
-    unknown_min = sum(supports[i + 1] if unfiltered else int(parts[i]) for i in unknown)
+    # A sibling with the same filter can prove exact counts even on legacy
+    # receipts. Otherwise cardinality and raw support bound qualifying rows.
+    if proven_qualified is not None:
+        qualified_min = proven_qualified[0]
+        unknown_min = sum(proven_qualified[i + 1] for i in unknown)
+        active_support = sum(proven_qualified[i + 1] for i in active)
+    else:
+        qualified_min = sum(map(int, parts))
+        unknown_min = sum(int(parts[i]) for i in unknown)
+        active_support = sum(supports[i + 1] for i in active)
     known_min = qualified_min - unknown_min
     # Each two-key group needs its own matched NULL and its own unmatched
     # row. Any other key present in the union needs at least one witness.
@@ -302,7 +307,7 @@ def _legacy_unknown_union(delta, parts, unknown, supports, missing, unfiltered, 
                for null_zero in ((False, True) if zero else (False,)))
 
 
-def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *, unfiltered, join_proofs=None):
+def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *, proven_qualified, join_proofs=None):
     total, *parts = column
     limits = weights if weights is not None else supports
     require(all(v.denominator == 1 and 0 <= v <= n and (weights is None or bool(v) == bool(n))
@@ -347,7 +352,7 @@ def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *
             joins = [jp for jp in join_proofs or () if jp.edge_id in unknown_member_edges]
             if state is None:
                 feasible = _legacy_unknown_union(total - len(keys), parts, unknown, supports, op.missing,
-                                                 unfiltered, joins)
+                                                 proven_qualified, joins)
             else:
                 keys.update(_unknown_distinct_keys(parts, unknown, op.missing, state, joins))
                 feasible = total == len(keys)
@@ -395,7 +400,7 @@ def verify_reductions(graph, groups, parent, supports, rows, states, *, period=N
                 # is unavailable, qualified still bounds the cardinality.
                 proof = fact_proofs.get(fid) if fact_proofs else None
                 _check_distinct(graph, op, groups, rows, column, sizes, weights or qualified,
-                                states[oid] if states else None, unfiltered=unfiltered,
+                                states[oid] if states else None, proven_qualified=qualified,
                                 join_proofs=proof.join_proofs if proof else None)
                 continue
             if op.op in {"min", "max", "avg", "latest"} and weights is not None:
