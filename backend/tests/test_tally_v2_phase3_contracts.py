@@ -179,10 +179,10 @@ def _sealed_result(
                 queries.append({"fact_id": fid, "statement_digest": sd, "source_id": sid, "nodes": ["assurance"], "rows": r_cnt})
             f_sources = sorted({sid for sid, _ in assurance_reads})
             scan_sd = digest([rel.release_id, fid, "scan"])
-            queries.append({"fact_id": fid, "statement_digest": scan_sd, "source_id": fb.source_id, "nodes": ["scan_0"], "rows": 1})
+            queries.append({"fact_id": fid, "statement_digest": scan_sd, "source_id": fb.source_id, "nodes": ["scan_0"], "rows": raw_rows})
             c_digest = digest([fid, {sid: pins[sid] for sid in f_sources}, f_in["controls"], f_in["daily_counts"]]) if level != "L1" else None
             fact_proofs[fid] = FactAssuranceProof(
-                fact_id=fid, achieved_level=level, raw_row_count=sum(f_in["daily_counts"].values()),
+                fact_id=fid, achieved_level=level, raw_row_count=raw_rows,
                 control_digest=c_digest, source_pin=pins[fb.source_id], statement_digests=stmt_digests,
             )
     outer_digest = digest({fid: p.control_digest for fid, p in fact_proofs.items()}) if fact_proofs and level != "L1" else ("f" * 32 if level != "L1" else None)
@@ -200,6 +200,10 @@ def _sealed_result(
         mat["queries"] = queries
         mat["statement_digests"] = [q["statement_digest"] for q in queries]
         mat["fact_proofs"] = receipt.wire()["fact_proofs"]
+        mat["join_proofs"] = {fid: [jp.wire() for jp in fp.join_proofs] for fid, fp in fact_proofs.items()}
+        mat["partition_digest"] = digest([])
+        mat["raw_counts"] = {fid: fp.raw_row_count for fid, fp in fact_proofs.items()}
+        mat["parent_support"] = {fid: fp.raw_row_count for fid, fp in fact_proofs.items()}
         mat["proof_inputs"] = p_inputs
     if dialects is not None:
         mat["source_dialects"] = dialects

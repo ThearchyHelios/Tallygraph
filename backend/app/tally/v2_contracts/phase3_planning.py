@@ -878,6 +878,20 @@ class CompositeExecutionResultV3(Contract):
                         raise ValueError(f"发布 {rid} 的 fact_proofs 键集必须覆盖全部事实。")
                     if "fact_proofs" in mat and digest(mat["fact_proofs"]) != digest(res.assurance.wire()["fact_proofs"]):
                         raise ValueError(f"发布 {rid} 的 replay_material.fact_proofs 与 assurance.fact_proofs 不一致。")
+                    if mat.get("partition_digest") != digest(res.full_partitions):
+                        raise ValueError(f"发布 {rid} 的 partition_digest 与 full_partitions 不一致。")
+                    jm = mat.get("join_proofs")
+                    if not isinstance(jm, dict) or set(jm) != set(g.facts):
+                        raise ValueError(f"发布 {rid} 的 replay_material 缺少覆盖全部事实的 join_proofs 镜像。")
+                    parent_sup_map = mat.get("parent_support")
+                    raw_cnt_map = mat.get("raw_counts")
+                    if (
+                        not isinstance(parent_sup_map, dict)
+                        or set(parent_sup_map) != set(g.facts)
+                        or not isinstance(raw_cnt_map, dict)
+                        or set(raw_cnt_map) != set(g.facts)
+                    ):
+                        raise ValueError(f"发布 {rid} 的 replay_material 缺少覆盖全部事实的 parent_support 或 raw_counts。")
                     if res.assurance.achieved_level != "L1":
                         expected_outer = digest({fid: p.control_digest for fid, p in res.assurance.fact_proofs.items()})
                         if res.assurance.control_digest != expected_outer:
@@ -1067,11 +1081,60 @@ class CompositeExecutionResultV3(Contract):
                                     f"发布 {rid} 事实 {fid} 的有序核验读取来源或行数不符"
                                     f"（期望 {(exp_sid, exp_rows)}，实际 {(q_item['source_id'], q_item['rows'])}）。"
                                 )
+                        # Reconcile parent_support, raw_counts, full_partitions & canonical scan rows (tse/assurance.py:711-797)!
+                        n_sup = parent_sup_map[fid]
+                        rc_val = raw_cnt_map[fid]
+                        if type(n_sup) is not int or type(rc_val) is not int or fp.raw_row_count != rc_val:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的 raw_counts 或 parent_support 类型/计数与事实证明不符。")
+                        if not ((g.policy.min_group_size <= n_sup <= rc_val) or (n_sup == rc_val == 0)):
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的 parent_support 超出允许支持度范围。")
+                        has_pop_filter = bool(
+                            g.evaluation_scope.population is not None
+                            or fact_spec.population is not None
+                            or mat.get("scope_filters") is not None
+                            or any(l.target_scope == "population" for l in g.rule_layers)
+                        )
+                        if not has_pop_filter and n_sup != rc_val:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 无总体筛选时 parent_support 必须等于实收行数。")
+                        fact_ops = [op for op in g.operands.values() if op.fact_id == fid]
+
+                        def _zero_ops(vals_map: Any) -> bool:
+                            return isinstance(vals_map, dict) and all(
+                                op.op in {"sum", "count", "distinct"} and vals_map.get(op.operand_id) == "0"
+                                for op in fact_ops
+                            )
+
+                        if rc_val == 0 and (len(fp.verified_empty_days) != closure.period.days or not _zero_ops(res.parent_operands)):
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的零父量缺少逐日零控制或合法零操作数。")
+                        part_sizes: list[int] = []
+                        structural = fact_spec.missing_group == "structural_zero"
+                        for prow in res.full_partitions:
+                            if not isinstance(prow, dict) or not isinstance(prow.get("support"), dict) or fid not in prow["support"]:
+                                raise ValueError(f"发布 {rid} 事实 {fid} 分区行缺少有效 support 映射。")
+                            sz = prow["support"][fid]
+                            if type(sz) is not int or not (
+                                sz >= g.policy.min_group_size or (sz == 0 and structural and _zero_ops(prow.get("operands")))
+                            ):
+                                raise ValueError(f"发布 {rid} 事实 {fid} 分区支持度或结构性零值不符。")
+                            part_sizes.append(sz)
+                        if (sum(part_sizes) != n_sup) if p_groups else bool(part_sizes):
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的分区支持度总和与 parent_support 不一致。")
+                        groups_pos = sum(1 for v in part_sizes if v > 0)
+                        dec_obj = mat.get("decision")
+                        eng_name = dec_obj.get("engine") if isinstance(dec_obj, dict) else None
+                        expected_scan_rows = (
+                            groups_pos + int(bool(fp.raw_row_count) or not p_groups)
+                            if eng_name == "sql_pushdown"
+                            else fp.raw_row_count
+                        )
+                        if scan_qs[0]["rows"] != expected_scan_rows:
+                            raise ValueError(
+                                f"发布 {rid} 事实 {fid} 主扫描行数（{scan_qs[0]['rows']}）与期望行数（{expected_scan_rows}）不一致。"
+                            )
+
                         # Reconstruct and verify EVERY TemporalJoinProof & replay mirror per tse/assurance.py:416-428,750-806!
-                        if "join_proofs" in mat:
-                            jm = mat["join_proofs"]
-                            if not isinstance(jm, dict) or fid not in jm or digest(jm[fid]) != digest([jp.wire() for jp in fp.join_proofs]):
-                                raise ValueError(f"发布 {rid} 事实 {fid} 的 replay_material.join_proofs 镜像与 fact_proof 不一致。")
+                        if digest(jm[fid]) != digest([jp.wire() for jp in fp.join_proofs]):
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的 replay_material.join_proofs 镜像与 fact_proof 不一致。")
                         if is_local_join:
                             for edge, jp, lq in zip(active_edges, fp.join_proofs, lookup_qs, strict=True):
                                 exp_stmts = [scan_qs[0]["statement_digest"], lq["statement_digest"]]
@@ -1088,9 +1151,17 @@ class CompositeExecutionResultV3(Contract):
                                     raise ValueError(f"发布 {rid} 事实 {fid} 的静态关联证明 {edge.edge_id} 与校验读取摘要不符。")
                         for idx_e, (edge, jp) in enumerate(zip(active_edges, fp.join_proofs, strict=True)):
                             exp_as_of_utc = as_of_utc if edge.known_at_col else None
-                            jp_as_of_utc = jp.as_of_applied.astimezone(UTC) if jp.as_of_applied is not None else None
+                            jp_dt = None if jp.as_of_applied is None else _parse_strict_tz_datetime(jp.as_of_applied, f"{rid}.{fid}.{edge.edge_id}.as_of_applied")
+                            jp_as_of_utc = jp_dt.astimezone(UTC) if jp_dt is not None else None
                             if jp_as_of_utc != exp_as_of_utc:
                                 raise ValueError(f"发布 {rid} 事实 {fid} 关联证明 {edge.edge_id} 的 as_of_applied 与请求不一致。")
+                            exp_as_of_wire: str | None = None
+                            if edge.known_at_col and c_as_of is not None:
+                                exp_as_of_wire = (
+                                    c_as_of.isoformat().replace("+00:00", "Z")
+                                    if c_as_of.utcoffset() == timedelta(0)
+                                    else c_as_of.isoformat()
+                                )
                             exp_stmts = (
                                 [scan_qs[0]["statement_digest"], lookup_qs[idx_e]["statement_digest"]]
                                 if is_local_join
@@ -1108,7 +1179,7 @@ class CompositeExecutionResultV3(Contract):
                                 "to_table": edge.to_table,
                                 "to_source_pin": pins[edge.to_source_id],
                                 "to_snapshot_id": edge.snapshot_id,
-                                "as_of_applied": jp.wire()["as_of_applied"] if edge.known_at_col else None,
+                                "as_of_applied": exp_as_of_wire,
                                 "input_fact_rows": fp.raw_row_count,
                                 "joined_rows": fp.raw_row_count,
                                 "max_matches_per_fact": int(fp.raw_row_count > jp.unmatched_rows),
@@ -1121,24 +1192,20 @@ class CompositeExecutionResultV3(Contract):
                                 raise ValueError(
                                     f"发布 {rid} 事实 {fid} 关联证明 {edge.edge_id} 的坐标、计数、快照或摘要校验失败。"
                                 )
-                            # Cross-check grouped partition support against matched count
                             exposed_in_groups = edge.exposed_terms.keys() & set(p_groups)
                             if exposed_in_groups and res.full_partitions:
                                 matched = fp.raw_row_count - jp.unmatched_rows
                                 non_null_support = 0
                                 for prow in res.full_partitions:
-                                    pg_map = prow.get("groups") if isinstance(prow, dict) else None
-                                    ps_map = prow.get("support") if isinstance(prow, dict) else None
-                                    if isinstance(pg_map, dict) and isinstance(ps_map, dict) and fid in ps_map:
-                                        if any(pg_map.get(t) not in (None, "__unknown__") for t in exposed_in_groups):
-                                            sup_v = ps_map[fid]
-                                            if type(sup_v) is not int or sup_v < 0:
-                                                raise ValueError(f"发布 {rid} 事实 {fid} 分区支持度非法。")
-                                            non_null_support += sup_v
-                                            if non_null_support > matched:
-                                                raise ValueError(
-                                                    f"发布 {rid} 事实 {fid} 关联 {edge.edge_id} 的分区支持度超过已命中事实数。"
-                                                )
+                                    pg_map = prow.get("groups")
+                                    if not isinstance(pg_map, dict):
+                                        raise ValueError(f"发布 {rid} 事实 {fid} 分区行缺少有效 groups 映射。")
+                                    if any(pg_map.get(t) not in (None, "__unknown__") for t in exposed_in_groups):
+                                        non_null_support += prow["support"][fid]
+                                        if non_null_support > matched:
+                                            raise ValueError(
+                                                f"发布 {rid} 事实 {fid} 关联 {edge.edge_id} 的分区支持度超过已命中事实数。"
+                                            )
 
                         f_sources = sorted({q["source_id"] for q in assurance_qs})
                         if fp.control_digest is not None:
