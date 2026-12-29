@@ -9,10 +9,10 @@ from sqlalchemy import delete, select
 
 from app.data import table_versions, tally_readonly
 from app.db.base import new_id
-from app.db.models import DataSource, User
+from app.db.models import DataSource, SourceSnapshot, User
 from app.db.models_tally import TallyDependencyEdge, TallyHead, TallyRecord
 from app.tally.contracts import Refusal, digest
-from app.tally.host import access, governance, learn_registration, learning, service, trials
+from app.tally.host import access, gateway, governance, learn_registration, learning, service, trials
 from app.tally.tsm.knowledge import Proposal, metric_catalog
 from app.tally.v2_contracts import EDITION_V3, ExecutionRequestV2
 from tests import test_tally_m1_registration as fixtures, test_tally_p2_host_bitemporal_ui as phase2
@@ -21,18 +21,22 @@ TEXT = "按发生日期汇总两个指标的合计金额。"
 
 
 class PhaseThree(phase2.PhaseTwoFixture):
-    async def parent(self, releases, *, hybrid=False, readers=(), at=phase2.AFTER, ratio=False):
+    async def parent(self, releases, *, hybrid=False, readers=(), at=phase2.AFTER, ratio=False,
+                     label="计算项", product_unit=None, draft_only=False):
         uid = "m_" + new_id()
         catalog = await learning.published_metrics(self.s, self.actor, [r.row.id for r in releases],
                                                    object_id=uid, zone="UTC")
-        nodes = [dict(node_id="a", op="metric_ref", metric_ref="M1"),
+        nodes = [dict(node_id="a", op="metric_ref", metric_ref="M1", label=label),
                  dict(node_id="b", op="metric_ref", metric_ref="M2" if len(releases) > 1 else "M1"),
                  dict(node_id="total", op="add", inputs=["a", "b"])]
         variant = dict(meaning=TEXT, quote=TEXT, formulas=nodes, output="total")
         raw = dict(name="合计金额", unit="元", axes={}, variants=[variant])
-        if ratio:
-            raw.update(name="差额比率", unit="%")
-            nodes[2]["op"] = "subtract"
+        if ratio or product_unit:
+            if product_unit:
+                nodes[2].update(op="multiply", unit=product_unit)
+            else:
+                raw.update(name="差额比率", unit="%")
+                nodes[2]["op"] = "subtract"
             nodes.append(dict(node_id="margin", op="divide", inputs=["total", "a"]))
             variant["output"] = "margin"
         if hybrid:
@@ -64,7 +68,7 @@ class PhaseThree(phase2.PhaseTwoFixture):
             revision=trial["revision"], request_id=new_id(), basis=TEXT, index=0, independent=packet.achieved_assurance == "L3", readers=list(readers)))
         for step in ("model", "binding"):
             await governance.review(self.s, self.actor, draft.id, step=step, reason="核准", fingerprint=draft.fingerprint)
-        return await governance.publish(self.s, self.actor, draft.id)
+        return draft if draft_only else await governance.publish(self.s, self.actor, draft.id)
 
     async def test_pure_registration(self):
         await self.setup_sources(immutable=True)
@@ -292,3 +296,84 @@ class PhaseThree(phase2.PhaseTwoFixture):
                 assert "C07" in result["analysis"]["views"] and result["parent_total"] == "0"
             assert "private_" not in json.dumps(result)
             assert (await client.post(f"v2/records/{result['id']}/verify")).json()["verified"]
+
+    async def test_unsafe_composite_vocabulary_cannot_be_published(self):
+        child = await self.drivers()
+        middle = await self.parent([child])
+        cases = [dict(label="private_amount"), dict(label="SELECT private_amount FROM private_sales"),
+                 dict(product_unit="private_amount"), dict(product_unit="SELECT 1"),
+                 dict(label="ctl_n"), dict(label=self.choices[0].source_id), dict(label="Authorization: example")]
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("unsafe proposal read facts")):
+            for change in cases:
+                with self.subTest(change=change):
+                    with self.assertRaises(Refusal) as denied:
+                        await self.parent([middle], **change)
+                    assert denied.exception.code == "private_label"
+
+    async def test_publication_and_record_recheck_transitive_catalog(self):
+        reader = User(username="history-reader", role="user", kind="person")
+        self.s.add(reader)
+        await self.s.commit()
+        readers = [reader.username]
+        child = await self.drivers(readers=readers)
+        middle = await self.parent([child], readers=readers)
+        drafts = [await self.parent([middle], draft_only=True, label="reserved_column"),
+                  await self.parent([middle], draft_only=True, product_unit="reserved_unit")]
+        root = await self.parent([middle], readers=readers, product_unit="reserved_unit")
+        actor = await access.resolve_person(self.s, uid=reader.id)
+        _, client = await self.api_client(actor)
+        q = dict(release_id=root.row.id, period=phase2.WINDOW.wire(), query_budget=64)
+        saved = (await client.post("v2/execute", json=dict(request=q, key=new_id()))).raise_for_status().json()
+        published = {r["release_id"]: r for r in (await client.get("catalog")).json()["releases"]}
+        assert published[root.row.id]["formulas"]["a"]["label"] == "计算项"
+        # Metadata outside the projected columns may change after approval.
+        source = await self.s.get(DataSource, self.choices[0].source_id)
+        snapshot = await self.s.get(SourceSnapshot, source.current_snapshot_id)
+        catalog = deepcopy(snapshot.schema_cache)
+        catalog["tables"]["another_table"] = dict(columns=[dict(name="reserved_column"), dict(name="reserved_unit")])
+        snapshot.schema_cache = catalog
+        await self.s.commit()
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("unexpected read")):
+            for draft in drafts:
+                with self.subTest(draft=draft.id):
+                    with self.assertRaises(Refusal) as denied:
+                        await governance.publish(self.s, self.actor, draft.id)
+                    assert denied.exception.code == "private_label"
+            for path in (f"records/{saved['id']}", f"releases/{root.row.id}"):
+                with self.subTest(path=path):
+                    with self.assertRaises(Refusal) as hidden:
+                        await client.get(path)
+                    assert hidden.exception.code == "private_label"
+            assert "reserved_unit" not in json.dumps(await gateway.catalog(self.s, actor))
+            assert root.row.id not in {r["release_id"] for r in (await client.get("catalog")).json()["releases"]}
+
+    async def test_reader_cannot_render_previously_published_unsafe_nodes(self):
+        reader = User(username="label-reader", role="user", kind="person")
+        self.s.add(reader)
+        await self.s.commit()
+        readers = [reader.username]
+        child = await self.drivers(readers=readers)
+        middle = await self.parent([child], readers=readers)
+        root = await self.parent([middle], readers=readers, product_unit="元平方")
+        _, client = await self.api_client(await access.resolve_person(self.s, uid=reader.id))
+        q = dict(release_id=root.row.id, period=phase2.unified.TARGET.wire(),
+                 reference_period=phase2.unified.BASE.wire(), query_budget=64)
+        goal = dict(goal="multi_dim_discover", comparing=True)
+        paths = {"v2/plan": q, "v2/plan-analysis": dict(request=q, goal=goal),
+                 "v2/execute": dict(request=q, key=new_id()), "v2/discover": dict(request=q, key=new_id(), goal=goal)}
+        original = root.row.manifest
+        # Simulate an older publication whose manifest was sealed before DAG-wide checks.
+        for key, field, text in [("a", "label", "private_amount"), ("a", "label", "SELECT private_amount FROM private_sales"),
+                                 ("total", "unit", "private_amount"), ("total", "unit", "SELECT 1"),
+                                 ("a", "label", self.choices[1].source_id)]:
+            manifest = deepcopy(original)
+            manifest["definition"]["formulas"][key][field] = text
+            root.row.manifest, root.row.fingerprint = manifest, digest(manifest)
+            await self.s.commit()
+            with patch.object(tally_readonly, "batch", side_effect=AssertionError("unsafe publication read facts")):
+                for path, payload in paths.items():
+                    with self.subTest(path=path, field=field, text=text):
+                        with self.assertRaises(Refusal) as denied:
+                            await client.post(path, json=payload)
+                        assert denied.exception.code == "private_label"
+                        assert text not in json.dumps(denied.exception.wire())

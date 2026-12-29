@@ -45,7 +45,19 @@ function Watermarks({ closure: w, dag, name }: {
 }
 
 type Evidence = Pick<TallyResultV2, 'dag' | 'watermark_closure' | 'reference_watermark_closure' |
-  'analysis_plan' | 'axis_discovery' | 'search' | 'reused_child_aliases'>
+  'analysis_plan' | 'axis_discovery' | 'search' | 'reused_child_aliases'> & {
+  analysis?: Pick<TallyResultV2['analysis'], 'claims'>
+}
+
+export function ClaimLimits({ analysis, assurance = [] }: { analysis?: Evidence['analysis']; assurance?: string[] }) {
+  const claims = analysis?.claims?.map(c => c.limit) ?? []
+  const limits = [...new Set([...claims, ...assurance].map(s => s?.trim()).filter(Boolean))]
+  if (!limits.length) return null
+  return <aside className="tg-note tg-stack" aria-label="解读限制">
+    <strong>解读限制</strong>
+    {limits.map(limit => <p key={limit}>{limit}</p>)}
+  </aside>
+}
 
 function Dependencies({ value, dag, preview }: { value: Evidence; dag: TallyMetricDag; preview: boolean }) {
   const releases = new Map(dag.nodes.map(n => [n.release_id, n.name + ' · v' + n.version]))
@@ -139,6 +151,7 @@ function Candidates({ value: v, axes }: { value: TallyMultiDimSearchResult; axes
 
 export function DiscoveryEvidence({ value, preview = false }: { value: Evidence; preview?: boolean }) {
   return <>
+    <ClaimLimits analysis={value.analysis} />
     {value.dag && <Dependencies value={value} dag={value.dag} preview={preview} />}
     {value.search && <Candidates value={value.search} axes={value.axis_discovery} />}
     {value.analysis_plan && <Plan value={value.analysis_plan} axes={value.axis_discovery} />}

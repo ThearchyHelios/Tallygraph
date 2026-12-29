@@ -85,7 +85,7 @@ def candidate_wrapper(d):
                             fingerprint=digest(d.wire()))
 
 
-async def resolve_metrics(s, p, parent, *, manifest=None, purpose="explore", historical=False):
+async def resolve_metrics(s, p, parent, *, manifest=None, purpose="explore", historical=False, labels=()):
     """Load only the pinned closure. An old pin still requires today's audience and live registration."""
     pending = set(references(parent.definition).values())
     children, wrappers = {}, {}
@@ -101,12 +101,13 @@ async def resolve_metrics(s, p, parent, *, manifest=None, purpose="explore", his
         if not historical:
             require(not rel.head.paused, "paused", "依赖指标已暂停。", status=409)
             await require_publishable(s, rel.row)
-            await access.check_release_labels(s, rel.d, wrapper.definition)
             require(not access.restriction(wrapper.definition, "C01", rel.head.disabled),
                     "operation_disabled", "依赖指标未开放观测。", status=409)
         children[rid], wrappers[rid], manifests[rid] = rel, wrapper, rel.row.manifest
         pending.update(set(references(wrapper.definition).values()) - children.keys())
     bundle = resolve_dag(parent, wrappers, release_manifests=manifests)
+    if not historical:
+        await access.check_release_labels(s, parent.definition, parent.definition, children=children, labels=labels)
     return bundle, children
 
 

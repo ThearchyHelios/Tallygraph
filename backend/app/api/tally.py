@@ -27,7 +27,9 @@ from app.tally.host import (
 from app.tally.host import agent, intent, learning, probing, revision, trials
 from app.tally.v2_contracts.tsm_ir import DefinitionGraph
 from app.tally.v2_contracts.tse_plan import ExecutionRequestV2
-from app.tally.host.access import KnowledgeInstant, authorize, describe, descriptor, event, identity, manager
+from app.tally.host.access import (
+    KnowledgeInstant, authorize, describe, event, identity, manager, presented_descriptor,
+)
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
 from app.tally.tse.request import Request
@@ -137,18 +139,31 @@ class Selection(Contract):
 
 @router.get("/catalog")
 async def catalog(s: Session, p: Actor, history: bool = False) -> Json:
-    return await gateway.catalog(s, p, history=history)
+    result = await gateway.catalog(s, p, history=history)
+    visible = []
+    for item in result["releases"]:
+        if item.get("composite"):
+            try:
+                rel = await authorize(s, p, item["release_id"], historical=True)
+                item = await presented_descriptor(s, p, rel)
+            except Refusal:
+                # A stale dependency cannot disclose vocabulary or hide unrelated releases.
+                continue
+        visible.append(item)
+    return {**result, "releases": visible}
 
 
 @router.get("/releases/{uid}")
 async def release(uid: str, s: Session, p: Actor) -> Json:
     rel = await authorize(s, p, uid, historical=True)
-    return {**descriptor(rel, p), **({"manifest_data": rel.row.manifest} if p.at_least("builder") else {})}
+    public = await presented_descriptor(s, p, rel)
+    return {**public, **({"manifest_data": rel.row.manifest} if p.at_least("builder") else {})}
 
 
 @router.post("/releases/{uid}/activate")
 async def activate(uid: str, body: Activation, s: Session, p: Actor) -> Json:
-    return descriptor(await governance.activate(s, p, uid, **body.wire()), p)
+    rel = await governance.activate(s, p, uid, **body.wire())
+    return await presented_descriptor(s, p, rel)
 
 
 @router.get("/sources")
@@ -248,7 +263,8 @@ async def review(uid: str, body: Review, s: Session, p: Actor) -> Json:
 
 @router.post("/drafts/{uid}/publish")
 async def publish(uid: str, s: Session, p: Actor) -> Json:
-    return descriptor(await governance.publish(s, p, uid), p)
+    rel = await governance.publish(s, p, uid)
+    return await presented_descriptor(s, p, rel)
 
 
 @router.post("/examples/factory")
@@ -260,7 +276,8 @@ async def factory(s: Session, p: Actor) -> Json:
                                   .order_by(TallyEvent.created_at.desc()).limit(1))
         if previous:
             rel = await authorize(s, p, previous.subject_id, historical=True)
-            return descriptor(await authorize(s, p, rel.head.release_id, historical=True), p)
+            current = await authorize(s, p, rel.head.release_id, historical=True)
+            return await presented_descriptor(s, p, current)
         from app.tally.host import example
 
         definition = example.factory(await example.upload(s, "示例 · 1050", example.production()))
@@ -272,7 +289,7 @@ async def factory(s: Session, p: Actor) -> Json:
         rel = await governance.publish(s, p, row.id)
         s.add(event(p, rel.row.id, "example_factory"))
         await s.commit()
-        return descriptor(rel, p)
+        return await presented_descriptor(s, p, rel)
 
 
 @router.post("/resolve")

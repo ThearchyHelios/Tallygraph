@@ -5,7 +5,7 @@ import type {
 } from '@agentlab/sdk'
 import { actionKey, change, fmt, metric, offset, operations, periodText, send, useJob, useRemote,
   type Catalog, type Data, type Period, type Release } from './api'
-import { DiscoveryEvidence } from './DiscoveryEvidence'
+import { ClaimLimits, DiscoveryEvidence } from './DiscoveryEvidence'
 import { Definition, ErrorLine, Field, Table } from './common'
 
 const modes: Record<TallyBiTemporalMode, string> = {
@@ -95,7 +95,8 @@ function AnalysisStatus({ analysis, release }: { analysis: TallyResultV2['analys
 }
 
 export function GraphResult({ value, release }: { value: TallyResultV2; release?: Release }) {
-  const { views, comparison } = value.analysis
+  const { analysis, ...evidence } = value
+  const { views, comparison } = analysis
   const drilldown = views.C07?.drilldown as Data | undefined
   const view = views.C06 || views.C05 || drilldown
   const unit = (typeof view?.unit === 'string' && view.unit) || comparison?.unit || release?.unit || ''
@@ -105,7 +106,8 @@ export function GraphResult({ value, release }: { value: TallyResultV2; release?
     <div className="tg-line"><h2>{release?.name || '查询结果'}</h2><TrustBadge label={value.assurance.achieved_level} /></div>
     <p className="tg-meta">{value.trust_label}</p>
     <h3>本期总值　{release ? metric(value.parent_total, release) : value.parent_total}</h3>
-    <AnalysisStatus analysis={value.analysis} release={release} />
+    <AnalysisStatus analysis={analysis} release={release} />
+    <ClaimLimits analysis={analysis} assurance={value.assurance.claim_limits} />
     {rows.length > 0 && <Table title="已展示分组" headers={['分组', contributions ? '净贡献' : '本期值']}>
       {rows.map((r, i) => <tr key={i}><th scope="row">{r.members.map(x => x ?? '未匹配').join(' · ') || '总体'}</th>
         <td>{r.net != null ? change(r.net, unit) : release ? metric(r.value ?? null, release) : r.value ?? '—'}</td></tr>)}
@@ -117,9 +119,8 @@ export function GraphResult({ value, release }: { value: TallyResultV2; release?
         <tr key={i}><th scope="row">{row.members.join(' · ')}</th><td>{change(row.net, drilldown.unit || unit)}</td></tr>)}</Table>
       <HiddenNet value={drilldown.hidden_net} unit={drilldown.unit || unit} count={drilldown.hidden_count} />
     </details>}
-    {value.assurance.claim_limits.map((line, i) => <p className="tg-meta" key={i}>{line}</p>)}
-    <p className="tg-meta">分析方法　{value.analysis.edition}</p>
-  </section><DiscoveryEvidence value={value} /></>
+    <p className="tg-meta">分析方法　{analysis.edition}</p>
+  </section><DiscoveryEvidence value={evidence} /></>
 }
 
 export function TemporalRecord({ result }: { result: Data }) {

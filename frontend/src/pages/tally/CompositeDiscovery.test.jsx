@@ -104,3 +104,36 @@ test('history displays the same dependency evidence next to offline verification
   const panel = renderToStaticMarkup(<TemporalRecord result={result} />)
   for (const text of ['tae.graph/3.0.0', '复核原件', '固定版本依赖', '共同水位未闭合']) expect(panel).toContain(text)
 })
+
+const formulaResult = {
+  kind: 'analysis_v2', parent_total: '60', displayed_rows: [],
+  analysis_plan: {
+    goal: { goal: 'formula_decompose', max_query_cost: 12 }, explored_nodes: 3, explored_cost: 2,
+    complete: true, rejected_methods: [], pruned_dominated: [],
+    selected_steps: [{ step_id: '1', operation: 'C07', method_id: 'shapley', groups: [],
+      estimated_cost: 2, reused_observations: [] }],
+  },
+  analysis: {
+    edition: 'tae.graph/3.0.0', views: { C07: { method: 'shapley' } }, status: 'complete', checks: [],
+    claims: [
+      { kind: 'C01', limit: '仅适用于已核实的期间。' },
+      { kind: 'C07', limit: '因子分配仅解释算术变化，不证明因果。' },
+      { kind: 'C07', limit: '  因子分配仅解释算术变化，不证明因果。  ' },
+      { kind: 'C07', limit: '   ' }, { kind: 'C04', limit: '' },
+    ],
+  },
+  assurance: { claim_limits: ['仅适用于已核实的期间。'], achieved_level: 'L2' },
+}
+
+test.each(['temporal', 'discovery'])('%s shows each formula claim limit once even on success', component => {
+  const panel = component === 'temporal' ? renderToStaticMarkup(<TemporalRecord result={formulaResult} />)
+    : render(formulaResult)
+  if (component === 'temporal') expect(panel).toContain('分析完成')
+  expect(panel).toContain('分解公式 · 分析计划')
+  const visible = panel.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, '')
+  for (const { limit } of formulaResult.analysis.claims.slice(0, 2)) {
+    expect(visible).toContain(limit)
+    expect(panel.split(limit)).toHaveLength(2)
+  }
+  expect(visible).not.toMatch(/<p>\s*<\/p>/)
+})

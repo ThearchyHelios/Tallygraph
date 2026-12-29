@@ -275,12 +275,14 @@ def _default_goal(q):
                         preferred_methods=["joint_discovery"] if comparing and len(q.groups) >= 2 else [])
 
 
-async def _metric_context(s, p, rel, q, *, historical=False):
+async def _metric_context(s, p, rel, q, *, historical=False, labels=()):
     release = _wrapper(rel)
     if not references(release.definition):
+        if not historical:
+            await check_release_labels(s, rel.d, release.definition, labels=labels, children={})
         return None, {}
     return await governance.resolve_metrics(s, p, release, manifest=rel.row.manifest,
-                                            purpose=q.purpose, historical=historical)
+                                            purpose=q.purpose, historical=historical, labels=labels)
 
 
 async def _analysis_vector(s, p, rel, bundle, children):
@@ -352,8 +354,7 @@ async def _preview_analysis(s, p, rel, q, goal, record_ids, *, force_reference_e
             "different_grain", "目标与请求的比较窗口或分组不一致。")
     if q.groups and not goal.groups:
         goal = goal.model_copy(update={"groups": q.groups})
-    bundle, children = await _metric_context(s, p, rel, q)
-    await access.check_analysis_labels(s, rel, g, children, goal)
+    bundle, children = await _metric_context(s, p, rel, q, labels=[*goal.groups, *goal.preferred_methods])
     vector = await _analysis_vector(s, p, rel, bundle, children)
     pins = _source_pins(vector)
     compiler = await executor_v2.PlanExecutor.from_session(s, p, bundle or g, source_pins=pins)

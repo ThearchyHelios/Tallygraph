@@ -12,7 +12,7 @@ from app.db.models_tally import TallyAction, TallyDelivery, TallyEvent, TallyMat
 from .. import editions
 from ..contracts import Json, digest, require
 from . import native
-from .access import authorize, current_sources, descriptor, identity, validate_actor
+from .access import authorize, current_sources, descriptor, identity, presented_descriptor, validate_actor
 
 
 def result_digest(results):
@@ -266,8 +266,8 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
         units = [c["payload"].get("unit") for c in (*data["claims"], *analysis["claims"])]
         units.append((analysis.get("comparison") or {}).get("unit"))
         units.extend(view.get("unit") for view in analysis["views"].values())
-        await check_release_labels(s, rel.d, DefinitionGraph.model_validate(rel.row.manifest["definition"]),
-                                   labels=units)
+        for key in ("watermark_closure", "reference_watermark_closure"):
+            units.extend(pin["unit"] for pin in (data.get(key) or {}).get("dependencies", ()))
         # Keep unmasked partitions, source metadata and statement receipts in
         # the sealed record. Only the post-attribution projection is public.
         public = {key: data[key] for key in (
@@ -292,13 +292,17 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
         if data.get("origin"):
             public["origin"] = data["origin"]
         if isinstance(rel.d, DefinitionGraph):
-            public["release"] = descriptor(rel, p)
+            public["release"] = await presented_descriptor(s, p, rel, labels=units)
+        else:
+            await check_release_labels(s, rel.d, DefinitionGraph.model_validate(rel.row.manifest["definition"]),
+                                       labels=units)
         return dict(**public_observation(public), record_id=uid, release_id=row.release_id, action_id=row.action_id,
                     fingerprint=row.fingerprint, notices=changes)
     if row.kind == "version" and data.get("bitemporal"):
+        release = await presented_descriptor(s, p, rel, labels=[data["version_analysis"].get("unit")])
         return dict(id=uid, kind=row.kind, request=data["request"], version_analysis=data["version_analysis"],
                     parents=row.parents, origin=data.get("origin"),
-                    action_id=row.action_id, release=descriptor(rel, p), notices=changes, fingerprint=row.fingerprint,
+                    action_id=row.action_id, release=release, notices=changes, fingerprint=row.fingerprint,
                     replay={"available": True, "edition": data["method_manifest"]["edition"]})
     out = {"id": uid, "kind": row.kind, "created_at": row.created_at.isoformat(), "actor": row.actor,
            "expires_at": row.expires_at.isoformat(), "parents": row.parents, "purpose": row.purpose,
