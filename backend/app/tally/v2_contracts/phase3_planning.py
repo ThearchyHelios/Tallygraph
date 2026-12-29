@@ -31,6 +31,9 @@ _ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _STRICT_TZ_ISO_RE = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"
 )
+_SQLITE_RECEIPT_TZ_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.([0-9]{1,9}))?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"
+)
 _NAIVE_ISO_RE = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?$"
 )
@@ -98,11 +101,15 @@ def _is_native_instant(dialect: str, sql_type: str) -> bool:
     )
 
 
-def _parse_control_instant_utc(raw: Any, cal: Calendar, dialect: str, sql_type: str, field_name: str) -> datetime:
-    """Match tse/assurance.py:_verify_watermark across SQLite, PG (TZ & naive), MySQL (DATETIME/TIMESTAMP) & DATE."""
+def _parse_control_instant_ns(
+    raw: Any, cal: Calendar, dialect: str, sql_type: str, field_name: str
+) -> tuple[datetime, int]:
+    """Match tse/assurance.py:_verify_watermark losslessly (including 9-digit SQLite TG_CLOSURE keys)."""
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"{field_name} 必须为非空字符串。")
     s = raw.strip()
+    if s.endswith("-00:00"):
+        raise ValueError(f"{field_name} 不接受非规范偏移 -00:00。")
     family = _sql_storage_family(sql_type)
     if dialect != "sqlite" and family == "date":
         if not _ISO_DATE_RE.fullmatch(s):
@@ -111,28 +118,39 @@ def _parse_control_instant_utc(raw: Any, cal: Calendar, dialect: str, sql_type: 
             next_day = date.fromisoformat(s) + timedelta(days=1)
         except (ValueError, OverflowError) as exc:
             raise ValueError(f"{field_name} 日期水位超出可核对范围。") from exc
-        return _calendar_cut_utc(next_day, cal)
+        return _calendar_cut_utc(next_day, cal), 0
     if dialect == "sqlite":
         if _ISO_DATE_RE.fullmatch(s):
             try:
                 next_day = date.fromisoformat(s) + timedelta(days=1)
             except (ValueError, OverflowError) as exc:
                 raise ValueError(f"{field_name} 日期水位超出可核对范围。") from exc
-            return _calendar_cut_utc(next_day, cal)
-        return _parse_strict_tz_datetime(s, field_name).astimezone(UTC)
+            return _calendar_cut_utc(next_day, cal), 0
+        m = _SQLITE_RECEIPT_TZ_RE.fullmatch(s)
+        if not m:
+            raise ValueError(f"{field_name} 不是合法的 SQLite 带偏移水位时间戳。")
+        frac = m.group(1) or ""
+        nanos = int(frac.ljust(9, "0")[6:]) if frac else 0
+        trimmed = re.sub(r"(\.[0-9]{6})[0-9]{1,3}", r"\1", s)
+        return _parse_strict_tz_datetime(trimmed, field_name).astimezone(UTC), nanos
     # Non-SQLite timestamp/datetime
+    native_abs = _is_native_instant(dialect, sql_type)
+    if dialect == "postgres" and native_abs:
+        if not _STRICT_TZ_ISO_RE.fullmatch(s):
+            raise ValueError(f"{field_name} PostgreSQL TIMESTAMPTZ 水位必须携带显式时区偏移。")
+        return _parse_strict_tz_datetime(s, field_name).astimezone(UTC), 0
     if _STRICT_TZ_ISO_RE.fullmatch(s):
-        return _parse_strict_tz_datetime(s, field_name).astimezone(UTC)
+        return _parse_strict_tz_datetime(s, field_name).astimezone(UTC), 0
     if _NAIVE_ISO_RE.fullmatch(s):
         try:
             naive = datetime.fromisoformat(s)
         except ValueError as exc:
             raise ValueError(f"{field_name} 不是合法的原生时间戳。") from exc
-        if _is_native_instant(dialect, sql_type):
+        if native_abs:
             # MySQL TIMESTAMP returns UTC naive string from verified UTC session
-            return naive.replace(tzinfo=UTC)
+            return naive.replace(tzinfo=UTC), 0
         # PostgreSQL TIMESTAMP WITHOUT TIME ZONE & MySQL DATETIME are business-calendar wall times
-        return _localize_wall_utc(naive, cal, field_name)
+        return _localize_wall_utc(naive, cal, field_name), 0
     raise ValueError(f"{field_name} 不是受支持的水位时间格式。")
 
 
@@ -660,6 +678,19 @@ class CompositeExecutionResultV3(Contract):
                 raise ValueError(f"发布 {rid} 未授权用途 {p_purpose}。")
             if g.lifecycle != "published" and p_purpose != "explore":
                 raise ValueError(f"草稿发布 {rid} 仅允许 explore 用途，禁止用于 {p_purpose}。")
+            achieved_rank = _ASSURANCE_RANK[res.assurance.achieved_level]
+            requested_rank = _ASSURANCE_RANK[res.assurance.requested_level]
+            if achieved_rank < requested_rank:
+                raise ValueError(
+                    f"发布 {rid} 实际完整度 {res.assurance.achieved_level} 低于请求门槛 {res.assurance.requested_level}。"
+                )
+            if g.lifecycle == "published":
+                floor_rank = _ASSURANCE_RANK[g.assurance.minimum_publish_level]
+                if requested_rank < floor_rank or achieved_rank < floor_rank:
+                    raise ValueError(
+                        f"已发布指标 {rid} 要求最低 {g.assurance.minimum_publish_level}，"
+                        f"不得以请求 {res.assurance.requested_level}/实际 {res.assurance.achieved_level} 出具。"
+                    )
             if res.parent_total is None:
                 raise ValueError(f"发布 {rid} 缺少已证 parent_total。")
             res_total = _safe_number(res.parent_total, f"发布 {rid} 的 parent_total")
@@ -681,7 +712,31 @@ class CompositeExecutionResultV3(Contract):
             ):
                 raise ValueError(f"发布 {rid} 的 as_of 与 watermark_closure 不一致。")
 
-            # Per-fact assurance consistency (forbids L3 without rosters or missing per-fact proofs)
+            # Exact source pin map matching tse/planning.py:v2_source_requirements + child union!
+            pins = mat.get("source_pins")
+            if not isinstance(pins, dict) or not pins:
+                raise ValueError(f"发布 {rid} 缺少有效 source_pins。")
+            if any(type(k) is not str or not k.strip() or type(v) is not str or not v.strip() for k, v in pins.items()):
+                raise ValueError(f"发布 {rid} 的 source_pins 包含非法或空字符串键/值。")
+            expected_pins: dict[str, str | None] = _expected_release_source_map(rel)
+            for child_rid in sorted(direct_children[rid]):
+                for sid, cpin in verified_pins[child_rid].items():
+                    if sid in expected_pins and expected_pins[sid] is not None and expected_pins[sid] != cpin:
+                        raise ValueError(f"发布 {rid} 与子发布 {child_rid} 在来源 {sid} 上固定快照冲突。")
+                    expected_pins[sid] = cpin
+                if achieved_rank > _ASSURANCE_RANK[self.child_results[child_rid].assurance.achieved_level]:
+                    raise ValueError(f"发布 {rid} 的实际完整度不得高于直接子发布 {child_rid}。")
+            if set(pins) != set(expected_pins):
+                raise ValueError(
+                    f"发布 {rid} 的 source_pins 来源集合与必需本地及子发布来源集合不完全一致"
+                    f"（期望 {sorted(expected_pins)}，实际 {sorted(pins)}）。"
+                )
+            for sid, fixed_pin in expected_pins.items():
+                if fixed_pin is not None and pins[sid] != fixed_pin:
+                    raise ValueError(f"发布 {rid} 的来源 {sid} 快照凭据与固定快照 {fixed_pin} 不一致。")
+            verified_pins[rid] = dict(pins)
+
+            # Mandatory per-fact assurance, exact fact_proofs keys/pins & cryptographic seal verification!
             if g.facts:
                 rosters_by_fact = {r.fact_id: r for r in g.assurance.effective_rosters()}
                 ctrls_by_fact: dict[str, list[Any]] = {fid: [] for fid in g.facts}
@@ -697,36 +752,47 @@ class CompositeExecutionResultV3(Contract):
                     )
                     if uncovered:
                         raise ValueError(f"发布 {rid} 声称 L2 但事实 {uncovered} 缺少批次控制或清单绑定。")
+                if res.assurance.achieved_level in ("L2", "L3") and not res.assurance.fact_proofs:
+                    raise ValueError(f"发布 {rid} 签发 {res.assurance.achieved_level} 时必须保留完整的逐事实 fact_proofs。")
                 if res.assurance.fact_proofs:
                     if set(res.assurance.fact_proofs) != set(g.facts):
                         raise ValueError(f"发布 {rid} 的 fact_proofs 键集必须覆盖全部事实。")
+                    if res.assurance.achieved_level != "L1":
+                        expected_outer = digest({fid: p.control_digest for fid, p in res.assurance.fact_proofs.items()})
+                        if res.assurance.control_digest != expected_outer:
+                            raise ValueError(f"发布 {rid} 的外层 control_digest 封缄与逐事实 fact_proofs 不一致。")
+                    queries_raw = mat.get("queries")
+                    stmt_to_src: dict[str, str] = {}
+                    if isinstance(queries_raw, list):
+                        for q_item in queries_raw:
+                            if isinstance(q_item, dict) and isinstance(q_item.get("statement_digest"), str) and isinstance(q_item.get("source_id"), str):
+                                stmt_to_src[q_item["statement_digest"]] = q_item["source_id"]
+                    p_inputs = mat.get("proof_inputs")
                     for fid, fp in res.assurance.fact_proofs.items():
-                        if _ASSURANCE_RANK[fp.achieved_level] < _ASSURANCE_RANK[res.assurance.achieved_level]:
+                        fb = g.binding.facts[fid]
+                        if fp.source_pin != pins[fb.source_id]:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的 fact_proof.source_pin 与 source_pins 不一致。")
+                        if _ASSURANCE_RANK[fp.achieved_level] < achieved_rank:
                             raise ValueError(f"发布 {rid} 的事实 {fid} 完整度低于总体完整度。")
-
-            # Exact source pin map matching tse/planning.py:v2_source_requirements + child union!
-            pins = mat.get("source_pins")
-            if not isinstance(pins, dict) or not pins:
-                raise ValueError(f"发布 {rid} 缺少有效 source_pins。")
-            if any(type(k) is not str or not k.strip() or type(v) is not str or not v.strip() for k, v in pins.items()):
-                raise ValueError(f"发布 {rid} 的 source_pins 包含非法或空字符串键/值。")
-            expected_pins: dict[str, str | None] = _expected_release_source_map(rel)
-            for child_rid in sorted(direct_children[rid]):
-                for sid, cpin in verified_pins[child_rid].items():
-                    if sid in expected_pins and expected_pins[sid] is not None and expected_pins[sid] != cpin:
-                        raise ValueError(f"发布 {rid} 与子发布 {child_rid} 在来源 {sid} 上固定快照冲突。")
-                    expected_pins[sid] = cpin
-                if _ASSURANCE_RANK[res.assurance.achieved_level] > _ASSURANCE_RANK[self.child_results[child_rid].assurance.achieved_level]:
-                    raise ValueError(f"发布 {rid} 的实际完整度不得高于直接子发布 {child_rid}。")
-            if set(pins) != set(expected_pins):
-                raise ValueError(
-                    f"发布 {rid} 的 source_pins 来源集合与必需本地及子发布来源集合不完全一致"
-                    f"（期望 {sorted(expected_pins)}，实际 {sorted(pins)}）。"
-                )
-            for sid, fixed_pin in expected_pins.items():
-                if fixed_pin is not None and pins[sid] != fixed_pin:
-                    raise ValueError(f"发布 {rid} 的来源 {sid} 快照凭据与固定快照 {fixed_pin} 不一致。")
-            verified_pins[rid] = dict(pins)
+                        if res.assurance.achieved_level == "L3" and fp.achieved_level != "L3":
+                            raise ValueError(f"发布 {rid} 签发 L3 时事实 {fid} 必须达成 L3。")
+                        if fp.control_digest is not None and isinstance(p_inputs, dict) and isinstance(p_inputs.get(fid), dict):
+                            f_in = p_inputs[fid]
+                            if "controls" in f_in and "daily_counts" in f_in:
+                                if stmt_to_src and all(sd in stmt_to_src for sd in fp.statement_digests):
+                                    f_sources = sorted({stmt_to_src[sd] for sd in fp.statement_digests})
+                                else:
+                                    f_sources = sorted(
+                                        {fb.source_id}
+                                        | ({rosters_by_fact[fid].source_id} if fid in rosters_by_fact else set())
+                                        | {c.source_id for c in ctrls_by_fact[fid]}
+                                        | {e.to_source_id for e in g.binding.relations.values() if e.from_fact == fid and e.temporal_mode == "static"}
+                                    )
+                                expected_fp_digest = digest([
+                                    fid, {sid: pins[sid] for sid in f_sources}, f_in["controls"], f_in["daily_counts"]
+                                ])
+                                if fp.control_digest != expected_fp_digest:
+                                    raise ValueError(f"发布 {rid} 事实 {fid} 的 control_digest 封缄与 proof_inputs 不一致。")
 
             # Bottom-up bounded domain-checked arithmetic for EVERY non-scalar release!
             if not g.scalar_only:
@@ -791,7 +857,7 @@ class CompositeExecutionResultV3(Contract):
                 if pins != dep.source_pins:
                     raise ValueError(f"子发布 {rid} 的 source_pins 与 watermark_closure 记录不一致。")
 
-                proven_wms: list[datetime] = []
+                proven_wms: list[tuple[datetime, int]] = []
                 wm_ctrls_by_fact: dict[str, list[Any]] = {}
                 for ctrl in g.assurance.batch_controls:
                     if ctrl.watermark_column:
@@ -800,52 +866,56 @@ class CompositeExecutionResultV3(Contract):
                 if wm_ctrls_by_fact:
                     proof_inputs = mat.get("proof_inputs")
                     dialects = mat.get("source_dialects")
-                    if not isinstance(proof_inputs, dict):
+                    if not isinstance(proof_inputs, dict) or not isinstance(dialects, dict):
                         if dep.latest_closed_watermark is not None:
-                            raise ValueError(f"子发布 {rid} 声称闭合水位但 replay_material 缺少 proof_inputs 控制证明。")
+                            raise ValueError(f"子发布 {rid} 声称闭合水位但缺少 proof_inputs 或 source_dialects 证明。")
                         has_missing_wm = True
                     else:
+                        if set(dialects) != set(pins) or any(type(v) is not str or v not in _VALID_DIALECTS for v in dialects.values()):
+                            raise ValueError(f"子发布 {rid} 的 source_dialects 键集或方言非法。")
                         for fid, expected_ctrls in sorted(wm_ctrls_by_fact.items()):
                             f_in = proof_inputs.get(fid)
                             if not isinstance(f_in, dict):
                                 has_missing_wm = True
                                 continue
                             ctrls_raw = f_in.get("controls")
-                            wm_types_list = f_in.get("watermark_types") or []
+                            wm_types_list = f_in.get("watermark_types")
                             kc_raw = f_in.get("knowledge_cutoff")
-                            if not isinstance(ctrls_raw, list):
+                            if not isinstance(ctrls_raw, list) or not isinstance(wm_types_list, list) or kc_raw is None:
+                                if dep.latest_closed_watermark is not None:
+                                    raise ValueError(f"子发布 {rid} 事实 {fid} 缺少完整的 controls / watermark_types / knowledge_cutoff。")
                                 has_missing_wm = True
                                 continue
-                            cutoff_utc = _parse_strict_tz_datetime(kc_raw, f"{rid}.{fid}.knowledge_cutoff").astimezone(UTC) if kc_raw is not None else None
-                            if cutoff_utc is not None and as_of_utc is not None and cutoff_utc > as_of_utc:
+                            cutoff_utc = _parse_strict_tz_datetime(kc_raw, f"{rid}.{fid}.knowledge_cutoff").astimezone(UTC)
+                            if as_of_utc is not None and cutoff_utc > as_of_utc:
                                 raise ValueError(f"子发布 {rid} 的水位 knowledge_cutoff 晚于 as_of。")
-                            matched_by_digest: dict[str, list[Any]] = {}
-                            for entry in ctrls_raw:
-                                if isinstance(entry, list) and len(entry) == 3 and isinstance(entry[0], dict) and entry[0].get("watermark_column"):
-                                    matched_by_digest[digest(entry[0])] = entry
-                            for idx, ctrl in enumerate(expected_ctrls):
-                                c_digest = digest(ctrl.wire())
-                                entry = matched_by_digest.get(c_digest)
-                                if entry is None:
-                                    has_missing_wm = True
-                                    continue
-                                dialect = dialects.get(ctrl.source_id, "sqlite") if isinstance(dialects, dict) else "sqlite"
-                                if type(dialect) is not str or dialect not in _VALID_DIALECTS:
-                                    raise ValueError(f"子发布 {rid} 的来源方言 {dialect!r} 非法。")
-                                col_types = wm_types_list[idx] if isinstance(wm_types_list, list) and idx < len(wm_types_list) and isinstance(wm_types_list[idx], dict) else {}
+                            wm_entries = [
+                                e for e in ctrls_raw
+                                if isinstance(e, list) and len(e) == 3 and isinstance(e[0], dict) and e[0].get("watermark_column")
+                            ]
+                            if len(wm_entries) != len(expected_ctrls) or len(wm_types_list) != len(expected_ctrls):
+                                raise ValueError(
+                                    f"子发布 {rid} 事实 {fid} 的水位控制条目或类型数与已登记 BatchControlRef 不一一对应。"
+                                )
+                            for entry, ctrl, col_types in zip(wm_entries, expected_ctrls, wm_types_list, strict=True):
+                                if digest(entry[0]) != digest(ctrl.wire()) or not isinstance(col_types, dict):
+                                    raise ValueError(f"子发布 {rid} 事实 {fid} 存在未登记或顺序不匹配的水位控制条目。")
+                                dialect = dialects[ctrl.source_id]
                                 mark_type = str(col_types.get(ctrl.watermark_column, ""))
                                 closed_col = ctrl.watermark_closed_at_col or ctrl.watermark_column
                                 closed_type = str(col_types.get(closed_col, mark_type))
-                                mark_utc = _parse_control_instant_utc(entry[1], closure.calendar, dialect, mark_type, f"{rid}.{fid}.mark")
-                                closed_utc = _parse_control_instant_utc(entry[2], closure.calendar, dialect, closed_type, f"{rid}.{fid}.closed")
-                                deadline_utc = boundary_utc + timedelta(minutes=ctrl.max_lateness_minutes)
-                                if not (boundary_utc <= mark_utc <= closed_utc and closed_utc >= deadline_utc):
+                                mark_ns = _parse_control_instant_ns(entry[1], closure.calendar, dialect, mark_type, f"{rid}.{fid}.mark")
+                                closed_ns = _parse_control_instant_ns(entry[2], closure.calendar, dialect, closed_type, f"{rid}.{fid}.closed")
+                                deadline_ns = (boundary_utc + timedelta(minutes=ctrl.max_lateness_minutes), 0)
+                                boundary_ns = (boundary_utc, 0)
+                                cutoff_ns = (cutoff_utc, 0)
+                                if not (boundary_ns <= mark_ns <= closed_ns and closed_ns >= deadline_ns):
                                     raise ValueError(f"子发布 {rid} 事实 {fid} 的水位 mark/closed 未满足期间边界与迟报窗口要求。")
-                                if cutoff_utc is not None and closed_utc > cutoff_utc:
+                                if closed_ns > cutoff_ns:
                                     raise ValueError(f"子发布 {rid} 事实 {fid} 的水位 closed 晚于 knowledge_cutoff。")
-                                if as_of_utc is not None and closed_utc > as_of_utc:
+                                if as_of_utc is not None and closed_ns > (as_of_utc, 0):
                                     raise ValueError(f"子发布 {rid} 事实 {fid} 的水位 closed 晚于 as_of。")
-                                proven_wms.append(closed_utc)
+                                proven_wms.append(closed_ns)
                 for child_rid in sorted(direct_children[rid]):
                     c_wm = verified_watermarks[child_rid]
                     if c_wm is not None:
@@ -856,12 +926,12 @@ class CompositeExecutionResultV3(Contract):
                         raise ValueError(f"子发布 {rid} 缺少完整控制水位证明，不得声称 latest_closed_watermark。")
                     verified_watermarks[rid] = None
                 else:
-                    expected_wm = min(proven_wms)
-                    if dep.latest_closed_watermark is None or dep.latest_closed_watermark.astimezone(UTC) != expected_wm:
+                    expected_wm_dt, _ = min(proven_wms)
+                    if dep.latest_closed_watermark is None or dep.latest_closed_watermark.astimezone(UTC) != expected_wm_dt:
                         raise ValueError(
-                            f"子发布 {rid} 的 latest_closed_watermark 与控制证明回执中的闭合水位 {expected_wm.isoformat()} 不一致。"
+                            f"子发布 {rid} 的 latest_closed_watermark 与控制证明回执中的闭合水位 {expected_wm_dt.isoformat()} 不一致。"
                         )
-                    verified_watermarks[rid] = expected_wm
+                    verified_watermarks[rid] = min(proven_wms)
 
         assert exact(verified_totals[parent_rel.release_id]) == exact(parent_total_val)
         return self
