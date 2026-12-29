@@ -1045,6 +1045,24 @@ class CompositeExecutionResultV3(Contract):
                         vals[nid] = out
                 if exact(vals[g.output]) != exact(res_total):
                     raise ValueError(f"发布 {rid} 的 parent_total 与其操作数及子发布精确公式重算结果不一致。")
+            if not has_metric_ref and "metric_ref_values" in mat:
+                raise ValueError(f"非跨指标发布 {rid} 不得携带 replay_material.metric_ref_values。")
+            if has_metric_ref and ("metric_ref_values" in mat or (not g.facts and res.full_partitions)):
+                expected_ref_vals = {
+                    nid: exact(verified_totals[fn.metric_ref.release_id])
+                    for nid, fn in g.formulas.items()
+                    if fn.op == "metric_ref" and fn.metric_ref is not None
+                }
+                got_ref_vals = mat.get("metric_ref_values")
+                if not isinstance(got_ref_vals, dict) or got_ref_vals != expected_ref_vals:
+                    raise ValueError(
+                        f"复合发布 {rid} 的 replay_material.metric_ref_values 与已证子指标父值不一致。"
+                    )
+            if not g.facts and not g.scalar_only and p_groups and res.full_partitions:
+                expected_gkeys = set(p_groups)
+                for prow in res.full_partitions:
+                    if not isinstance(prow, dict) or not isinstance(prow.get("groups"), dict) or set(prow["groups"]) != expected_gkeys:
+                        raise ValueError(f"纯复合发布 {rid} 的分区行缺少完整的 groups 键集。")
             verified_totals[rid] = res_total
 
             # Verify watermark provenance matching tse/assurance.py:_verify_watermark exactly!

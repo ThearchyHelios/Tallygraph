@@ -1271,6 +1271,52 @@ async def test_phase3_0_17_authoritative_tse_parity_conflicts_budget_sametable_a
     sub_long = local_fact_subgraph(g_long_id)
     assert sub_long.output == "la1"
 
+    # 13. Grouped pure composite with full_partitions and replay_material["metric_ref_values"] MUST PASS,
+    #     while forged metric_ref_values or leaf faking metric_ref_values MUST FAIL!
+    res_child_grp = await exe.run(
+        g_same,
+        ExecutionRequestV2(release_id=rel_same.release_id, purpose="explore", period=period, groups=["eid"], requested_assurance="L2"),
+        release_fingerprint=rel_same.fingerprint,
+    )
+    pg_grp = pg_same.model_copy(update={"glossary": g_same.glossary})
+    p_grp = ReleaseWrapperV2(release_id="rel_pure_grp", space_id="workspace", version=1, definition=pg_grp, fingerprint=digest(pg_grp.wire()))
+    dag_pg = MetricDagBundle(
+        parent_release=p_grp, resolved_releases={rel_same.release_id: rel_same},
+        topological_releases=[rel_same.release_id],
+        dependency_digest=_metric_dag_digest(p_grp, {rel_same.release_id: rel_same}, [rel_same.release_id]),
+    )
+    dep_pg = dep_same.model_copy(update={"referenced_nodes": [f"{p_grp.release_id}:c"]})
+    cl_pg = cl_same.model_copy(update={"parent_release_id": p_grp.release_id, "parent_fingerprint": p_grp.fingerprint, "dependencies": [dep_pg]})
+    pr_pg = ExecutionResultV2(
+        plan_id="p" * 32, parent_total="120", parent_operands={},
+        full_partitions=[
+            {"eid": "a1", "groups": {"eid": "a1"}, "members": ["a1"], "value": "40"},
+            {"eid": "a2", "groups": {"eid": "a2"}, "members": ["a2"], "value": "80"},
+        ],
+        assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+        replay_material={
+            "release_id": p_grp.release_id, "release_fingerprint": p_grp.fingerprint,
+            "graph_fingerprint": digest(pg_grp.wire()), "period": period.wire(),
+            "actor_domain": res_child_grp.replay_material["actor_domain"], "groups": ["eid"],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": res_child_grp.replay_material["source_pins"],
+            "metric_ref_values": {"c": "120"},
+        },
+    )
+    assert len(CompositeExecutionResultV3(dag=dag_pg, parent_result=pr_pg, child_results={rel_same.release_id: res_child_grp}, watermark_closure=cl_pg).parent_result.full_partitions) == 2
+    # Forged metric_ref_values MUST FAIL!
+    bad_ref_pg = pr_pg.model_copy(update={"replay_material": {**pr_pg.replay_material, "metric_ref_values": {"c": "999"}}})
+    with pytest.raises(ValidationError, match="metric_ref_values"):
+        CompositeExecutionResultV3(dag=dag_pg, parent_result=bad_ref_pg, child_results={rel_same.release_id: res_child_grp}, watermark_closure=cl_pg)
+    # ExecutionResultV2 without parent_operands and without metric_ref_values STILL FAILS!
+    with pytest.raises(ValidationError, match="parent_operands"):
+        ExecutionResultV2(
+            plan_id="p" * 32, parent_total="120", parent_operands={},
+            full_partitions=[{"groups": {"eid": "a1"}, "value": "40"}],
+            assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+            replay_material={},
+        )
+
 
 def test_multidim_whitespace_truncation_duplicates_and_coverage():
     cells = [

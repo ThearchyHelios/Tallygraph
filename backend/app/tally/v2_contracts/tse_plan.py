@@ -502,7 +502,23 @@ class ExecutionResultV2(Contract):
     @model_validator(mode="after")
     def preserve_parents_with_partitions(self) -> Self:
         if self.full_partitions and not self.parent_operands:
-            raise ValueError("返回全量分区时必须同步保留独立父量 parent_operands 以支撑 C05/C06 守恒校验。")
+            ref_vals = self.replay_material.get("metric_ref_values")
+            valid_pure_composite = False
+            if self.parent_total is not None and isinstance(ref_vals, dict) and ref_vals:
+                try:
+                    number(self.parent_total)
+                    valid_pure_composite = all(
+                        type(k) is str
+                        and bool(k.strip())
+                        and type(v) is str
+                        and bool(v.strip())
+                        and number(v) is not None
+                        for k, v in ref_vals.items()
+                    )
+                except Refusal:
+                    valid_pure_composite = False
+            if not valid_pure_composite:
+                raise ValueError("返回全量分区时必须同步保留独立父量 parent_operands 以支撑 C05/C06 守恒校验。")
         return self
 
 
