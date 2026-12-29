@@ -1,6 +1,7 @@
 """C03. Merge group states within one business window, then evaluate the original graph."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
 from fractions import Fraction
 
@@ -141,6 +142,7 @@ def _shared_counts(ops, values, supports, unfiltered, states, grouped, period):
             counts = values[oid]
             require(all(n.denominator == 1 and 0 <= n <= sup for n, sup in zip(counts, supports, strict=True)),
                     "partition_gap", f"{oid} 的 COUNT 与支持量不符。")
+            counts = tuple(map(int, counts))
             if not term or op.missing != "skip":
                 q = counts
             if term and op.missing != "zero":
@@ -176,15 +178,24 @@ def _check_implied_weights(averages, sums, limits):
         else:
             n = total / avg
             require(n.denominator == 1 and 1 <= n <= limit, "partition_gap", "SUM 与 AVG 无法还原有效计数。")
-            ranges.append((n, n))
+            ranges.append((int(n), int(n)))
+    counts = [lo if lo == hi else None for lo, hi in ranges]
     if len(ranges) > 1:
         lo, hi = ranges[0]
         require(sum(a for a, _ in ranges[1:]) <= hi and sum(b for _, b in ranges[1:]) >= lo,
                 "partition_gap", "分组 SUM 与 AVG 还原的计数与父级不守恒。")
+        # A zero mean hides its denominator. Conservation still determines
+        # the last unknown count, whether it belongs to a group or the parent.
+        if counts.count(None) == 1:
+            missing = counts.index(None)
+            known = sum(n for n in counts[1:] if n is not None)
+            counts[missing] = known if missing == 0 else counts[0] - known
+    return tuple(counts)
 
 
 def _check_measure_values(ops, values, supports, qualified, valid):
     sums, bounds = {}, {}
+    implied = []
     for op in ops:
         term, column = op.measure_term, values[op.operand_id]
         if op.op == "sum":
@@ -200,7 +211,7 @@ def _check_measure_values(ops, values, supports, qualified, valid):
                 require(all(a * n == s for a, n, s in zip(column, weights, sums[term], strict=True)),
                         "partition_gap", "同条件 AVG 与有效计数的乘积不等于 SUM。")
             else:
-                _check_implied_weights(column, sums[term], qualified or supports)
+                implied.append((op, _check_implied_weights(column, sums[term], qualified or supports)))
         if op.op in {"avg", "latest", "max"}:
             lower = bounds.get((term, op.missing, "min"))
             upper = bounds.get((term, op.missing, "max"))
@@ -210,6 +221,53 @@ def _check_measure_values(ops, values, supports, qualified, valid):
             if upper is not None:
                 require(all(x <= hi for x, hi in zip(column, upper, strict=True)),
                         "partition_gap", f"{op.operand_id} 超出同条件 MAX。")
+    return implied
+
+
+@dataclass(frozen=True)
+class _LegacyCounts:
+    """Parent first, then each partition for a single effective filter."""
+    lower: tuple[int, ...]
+    upper: tuple[int, ...]
+    valid: dict[str, tuple[int | None, ...]]
+
+
+def _merge_counts(left, right):
+    if left is None:
+        return right
+    require(all(a is None or b is None or a == b for a, b in zip(left, right, strict=True)),
+            "partition_gap", "同条件 SUM/AVG 还原的计数与其他操作数冲突。")
+    return tuple(a if a is not None else b for a, b in zip(left, right, strict=True))
+
+
+def _legacy_counts(ops, values, supports, qualified, valid, implied):
+    """Retain partial denominators without treating an unknown count as zero."""
+    valid = valid.copy()
+    for avg, counts in implied:
+        if avg.missing != "skip":
+            qualified = _merge_counts(qualified, counts)
+        if avg.missing != "zero":
+            valid[avg.measure_term] = _merge_counts(valid.get(avg.measure_term), counts)
+
+    # A reject-mode sibling proves equality even for partially known vectors.
+    reject = {op.measure_term for op in ops if op.measure_term and op.missing == "reject"}
+    for term in reject & valid.keys():
+        qualified = _merge_counts(qualified, valid[term])
+    if qualified is not None:
+        for term in reject:
+            valid[term] = qualified
+
+    # Nonempty reductions need a row, and each distinct key needs its own row.
+    floor = int(any(op.op in {"min", "max", "avg", "latest"} for op in ops))
+    bounds = [*valid.values(), *(values[op.operand_id] for op in ops if op.op == "distinct")]
+    lower, upper = [], []
+    for i, support in enumerate(supports):
+        q = qualified[i] if qualified is not None else None
+        lo = max((int(vec[i]) for vec in bounds if vec[i] is not None), default=0)
+        lower.append(max(floor, lo, q or 0))
+        upper.append(support if q is None else q)
+        require(lower[-1] <= upper[-1] <= support, "partition_gap", "同条件操作数超出可计入行数。")
+    return _LegacyCounts(tuple(lower), tuple(upper), valid)
 
 
 def _check_latest(graph, op, groups, rows, total, parts, state, period):
@@ -261,11 +319,12 @@ def _unknown_distinct_keys(parts, unknown, missing, state, joins):
     return keys
 
 
-def _legacy_unknown_union(delta, parts, unknown, supports, missing, proven_qualified, valid_lb, joins):
+def _legacy_unknown_union(delta, parts, unknown, op, counts, joins):
     """Check the union without assigning a literal or a matched NULL to each singleton."""
-    zero = missing == "zero"
+    zero = op.missing == "zero"
+    lower, upper = counts.lower[1:], counts.upper[1:]
     active = [i for i in unknown if parts[i]]
-    if any(parts[i] > (2 if zero else 1) or parts[i] > supports[i + 1] for i in active):
+    if any(parts[i] > (2 if zero else 1) or parts[i] > upper[i] for i in active):
         return False
     pairs = sum(parts[i] == 2 for i in active)
     if bool(active) != bool(delta) or (pairs and delta != 2):
@@ -273,18 +332,36 @@ def _legacy_unknown_union(delta, parts, unknown, supports, missing, proven_quali
     if delta == 2 and not pairs and len(active) < 2:
         return False
 
-    # Same-filter COUNT(skip) proves a lower bound only. Raw support still
-    # bounds the qualifying rows from above unless their exact count is known.
-    if proven_qualified is not None:
-        qualified_min = proven_qualified[0]
-        unknown_min = sum(proven_qualified[i + 1] for i in unknown)
-        active_support = sum(proven_qualified[i + 1] for i in active)
-    else:
-        group_q_lo = [max(int(value), valid_lb[i + 1] if valid_lb else 0) for i, value in enumerate(parts)]
-        qualified_min = sum(group_q_lo)
-        unknown_min = sum(group_q_lo[i] for i in unknown)
-        active_support = sum(supports[i + 1] for i in active)
-    known_min = qualified_min - unknown_min
+    # In this display group, each valid row is an unmatched literal. An
+    # exact count for the same measure can also decide whether a NULL fits.
+    valid = counts.valid.get(op.measure_term)
+    literal_lo = literal_hi = 0
+    must_null = can_null = False
+    for i in unknown:
+        v = valid[i + 1] if valid is not None else None
+        if v is not None:
+            literal_lo += v
+            literal_hi += v
+            null_key = parts[i] - int(v > 0)
+            if null_key not in (0, 1) or (null_key and (not zero or v >= upper[i])):
+                return False
+            if zero and not null_key and v < lower[i]:
+                return False
+            if null_key:
+                must_null = can_null = True
+        elif parts[i] == 2:
+            must_null = can_null = True
+            literal_lo += 1
+            literal_hi += upper[i] - 1
+        elif parts[i] == 1:
+            can_null |= zero
+            literal_lo += int(not zero)
+            literal_hi += upper[i]
+
+    qualified_min = max(counts.lower[0], sum(lower))
+    unknown_min = sum(lower[i] for i in unknown)
+    known_min = sum(lower) - unknown_min
+    active_support = sum(upper[i] for i in active)
     # Each two-key group needs its own matched NULL and its own unmatched
     # row. Any other key present in the union needs at least one witness.
     required = max(1, pairs)
@@ -292,11 +369,15 @@ def _legacy_unknown_union(delta, parts, unknown, supports, missing, proven_quali
     def feasible(literal, null_zero):
         if int(literal) + int(null_zero) != delta:
             return False
+        if (literal and not literal_hi) or (not literal and literal_lo):
+            return False
+        if (null_zero and not can_null) or (not null_zero and must_null):
+            return False
         for join in joins:
             matched = join.input_fact_rows - join.unmatched_rows
-            lo = max(0, qualified_min - matched)
-            hi = min(join.unmatched_rows, active_support)
-            if (not literal and lo > 0) or (literal and hi < required):
+            lo = max(literal_lo, qualified_min - matched)
+            hi = min(literal_hi, join.unmatched_rows)
+            if lo > hi or (not literal and lo > 0) or (literal and hi < required):
                 return False
             if zero and not null_zero and unknown_min > hi:
                 return False
@@ -308,8 +389,7 @@ def _legacy_unknown_union(delta, parts, unknown, supports, missing, proven_quali
                for null_zero in ((False, True) if zero else (False,)))
 
 
-def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *, proven_qualified, valid_lb,
-                    join_proofs=None):
+def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *, legacy_counts, join_proofs=None):
     total, *parts = column
     limits = weights if weights is not None else supports
     require(all(v.denominator == 1 and 0 <= v <= n and (weights is None or bool(v) == bool(n))
@@ -353,8 +433,7 @@ def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *
         if unknown_member_edges:
             joins = [jp for jp in join_proofs or () if jp.edge_id in unknown_member_edges]
             if state is None:
-                feasible = _legacy_unknown_union(total - len(keys), parts, unknown, supports, op.missing,
-                                                 proven_qualified, valid_lb, joins)
+                feasible = _legacy_unknown_union(total - len(keys), parts, unknown, op, legacy_counts, joins)
             else:
                 keys.update(_unknown_distinct_keys(parts, unknown, op.missing, state, joins))
                 feasible = total == len(keys)
@@ -392,10 +471,10 @@ def verify_reductions(graph, groups, parent, supports, rows, states, *, period=N
                                   *(number(row["operands"][op.operand_id]) for row in rows)) for op in ops}
         unfiltered = not where and not windows
         qualified, valid = _shared_counts(ops, values, sizes, unfiltered, states, groups, period)
-        valid_lb = ()
-        if qualified is None and valid:
-            valid_lb = tuple(int(max(cell)) for cell in zip(*valid.values(), strict=True))
-        _check_measure_values(ops, values, sizes, qualified, valid)
+        implied = _check_measure_values(ops, values, sizes, qualified, valid)
+        legacy_counts = None
+        if states is None and any(op.op == "distinct" and op.measure_term in groups for op in ops):
+            legacy_counts = _legacy_counts(ops, values, sizes, qualified, valid, implied)
         for op in ops:
             oid = op.operand_id
             column = values[oid]
@@ -405,7 +484,7 @@ def verify_reductions(graph, groups, parent, supports, rows, states, *, period=N
                 # is unavailable, qualified still bounds the cardinality.
                 proof = fact_proofs.get(fid) if fact_proofs else None
                 _check_distinct(graph, op, groups, rows, column, sizes, weights or qualified,
-                                states[oid] if states else None, proven_qualified=qualified, valid_lb=valid_lb,
+                                states[oid] if states else None, legacy_counts=legacy_counts,
                                 join_proofs=proof.join_proofs if proof else None)
                 continue
             if op.op in {"min", "max", "avg", "latest"} and weights is not None:

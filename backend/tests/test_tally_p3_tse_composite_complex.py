@@ -807,6 +807,61 @@ async def test_legacy_mixed_lookup_combines_skip_counts_per_group(db):
         verify_replay_proofs(definition, q, legacy)
 
 
+@pytest.mark.parametrize("reference", [False, True], ids=["native", "reference"])
+@pytest.mark.parametrize(
+    "case, expected, forged",
+    [
+        ("same_measure", "5", "6"),
+        ("sibling_distinct", "7", "6"),
+        ("avg_zero", "128", "127"),
+        ("avg_skip", "128", "127"),
+        ("avg_reject", "128", "127"),
+        ("zero_group", "131/2", "129/2"),
+    ],
+)
+async def test_legacy_lookup_reconciles_sibling_evidence(db, case, expected, forged, reference, monkeypatch):
+    data = await _filtered_mixed_lookup(db, 4)
+    ops = data["operands"]
+    where = ops["distinct"]["where"]
+    if case == "same_measure":
+        # One HQ row is filtered out. Both unknown groups are unmatched singletons.
+        await db.execute("UPDATE {orders} SET staff=16 WHERE k=2", "UPDATE {orders} SET region=NULL WHERE k=4")
+        ops["count"] = _op("count", "dept", missing="skip", where=where)
+    elif case == "sibling_distinct":
+        ops["amounts"] = _op("distinct", operand_id="amounts", missing="skip", where=where)
+    else:
+        missing = case.removeprefix("avg_")
+        if case == "zero_group":
+            # The HQ sum and average are both zero. Its two rows follow from 4 - 1 - 1.
+            await db.execute("UPDATE {orders} SET amount=-10 WHERE k=4")
+            missing = "zero"
+        for name in ("sum", "avg"):
+            ops[name] = _op(name, missing=missing, where=where)
+    data.update(formulas={"total": _formula("total", "add", *ops)}, output="total")
+    definition = DefinitionGraph.model_validate(data)
+    q = request(groups=["day", "dept"])
+    ex = await db.executor()
+    result = await ex.run(definition, q, force_reference_engine=reference)
+    assert result.parent_total == expected
+    if case == "same_measure":
+        assert [r["count"] for r in result.full_partitions] == ["1", "1", "1"]
+    elif case == "sibling_distinct":
+        assert [r["amounts"] for r in result.full_partitions] == ["2", "1", "1"]
+    elif case == "zero_group":
+        assert result.full_partitions[0]["sum"] == result.full_partitions[0]["avg"] == "0"
+    else:
+        assert result.parent_operands == {"distinct": "3", "sum": "100", "avg": "25"}
+
+    _offline(monkeypatch)
+    verify_replay_proofs(definition, q, result)
+    legacy = _without_reductions(result, legacy=True)
+    verify_replay_proofs(definition, q, legacy)
+    legacy.parent_operands["distinct"] = "3" if case == "same_measure" else "2"
+    legacy.parent_total = forged
+    with pytest.raises(Refusal, match="关联证明可行范围"):
+        verify_replay_proofs(definition, q, legacy)
+
+
 @pytest.mark.parametrize(
     "predicate, qualified, valid",
     [(leaf("id", "ne", "3"), 1, 0), (leaf("id", "ne", "2"), 1, 1), (leaf("id", "eq", "1"), 0, 0)],
