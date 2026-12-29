@@ -15,6 +15,13 @@ _MISSING = {"reject": "缺失时拒算", "zero": "缺失计零", "skip": "跳过
 _DOMAIN = {"signed": "允许正负值", "nonnegative": "非负", "positive": "正值"}
 
 
+def _unit(graph: DefinitionGraph, unit: str) -> str:
+    """Historical unit strings have no public approval, even on scalar and derived outputs."""
+    if unit and (graph.provenance.get("legacy_format") or graph.provenance.get("replay_only")):
+        return "单位#" + digest(unit)[:12]
+    return unit
+
+
 def _value(term: GlossaryTerm, raw) -> str:
     key = str(raw).lower() if isinstance(raw, bool) else str(raw)
     label = term.codebook.get(key)
@@ -95,7 +102,7 @@ class GlossaryRenderer:
 
     def _calculation(self, graph: DefinitionGraph) -> str:
         if graph.scalar_only:
-            return "固定工作流输出" + (f"（{graph.unit}）" if graph.unit else "")
+            return "固定工作流输出" + (f"（{_unit(graph, graph.unit)}）" if graph.unit else "")
         # Name nodes once, in DAG order, to avoid exponential expansion of shared subexpressions.
         names, lines = {}, []
         facts = sorted(graph.facts)
@@ -125,7 +132,7 @@ class GlossaryRenderer:
                     text = _ARITHMETIC[node.op].join(names[ref] for ref in node.inputs)
                     if node.op == "divide":
                         text += "（分母须为正）" if node.denominator == "positive" else "（分母须非零）"
-            unit = units[key] or (graph.unit if key == graph.output else "")
+            unit = _unit(graph, units[key] or (graph.unit if key == graph.output else ""))
             lines.append(f"{names[key]} = {text}" + (f" [{unit}]" if unit else ""))
         return "。".join(lines)
 
@@ -160,6 +167,7 @@ class GlossaryRenderer:
         for label, key in (("事实字段映射", "facts"), ("关联映射", "relations"), ("工作流", "workflow")):
             identify(label, left["binding"][key], right["binding"][key])
         if (before.unit, before.display_format, before.digits) != (after.unit, after.display_format, after.digits):
-            changes.append(f"结果单位或显示精度由 {before.unit}（{before.digits} 位）改为 {after.unit}（{after.digits} 位）")
+            changes.append(f"结果单位或显示精度由 {_unit(before, before.unit)}（{before.digits} 位）"
+                           f"改为 {_unit(after, after.unit)}（{after.digits} 位）")
         identify("分析或比较策略", left["policy"], right["policy"])
         return "。".join(changes) + "。" if changes else "计算口径未变更。"

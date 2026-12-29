@@ -18,6 +18,23 @@ def execution_coordinates(graph: DefinitionGraph, request: ExecutionRequestV2, s
             "side": side, "period": period, "graph_fingerprint": digest(graph.wire())}
 
 
+def executable_identity(graph: DefinitionGraph) -> str:
+    """C10 rule identity. The full graph seal above still authenticates each release.
+
+    A new label, approval or glossary revision cannot produce a different
+    observation. Snapshot pins belong to C10's input axis, mappings to its rule axis.
+    """
+    logical = meaning(graph)
+    rule = {k: logical[k] for k in ("facts", "operands", "formulas", "output", "unit", "evaluation_scope", "numeric")}
+    rule["terms"] = logical["glossary"]["terms"]
+    rule["rule_layers"] = [layer.model_dump(mode="json", exclude={"provenance_ref"}) for layer in graph.rule_layers]
+    rule["binding"] = graph.binding.model_dump(
+        mode="json", include={"calendar", "facts", "relations", "workflow"},
+        exclude={"facts": {"__all__": {"snapshot_id", "effective_view_proof", "allow_views"}}},
+    )
+    return digest(rule)
+
+
 def version_domain(graph: DefinitionGraph):
     """Stable business coordinates needed to apply two rules to the same governed inputs."""
     def term(key):

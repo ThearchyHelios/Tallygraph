@@ -200,8 +200,10 @@ def analyze_v2(graph: DefinitionGraph | ReleaseWrapperV2, request: ExecutionRequ
             "different_display", "分析和执行的展示规则不同。")
     options = options.model_copy(update={"groups": request.groups, "display": request.display or options.display})
     if version is not None:
-        require(release and request.purpose == "restate", "version_material", "跨版分析须固定发布并获重述授权。")
+        require(release and isinstance(version.previous, ReleaseWrapperV2) and request.purpose == "restate",
+                "version_material", "跨版分析须固定发布并获重述授权。")
         require(version.cells.get("11") == target, "diagonal_mismatch", "跨版求值的新口径本期原件不匹配。")
+        version.bind_reference(release, request, reference)
     scope = execution_domain(target)
     points = {}
     rollups = {}

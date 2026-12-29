@@ -6,12 +6,18 @@ from dataclasses import dataclass
 from ..contracts import Json, digest, exact, number, require
 from ..tsm.capabilities import restriction
 from ..tsm.evaluation import Model, delta_scale, delta_unit
-from ..tsm.identity import version_domain
-from ..v2_contracts import DefinitionGraph, ExecutionResultV2, ReleaseWrapperV2
+from ..tsm.identity import executable_identity, version_domain
+from ..v2_contracts import DefinitionGraph, ExecutionRequestV2, ExecutionResultV2, ReleaseWrapperV2
 from .requirements import execution_parent
 
 _AXES = {"restate": ("10", "11"), "ordered": ("00", "01", "11"),
          "symmetric": ("00", "01", "10", "11")}
+
+
+def _observation(result: ExecutionResultV2) -> str:
+    """Compare exact amounts, including primitives that might cancel in the output."""
+    operands = {key: exact(number(raw)) for key, raw in result.parent_operands.items()}
+    return digest([exact(number(result.parent_total)), operands, result.replay_material.get("parent_support")])
 
 
 @dataclass(frozen=True)
@@ -20,6 +26,30 @@ class VersionEvidence:
     previous: ReleaseWrapperV2
     cells: dict[str, ExecutionResultV2]
     mode: str = "restate"
+
+    def bind_reference(self, current: ReleaseWrapperV2, request: ExecutionRequestV2,
+                       reference: ExecutionResultV2 | None) -> None:
+        """Bind input 0 to the requested window and the independently supplied C04 observation."""
+        if request.reference_period is None:
+            return  # Standalone version allocations can carry their own approved input pair.
+        window = request.reference_period.wire()
+        for key in ("00", "10"):
+            cell = self.cells.get(key)
+            if cell is None:
+                continue
+            material = cell.replay_material
+            require(material.get("period") == window and "as_of" in material
+                    and material["as_of"] == request.wire()["as_of"],
+                    "different_scope", "跨版参照输入与请求的参照业务窗或时点不同。")
+            if reference is None:
+                continue
+            require(material.get("source_pins") == reference.replay_material.get("source_pins"),
+                    "different_scope", "跨版参照输入与原参照的快照不同。")
+            # Even ordered allocation (00, 01, 11) has a second observation
+            # of the current rule when the two releases differ only in wording.
+            if key == "10" or executable_identity(self.previous.definition) == executable_identity(current.definition):
+                require(_observation(cell) == _observation(reference), "inconsistent_observation",
+                        "跨版参照原值或基础量与同一输入的比较原件不同。")
 
 
 def allocate(model: Model, cells: Json, mode: str) -> Json:
@@ -59,6 +89,7 @@ def allocate_v2(before: ReleaseWrapperV2, after: ReleaseWrapperV2,
                 for g in (before.definition, after.definition)), "not_approved", "两套口径均须具备跨版求值授权。")
     require(version_domain(before.definition) == version_domain(after.definition),
             "no_common_domain", "两端指标、粒度、单位、日历或精度不可比。")
+    rules = [executable_identity(v.definition) for v in versions]
     inputs, observations, coordinates = {}, {}, {}
     domain = None
     for key in _AXES[mode]:
@@ -76,8 +107,8 @@ def allocate_v2(before: ReleaseWrapperV2, after: ReleaseWrapperV2,
                 "no_common_domain", "跨版求值的输入坐标不一致。")
         # Side names and plan IDs are not inputs. Re-evaluating a fixed rule on
         # one input must reproduce every primitive, even if discrepancies cancel.
-        observation = digest([parent, material["parent_support"]])
-        require(observations.setdefault((material["graph_fingerprint"], source), observation) == observation,
+        observation = _observation(result)
+        require(observations.setdefault((rules[int(rule)], source), observation) == observation,
                 "inconsistent_observation", "相同规则和输入的原值或基础量不同。")
         coordinates[key] = {"value": parent["value"], "formula": parent["formula"],
                             "release_id": release.release_id, "rules": release.fingerprint,

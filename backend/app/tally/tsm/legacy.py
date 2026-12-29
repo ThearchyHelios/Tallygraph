@@ -53,11 +53,10 @@ def _scoped(d: Scoped) -> DefinitionGraph:
     tables = {pg.fact.table: {**pg.sources[pg.fact.table].wire(), "columns": physical}}
     graph = compile_proposal(proposal, tables=tables, object_id=m.object_id, owner=m.owner, term_ids=ids,
                              space_id=b.space_id, calendar=b.calendar, binding_key=b.key, readers=b.readers,
-                             reader_groups=b.reader_groups, uses=b.uses, policy=_policy(d),
+                             reader_groups=b.reader_groups, uses=b.uses, policy=_policy(d), display_format=m.format,
                              provenance={"legacy_format": SCOPED_FORMAT, "replay_only": True})
     graph.aliases = list(m.aliases)
     graph.digits = m.digits
-    graph.display_format = m.format
     if not pg.domains:
         graph.binding.facts["base"].physical_types = {}
     return DefinitionGraph.model_validate(graph.wire())
@@ -89,12 +88,11 @@ def _manual(d: Definition) -> DefinitionGraph:
             link = path.facts[fid]
             columns = {k: role.column for k, role in link.roles.items() if role.column}
 
-            def register(key, column, label, kind, value_kind, unit=""):
+            def register(key, column, label, kind, value_kind):
                 if key in terms:
                     key = "t_" + digest([fid, key, kind])[:24]
                 require(key not in terms, "term_collision", "历史词条标识重复。")
-                terms[key] = GlossaryTerm(term_id=key, display_name=label, kind=kind,
-                                          value_kind=value_kind, unit=unit)
+                terms[key] = GlossaryTerm(term_id=key, display_name=label, kind=kind, value_kind=value_kind)
                 columns[key] = column
                 return key
 
@@ -110,8 +108,10 @@ def _manual(d: Definition) -> DefinitionGraph:
                     continue
                 term = None
                 if measure.state != "count":
+                    # Preserve the unit on the typed operand for equality checks.
+                    # Historical text is not an approved glossary unit.
                     term = register(key, link.fields[key], f"字段#{j}", "measure",
-                                    "identity" if measure.state == "distinct" else "number", measure.unit)
+                                    "identity" if measure.state == "distinct" else "number")
                 operands[key] = OperandSpec(
                     operand_id=key, label=f"计量项#{j}", fact_id=fid, op=measure.state, measure_term=term,
                     unit=measure.unit, missing=measure.missing, domain=measure.domain,

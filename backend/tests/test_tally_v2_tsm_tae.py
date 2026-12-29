@@ -20,7 +20,7 @@ from app.tally.tsm.binding import Calendar, Definition
 from app.tally.tsm.evaluation import evaluate
 from app.tally.tsm.glossary import GlossaryRenderer
 from app.tally.tsm.graph import compile_rule, decode
-from app.tally.tsm.identity import execution_coordinates, meaning, restatement
+from app.tally.tsm.identity import executable_identity, execution_coordinates, meaning, restatement
 from app.tally.tsm.ir import compile_authoring, compile_proposal
 from app.tally.tsm.legacy import LegacyDecoder
 from app.tally.tsm.model import ModelRevision
@@ -287,16 +287,17 @@ def test_learned_graph_joint_search_ranks_complete_marginals_before_display_limi
     assert ranked["coverage"]["union"] == "20"
 
 
-def versions():
+def versions(revised=None, *, revised_values=("100", "100")):
     graph = flagship()
     # A real rule change alters the numerator. All four coordinates carry the
     # input snapshot and release of their own governed evaluation.
-    revised = graph.model_copy(deep=True)
-    revised.operands["left"].where = None
+    if revised is None:
+        revised = graph.model_copy(deep=True)
+        revised.operands["left"].where = None
     releases = [ReleaseWrapperV2(release_id=f"release_{i}", space_id=g.space_id, version=i+1, definition=g,
                                  fingerprint=digest(["release", i, g.wire()])) for i, g in enumerate((graph, revised))]
     cells = {}
-    for k, n in (("00", "30"), ("01", "50"), ("10", "100"), ("11", "100")):
+    for k, n in (("00", "30"), ("01", "50"), ("10", revised_values[0]), ("11", revised_values[1])):
         release = releases[int(k[0])]
         q = ExecutionRequestV2(release_id=release.release_id, period=FEB, reference_period=JAN, purpose="restate")
         cells[k] = result(k, {"left": n, "right": "100"}, str(Fraction(int(n), 100)), graph=release.definition,
@@ -545,6 +546,77 @@ def test_c10_identical_input_requires_identical_observations_and_both_release_id
     assert error.value.code == "inconsistent_observation"
 
 
+def test_c10_restatement_cannot_contradict_the_same_sealed_c04_reference():
+    revised = flagship()
+    revised.operands["left"].where = PredicateExpr(
+        op="leaf", leaf=PredicateLeaf(term_id="channel", op="eq", values=["STORE"]))
+    before, after, cells = versions(revised, revised_values=("30", "60"))
+    version = VersionEvidence(before, {k: cells[k] for k in ("10", "11")})
+    query = ExecutionRequestV2(release_id=after.release_id, period=FEB, reference_period=JAN, purpose="restate")
+    options = AnalysisOptions(operations=["C04", "C10"])
+    reference = cells["10"].model_copy(deep=True)
+    valid = analyze_v2(after, query, cells["11"], reference, options=options, version=version)
+    assert valid["status"] == "complete"
+    assert valid["comparison"]["value"] == valid["views"]["C10"]["restated"] == "30"
+
+    # Same plan, release, window, pins, scope and assurance, yet C04 alone now reports -30 pp.
+    reference.parent_total = "9/10"
+    reference.parent_operands["left"] = "90"
+    assert analyze_v2(after, query, cells["11"], reference)["comparison"]["value"] == "-30"
+    with pytest.raises(Refusal) as error:
+        analyze_v2(after, query, cells["11"], reference, options=options, version=version)
+    assert error.value.code == "inconsistent_observation"
+    reference.parent_total = "3/10"
+    reference.parent_operands.update(left="60", right="200")
+    with pytest.raises(Refusal) as error:
+        analyze_v2(after, query, cells["11"], reference, options=options, version=version)
+    assert error.value.code == "inconsistent_observation"
+
+
+@pytest.mark.parametrize(("mode", "keys"), [("ordered", ("00", "01", "11")), ("restate", ("10", "11")),
+                                           ("symmetric", ("00", "01", "10", "11"))])
+def test_c10_input_zero_must_use_the_requested_reference_window(mode, keys):
+    before, after, cells = versions()
+    version = VersionEvidence(before, {k: cells[k].model_copy(deep=True) for k in keys}, mode)
+    query = ExecutionRequestV2(release_id=after.release_id, period=FEB, reference_period=JAN, purpose="restate")
+    options = AnalysisOptions(operations=["C10"])
+    valid = analyze_v2(after, query, cells["11"], cells["10"], options=options, version=version)
+    assert valid["status"] == "complete"
+    # Even a mutually consistent pair of off-request cells must fail closed.
+    for key, cell in version.cells.items():
+        if key[1] == "0":
+            cell.replay_material["period"] = {"start": "2024-12-01", "end": "2025-01-01"}
+    with pytest.raises(Refusal) as error:
+        analyze_v2(after, query, cells["11"], cells["10"], options=options, version=version)
+    assert error.value.code == "different_scope"
+
+
+def test_c10_cannot_attribute_a_change_in_value_to_a_rename_or_other_presentation_edits():
+    revised = flagship()
+    revised.name = "改名后的线上销售占比"
+    before, after, cells = versions(revised, revised_values=("30", "50"))
+    ordered = {k: cells[k] for k in ("00", "01", "11")}
+    assert ordered["01"].replay_material["graph_fingerprint"] != ordered["11"].replay_material["graph_fingerprint"]
+    assert executable_identity(before.definition) == executable_identity(after.definition)
+    assert allocate_v2(before, after, ordered, "ordered")["rules"] == "0"
+    ordered["11"].parent_total = "7/10"
+    ordered["11"].parent_operands["left"] = "70"
+    with pytest.raises(Refusal) as error:
+        allocate_v2(before, after, ordered, "ordered")
+    assert error.value.code == "inconsistent_observation"
+
+    labels = revised.model_copy(deep=True)
+    labels.aliases = ["新名称"]
+    labels.facts["base"].label = labels.operands["left"].label = labels.formulas["result"].label = "新标签"
+    labels.glossary.terms["channel"].codebook["ONLINE"] = "线上渠道"
+    labels.glossary.terms["channel"].display_name = "销售渠道"
+    labels.glossary.version = "2.0"
+    labels.digits += 1
+    assert executable_identity(labels) == executable_identity(revised)
+    labels.binding.facts["base"].term_columns["revenue"] = "priv_cost"
+    assert executable_identity(labels) != executable_identity(revised)
+
+
 def test_historical_manifest_digest_row_identity_and_replay_only_scalar_cannot_be_overridden():
     decoder = LegacyDecoder()
     scalar = historical()[2]
@@ -618,6 +690,32 @@ def test_historical_labels_and_unlabelled_member_diffs_never_publish_physical_na
         other.binding.facts["sales"].term_columns["Gross"] = field
         remapped.append(renderer.render_diff(original, other))
     assert remapped[0] != remapped[1] and all("priv_" not in diff for diff in remapped)
+
+
+@pytest.mark.parametrize("index", [0, 1, 2], ids=["manual", "scoped", "scalar"])
+def test_historical_units_use_neutral_labels_in_descriptions_and_diffs_without_changing_seals(index):
+    decoder, renderer = LegacyDecoder(), GlossaryRenderer()
+    source = historical()[index]
+    fmt = "tallygraph/scoped-2" if index == 1 else "tallygraph/1"
+    graphs = []
+    for unit in ("priv_gross", "priv_cost"):
+        source.model.unit = unit
+        for node in (*source.model.measures.values(), *source.model.formulas.values()):
+            node.unit = unit
+        manifest = dict(format=fmt, release_id="old", version=1, definition=source.wire())
+        saved = deepcopy(manifest)
+        release = decoder.decode(manifest, fingerprint=digest(saved))
+        graph = release.definition
+        text, population = renderer.render_definition(graph)
+        assert graph.display_format == source.model.format and graph.policy.compare == source.model.policy.compare
+        assert "单位#" in text and "priv_" not in text + population
+        assert all("priv_" not in term.unit for term in graph.glossary.terms.values())
+        assert release.legacy_manifest == saved == manifest and release.fingerprint == digest(saved)
+        graphs.append(graph)
+    diff = renderer.render_diff(*graphs)
+    assert "单位#" in diff and "priv_" not in diff
+    assert diff != renderer.render_diff(graphs[0], graphs[0])
+    assert "元" in renderer.render_definition(flagship())[0]
 
 
 def test_calendar_diff_discloses_cutoff_zone_shifts_and_exceptions_that_change_business_day():

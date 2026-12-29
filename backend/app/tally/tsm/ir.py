@@ -62,6 +62,7 @@ def compile_proposal(
     assurance: AssurancePolicy | None = None, rule_layers: Sequence[RuleLayer] = (),
     relations: Mapping[str, EntityRelation] | None = None, provenance: Json | None = None,
     lifecycle: Literal["draft_explore", "published"] = "draft_explore",
+    display_format: Literal["number", "percent"] | None = None,
 ) -> DefinitionGraph:
     """Bind the selected variant. Publication requires independent, explicit V2 proof inputs.
 
@@ -112,7 +113,8 @@ def compile_proposal(
             col = matches[0]
             columns[key] = col
     ratio = ("left", "right") if rule.right else None
-    percent = bool(ratio and proposal.unit == "%")
+    if display_format is None:
+        display_format = "percent" if ratio and proposal.unit == "%" else "number"
     operands = {}
     for key, part in rule.inputs().items():
         term = terms[ids[part.field]] if part.field else None
@@ -123,7 +125,8 @@ def compile_proposal(
         )
     formulas = {"result": FormulaNode(node_id="result", label="比率", op="divide", inputs=list(ratio),
                                        unit=proposal.unit)} if ratio else {}
-    settings = policy.wire() if policy else {"compare": "percentage_points" if percent else "difference"}
+    comparison = "percentage_points" if display_format == "percent" else "difference"
+    settings = policy.wire() if policy else {"compare": comparison}
     if min_group_size is not None:
         settings["min_group_size"] = min_group_size
     if ratio and not settings.get("ratio"):
@@ -135,7 +138,7 @@ def compile_proposal(
                          term_columns=columns, physical_types={col: asset["columns"][col] for col in columns.values()})
     graph = DefinitionGraph(
         lifecycle=lifecycle, object_id=object_id, owner=owner, name=proposal.name, space_id=space_id,
-        unit=proposal.unit, display_format="percent" if percent else "number",
+        unit=proposal.unit, display_format=display_format,
         glossary=BusinessGlossary(version=glossary.version, terms=terms),
         evaluation_scope=EvaluationScope(population=compile_expression(rule.population, ids, domains),
                                          calendar_zone=calendar.zone),
