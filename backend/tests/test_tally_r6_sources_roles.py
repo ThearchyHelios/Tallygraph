@@ -5,12 +5,13 @@ from types import SimpleNamespace
 import pytest
 
 from app.tally.contracts import Period
-from app.tally.host import agent, learn_evidence as evidence, learn_obligations as obligations
-from app.tally.host import learn_verification as checks, learning, trials
-from app.tally.host.learn_knowledge import NONBINDING
-from app.tally.host.learn_review import anchors
-from app.tally.host.learn_sources import Sources, prose, ref
+from app.tally.host import agent, learning, trials
+from app.tally.tse import qualified
+from app.tally.tsm import predicates
 from app.tally.tsm.graph import compile_rule
+from app.tally.tsm.knowledge import Test as Predicate
+from tests.tally_logic_samples import cite
+from tests.test_tally_r6_sources import blocked, claim, offer, positions, supported
 
 
 @pytest.fixture(params=["exhibits", "inspections"])
@@ -43,168 +44,189 @@ def scenario(request):
         text += mapping or f"{fact} {d} 对应 {register} {rd}。{fact} {k} 对应 {register} {rk}。"
         text += extra + sentence + "。"
         prop = learning.validate_proposal(draft, tables, text)["proposal"]
-        return Sources(dict(materials=text, tables=deepcopy(tables))), prop
+        return dict(materials=text, tables=deepcopy(tables), proposal=prop, object="measure")
     return build, fact, register, fields
 
 
-def cite(book, slot, text, table, field=None):
-    lo = book.text.index(text)
-    claim = dict(kind="identity" if field else "source", slot=slot, table=table,
-                 ref=ref(book.text, lo, lo + len(text)))
-    if field:
-        claim["field"] = field
-    return claim
+def ref(data, slot, quote, table, field=None):
+    return claim(data, quote, "identity" if field else "source", slot, table=table, field=field)
 
 
-def bind(book, prop):
-    needs = list(anchors(book))
-    gap, proof = evidence.source_binding(book, prop, lambda p: not NONBINDING.search(prose(p.body)), needs=needs)
-    assert not gap and not proof["pending"], (gap, [(n.slot, n.kind, n.value) for n in needs])
-    return proof
-
-
-def accept(book, prop, *claims):
-    proof = bind(book, prop)
-    items = obligations.verify(book, prop, list(claims))
-    assert all(item["ref"] in proof["references"] for item in items if item["kind"] != "requirement")
-    assert all(any(obligations._supports(book, c, item) for item in items) for c in claims)
-    return items
+def group_ref(data, group, quote):
+    return claim(data, quote, "axis", "axes." + group, field=group, table=data["proposal"]["fact"]["table"])
 
 
 def test_verified_partial_alias_does_not_change_sides(scenario):
     build, a, b, (d, k, g, rd, rk, rg) = scenario
-    book, prop = build()
-    claims = [cite(book, "time", f"{d} 对应 {b} {rd}", a, d),
-              cite(book, "identity", f"{k} 对应 {b} {rk}", a, k)]
-    accept(book, prop, *claims)
+    state = build()
+    claims = [ref(state, "time", f"{d} 对应 {b} {rd}", a, d),
+              ref(state, "identity", f"{k} 对应 {b} {rk}", a, k)]
+    values = positions(offer(state, *claims))
+    assert values["fact.day"] == d and values["roster.day"] == rd
+    assert values["fact.keys[0]"] == k and values["roster.keys[0]"] == rk
     for wrong in (dict(claims[0], table=b), dict(claims[1], field=g), dict(claims[1], slot="time")):
         with pytest.raises(agent.Repair):
-            obligations.verify(book, prop, [wrong])
+            offer(state, wrong)
 
 
 def test_partial_roles_stay_at_the_verified_occurrence(scenario):
     build, a, b, _ = scenario
-    book, prop = build(extra="旧版采用事实明细。")
-    accept(book, prop, cite(book, "fact", "实际明细", a), cite(book, "roster", "独立应报清单", b))
-    for slot, text, name in (("fact", "独立应报清单", a), ("roster", "实际明细", b),
-                             ("fact", "本次", a), ("fact", "事实明细", a)):
-        with pytest.raises(agent.Repair):
-            obligations.verify(book, prop, [cite(book, slot, text, name)])
+    state = build(extra="旧版采用事实明细。")
+    current = offer(state, ref(state, "fact", "实际明细", a), ref(state, "roster", "独立应报清单", b))
+    assert [v["table"] for v in positions(current)["correspondence"]] == [a, b]
+    text = state["materials"]
+    supported(text, "实际明细", role="fact")
+    supported(text, "独立应报清单", role="roster")
+    for slot, phrase, kind in (("fact", "独立应报清单", "roster"), ("roster", "实际明细", "fact"),
+                               ("fact", "本次", "context")):
+        blocked(text, phrase, "role_mismatch", role=kind, demanded=slot)
+    blocked(text, "事实明细", "inactive", role="fact", active=False)
 
 
 def test_complete_parallel_designations(scenario):
     build, a, b, _ = scenario
-    book, prop = build(sources=f"{a} 是实际明细且 {b} 是独立应报清单。")
-    accept(book, prop, cite(book, "fact", f"{a} 是实际明细", a),
-           cite(book, "roster", f"{b} 是独立应报清单", b))
-    for text in (f"{b} 是实际明细且 {a} 是独立应报清单。",
-                 f"{a} 是实际明细且 {b} 是独立应报清单。撤销此前对清单独立性的认定。",
-                 f"假设 {a} 是实际明细且 {b} 是独立应报清单。"):
-        book, prop = build(sources=text)
-        with pytest.raises(agent.Repair):
-            obligations.verify(book, prop, [])
+    state = build(sources=f"{a} 是实际明细且 {b} 是独立应报清单。")
+    positive = offer(state, ref(state, "fact", f"{a} 是实际明细", a),
+                     ref(state, "roster", f"{b} 是独立应报清单", b))
+    assert [v["table"] for v in positions(positive)["correspondence"]] == [a, b]
+    wrong = build(sources=f"{b} 是实际明细且 {a} 是独立应报清单。")
+    with pytest.raises(agent.Repair):
+        offer(wrong, ref(wrong, "fact", f"{b} 是实际明细", b), ref(wrong, "roster", f"{a} 是独立应报清单", a))
+    for clause in (f"{a} 是实际明细且 {b} 是独立应报清单。撤销此前对清单独立性的认定。",
+                   f"假设 {a} 是实际明细且 {b} 是独立应报清单。"):
+        data = build(sources=clause)
+        blocked(data["materials"], f"{b} 是独立应报清单", "inactive", role="roster", active=False)
+        assert offer(data, pending=[clause])["proposal"]["unresolved"] == [clause]
 
 
 def test_a_partial_column_name_cannot_borrow_a_later_operand(scenario):
     build, a, b, (d, k, g, rd, rk, rg) = scenario
-    book, prop = build(grain=f"业务日 {d}。业务键 {k}_ref、{k}。按 {g} 分组。",
-                       mapping=f"{a} {d} 对应 {b} {rd}。{a} {k} 对应 {b} {rk}。")
-    book.tables[b]["columns"][k+"_ref"] = "TEXT"
-    prop["fact"]["keys"].insert(0, k+"_ref")
-    prop["roster"]["keys"].insert(0, k+"_ref")
-    accept(book, prop, cite(book, "identity", k+"_ref", a, k+"_ref"))
-    with pytest.raises(agent.Repair):
-        obligations.verify(book, prop, [cite(book, "identity", f"业务键 {k}", a, k)])
+    state = build(grain=f"业务日 {d}。业务键 {k}_ref、{k}。按 {g} 分组。",
+                  mapping=f"{a} {d} 对应 {b} {rd}。{a} {k} 对应 {b} {rk}。")
+    state["tables"][b]["columns"][k + "_ref"] = "TEXT"
+    for side in ("fact", "roster"):
+        state["proposal"][side]["keys"].insert(0, k + "_ref")
+    good = offer(state, ref(state, "identity", k + "_ref", a, k + "_ref"))
+    assert positions(good)["fact"]["keys"] == [k + "_ref", k]
+    assert positions(good)["roster"]["keys"] == [k + "_ref", rk]
+    blocked(state["materials"], f"业务键 {k}_ref", "unbound_control", quoted=f"业务键 {k}",
+            required=k + "_ref", used=k)
+    blocked(state["materials"], f"业务键 {k}_ref", "unresolved_quote", quoted=k,
+            at=state["materials"].index("、" + k) + 1)
 
 
 def test_one_statement_contains_three_business_roles(scenario):
     build, a, b, (d, k, g, rd, rk, rg) = scenario
-    book, prop = build(grain=f"业务日 {d}、业务键 {k}、按 {g} 分组。")
-    accept(book, prop, cite(book, "time", f"业务日 {d}", a, d),
-           cite(book, "identity", f"业务键 {k}", a, k))
+    state = build(grain=f"业务日 {d}、业务键 {k}、按 {g} 分组。")
+    data = offer(state, ref(state, "time", f"业务日 {d}", a, d), ref(state, "identity", f"业务键 {k}", a, k),
+                 group_ref(state, g, f"按 {g} 分组"))
+    slots = positions(data)
+    assert (slots["fact.day"], slots["fact.keys[0]"], slots["axes[0]"]) == (d, k, [g, "归属"])
 
 
 def test_declared_alignment_with_grouping_in_the_same_vector(scenario):
     build, a, b, (d, k, g, rd, rk, rg) = scenario
-    book, prop = build(mapping=f"{a} {d}、{k}、{g} 分别对应 {b} {rd}、{rk}、{rg}。")
-    accept(book, prop, cite(book, "time", rd, b, rd), cite(book, "identity", rk, b, rk))
+    mapping = f"{a} {d}、{k}、{g} 分别对应 {b} {rd}、{rk}、{rg}。"
+    state = build(mapping=mapping)
+    data = offer(state, ref(state, "time", rd, b, rd), ref(state, "identity", rk, b, rk),
+                 group_ref(state, g, f"按 {g} 分组"))
+    slots = positions(data)
+    assert (slots["roster.day"], slots["roster.keys[0]"], slots["axes[0]"]) == (rd, rk, [g, "归属"])
+    supported(state["materials"], mapping, role="correspondence", required=[[d, rd], [k, rk], [g, rg]])
+    with pytest.raises(agent.Repair):
+        offer(state, ref(state, "identity", rg, b, rg))
 
 
 def test_omission_misdirection_and_contrary_evidence(scenario):
     build, a, b, (d, k, g, rd, rk, rg) = scenario
-    for book, prop in (build(grain=f"业务日 {d}。业务键 {k}、{k}_ref。按 {g} 分组。"),
-                       build(extra=f"{a} {k} 不对应 {b} {rk}。"),
-                       build(extra=f"{b} 是 {a} 的副本。"),
-                       build(mapping=f"{a} {d}、{k} 分别对应 {b} {rk}、{rd}。")):
-        assert evidence.source_binding(book, prop, lambda s: True, needs=anchors(book))[0]
-        with pytest.raises(agent.Repair):
-            obligations.verify(book, prop, [])
+    omitted = build(grain=f"业务日 {d}。业务键 {k}、{k}_ref。按 {g} 分组。")
+    with pytest.raises(agent.Repair):
+        offer(omitted, ref(omitted, "identity", k + "_ref", a, k + "_ref"))
+    for clause, kind in ((f"{a} {k} 不对应 {b} {rk}。", "denial"), (f"{b} 是 {a} 的副本。", "copy")):
+        current = build(extra=clause)
+        blocked(current["materials"], clause, "role_mismatch", role=kind, demanded="correspondence")
+        assert offer(current, pending=[clause])["proposal"]["unresolved"] == [clause]
+    reversed_mapping = build(mapping=f"{a} {d}、{k} 分别对应 {b} {rk}、{rd}。")
+    with pytest.raises(agent.Repair):
+        offer(reversed_mapping, ref(reversed_mapping, "time", rk, b, rk), ref(reversed_mapping, "identity", rd, b, rd))
 
 
-def assignment_trial(book, prop, seen, due):
-    state = dict(materials=book.text, tables=book.tables, proposal=prop, object="measure")
+def assignment_trial(state, fields, seen, due):
+    d, k, g, rd, rk, rg = fields
     period = Period(start="2026-06-10", end="2026-06-11")
     definition = compile_rule(SimpleNamespace(id="local", revision=1, state=state), 0, "synthetic")
-    duties = checks.obligations(state)
-    [assignment] = [row for row in duties if row["kind"] == "same"]
-    [proof] = [row for row in accept(book, prop) if row.get("check") == "same"]
-    assert (assignment["ref"], assignment["field"], assignment["peer"]) == (
-        proof["ref"], proof["field"], proof["peer"])
-    links = definition.program.links()
-    checks.extend(links, duties)
-    assert set(links["expected"].fields.values()) == {assignment["peer"]}
-    assert set(links["base"].fields.values()) == {assignment["field"]}
-    raw = {}
-    for side, values in (("base", seen), ("expected", due)):
-        link = links[side]
-        [field] = link.fields.values()
-        raw[side] = [dict(query_id=side, index=i, row={link.date_column: "2026-06-10",
-                          link.key[0]: identity, field: value})
+    pg = definition.program
+    assert list(pg.roles.values()) == [g] and g != k and rg != rk
+    links = pg.links()
+    assert set(links["base"].fields.values()) == {g}
+    # An unsigned proposal does not request an extra projection on the control table.
+    # Feed the two named synthetic columns directly to the index and compare by full key.
+    assert not links["expected"].fields
+    raw, keyed = {}, {}
+    for side, day, key, group, values, relation, domains in (
+        ("base", d, k, g, seen, pg.fact, pg.domains),
+        ("expected", rd, rk, rg, due, pg.roster, pg.control),
+    ):
+        raw[side] = [dict(query_id=side, index=i, row={day: "2026-06-10", key: identity, group: value})
                      for i, (identity, value) in enumerate(values)]
+        index, duplicates = qualified.index_rows(raw[side], relation, period.wire(), definition.binding.calendar, domains)
+        assert not duplicates
+        keyed[side] = {identity: row["row"][group] for identity, row in index.items()}
     result, witness = trials._result(definition, raw, period)
-    assert result["proof"]["complete"]
-    result, witness = evidence.check_coverage(evidence.coverage_basis(state), period.wire(), result, witness)
-    result, witness = checks.verify(state, duties, definition, raw, period, result, witness)
-    if witness:
-        assert checks.supports(state, result["proof"], period.wire())
-    return result
+    assert result["proof"]["complete"] and "external" not in result["proof"]
+    assert set(witness) == keyed["base"].keys() == keyed["expected"].keys()
+    allowed = Predicate(field=g, op="in", values=["BLUE", "RED"])
+    return (
+        {key for key in witness if keyed["base"][key] != keyed["expected"][key]},
+        {key for key in witness if not qualified.matches([[allowed]], {g: keyed["base"][key]},
+                                                       {g: predicates.domain("TEXT")})},
+        {("2026-06-10", "D1"), ("2026-06-10", "D2")} - set(witness),
+    )
 
 
 def test_ordered_assignment_by_identity_and_external_counterevidence(scenario):
-    build, a, b, (d, k, g, rd, rk, rg) = scenario
-    book, prop = build(mapping=f"{a} {d}、{k}、{g} 分别对应 {b} {rd}、{rk}、{rg}。",
-                       extra=f"{a} 的 {g} 允许值为 BLUE、RED。每日应报成员为 D1、D2。")
+    build, a, b, fields = scenario
+    d, k, g, rd, rk, rg = fields
+    mapping = f"{a} {d}、{k}、{g} 分别对应 {b} {rd}、{rk}、{rg}。"
+    state = build(mapping=mapping, extra=f"{a} 的 {g} 允许值为 BLUE、RED。每日应报成员为 D1、D2。")
+    refs = [group_ref(state, g, f"按 {g} 分组"),
+            claim(state, mapping, "requirement", "scope", table=b, field=rg),
+            claim(state, "允许值为 BLUE、RED", "requirement", "scope", table=a, field=g, values=["BLUE", "RED"]),
+            claim(state, "每日应报成员为 D1、D2", "requirement", "scope", table=b, field=rk, values=["D1", "D2"])]
+    data = offer(state, *refs)
+    assert cite(state["materials"], [(r["start"], r["quote"]) for r in refs]) == [r["quote"] for r in refs]
     rows = [("D1", "BLUE"), ("D2", "RED")]
-    ok = assignment_trial(book, prop, rows, rows[::-1])
-    assert ok["proof"]["checks"]["complete"] and ok["proof"]["external"]["complete"]
+    one, two = ("2026-06-10", "D1"), ("2026-06-10", "D2")
+    assert assignment_trial(data, fields, rows, rows[::-1]) == (set(), set(), set())
     switched = [("D1", "RED"), ("D2", "BLUE")]
-    issue = assignment_trial(book, prop, rows, switched)["issue"]
-    assert issue["proof"]["checks"]["errors"][0]["reason"] == "assignment"
+    assert assignment_trial(data, fields, rows, switched) == ({one, two}, set(), set())
     wrong = [("D1", "BLUE"), ("D2", "GREEN")]
-    issue = assignment_trial(book, prop, wrong, wrong)["issue"]
-    assert issue["proof"]["checks"]["errors"][0]["reason"] == "outside_domain"
-    issue = assignment_trial(book, prop, rows[:1], rows[:1])["issue"]
-    assert issue["proof"]["external"]["errors"][0]["reason"] == "missing"
+    assert assignment_trial(data, fields, wrong, wrong) == (set(), {two}, set())
+    assert assignment_trial(data, fields, rows[:1], rows[:1]) == (set(), set(), {two})
 
 
 def test_ambiguous_reversed_and_denied_axis_links(scenario):
     build, a, b, (d, k, g, rd, rk, rg) = scenario
-    for text in (f"{a} {g} 对应 {b} alt_group。", f"{a} {g} 不对应 {b} {rg}。",
-                 f"{a} {g} 对应 {b} {rk}。", f"撤回 {a} {g} 对应 {b} {rg} 的说明。"):
-        book, prop = build(extra=f"{b} {rg} 对应 {a} {g}。" + text)
-        assert evidence.source_binding(book, prop, lambda s: True, needs=anchors(book))[0], text
-        with pytest.raises(agent.Repair):
-            obligations.verify(book, prop, [])
-        rules = checks.obligations(dict(materials=book.text, tables=book.tables, proposal=prop))
-        assert any(rule["kind"] == "unresolved" for rule in rules)
+    prior = f"{b} {rg} 对应 {a} {g}。"
+    for text, target in ((f"{a} {g} 对应 {b} alt_group。", "alt_group"),
+                         (f"{a} {g} 不对应 {b} {rg}。", "denied"),
+                         (f"{a} {g} 对应 {b} {rk}。", rk),
+                         (f"撤回 {a} {g} 对应 {b} {rg} 的说明。", "withdrawn")):
+        state = build(extra=prior + text)
+        blocked(state["materials"], text, "unbound_control", required=[a, g, b, rg], used=[a, g, b, target])
+        blocked(state["materials"], prior, "inactive", role="axis", active=False)
+        pending = offer(state, pending=[text])
+        assert pending["proposal"]["unresolved"] == [text] and positions(pending)["axes[0]"] == [g, "归属"]
 
 
 def test_counterexamples_do_not_let_a_key_become_an_axis(scenario):
     build, a, b, (d, k, g, rd, rk, rg) = scenario
-    book, prop = build(grain=f"业务日 {d}、业务键 {k}、{g}。按 {g} 分组。")
+    state = build(grain=f"业务日 {d}、业务键 {k}、{g}。按 {g} 分组。")
     with pytest.raises(agent.Repair):
-        obligations.verify(book, prop, [])
-    book, prop = build(grain=f"业务日 {d}、业务键 {k}、按 {g} 分组。")
-    prop["axes"] = {}
+        offer(state, ref(state, "identity", f"业务键 {k}、{g}", a, g))
+    current = build(grain=f"业务日 {d}、业务键 {k}、按 {g} 分组。")
+    axis = group_ref(current, g, f"按 {g} 分组")
+    assert positions(offer(current, axis))["axes[0]"] == [g, "归属"]
+    current["proposal"]["axes"] = {}
     with pytest.raises(agent.Repair):
-        obligations.verify(book, prop, [])
+        offer(current, axis)
