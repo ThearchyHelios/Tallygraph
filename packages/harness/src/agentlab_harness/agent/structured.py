@@ -6,16 +6,17 @@ never recover actions from free text. The host supplies scoped tools and validat
 from __future__ import annotations
 
 import json
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langchain_core.tools import BaseTool
 from pydantic import ValidationError
 
 from . import AgentProfile, _extract_msg_text
 from ..dispatch import (
     Repair, accept_named_calls, invocation_decision, invocation_meter, invocation_trace,
 )
+
+if TYPE_CHECKING:
+    from langchain_core.tools import BaseTool
 
 
 def encode(value: Any) -> str:
@@ -78,6 +79,7 @@ def _distinct_object(pairs):
 async def run_structured(profile: AgentProfile, model: Any, context: dict, tools: list[BaseTool],
                          finish: Callable[[dict], Awaitable[Any]], trace: list[dict],
                          *, max_chars: int = 42000) -> Any:
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
     from app.engine.guards import call_key
     from app.engine.toolcalls import limit_of, run_bounded
     available = {tool.name: tool for tool in tools}

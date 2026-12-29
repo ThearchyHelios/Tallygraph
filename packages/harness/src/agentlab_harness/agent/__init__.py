@@ -18,18 +18,19 @@ import asyncio
 import json
 import os
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
 from agentlab_harness.config import HarnessConfig
 from agentlab_harness.diagnostics import ResponseDiagnosticsReport, diagnose_response
 from agentlab_harness.permission import PermissionDeniedError
-from agentlab_harness.plugin import emit_hooks
-from agentlab_harness.tool import HarnessToolContext, build_harness_tools, execute_and_record_query
+
+if TYPE_CHECKING:
+    from langchain_core.messages import BaseMessage
+    from langchain_core.tools import BaseTool
+    from agentlab_harness.tool import HarnessToolContext
 
 
 @dataclass(frozen=True)
@@ -553,6 +554,7 @@ async def _run_deterministic_offline_agent(
     from sqlalchemy import select
 
     from agentlab_harness.attribution import run_autonomous_attribution
+    from agentlab_harness.tool import execute_and_record_query
     from app.data.introspect import introspect as introspect_datasource
     from app.data.semantic_metrics import compile_metric_sql, list_metrics
     from app.db.base import SessionLocal
@@ -668,6 +670,7 @@ async def run_subagent_verification(
     primary_ctx: HarnessToolContext,
 ) -> dict[str, Any]:
     """执行专职子 Agent（`@blind-recompute` / `@adversary` / `@cataloger`）并生成结构化核查报告。"""
+    from agentlab_harness.tool import HarnessToolContext
     from app.data.sql_semantics import explain_sql_diff
 
     profile = SUBAGENT_PROFILES.get(subagent_name)
@@ -1090,6 +1093,11 @@ async def execute_agent_loop(
     enable_subagent_delegation: bool = True,
 ) -> dict[str, Any]:
     """驱动 OpenCode 式 ReAct 工具循环 + 认知 LSP 自动重修闭环。"""
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+    from langchain_core.tools import StructuredTool
+
+    from agentlab_harness.plugin import emit_hooks
+    from agentlab_harness.tool import build_harness_tools
     from app.providers.factory import bind_tools_safely
 
     chat_model, model_label, is_mock = await _resolve_live_or_mock_model(ctx.config)

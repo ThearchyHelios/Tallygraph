@@ -25,17 +25,22 @@ def check(event, args):
         accessed.append(event)
         raise PermissionError("offline check")
 sys.addaudithook(check)
-from app.tally.host import learning, trials, learn_eligibility, learn_signing
+import pydantic
+import sqlalchemy
+from agentlab_harness.agent import structured
+from app.tally.host import learning, learn_eligibility, learn_signing, learning_turn, trials
 from app.api import tally
 from app.data.engine import build_url
-for module in (learning, trials, learn_eligibility, learn_signing, tally):
+assert Path(structured.__file__).resolve().is_relative_to(root / "packages" / "harness" / "src")
+for module in (learning, learn_eligibility, learn_signing, learning_turn, trials, tally):
     assert Path(module.__file__).resolve().is_relative_to(root / "backend" / "app")
 source = SimpleNamespace(kind="postgresql", username="u", host="example.invalid",
                          database="test", port=None, options={})
 assert "***" in build_url(source)
 assert not accessed, accessed
 assert "app.core.crypto" not in sys.modules
-assert "agentlab_harness.agent.structured" not in sys.modules
+assert "app.providers.factory" not in sys.modules
+assert "urllib3.util.connection" not in sys.modules
 assert "app.tally.host.example" not in sys.modules
 assert any(route.path.endswith("/examples/factory") for route in tally.router.routes)
 """
