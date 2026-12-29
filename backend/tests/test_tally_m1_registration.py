@@ -479,6 +479,8 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         r = current["progress"]["registration"]
         if action == "register":
             selection = confirmation(r["version"], r["options"][0], member)
+        elif action == "defer":
+            selection = dict(action=action, version=r["version"])
         else:
             selection = dict(action=action, version=r["version"], registration_id=r["receipt"]["registration_id"])
         body = learning.Continue(revision=current["revision"], request_id=new_id(), issue_id=r["issue_id"],
@@ -587,7 +589,9 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(effort["asked"], 1)
         self.assertEqual(effort["distinct"], 1)
         self.assertEqual(effort["current"], {"necessary": 1})
-        self.assertEqual(effort["impact"]["members"], 1)
+        self.assertEqual(effort["impact"]["changed_rows"], 1)
+        self.assertEqual(effort["impact"]["eligibility"], 1)
+        self.assertEqual(effort["impact"]["values"], 0)
         self.assertTrue(effort["impact"]["value_changed"])
         self.assertEqual(effort["impact"]["period"], first["trial"]["feedback"]["period"])
         reg = first["progress"]["registration"]
@@ -628,6 +632,25 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         later = learning.view(await learning.study(self.s, self.actor, first["id"]))
         self.assertIsNone(later["progress"]["effort"])
         self.assertFalse(later["progress"]["can_submit"])
+
+    async def test_missing_historical_supplement_meter_cannot_be_reported_as_free(self):
+        from app.db.models_tally import TallyLearningAction as Action
+        first = await self.start()
+        body = learning.Continue(request_id=new_id(), revision=first["revision"], response="ζ",
+                                 scope="T1", answer_kind="decision", issue_id=first["progress"]["issue_id"],
+                                 consent=self.request().consent)
+        with self.transport(proposed()):
+            response = await learning.respond(self.s, self.actor, first["id"], body)
+        deferred = await self.command(response, "defer")
+        self.assertEqual(deferred["progress"]["effort"]["supplements"], 1)
+        used = await self.s.get(Action, response["resources"]["action"])
+        self.assertIn("supplement", used.usage)
+        used.usage = {k: v for k, v in used.usage.items() if k != "supplement"}
+        await self.s.commit()
+        current = learning.view(await learning.study(self.s, self.actor, first["id"]))
+        self.assertFalse(current["progress"]["can_submit"] or current["progress"]["verification"]["ready"])
+        self.assertEqual(current["answers"], response["answers"])
+        self.assertIsNone(current["progress"]["effort"])
 
     async def test_registered_submission_replay_and_withdrawal(self):
         fresh = await self.start()

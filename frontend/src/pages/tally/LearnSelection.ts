@@ -47,7 +47,8 @@ export function currentInterview(item: Data) {
   const measured = interval(effect?.period) && window?.start === effect.period.start && window?.end === effect.period.end &&
     Array.isArray(points) && Number.isSafeInteger(effect.a) && Number.isSafeInteger(effect.b) &&
     effect.a >= 0 && effect.a < effect.b && effect.b < points.length &&
-    typeof effect.value_changed === 'boolean' && Number.isSafeInteger(effect.members) && effect.members >= 0
+    typeof effect.value_changed === 'boolean' &&
+    [effect.changed_rows, effect.eligibility, effect.values].every(n => Number.isSafeInteger(n) && n >= 0 && n <= effect.changed_rows)
   return { question: item.question, impact: measured ? effect : undefined }
 }
 

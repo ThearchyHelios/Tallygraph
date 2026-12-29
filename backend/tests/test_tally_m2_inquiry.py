@@ -205,6 +205,7 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(report["ask"])
 
     async def test_value_change_without_membership_change(self):
+        from app.tally.host.learn_effort import impact
         await self.reserve()
         other = variant()
         other["left"].update(op="sum", field="n")
@@ -217,6 +218,8 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["changes"]["values"], 2)
         self.assertEqual(row["changes"]["eligibility"], 0)
         self.assertTrue(row["inputs"]["left"]["total"])
+        effect = impact(row, self.state["trial"]["feedback"]["period"])
+        self.assertEqual((effect["changed_rows"], effect["eligibility"], effect["values"]), (2, 0, 2))
 
     async def test_different_denominator_structures_cannot_defer(self):
         await self.reserve()

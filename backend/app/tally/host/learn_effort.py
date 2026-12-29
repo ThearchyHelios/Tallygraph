@@ -23,6 +23,14 @@ def _current(decisions):
     return dict(counts) or None
 
 
+def impact(delta, period):
+    # Each witness is keyed by day and object. Value-only changes also count
+    # as changed rows. These sets can overlap and must never be added.
+    changes = delta["changes"]
+    return dict(period=period, a=delta["a"], b=delta["b"], changed_rows=changes["members"],
+                eligibility=changes["eligibility"], values=changes["values"], value_changed=delta["value"])
+
+
 def _project(events, saved):
     questions = []
     kinds = Counter()
@@ -45,8 +53,11 @@ def _project(events, saved):
             if usage.get("observation") != digest(observation) or observation["action"] != action:
                 return None
             kinds["observation"] += 1
-        if kind == "propose" and usage.get("supplement"):
-            if digest(state["answers"][-1]) != usage["supplement"] or state["answers"][-1]["action"] != action:
+        supplements = [a for a in state.get("answers", []) if a.get("action") == action]
+        if supplements or "supplement" in usage:
+            if (kind != "propose" or len(supplements) != 1 or supplements[0]["kind"] != "supplement"
+                    or supplements[0]["revision"] != rev or supplements[0]["actor"] != event["actor_id"]
+                    or digest(supplements[0]) != usage.get("supplement")):
                 return None
             kinds["supplement"] += 1
         report = state.get("inquiry") or {}
@@ -62,8 +73,7 @@ def _project(events, saved):
         delta = next(r for r in decision["comparisons"] if r["status"] == "different" and r["complete"])
         questions.append(key)
         if rev == events[-1]["revision"]:
-            result["impact"] = dict(period=state["trial"]["feedback"]["period"], a=delta["a"], b=delta["b"],
-                                    members=delta["changes"]["members"], value_changed=delta["value"])
+            result["impact"] = impact(delta, state["trial"]["feedback"]["period"])
 
     state = events[-1]["payload"]
     report = state.get("inquiry") or {}

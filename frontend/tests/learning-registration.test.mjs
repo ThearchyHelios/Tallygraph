@@ -5,7 +5,7 @@ import { currentInterview, pastedMembers, registrationView, selectionRequest } f
 
 const period = { start: '2025-01-01', end: '2025-01-02' }
 test('only the current interview exposes its measured impact, including equal totals', () => {
-  const impact = { period, a: 0, b: 1, members: 2, value_changed: false }
+  const impact = { period, a: 0, b: 1, changed_rows: 2, eligibility: 2, values: 0, value_changed: false }
   const active = { question: 'Which?', interview_open: true, inquiry: { ask: true, question: 'Which?' },
     progress: { status: 'interview', effort: { impact } }, trial: { feedback: { period, results: [{}, {}] } } }
   assert.deepEqual(currentInterview(active), { question: 'Which?', impact })
@@ -13,10 +13,14 @@ test('only the current interview exposes its measured impact, including equal to
     { question: 'stale' }, ...['history', 'trial', 'data', 'review', 'material', 'error'].map(status => ({
       progress: { ...active.progress, status },
     }))]) assert.equal(currentInterview({ ...active, ...patch }), undefined)
-  for (const patch of [{ b: 2 }, { period: { ...period, end: '2025-01-03' } }, { value_changed: null }, { members: -1 }]) {
+  for (const patch of [{ b: 2 }, { period: { ...period, end: '2025-01-03' } }, { value_changed: null },
+    { changed_rows: -1 }, { values: 3 }, { eligibility: -1 }, { eligibility: null }]) {
     const progress = { ...active.progress, effort: { impact: { ...impact, ...patch } } }
     assert.deepEqual(currentInterview({ ...active, progress }), { question: 'Which?', impact: undefined })
   }
+  const valuesOnly = { ...impact, value_changed: true, values: 2, eligibility: 0 }
+  const progress = { ...active.progress, effort: { impact: valuesOnly } }
+  assert.deepEqual(currentInterview({ ...active, progress })?.impact, valuesOnly)
 })
 const draft = {
   option_id: 'option-b', item_ids: ['right', 'left'], period, members: [['2025-01-01', ['001', ' x ']]],

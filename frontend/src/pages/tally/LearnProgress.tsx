@@ -224,7 +224,8 @@ export function Progress({ item }: { item: Data }) {
     {interview && <div role="status">
       <strong>{interview.question}</strong>
       {impact && <p>{periodText(impact.period)}，候选 {impact.a + 1} 与 {impact.b + 1} 的结果值
-        {impact.value_changed ? '不同' : '相同'}，参与计算的成员有 {impact.members} 个不同。
+        {impact.value_changed ? '不同' : '相同'}。按业务日和对象逐条核对，有 {impact.changed_rows} 条明细不同。
+        计入资格变化 {impact.eligibility} 条，输入值变化 {impact.values} 条，两类可能重叠。
         暂缓后保留待决事项，本次不会送审。</p>}
     </div>}
     <Effort effort={p?.effort} />
