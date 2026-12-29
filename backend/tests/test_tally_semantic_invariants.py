@@ -93,3 +93,69 @@ def test_repeat_observation_closes_the_same_proposition_only():
     linked = [{**sufficient, "origin": o, "lineage": ids}
               for o, ids in (("A", ["1"]), ("B", ["2"]), ("C", ["1", "2"]))]
     assert len(verdict(other, repeat, *linked)["for"]) == 1
+
+
+def test_v2_mdd_trees_share_domains_and_preserve_null_outcomes():
+    from app.tally.tsm.logic import eliminate_redundant_atoms, relation_expr
+    from app.tally.v2_contracts import BusinessGlossary, GlossaryTerm, PredicateExpr, PredicateLeaf
+
+    glossary = BusinessGlossary(terms={
+        key: GlossaryTerm(term_id=key, display_name="金额", kind="measure", value_kind="number")
+        for key in ("order.amount", "discount")
+    })
+
+    def atom(op, *values, field="order.amount"):
+        return PredicateExpr(op="leaf", leaf=PredicateLeaf(term_id=field, op=op, values=list(values)))
+
+    def tree(op, *children):
+        return PredicateExpr(op=op, children=list(children))
+
+    def compare(left, right):
+        return relation_expr(left, right, glossary)
+
+    a, b = atom("gt", 1), atom("le", "3.25", field="discount")
+    assert compare(tree("not", tree("any", a, b)), tree("all", tree("not", a), tree("not", b))) == "equal"
+    assert compare(tree("any", atom("lt", 2), atom("eq", "2.00")), atom("le", 2)) == "equal"
+    assert compare(atom("eq", "1/2"), atom("in", ".5")) == "equal"
+    assert compare(a, atom("ge", 1)) == "wider"
+    assert compare(None, a) == "narrower"
+    assert compare(a, b) == "different"
+    # TRUE on the same values. At NULL the left side is UNKNOWN and the right is FALSE.
+    assert compare(tree("any", a, tree("not", a)), atom("present")) == "unknown"
+    assert compare(atom("eq", 1, field="unregistered"), a) == "unknown"
+    redundant = tree("all", a, a, atom("ge", 1))
+    assert eliminate_redundant_atoms(redundant, glossary) == a
+    assert eliminate_redundant_atoms(tree("any", atom("is_null"), atom("present")), glossary) is None
+    assert len(redundant.children) == 3
+
+
+def test_v2_numeric_ingest_precedes_membership_and_reduction():
+    from fractions import Fraction
+
+    from app.tally.tsm.predicates import quantize_numeric, storage
+    from app.tally.v2_contracts import NumericPolicy
+
+    for name in ("INT2", "INT4", "INT8", "MONEY", "DEC(10,2)", "FIXED(18, 6)"):
+        assert storage(name) == "number"
+    for name in ("UUID", "BPCHAR", "CHARACTER(12)", "TIME", "TIME(6) WITHOUT TIME ZONE"):
+        assert storage(name) == "text"
+    for name in ("INT8 garbage", "UUID(fake)", "TIME ZONE", "DOUBLE PRECISION"):
+        with pytest.raises(Refusal):
+            storage(name)
+    even = NumericPolicy(mode="bounded_decimal", decimal_scale=2)
+    up = NumericPolicy(mode="bounded_decimal", decimal_scale=2, rounding="HALF_UP")
+    assert quantize_numeric(-1.005, even) == -1
+    assert quantize_numeric(-1.005, up) == Fraction(-101, 100)
+    assert quantize_numeric("1.015", even) == Fraction(102, 100)
+    typed = domain("FLOAT8", numeric=up)
+    threshold = Atom(field="amount", op="gt", values=["1.005"])
+    rows = [1.005, 1.005, 1.004]
+    assert sum(typed.read(v) for v in rows if compare(threshold, v, typed)) == Fraction(202, 100)
+    assert not compare(threshold, 1.005, domain("DOUBLE PRECISION", numeric=even))
+    for raw in (1.01, float("nan"), float("inf")):
+        with pytest.raises(Refusal):
+            quantize_numeric(raw, NumericPolicy())
+    with pytest.raises(Refusal):
+        typed.read(1.03, literal=True)
+    with pytest.raises(Refusal):
+        quantize_numeric(float("inf"), up)

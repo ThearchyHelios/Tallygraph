@@ -4,6 +4,7 @@ from __future__ import annotations
 from pydantic import Field, model_validator
 
 from ..contracts import Contract, Json, Key, Member, digest, require
+from ..v2_contracts.tsm_ir import FORMAT_V2, DefinitionGraph
 from .binding import BindingRevision, Calendar, Column, DayBinding, Definition, FactBinding, Role, TableRef, Tables
 from .knowledge import Interpretation, Proposal, Relation
 from . import predicates
@@ -59,11 +60,14 @@ class Scoped(Definition):
         return self
 
 
-def decode(data: Json) -> Definition:
+def decode(data: Json) -> Definition | DefinitionGraph:
+    if data.get("format") == FORMAT_V2:
+        from .ir import compile_authoring
+        return compile_authoring(data)
     return (Scoped if "program" in data else Definition).model_validate(data)
 
 
-def type_rule(proposal, rule, tables, *, calendar=None):
+def type_rule(proposal, rule, tables, *, calendar=None, numeric=None):
     relation = proposal.fact
     schema = tables[relation.table]["columns"]
     names = rule.columns() | proposal.axes.keys() | {relation.day, *relation.keys}
@@ -73,7 +77,7 @@ def type_rule(proposal, rule, tables, *, calendar=None):
         fixed = "date" if field == relation.day else "identity" if field in relation.keys else None
         kind = proposal.types.get(field)
         require(not fixed or not kind or kind == fixed, "identity_type", "日期与身份角色不可被其他类型覆盖。")
-        domains[field] = predicates.domain(schema[field], fixed or kind, calendar=calendar,
+        domains[field] = predicates.domain(schema[field], fixed or kind, calendar=calendar, numeric=numeric,
                                            date_kind=relation.date_kind if field == relation.day else "business_date")
     for term in rule.inputs().values():
         if term.field:
@@ -94,6 +98,11 @@ def type_rule(proposal, rule, tables, *, calendar=None):
 
 
 def compile_rule(task, index: int, owner: str, *, review=None, readers=(), inherited=None) -> Scoped:
+    """Compatibility projection for the scoped-2 host and historical seals.
+
+    New authoring uses ir.compile_proposal and AnalysisPolicyV2. Do not derive
+    permissions for a new graph from this compatibility projection.
+    """
     state = task.state
     require(state.get("proposal"), "no_candidate", "请先回答建模问题。")
     proposal = Proposal.model_validate(state["proposal"])
@@ -114,6 +123,16 @@ def compile_rule(task, index: int, owner: str, *, review=None, readers=(), inher
                       roles=roles, study=task.id, revision=task.revision, evidence=review or {})
     ratio = bool(rule.right)
     percent = ratio and proposal.unit == "%"
+    # A formula, a joint grain and reviewed input bindings independently
+    # qualify their operations. Never edit the policy of a decoded release.
+    allowed = ["C01", "C02", "C03", "C04", "C06" if ratio else "C05"]
+    if ratio:
+        allowed.append("C07")
+    if len(dimensions) >= 2:
+        allowed.append("C08")
+    allowed.append("C09")
+    if review:
+        allowed.append("C10")
     fields, measures = {}, {}
     for key, term in (("left", rule.left), ("right", rule.right)):
         if term:
@@ -128,14 +147,16 @@ def compile_rule(task, index: int, owner: str, *, review=None, readers=(), inher
         facts={"base": Fact(label=proposal.name, grain="业务日与业务键唯一", revision="unique", coverage="window")},
         measures=measures, formulas={"result": Formula(label=proposal.name, op="divide",
                                                        inputs=["left", "right"])} if ratio else {},
-        policy=Policy(compare="percentage_points" if percent else "difference",
-                      allowed=["C01", "C02", "C03", "C04", "C06" if ratio else "C05", "C09"]))
+        policy=Policy(compare="percentage_points" if percent else "difference", allowed=allowed,
+                      min_group_size=state.get("min_group_size", 1)))
     # Standard binding remains available for capability and role checks. Only Program.links
     # is executable for this format, including all predicate and coverage dependencies.
     link = program.links()["base"].model_copy(update={
         "fields": fields, "roles": {k: Role(column=c) for k, c in roles.items()}})
     path = Tables(facts={"base": link}, consistency_basis=(review or {}).get("basis", ""))
-    binding = BindingRevision(calendar=calendar, basis=(review or {}).get("basis", "未审核试算")[:180],
+    binding = BindingRevision(calendar=calendar, space_id=state.get("space_id", "workspace"),
+                              reader_groups=state.get("reader_groups", []),
+                              basis=(review or {}).get("basis", "未审核试算")[:180],
                               implementations=[path], readers=list(readers),
                               uses=["explore", "workflow", "investigation", "restate"])
     return Scoped(program=program, model=model, binding=binding)

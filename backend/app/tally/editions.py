@@ -8,6 +8,7 @@ import pydantic
 
 from .contracts import Json, Refusal, require
 from .tae.analysis import EDITION as _ANALYSIS
+from .tae.analysis import EDITION_V2 as _GRAPH_ANALYSIS
 
 # Breaking changes require a new major. Never infer an edition from source text,
 # filenames, the local installation, a client field or a model response.
@@ -32,11 +33,18 @@ _SCOPED = {
     "analysis": (_SCOPED_ANALYSIS, {"observation": _SCOPED_OBSERVATION,
                                     "analysis": _ANALYSIS, "tae/axes": AXIS_METHOD}),
 }
+_GRAPH = {
+    "observation": ("tse.graph/2.0.0", {}),
+    "analysis": (_GRAPH_ANALYSIS, {"observation": "tse.graph/2.0.0"}),
+    "version": ("tae.versions.graph/2.0.0", {"observation": "tse.graph/2.0.0"}),
+}
 
 
-def active(kind: str, scoped: bool = False) -> Json:
+def active(kind: str, scoped: bool = False, *, unified: bool = False) -> Json:
     """Return a fresh receipt. Runtime compatibility is checked separately from identity."""
-    edition, dependencies = (_SCOPED if scoped and kind in _SCOPED else _METHODS)[kind]
+    require(not (unified and scoped), "method_unavailable", "不能混合历史和统一图版本。")
+    methods = _GRAPH if unified else _SCOPED if scoped and kind in _SCOPED else _METHODS
+    edition, dependencies = methods[kind]
     runtime = {"python": platform.python_implementation() + " " + platform.python_version(),
                "decimal": decimal.__libmpdec_version__, "pydantic": pydantic.__version__}
     # Keep the field consumed by historical clients, with an explicit semantic ID.
@@ -47,7 +55,11 @@ def active(kind: str, scoped: bool = False) -> Json:
 def available(body: Json) -> bool:
     try:
         scope = body.get("scoped", False)
-        return type(scope) is bool and body.get("method_manifest") == active(body["kind"], scope)
+        unified = body.get("unified", False)
+        if type(scope) is not bool or type(unified) is not bool:
+            return False
+        expected = active(body["kind"], scope, unified=True) if unified else active(body["kind"], scope)
+        return body.get("method_manifest") == expected
     except (KeyError, TypeError, Refusal):
         return False
 

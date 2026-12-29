@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, time
 from decimal import Decimal
+from fractions import Fraction
 from functools import cached_property, lru_cache
 from typing import Literal
+from uuid import UUID
 
 from pydantic import Field
 
 from ..contracts import Contract, Json, Refusal, exact, number, require
 from .binding import Calendar, DateKind, Predicate
+from ..v2_contracts.tsm_ir import NumericPolicy, PredicateExpr
 
 Kind = Literal["number", "text", "code", "identity", "boolean", "date"]
 INVERSE = {"eq": "ne", "gt": "le", "lt": "ge", "in": "not_in", "present": "is_null"}
@@ -23,27 +26,33 @@ class Domain(Contract):
     physical: str
     date_kind: DateKind = Field(default="business_date", exclude_if=lambda v: v == "business_date")
     calendar: Calendar | None = Field(default=None, exclude_if=lambda v: v is None)
+    numeric: NumericPolicy | None = Field(default=None, exclude_if=lambda v: v is None)
 
     def read(self, raw, *, literal=False):
-        family = storage(self.physical)
-        reject_float(raw)
+        family = storage(self.physical, self.numeric)
+        if literal or self.kind != "number" or not self.numeric or self.numeric.mode == "strict_exact":
+            reject_float(raw)
         if raw is None:
             return None
         if not literal:
+            if isinstance(raw, UUID) and self.physical.upper() == "UUID":
+                raw = str(raw)
+            if isinstance(raw, time) and self.physical.upper().startswith("TIME"):
+                raw = raw.isoformat()
             if self.date_kind != "business_date" or family == "timestamp":
                 from ..tse.calendar import locate
                 check_clock(self.physical, self.date_kind, self.calendar)
                 require(self.kind == "date", "clock_required", "时间戳仅支持按声明归入业务日。")
                 return locate(raw, self.date_kind, self.calendar)[0]
             # Native DECIMAL is sealed as lossless decimal text after driver-type verification.
-            numeric = type(raw) in (int, Decimal) or (isinstance(raw, str) and decimal_type(self.physical))
+            numeric = type(raw) in (int, Decimal, float) or (isinstance(raw, str) and decimal_type(self.physical))
             require({"text": isinstance(raw, str), "number": numeric,
                      "boolean": type(raw) is bool, "date": type(raw) in (date, str)}[family],
                     "physical_type", f"实收类型不符合 {self.physical}，请核对列类型和精度。")
         if self.kind == "number":
-            require(type(raw) in (int, str, Decimal) and (literal or "/" not in str(raw)),
+            require(type(raw) in (int, str, Decimal, float) and (literal or "/" not in str(raw)),
                     "numeric_type", "精确数值仅接受整数、十进制文本或精确小数。")
-            return number(raw)
+            return number(raw) if literal else quantize_numeric(raw, self.numeric)
         if self.kind == "date":
             try:
                 value = date.fromisoformat(str(raw))
@@ -84,33 +93,52 @@ def reject_float(value):
     require(not isinstance(value, float), "binary_precision", FLOAT_REMEDY)
 
 
+def quantize_numeric(value, policy: NumericPolicy | None = None) -> Fraction:
+    """The one ingest rounding point. Exact quotient/remainder avoids context and double rounding."""
+    if policy is None or policy.mode == "strict_exact":
+        reject_float(value)
+        return number(value)
+    # number parses a finite float via its shortest round-trip decimal spelling.
+    raw = number(value)
+    scale = 10 ** policy.decimal_scale
+    units, remainder = divmod(abs(raw.numerator) * scale, raw.denominator)
+    if 2 * remainder > raw.denominator or (
+            2 * remainder == raw.denominator and (policy.rounding == "HALF_UP" or units % 2)):
+        units += 1
+    return Fraction(-units if raw < 0 else units, scale)
+
+
 def decimal_type(physical):
-    return physical.upper().partition("(")[0].strip() in {"DECIMAL", "NUMERIC", "NUMBER"}
+    return physical.upper().partition("(")[0].strip().removesuffix(" UNSIGNED") in {
+        "DECIMAL", "NUMERIC", "NUMBER", "DEC", "FIXED", "MONEY"}
 
 
-def storage(physical):
+def storage(physical, numeric: NumericPolicy | None = None):
     require(isinstance(physical, str) and 0 < len(physical) <= 256, "physical_type", "缺少可核对的列类型。")
-    return _storage(physical)
+    return _storage(physical, numeric is not None and numeric.mode == "bounded_decimal")
 
 
 @lru_cache(maxsize=256)
-def _storage(physical):
+def _storage(physical, bounded):
     spec = " ".join(physical.upper().split())
-    name = spec.partition("(")[0].strip().removesuffix(" UNSIGNED")
-    if name in {"REAL", "DOUBLE", "DOUBLE PRECISION", "FLOAT", "FLOAT4", "FLOAT8",
-                "BINARY_DOUBLE", "BINARY_FLOAT"}:
-        raise Refusal("binary_precision", FLOAT_REMEDY)
+    if re.fullmatch(r"(?:REAL|DOUBLE(?: PRECISION)?|FLOAT[48]?|BINARY_DOUBLE|BINARY_FLOAT)"
+                    r"(?:\([0-9]+(?:, *[0-9]+)?\))?(?: UNSIGNED)?", spec):
+        require(bounded, "binary_precision", FLOAT_REMEDY)
+        return "number"
     # Parse storage declarations, including the zone suffix after a precision. Never
     # accept an unknown type merely because it starts with a supported type name.
     if re.fullmatch(r"(?:(?:TIMESTAMPTZ|DATETIME)(?:\([0-6]\))?|"
                     r"TIMESTAMP(?:\([0-6]\))?(?: WITH(?:OUT)? TIME ZONE)?)", spec):
         return "timestamp"
-    if re.fullmatch(r"(?:INT|INTEGER|SMALLINT|BIGINT|TINYINT|MEDIUMINT)(?:\([0-9]+\))?(?: UNSIGNED)?", spec):
+    if re.fullmatch(r"(?:INT[248]?|INTEGER|SMALLINT|BIGINT|TINYINT|MEDIUMINT)(?:\([0-9]+\))?(?: UNSIGNED)?", spec):
         return "number"
-    if re.fullmatch(r"(?:DECIMAL|NUMERIC|NUMBER)(?:\([0-9]+(?:, *-?[0-9]+)?\))?(?: UNSIGNED)?", spec):
+    if spec == "MONEY" or re.fullmatch(
+            r"(?:DECIMAL|NUMERIC|NUMBER|DEC|FIXED)(?:\([0-9]+(?:, *-?[0-9]+)?\))?(?: UNSIGNED)?", spec):
         return "number"
+    if spec == "UUID" or re.fullmatch(r"TIME(?:\([0-6]\))?(?: WITH(?:OUT)? TIME ZONE)?", spec):
+        return "text"  # A bare time of day is opaque. It has no business date.
     if re.fullmatch(r"(?:TEXT|LONGTEXT|MEDIUMTEXT|TINYTEXT|VARCHAR2?|STRING|CHAR|NCHAR|NVARCHAR2?|"
-                    r"CHARACTER VARYING)(?:\([0-9]+(?: CHAR| BYTE)?\))?", spec):
+                    r"BPCHAR|CHARACTER(?: VARYING)?)(?:\([0-9]+(?: CHAR| BYTE)?\))?", spec):
         return "text"
     if spec in {"BOOL", "BOOLEAN"}:
         return "boolean"
@@ -134,8 +162,8 @@ def check_clock(physical, date_kind, calendar):
         require(date_kind == "local_time", "unsafe_cast", "无偏移时间戳须明确本地日历时区。")
 
 
-def domain(physical, kind=None, *, date_kind="business_date", calendar=None):
-    family = storage(physical)
+def domain(physical, kind=None, *, date_kind="business_date", calendar=None, numeric: NumericPolicy | None = None):
+    family = storage(physical, numeric)
     if family == "timestamp" or date_kind != "business_date":
         check_clock(physical, date_kind, calendar)
         require(kind == "date", "clock_required", "时间戳仅可显式转换为业务日。")
@@ -144,7 +172,7 @@ def domain(physical, kind=None, *, date_kind="business_date", calendar=None):
     require(kind == family or (family == "text" and kind in {"code", "identity", "number", "boolean", "date"})
             or (family == "number" and kind in {"code", "identity", "boolean"}),
             "unsafe_cast", f"不能将 {physical} 作为 {kind} 使用。")
-    return Domain(kind=kind, physical=physical)
+    return Domain(kind=kind, physical=physical, numeric=numeric if kind == "number" else None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,10 +224,10 @@ def compare(atom, raw, spec):
         # A source WHERE on NULL never attempts numeric conversion.
         return None
     values = atom.constants if isinstance(atom, _Term) and atom.domain is spec else literals(atom, spec)
-    if atom.op == "is_null":
-        return raw is None
-    if atom.op == "present":
-        return raw is not None
+    if atom.op in ("is_null", "present"):
+        if raw is not None and isinstance(spec, Domain) and spec.kind == "number":
+            spec.read(raw)  # Invalid numeric material cannot establish even a presence claim.
+        return (raw is None) == (atom.op == "is_null")
     value = spec.read(raw)
     if value is None:
         return None
@@ -327,6 +355,27 @@ def condition(branches, domains: dict[str, Domain]) -> PredicateTree:
     require(all(isinstance(domains.get(a.field), Domain) for a in atoms),
             "untyped_release", "条件字段缺少已确认类型。")
     return PredicateTree(root, tuple(_Term(a.field, a.op, tuple(a.values), domains[a.field]) for a in atoms))
+
+
+def condition_expr(expr: PredicateExpr | None, domains: dict[str, Domain]) -> PredicateTree:
+    """Lower logical term IDs directly, preserving NOT, leaf occurrences and SQL UNKNOWN."""
+    terms = []
+
+    def lower(node):
+        if node.op == "leaf":
+            atom = node.leaf
+            spec = domains.get(atom.term_id)
+            require(spec, "untyped_release", "条件词条缺少已确认类型。")
+            kinds = {"boolean": (bool,), "number": (int, str)}.get(spec.kind, (str,))
+            require(all(type(v) in kinds for v in atom.values), "literal_type", "条件取值与词条类型不符。")
+            terms.append(_Term(atom.term_id, atom.op, tuple(atom.values), spec))
+            return len(terms) - 1
+        children = [lower(child) for child in node.children]
+        if node.op == "not":
+            return {"not": children[0]}
+        return children[0] if len(children) == 1 else {node.op: children}
+
+    return PredicateTree(lower(expr) if expr else None, tuple(terms))
 
 
 # A manual role has already been resolved to an opaque member ID. It is not

@@ -6,8 +6,7 @@ from fractions import Fraction
 from math import comb, prod
 
 from ..contracts import AnalysisOptions, Json, digest, exact, number, require
-from ..tsm.evaluation import delta_scale, evaluate
-from ..tsm.model import ModelRevision
+from ..tsm.evaluation import Model, delta_scale, evaluate, measures, order
 from .contributions import ZERO, account, verify_cell
 
 
@@ -42,7 +41,7 @@ def lmdi(before: list[Fraction], after: list[Fraction]) -> list[Fraction]:
         return [Fraction(common * dec(t / b).ln()) for b, t in zip(before, after, strict=True)]
 
 
-def shapley(m: ModelRevision, names: list[str], b: dict[str, Fraction], t: dict[str, Fraction],
+def shapley(m: Model, names: list[str], b: dict[str, Fraction], t: dict[str, Fraction],
             *, underlying: bool) -> tuple[list[Fraction], Json]:
     n = len(names)
     require(n <= 12 and (1 << n) * len(b) <= 160000,
@@ -67,12 +66,13 @@ def shapley(m: ModelRevision, names: list[str], b: dict[str, Fraction], t: dict[
     return contributions, {"evaluations": len(states), "states_hash": digest([exact(v) for v in states])}
 
 
-def formula(m: ModelRevision, base: Json, target: Json, options: AnalysisOptions) -> Json:
+def formula(m: Model, base: Json, target: Json, options: AnalysisOptions) -> Json:
     require(m.output in m.formulas, "not_formula", "当前输出没有分配公式。")
     top = m.formulas[m.output]
     underlying = options.players == "underlying"
-    candidates = list(m.measures) if underlying else top.inputs
-    names = list(dict.fromkeys(k for k in candidates if k in m.measures or m.formulas[k].op != "constant"))
+    primitives = measures(m)
+    candidates = list(primitives) if underlying else top.inputs
+    names = list(dict.fromkeys(k for k in candidates if k in primitives or m.formulas[k].op != "constant"))
     require(names, "no_players", "没有可替换的输入。")
     sides = []
     for endpoint in base, target:
@@ -100,7 +100,7 @@ def formula(m: ModelRevision, base: Json, target: Json, options: AnalysisOptions
     else:
         allocation, details = shapley(m, names, b, t, underlying=underlying)
     scale = delta_scale(m)
-    rows = [{"key": k, "label": (m.measures.get(k) or m.formulas[k]).label,
+    rows = [{"key": k, "label": (primitives.get(k) or m.formulas[k]).label,
              "base": exact(b[k]), "target": exact(t[k]), "net": exact(v * scale)}
             for k, v in zip(names, allocation, strict=True)]
     error = (t[m.output] - b[m.output] - sum(allocation)) * scale
@@ -108,4 +108,4 @@ def formula(m: ModelRevision, base: Json, target: Json, options: AnalysisOptions
         require(abs(error) <= Fraction(1, 10**50) * max(1, abs(t[m.output]), abs(b[m.output])),
                 "numeric_residual", "对数平均法运算误差超出核验范围。")
     table = account(m, base, target, rows, f"formula.{method}/1", epsilon=error if method == "lmdi" else ZERO)
-    return {**table, **details, "players": options.players, "positions": top.inputs, "order": m.order()}
+    return {**table, **details, "players": options.players, "positions": top.inputs, "order": order(m)}
