@@ -201,6 +201,8 @@ def _probes(state, method, turn):
 
     proposal = Proposal.model_validate(prop)
     facts = proposal.facts()
+    if not facts:
+        return
     if proposal.extended():
         request = turn.execution_request
         period = request.period if request else getattr(turn.body, "period", None)
@@ -351,6 +353,8 @@ async def inspect(state, turn):
     pending = []
     if not variants:
         reason = "missing_proposal"
+    elif not prop.get("fact"):
+        reason = "composite_unmeasured"
     elif not prop.get("roster"):
         reason = "missing_roster"
     elif extended and not state.get("trial"):
@@ -404,7 +408,7 @@ async def inspect(state, turn):
 
     await turn.check()
     need = any(d["status"] == "necessary" for d in decisions)
-    probe = bool(variants and (extended or reason in {"incomplete_observation", "missing_roster"}
+    probe = bool(variants and prop.get("fact") and (extended or reason in {"incomplete_observation", "missing_roster"}
                                or any(x["kind"] == "fact" for x in state.get("notices", []))))
     targets = [g["id"] for g in pending if g["reason"] in {
         "unverified_notice", "trial_missing", "missing_roster", "incomplete_observation"}]

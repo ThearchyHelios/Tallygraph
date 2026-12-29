@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Literal
@@ -14,7 +15,7 @@ from ..v2_contracts.llm_protocol import ModelDecodeDiagnostic
 from . import agent, trials
 from .learn_protocol import Grounding
 from .learning_checks import make_tools as tools_for
-from . import learn_inquiry
+from . import learn_inquiry, learn_inventory
 
 
 class Issue(Contract):
@@ -39,12 +40,12 @@ class Notes(Contract):
 
 def proposal_diagnostic(error: ValidationError, item, *, recoverable=True) -> ModelDecodeDiagnostic:
     """Report protocol field names and constraints only. Data and dynamic keys stay private."""
-    from ..tsm.knowledge import Fact, Input, Interpretation, Relation, RelationCandidate, Test
+    from ..tsm.knowledge import Fact, FormulaProposal, Input, Interpretation, Relation, RelationCandidate, Test
     from ..v2_contracts import JoinKeyPair, PredicateExpr, PredicateLeaf, RuleLayer
     from .learn_protocol import Claim
 
     known = {key for cls in (Proposal, Relation, Fact, RelationCandidate, JoinKeyPair, RuleLayer,
-                              PredicateExpr, PredicateLeaf, Interpretation, Input, Test, Notes,
+                              PredicateExpr, PredicateLeaf, Interpretation, Input, FormulaProposal, Test, Notes,
                               Issue, Aside, Grounding, Claim) for key in cls.model_fields}
     prefix = "grounding." if error.title == "Grounding" else ""
     issues = []
@@ -83,6 +84,8 @@ def proposal_diagnostic(error: ValidationError, item, *, recoverable=True) -> Mo
             reason += " 必须是 JSON 对象，空对象写 {}"
         elif reason == "value_error" and problem["loc"][-1:] in (("left",), ("right",)):
             reason += " count 的 field 为 null，sum 需原列名，非比率必须 right=null，条件用非空分支"
+        elif reason == "value_error" and problem["loc"][-1:] == ("metric_ref",):
+            reason += " 只填本次 published_metrics 中的 M 编号。"
         elif (reason == "value_error" and prefix and problem["loc"][:1] == ("claims",)
               and len(problem["loc"]) > 1 and isinstance(problem["loc"][1], int)):
             claim = problem.get("input")
@@ -129,6 +132,7 @@ class Materials:
     def __init__(self, state):
         self.text = state["materials"]
         self.tables = state["tables"]
+        self.metrics = learn_inventory.public_metrics(state) if state.get("published_metrics") else {}
         self.catalog = [[tag, field, kind] for tag, asset in self.tables.items()
                         for field, kind in asset["columns"].items()]
         self.calls = []
@@ -152,9 +156,12 @@ class Materials:
             self.tail += 1
             start = max(end, len(self.text) - 800)
             page.append([start, self.text[start:]])
-        return {"原文[位置，内容]": page, "未展示起点": end if len(self.text) > end else None,
-                "获准表": [[k, t["name"][:64], t["table"]] for k, t in self.tables.items()],
-                "列[表，名称，物理类型]": self.columns(0, 3500)}
+        context = {"原文[位置，内容]": page, "未展示起点": end if len(self.text) > end else None,
+                   "获准表": [[k, t["name"][:64], t["table"]] for k, t in self.tables.items()],
+                   "列[表，名称，物理类型]": self.columns(0, 3500)}
+        if self.metrics:
+            context["published_metrics"] = self.metrics
+        return context
 
     async def retrieve(self, query: str = "", offset: int = 0, catalog: bool = False) -> dict:
         """读取已授权材料。offset 为原文位置，catalog=true 时为列偏移。"""
@@ -203,7 +210,8 @@ def candidate(state, obj, *, compile_rule=None):
     question = set(raw) == {"question"} and isinstance(raw["question"], str) and 0 < len(raw["question"].strip()) <= 700
     # Check a proposed rule in dependency order before focusing a notes-only repair.
     if not question:
-        answer = compile_rule(raw) if compile_rule else learn_tasks.validate_candidate(raw, state["tables"], text)
+        answer = compile_rule(raw) if compile_rule else learn_tasks.validate_candidate(
+            raw, state["tables"], text, state=state)
         if state.get("observed_only") and answer["proposal"].get("roster"):
             raise agent.Repair("roster 必须为 null，本任务仅允许探索实收记录。")
     notes = Notes.model_validate({k: v for k, v in obj.items() if k in Notes.model_fields})
@@ -233,6 +241,8 @@ def candidate(state, obj, *, compile_rule=None):
                 if claim.kind == "requirement":
                     if slot not in ("scope", "goal"):
                         raise agent.Repair(f"{path}.slot 仅限 goal 或 scope，按日控制用 scope，table、field 填 null。")
+                    if not answer["proposal"]["fact"] and (claim.table or claim.field):
+                        raise agent.Repair(f"{path} 纯组合的 table 和 field 必须为空。")
                     if claim.table and not any(link and claim.table == link["table"] for link in
                                                (answer["proposal"]["fact"], answer["proposal"]["roster"])):
                         raise agent.Repair(f"{path}.table 必须绑定实际来源。按日控制用 slot=scope，table、field 填 null。")
@@ -275,7 +285,7 @@ def candidate(state, obj, *, compile_rule=None):
                     if slot in ("left", "right") and (fid := rule[slot].get("fact_id")):
                         parent = next((f for f in answer["proposal"].get("extra_facts", [])
                                        if (f.get("fact_id") or f["table"]) == fid), parent)
-                    if claim.table != parent["table"]:
+                    if not parent or claim.table != parent["table"]:
                         raise agent.Repair(f"{path}.table 执行分量须绑定实际计算项所属的事实表。")
         answer["grounding"] = grounding.wire()
     # A repeated literal may be located by an explicit proposal interval.
@@ -293,6 +303,16 @@ def candidate(state, obj, *, compile_rule=None):
     return answer
 
 
+def _model_proposal(state):
+    """Amendments use tags too. Neither a read handle nor a previous draft exports a pin."""
+    proposal = deepcopy(state.get("proposal"))
+    for variant in (proposal or {}).get("variants", []):
+        for node in variant.get("formulas", []):
+            if ref := node.get("metric_ref"):
+                node["metric_ref"] = ref["metric_tag"]
+    return proposal
+
+
 async def _investigate(state, turn, context, tools, finish, audit, flow=None):
     """Spend only this turn's remaining allowance and use its verified model and transport."""
     from . import learn_tasks
@@ -306,7 +326,7 @@ async def _investigate(state, turn, context, tools, finish, audit, flow=None):
         await turn.check()
         binding = turn.binding
         binding.verify(binding.client)
-        system = binding.prepare(stage, prompt, revision=revision)
+        system = turn.prepare(stage, prompt, revision=revision)
         # Selecting evidence must still leave an amendment and its first repair.
         spare = turn.available_steps - reserve - (2 if stage == "inquiry" else 0)
         if spare < 1:
@@ -324,8 +344,9 @@ async def _investigate(state, turn, context, tools, finish, audit, flow=None):
         async def choose(choice):
             return await learn_inquiry.select(state, turn, choice)
 
+        previous = _model_proposal(state)
         action = await next_step("inquiry", learn_tasks.prompt("evidence"),
-                                 {"menu": visible, "proposal": state.get("proposal")}, choose)
+                                 {"menu": visible, "proposal": previous}, choose)
         if action["kind"] == "trial":
             state["trial"] = await trials.evaluate(turn.s, turn.p, state, turn)
             response = await learn_inquiry.trial_summary(state, turn, prior=False) or {"status": "local_only"}
@@ -337,8 +358,9 @@ async def _investigate(state, turn, context, tools, finish, audit, flow=None):
         state.setdefault("investigations", []).append(trace)
         revision = flow.amendment(action) if flow else None
         instruction = (learn_tasks.PROMPTS[revision[0]] if revision else
-                       learn_tasks.prompt("amend", structured=turn.binding.output["status"] == "declared"))
-        amended = await next_step("amend", instruction, {**context, "先前解释": state.get("proposal"),
+                       learn_tasks.prompt("amend", structured=turn.binding.output["status"] == "declared",
+                                          composite=bool(state.get("published_metrics"))))
+        amended = await next_step("amend", instruction, {**context, "先前解释": previous,
                                                         "本次查证": response}, finish, revision=revision)
         trace["after"] = digest(amended.get("proposal"))
         if not amended.get("proposal"):
@@ -403,7 +425,7 @@ async def run(s, p, state, consent, turn):
         "observation": "缺少独立应报依据时，只能由操作人逐项核对并指定期间后进行探索，禁止据此宣称完整。",
         "unresolved": "列出会改变业务定义的未决定事项。执行时填入的参数和系统已有的限制不属于待定口径。"
     }
-    if state.get("retry_of"):
+    if state.get("retry_of") and not book.metrics:
         from ..tsm.knowledge import Input, Interpretation, Relation
         from .learn_protocol import Claim
         context["按原材料重新组织一次候选"] = {
@@ -482,8 +504,9 @@ async def run(s, p, state, consent, turn):
             available = available[1:]
         if turn.binding.output["format"] == "json_schema" and not turn.share_values:
             available = available[:1]
-        instruction = learn_tasks.prompt("rules", structured=turn.binding.output["status"] == "declared")
-        prompt = turn.binding.prepare("proposal", instruction, available)
+        instruction = learn_tasks.prompt("rules", structured=turn.binding.output["status"] == "declared",
+                                         composite=bool(book.metrics), metrics_only=bool(book.metrics and not book.tables))
+        prompt = turn.prepare("proposal", instruction, available)
         answer, audit = await agent.ask(s, p, consent, prompt, context, finish, tools=available, steps=steps,
                                         turn=turn, trace=trace)
         state.update(answer, audit=audit)

@@ -15,10 +15,12 @@ VERSION = "tally.learning.output/1"
 SETTING = "tally_learning_output"
 TOOLS = "openai_tools_strict"  # Existing destination-bound declarations remain valid.
 NATIVE = (TOOLS, "native_tools_strict", "native_tools_tolerant")
+# Destination aliases resolve to the frozen provider modes before constructing ModelCallSpec.
+_ALIASES = {"tool_call": "native_tools_tolerant", "repair_only": "prompt_validated"}
 
 
 def protocol(mode: str) -> ProtocolMode:
-    return {TOOLS: "native_tools_strict", "prompt": "prompt_validated"}.get(mode, mode)
+    return {TOOLS: "native_tools_strict", "prompt": "prompt_validated", **_ALIASES}.get(mode, mode)
 
 
 def profile(row, *, retry=False):
@@ -32,11 +34,12 @@ def profile(row, *, retry=False):
     else:
         spec = extra[SETTING]
         mode = spec.get("format") if type(spec) is dict else None
-        if (mode not in ("json_schema", "json_object", "prompt", "prompt_validated", *NATIVE)
+        if (mode not in ("json_schema", "json_object", "prompt", "prompt_validated", *NATIVE, *_ALIASES)
                 or spec != dict(version=VERSION, target=target, format=mode)
                 or (protocol(mode) != "prompt_validated" and not compatible)):
             mode, status = "unsupported", "unsupported"
         else:
+            mode = _ALIASES.get(mode, mode)
             status = {"json_object": "syntax_only", "prompt_validated": "prompt_only"}.get(
                 protocol(mode), "declared")
     return dict(version=VERSION, target=target, format=mode, status=status)
@@ -79,7 +82,7 @@ def _portable(node, strict):
     return {k: node[k] for k in ("type", "enum", "$ref") if k in node}
 
 
-def schema(stage, tools, *, strict=True, table_tags=()):
+def schema(stage, tools, *, strict=True, table_tags=(), metric_tags=()):
     """Compile the actual learning wire, including the input expression tree before normalization."""
     if stage == "inquiry":
         return _object(action_id={"type": "string"}, fingerprint={"type": "string"})
@@ -97,12 +100,30 @@ def schema(stage, tools, *, strict=True, table_tags=()):
 
     proposal, notes = contract(Proposal), contract(Notes)
     fields = proposal["properties"]
+    # Storage accepts immutable pins. No transport accepts a model-authored pin.
+    defs.pop("MetricRefProposal")
+    variant = defs["Interpretation"]["properties"]
+    if metric_tags:
+        if (len(metric_tags) > 32 or set(metric_tags) != {f"M{i + 1}" for i in range(len(metric_tags))}):
+            raise Refusal("consent", "发布指标编号必须来自授权目录。")
+        defs["FormulaProposal"]["properties"]["metric_ref"] = {
+            "anyOf": [{"type": "string", "enum": sorted(metric_tags)}, {"type": "null"}]}
+        if not table_tags:
+            fields["fact"] = fields["roster"] = variant["left"] = variant["right"] = {"type": "null"}
+    else:
+        # Replay the pre-composite transport exactly, including its non-nullable links.
+        fields["fact"] = _ref("Fact")
+        variant["left"] = _ref("Input")
+        variant.pop("formulas")
+        variant.pop("output")
+        defs.pop("FormulaProposal")
+        defs["Input"]["properties"].pop("unit")
     fields.update(notes["properties"])
     fields["grounding"] = _ref("Grounding")
     proposal["required"].append("grounding")
     defs["Grounding"] = contract(Grounding)
     defs["Grounding"]["properties"]["version"] = {"type": "integer", "enum": [1]}
-    defs["Interpretation"]["properties"]["population"] = condition
+    variant["population"] = {"type": "null"} if metric_tags and not table_tags else condition
     defs["Input"]["properties"]["where"] = condition
     defs["Condition"] = {"anyOf": [
         _ref("Test"), _object(all=_array(_ref("Condition"))), _object(any=_array(_ref("Condition"))),
@@ -125,6 +146,8 @@ def schema(stage, tools, *, strict=True, table_tags=()):
     if any(not isinstance(t, str) or not re.fullmatch(r"T[1-9][0-9]*", t) for t in table_tags):
         raise Refusal("consent", "目录标识必须是宿主生成的 T 编号。")
     table = {"type": "string", **({"enum": list(table_tags)} if table_tags else {"pattern": r"^T[1-9]\d*$"})}
+    if metric_tags and not table_tags:
+        table = {"type": "null"}
     for name in ("Fact", "Relation"):
         root["$defs"][name]["properties"]["table"] = table
     root["$defs"]["RelationCandidate"]["properties"]["dimension_table"] = table
@@ -134,15 +157,18 @@ def schema(stage, tools, *, strict=True, table_tags=()):
                 params["properties"]["table"] = table
                 if name == "check_relation_cardinality":
                     params["properties"]["dimension_table"] = table
-    root["$defs"]["Claim"] = _claims(root["$defs"]["Claim"], table, strict)
+    root["$defs"]["Claim"] = _claims(root["$defs"]["Claim"], table, strict, composite=bool(metric_tags))
     if stage == "independent":
-        from .learn_tasks import PHASE2
+        from .learn_tasks import PHASE2, PHASE3
 
-        root["properties"]["action"]["properties"]["proposal"]["description"] = PHASE2
+        description = PHASE2 if table_tags or not metric_tags else ""
+        if metric_tags:
+            description = (description + "\n" + PHASE3).strip()
+        root["properties"]["action"]["properties"]["proposal"]["description"] = description
     return root
 
 
-def _claims(definition, table, strict):
+def _claims(definition, table, strict, *, composite=False):
     """The same kind-to-slot vocabulary for native functions, scoped repairs and JSON Schema."""
     fields = definition["properties"].copy()
     kind = fields.pop("kind")
@@ -152,7 +178,7 @@ def _claims(definition, table, strict):
         fields[key]["anyOf"].sort(key=lambda opt: opt.get("type") != "null")
 
     def claim(kinds, slots, **required):
-        path = {"enum": slots} if isinstance(slots, list) else {"pattern": slots}
+        path = {"enum": slots} if isinstance(slots, list) else {} if composite else {"pattern": slots}
         props = dict(kind={"type": "string", "enum": kinds}, slot={"type": "string", **path})
         if strict:
             return _object(**props, **(fields | required))
@@ -167,6 +193,12 @@ def _claims(definition, table, strict):
         claim(["condition", "exception"], r"^(population|left|right)\..+$",
               op={"type": "string"}, values=next(v for v in fields["values"]["anyOf"] if v["type"] == "array")),
     ]
+    if table["type"] == "null":
+        # No physical claim or table can be grounded in a metrics-only study.
+        return claim(["requirement"], ["goal", "scope"], table=table, field={"type": "null"}) if strict else {
+            **definition, "properties": dict(fields, kind={"type": "string", "enum": ["requirement"]},
+                                              slot={"type": "string", "enum": ["goal", "scope"]},
+                                              field={"type": "null"}, table=table)}
     if strict:
         return {"anyOf": choices}
     # Tolerant gateways often display only the common properties. Keep the required
@@ -229,9 +261,20 @@ def _validation_view(contract, data):
             continue
         variant.setdefault("relations", [])
         variant.setdefault("rule_layers", [])
+        if "FormulaProposal" in defs:
+            variant.setdefault("formulas", [])
+            variant.setdefault("output", None)
+            nodes = variant["formulas"]
+            for node in nodes if isinstance(nodes, list) else []:
+                if isinstance(node, dict):
+                    for key, default in (("inputs", []), ("metric_ref", None), ("constant_value", None),
+                                         ("label", "计算项"), ("unit", ""), ("denominator", "positive")):
+                        node.setdefault(key, default)
         for slot in ("left", "right"):
             if isinstance(variant.get(slot), dict):
                 variant[slot].setdefault("fact_id", None)
+                if "FormulaProposal" in defs:
+                    variant[slot].setdefault("unit", None)
     return {**data, "action": {**action, "proposal": obj}} if "action" in data else obj
 
 

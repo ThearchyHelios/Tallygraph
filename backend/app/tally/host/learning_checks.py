@@ -564,6 +564,9 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
     from langchain_core.tools import tool
     catalog = state["tables"]
     probes = state.setdefault("probes", [])
+    if not catalog:
+        # Published metric tags grant no access to the underlying physical sources.
+        return []
 
     def domains(table, columns, kinds):
         _check(table in catalog and 0 < len(columns) <= 10 and len(set(columns)) == len(columns)

@@ -18,8 +18,11 @@ __all__ = ("inventory", "check")
 _MAX_SOURCES = 64
 _MAX_UNITS = 4096
 _MAX_LINKS = 8192
+_MAX_FIELD = 32
+_PIN_KEY_LIMITS = {"dependencies": 96, "unit_map": 40}
 _FORMAT = "tally/learning-coverage/1"
 _SOURCE = {"source_id", "kind", "version", "shape", "complete"}
+_METRIC_SOURCE = _SOURCE | {"metric_ref"}
 _CITATION = {"item_id", "unit_id", "source_id", "version", "position", "value"}
 _REGISTER = {"task_id", "scope", "version", "registration_id", "actor_id", "authority",
              "requirements", "dispositions"}
@@ -41,12 +44,22 @@ def _id(value: Any) -> bool:
     return type(value) is str and 0 < len(value) <= 256 and bool(value.strip())
 
 
-def _bounded(data: Any) -> None:
+def _bounded(data: Any, *, citation_units: dict[str, Json] | None = None) -> None:
     """Check each input before hashing or expanding. No prefix is ever accepted."""
     remaining = 4 * 1024 * 1024
     nodes = 131072
 
-    def visit(value: Any, depth: int) -> None:
+    def pin_field(row: Json) -> str | None:
+        # Only metric sources and citations of their inventory units contain a pin.
+        if citation_units is None:
+            if row.get("kind") == "metric" and _fields(row, _METRIC_SOURCE):
+                return "metric_ref"
+        elif (_fields(row, _CITATION) and _id(row["unit_id"])
+              and citation_units.get(row["unit_id"], {}).get("kind") == "metric"):
+            return "value"
+        return None
+
+    def visit(value: Any, depth: int, *, pin: bool = False, key_limit: int = _MAX_FIELD) -> None:
         nonlocal remaining, nodes
         nodes -= 1
         _require(depth <= 6 and nodes >= 0, "coverage_limit")
@@ -57,9 +70,12 @@ def _bounded(data: Any) -> None:
         elif type(value) in (list, dict):
             _require(len(value) <= _MAX_LINKS, "coverage_limit")
             if type(value) is dict:
+                field = pin_field(value) if depth == 1 and type(data) is list else None
                 for key, child in value.items():
-                    _require(type(key) is str and len(key) <= 32, "coverage_field")
-                    visit(child, depth + 1)
+                    _require(type(key) is str and len(key) <= key_limit, "coverage_field")
+                    # Only the immediate keys of these two maps carry object IDs or unit names.
+                    limit = _PIN_KEY_LIMITS.get(key, _MAX_FIELD) if pin else _MAX_FIELD
+                    visit(child, depth + 1, pin=key == field, key_limit=limit)
             else:
                 for child in value:
                     visit(child, depth + 1)
@@ -83,6 +99,14 @@ def _positions(source: Json, left: int) -> Iterator[tuple[Json, Any]]:
             if line:
                 yield {"start": start, "end": start + len(line)}, line
             start += len(physical)
+        return
+    if kind == "metric":
+        from ..tsm.knowledge import MetricRefProposal
+
+        _require(_fields(source, _METRIC_SOURCE) and shape == [1], "coverage_metric")
+        pin = MetricRefProposal.model_validate(source["metric_ref"])
+        _require(pin.metric_tag == source["source_id"] and pin.wire() == source["metric_ref"], "coverage_metric")
+        yield {"metric_tag": pin.metric_tag}, pin.wire()
         return
 
     table, columns = source.get("table"), source.get("columns")
@@ -215,7 +239,7 @@ def _target(ref: Any) -> Pair | None:
 def _matches(citations: list[Json], units: dict[str, Json],
              values: Originals) -> tuple[set[Pair], list[Json], list[Json]]:
     _require(type(citations) is list and len(citations) <= _MAX_LINKS, "coverage_citations")
-    _bounded(citations)
+    _bounded(citations, citation_units=units)
     counts = Counter(_target(c) for c in citations)
     matches, partial, rejected = set(), [], []
     for index, ref in enumerate(citations):

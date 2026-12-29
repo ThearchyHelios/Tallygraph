@@ -82,10 +82,13 @@ async def scope(s, p, state):
         require(snap and snap.source_id == obj["source_id"] and not snap.retired_at and snap.db_sha256,
                 "snapshot_expired", "原证据批次已不可用，请重新选择在授权内的批次。")
         pins[code] = [key, snap.db_sha256, digest(snap.schema_cache or {})]
-    vector = digest([identity(p), "learn", state["zone"], state["tables"], pins, state.get("previous")])
+    parts = [identity(p), "learn", state["zone"], state["tables"], pins, state.get("previous")]
+    if state.get("published_metrics"):
+        parts.append(state["published_metrics"])
+    vector = digest(parts)
     previous = state.get("resources", {}).get("scope")
     require(not previous or vector == previous, "scope_changed", "证据版本或目录已改变，请重新选择。", status=409)
-    return vector, bool(pins and fixed)
+    return vector, bool((pins or state.get("published_metrics")) and fixed)
 
 
 async def check_destination(s, consent):
@@ -265,6 +268,22 @@ class Turn:
         if "decision" not in item:
             learn_step_metrics.decision(item, action, event)
 
+    def prepare(self, stage, prompt, tools=(), *, revision=None):
+        """Bind the extra catalog namespace only to this turn, before the guard seals its request."""
+        from . import learn_tasks
+
+        system = self.binding.prepare(stage, prompt, tools, revision=revision)
+        if self.state.get("published_metrics") and stage != "inquiry":
+            if self.binding.mode == "json_schema":
+                self.binding.contract = learn_output.schema(
+                    stage, tools, table_tags=tuple(self.state["tables"]), metric_tags=tuple(self.state["published_metrics"]))
+            if stage != "independent":
+                # The local-only instructions require one fact source unconditionally.
+                system = system.removesuffix(learn_tasks._SCHEMA_LINKS)
+                if system.endswith(learn_tasks._NATIVE_FIELDS):
+                    system = system.removesuffix(learn_tasks._NATIVE_FIELDS) + "映射按 key、value 对象数组传输。"
+        return system
+
     @property
     def available_steps(self):
         left = self.resources["remaining"]
@@ -289,6 +308,15 @@ class Turn:
         manager(self.p)
         require(self.record is None, "already_dispatched", "操作已登记，请勿重复派发。", status=409)
         self.vector, self.pinned = await scope(s, self.p, self.state)
+        if self.fresh:
+            choices = getattr(self.body, "published_metrics", ())
+            selected = (self.body.wire()["published_metrics"] if isinstance(choices, dict) and choices
+                        else {f"M{i + 1}": release_id for i, release_id in enumerate(choices)})
+            catalog = self.state.get("published_metrics", {})
+            actual = catalog if isinstance(choices, dict) else {tag: row["release_id"] for tag, row in catalog.items()}
+            require(selected == actual, "scope_changed", "本次发布目录与授权选择不一致。", status=403)
+        if snapshot := self.state.get("published_metrics"):
+            self.usage["published_metrics"] = dict(entries=len(snapshot), digest=digest(snapshot))
         if row := await check_destination(s, self.consent):
             output = learn_output.profile(row, retry=getattr(self.body, "retry_format", False))
             require(output["status"] != "unsupported", "model_format_unsupported",
@@ -472,6 +500,7 @@ class Turn:
     async def evidence(self, kind, key, read):
         self.settled()
         await self.check()
+        ReadMeter.require_sources(self.state)
         require(kind in ("probe", "trial"), "permission", "取证用途无效。", status=403)
         if kind == "probe" and ("tool" in key or self.binding):
             require(self.share_values is True, "permission", "未授权探查实际取值。", status=403)
