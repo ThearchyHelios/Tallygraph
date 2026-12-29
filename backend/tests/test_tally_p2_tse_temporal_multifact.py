@@ -1319,6 +1319,33 @@ async def test_replay_nonnull_role_support_requires_enough_matched_facts(db, cro
         assert_replay_rejects_match_counts(definition, req, result, unmatched=0, maximum=0)
 
 
+@pytest.mark.parametrize("cross", [False, True])
+@pytest.mark.parametrize("empty_orders", [False, True])
+async def test_replay_ignores_returns_only_group_in_orders_join_proof(db, cross, empty_orders):
+    await add_facts(db)
+    await db.execute("DELETE FROM {departments}", "UPDATE {returns} SET region='new'")
+    if empty_orders:
+        await db.execute("DELETE FROM {orders}", "UPDATE {orders_n} SET n=0")
+    wire = graph(db, n_facts=2, roles=[("dept", "static")], cross=cross).wire()
+    wire["binding"]["facts"]["returns"]["term_columns"]["dept"] = "region"
+    definition = DefinitionGraph.model_validate(wire)
+    ex = await db.executor(cross=cross)
+    result = await parity(
+        ex, definition, request(groups=["dept"]), engine="hybrid_streaming" if cross else "sql_pushdown"
+    )
+    rows = {r["dept"]: r for r in result.full_partitions}
+    assert rows["new"]["support"] == {"orders": 0, "returns": 2}
+    assert rows["new"]["operands"] == {"orders": "0", "returns": "13"}
+    orders = result.assurance.fact_proofs["orders"]
+    (join,) = orders.join_proofs
+    assert join.max_matches_per_fact == 0
+    assert join.input_fact_rows == join.unmatched_rows == (0 if empty_orders else 3)
+    if empty_orders:
+        assert len(orders.verified_empty_days) == 3 and set(rows) == {"new"}
+    else:
+        assert rows["__unknown__"]["support"] == {"orders": 3, "returns": 0}
+
+
 @pytest.mark.parametrize("fixed_side", ["fact", "dimension"])
 async def test_fixed_width_char_padding_agrees_across_native_and_local_joins(db, fixed_side):
     left, right = ("CHAR(3)", "VARCHAR(3)") if fixed_side == "fact" else ("VARCHAR(3)", "CHAR(3)")

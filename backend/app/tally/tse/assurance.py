@@ -770,7 +770,7 @@ def _verify_join_counts(graph, proofs, group_terms, partitions, read_counts):
             for row in partitions:
                 if any(row["groups"][t] not in (None, facts.UNKNOWN_MEMBER) for t in terms):
                     support += row["support"][fid]
-                    require(0 < matched and support <= matched, "replay_proof", "关联分区支持度超过已命中事实数。")
+                    require(support <= matched, "replay_proof", "关联分区支持度超过已命中事实数。")
 
 
 def _verify_fact_replay(builder, plan, result, statements, expected_schedules):
