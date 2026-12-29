@@ -13,8 +13,6 @@ from pydantic import ValidationError
 
 from . import AgentProfile, _extract_msg_text
 from ..dispatch import Dispatch, Repair, strict_json
-# W4 registration callers still import the no-op set/reset shim here.
-from ..dispatch import invocation_meter as invocation_meter
 
 if TYPE_CHECKING:
     from langchain_core.tools import BaseTool

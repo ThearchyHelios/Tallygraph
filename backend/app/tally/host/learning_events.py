@@ -152,12 +152,15 @@ class StudyState(dict):
 
 def compact(payload, action):
     """Constant-size references for consent, withholding, retries and effort reporting."""
+    from .learn_reextract import draft_fragments
+
     resources = payload.get("resources", {})
     keys = ("action", "method", "scope", "share_trial", "share_values", "destination", "learning_output")
     result = {k: True for k in ("proposal", "question", "mandate", "inquiry", "trial", "notices",
                                 "base", "independent_extraction", "proposal_failed") if payload.get(k)}
     result["resources"] = {k: resources[k] for k in keys if k in resources}
     result["origin"] = payload.get("origin")
+    result["draft_fragments"] = draft_fragments(payload)
     result["extraction_digest"] = digest(payload.get("independent_extraction"))
     result["interview"] = bool(payload.get("interview_open"))
     result["supplement"] = next((digest(a) for a in payload.get("answers", []) if a["action"] == action), None)

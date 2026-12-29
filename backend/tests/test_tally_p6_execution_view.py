@@ -38,7 +38,7 @@ def test_scoped_explanations_are_not_public_population_rules():
     compiled = release().d
     original = deepcopy(compiled.wire())
     text, population = access.describe(compiled)
-    assert "求和" in text and "等于" in text and population == "无附加限制"
+    assert "求和" in text and "=" in text and population == "无附加限制"
     assert access.describe(release(meaning="completely different").d) == (text, population)
     assert "或" in access.describe(release(extra_filter=True).d)[1]
     assert not any(s in text for s in ("private_status", "private_amount", "PRIVATE_"))

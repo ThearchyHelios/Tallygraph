@@ -71,6 +71,8 @@ async def execute(s: AsyncSession, p: Principal, body: Execute) -> Json:
 
 async def verify(s: AsyncSession, p: Principal, uid: str) -> Json:
     row = (await records.load(s, p, uid))[uid]
+    if row.kind == "analysis_v2":
+        return await service.verify_v2(s, p, uid)
     handler = {**reports.VERIFIERS, "report": reports.verify}.get(row.kind, service.verify)
     return await handler(s, p, uid)
 

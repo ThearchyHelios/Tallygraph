@@ -16,7 +16,6 @@ from ..tse import qualified
 from ..tsm import predicates
 from ..tsm.knowledge import Test
 from . import agent, learning
-from .learn_guard_reads import current_read
 
 if TYPE_CHECKING:
     from langchain_core.tools import BaseTool
@@ -27,7 +26,6 @@ _LIMIT = "只描述本次可见数据。反例仅针对所查断言，未见反�
 async def read_projection(s, p, links, *, meter=None, profile=False, local_read=None):
     """An active learning read always requires its own host reservation."""
     try:
-        meter = meter or current_read.get()  # W4 trials.evaluate compatibility
         if meter is None and local_read:
             return await local_read(s, p, links)
         if meter is None:

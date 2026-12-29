@@ -13,6 +13,7 @@ import socket
 import sqlite3
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.auth import current_mode
@@ -20,10 +21,11 @@ from app.auth.sessions import principal_of
 from app.data import engine as data_engine
 from app.db.base import Base, new_id
 from app.db.models import DataSource, Provider, SourceSnapshot, User
+from app.db.models_tally import TallyEvent, TallyLearningEvent
 from app.providers import factory
 from app.tally.contracts import Refusal, digest
 from app.tally.host import (
-    active_learning, agent, learn_eligibility, learn_registration, learn_signing, learning,
+    active_learning, agent, learn_eligibility, learn_registration, learn_signing, learning, learning_events,
 )
 from tests.test_tally_r4_guard_models import reply, wire  # noqa: F401
 
@@ -59,6 +61,24 @@ class Revision:
     view: dict
     events: list
 
+    @classmethod
+    async def load(cls, session, row, view):
+        """Recover prior assertions from the reverse deltas, checking each normalized seal."""
+        assert "learning_events" not in row.state
+        changes = await session.scalars(select(TallyEvent.details).where(
+            TallyEvent.subject_id == row.id, TallyEvent.kind == "study_revision"))
+        history = {change["revision"]: change for change in changes}
+        state = row.state
+        events = []
+        for entry in reversed(row.journal):
+            if entry["revision"] < row.revision:
+                state = learning.restore_prior(state, history[entry["revision"]])
+            original = await session.get(TallyLearningEvent, entry["event_id"])
+            projected = learning_events.project_row(original, learn_signing.facts(state))
+            assert projected["head"] == state["review_basis"] == entry["head"]
+            events.append(learning_events.RevisionView(entry, projected["current"]))
+        return cls(view, list(reversed(events)))
+
     @property
     def event(self):
         return self.events[-1]
@@ -85,7 +105,7 @@ class Revision:
 
     def charge(self, count):
         assert self.view["resources"]["used"]["interviews"] == count
-        assert sum(e["payload"]["interview_open"] for e in self.events) == count
+        assert sum(e.entry["payload"]["interview"] for e in self.events) == count
         effort = self.view["progress"]["effort"]
         assert effort["asked"] == effort["distinct"] == count
 
@@ -198,7 +218,7 @@ class Interview:
             with active_learning.without_hints():
                 assert learn_eligibility.current(row) is False
                 assert learning.view(row) == saved
-            rev = Revision(saved, row.state["learning_events"])
+            rev = await Revision.load(session, row, saved)
         assert rev.event["kind"] == "propose" and rev.event["actor_id"] == self.actor.user_id
         assert rev.offer["status"] == "open" and rev.offer["confirmed_option"] is None
         assert not rev.offer["receipt"]["registration_id"] and not rev.offer["actions"]

@@ -424,6 +424,46 @@ async def test_blind_filter_checks_all_earlier_revisions_and_verifies_omission_r
         assert not learn_reextract.verify(changed, receipts)
 
 
+@pytest.mark.parametrize("copied", ["PRIVATE_FIRST", "PRIVATE_AXIS", "PRIVATE_UNIT"])
+async def test_blind_filter_withholds_first_revision_labels_after_db_reload(isolated, wire, copied):
+    from sqlalchemy import select
+    from app.db.models_tally import TallyLearningEvent
+
+    t = isolated
+    wire.responses.extend([plain(t, name="PRIVATE_FIRST", axes={"seq": "PRIVATE_AXIS"}, unit="PRIVATE_UNIT"),
+                           plain(t)])
+    state, event, _ = await begin(t)
+    uid = event["task_id"]
+    safe = "编号 [A1] 属于 {A, B}。"
+    for revision, answer in enumerate([safe, "请沿用 " + copied], 1):
+        wire.responses.extend([plain(t), plain(t)])
+        req = learning.Continue(revision=revision, response=answer, answer_kind="fact",
+                                issue_id=state["mandate"]["issue_id"], consent=t.body.consent)
+        async with t.sessions() as session:
+            result = await learning.respond(session, t.p, uid, req)
+        state, event, usage = await opened(t, result)
+    async with t.sessions() as session:
+        rows = list(await session.scalars(select(TallyLearningEvent).where(
+            TallyLearningEvent.study_id == uid).order_by(TallyLearningEvent.revision)))
+    assert [row.revision for row in rows] == [1, 2, 3]
+    assert "learning_events" not in state and rows[0].delta["mandate"] is True
+    assert copied.casefold() in rows[0].delta["draft_fragments"]
+    assert copied.casefold() not in rows[1].delta["draft_fragments"]
+    assert state["independent_extraction"]["withheld"] == [1] and learn_reextract.verify(event, usage)
+    blind = json.loads(wire.requests[-1].content)["messages"]
+    assert json.loads(blind[1]["content"])["answers"] == [safe]
+
+
+def test_draft_fragment_index_has_fixed_wire_bounds():
+    payload = {"proposal": {"name": "Draft", "axes": {"private": "Axis"}, "unit": "Unit",
+                            "variants": [{"meaning": "多" * 1000 + str(i), "values": [i]} for i in range(200)]}}
+    fragments = learn_reextract.draft_fragments(payload)
+    assert {"draft", "axis", "unit", "[1]"} <= set(fragments)
+    assert len(set(fragments)) == len(fragments) <= 64
+    assert max(len(value.encode()) for value in fragments) <= 512
+    assert len(json.dumps(fragments).encode()) <= 1792
+
+
 @pytest.mark.parametrize(("aliases", "charged", "category"), [
     ({"completion_tokens": 3300, "output_tokens": 0}, 3300, "budget_exhausted"),
     ({"completion_tokens": 0, "output_tokens": 3300}, 3300, "budget_exhausted"),

@@ -301,9 +301,16 @@ async def _packet(s, p, task, request, packet_id):
     index = request.variant_index
     definition, proof = definitions[index], results[index]["proof"]
     table = state["tables"][control["tag"]]
+    content = proof["assurance"]["control_digest"]
+    if control["level"] == "L3":
+        # The snapshot attests the entire roster, including windows outside the
+        # trial. Keep the separate in-period key seal for the fresh trial.
+        control["period_digest"] = content
+        content = vector[table["source_id"]]["sha"]
+        require(content, "roster_digest", "缺少独立清单快照的内容摘要。")
     binding = RosterBinding(mode="L3_roster_snapshot" if control["level"] == "L3" else "L2_batch_control",
                             source_id=table["source_id"], table=table["table"], snapshot_id=table["snapshot_id"],
-                            row_count=proof["expected"], content_digest=proof["assurance"]["control_digest"],
+                            row_count=proof["expected"], content_digest=content,
                             allow_empty_days=request.allow_empty_days)
     if control["level"] == "L3":
         # The independent pinned projection passed the full pre-filter comparison.
@@ -433,7 +440,7 @@ def coverage(state):
     signed = confirmed(state)
     if signed:
         return dict(id=signed["registration_id"], period=signed["agreement"]["period"],
-                    control=signed["agreement"]["roster_binding"]["content_digest"])
+                    control=signed["control"].get("period_digest", signed["agreement"]["roster_binding"]["content_digest"]))
 
 
 def literal(state):
@@ -522,7 +529,10 @@ def _facts(state, signed):
     result = results[0] if len(results) == 1 else {}
     proof = result.get("proof", {})
     basis = coverage(state)
-    size = signed["agreement"]["roster_binding"]["row_count"]
+    binding = signed["agreement"]["roster_binding"]
+    size = binding["row_count"]
+    if "period_digest" in signed["control"]:
+        pins = pins and vector[assets[1]["source_id"]]["sha"] == binding["content_digest"]
     good = (pins and basis and "issue" not in result and result.get("value") is not None
             and feedback.get("period") == basis["period"]
             and proof.get("complete") is True and proof.get("expected") == proof.get("observed") == size
@@ -606,7 +616,7 @@ def review_receipt(state):
                 issue=state["mandate"]["issue_id"], action=signed["action_id"],
                 option=signed["option_id"], grant=signed["authority"], scope=scope_of(state),
                 period=signed["agreement"]["period"], obligations=signed["policy"],
-                keys=coverage(state)["control"], trial=state["trial"]["binding"],
+                keys=signed["agreement"]["roster_binding"]["content_digest"], trial=state["trial"]["binding"],
                 assurance_level=signed["agreement"]["assurance_level"], sealed_trial_id=state["resources"]["action"],
                 omission_review=digest(signed["agreement"]["exception_dispositions"]))
 

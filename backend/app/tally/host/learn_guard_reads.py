@@ -7,7 +7,6 @@ Keep both the known prefix and the unresolved dispatch in that case.
 from __future__ import annotations
 
 import asyncio
-from contextvars import ContextVar
 
 from app.data import engine, table_versions, tally_readonly
 from app.data.engine import SnapshotTampered
@@ -17,11 +16,6 @@ from app.db.models import DataSource, SourceSnapshot
 
 from ..contracts import digest, require
 from ..tse import database, projection, reader
-
-# Host-only bridge until W4 trials.evaluate passes turn.read_meter to read_projection.
-# Neither provider selection nor the harness reads this variable.
-current_read: ContextVar[ReadMeter | None] = ContextVar("learning_read", default=None)
-
 
 # The V2 execution request bounds time and queries, not raw rows. Only a
 # column profile may describe a prefix. Identity/trial proofs must stay exact.

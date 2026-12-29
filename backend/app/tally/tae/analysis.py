@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from typing import Callable
 
-from ..contracts import AnalysisOptions, Json, Period, Refusal, condition, digest, exact, number, require
+from ..contracts import AnalysisOptions, Json, Refusal, condition, digest, exact, number, require
 from ..tsm.capabilities import restriction
-from ..tsm.evaluation import Model, additive, checked_unit, delta_scale, delta_unit, ratio_of
+from ..tsm.evaluation import Model, additive, checked_unit, comparable_windows, delta_scale, delta_unit, ratio_of
 from ..v2_contracts import DefinitionGraph, ExecutionRequestV2, ExecutionResultV2, ReleaseWrapperV2
 from .contributions import apply_display_mask, contributions, validate_partition
 from .formula import formula
@@ -17,16 +17,6 @@ EDITION = "tae/1.0.0"
 EDITION_V2 = "tae.graph/2.0.0"
 LABELS = {"actual": "实际变化", "target": "目标差额", "statistical": "相对统计基线",
           "forecast": "预测偏差", "scenario": "情景差额"}
-
-
-def _month(window: Json) -> bool:
-    try:
-        period = Period(start=window["start"], end=window["end"])
-    except (ValueError, KeyError):
-        return False
-    a, b = period.start, period.end
-    return (period.days == window["days"] and a.day == b.day == 1
-            and (b.year - a.year) * 12 + b.month - a.month == 1)
 
 
 def compare(m: Model, target: Json, reference: Json) -> Json:
@@ -42,7 +32,7 @@ def compare(m: Model, target: Json, reference: Json) -> Json:
         mode = m.policy.unequal_months
         unequal = a["days"] != b["days"]
         if unequal or mode == "daily_rate":
-            require(mode == "daily_rate" or mode == "calendar_month" and _month(a) and _month(b),
+            require(comparable_windows(mode, a, b),
                     "calendar_mismatch", "不等长业务窗须获准按完整自然月或日均值比较。")
             require(all(type(w["days"]) is int and 0 < w["days"] <= 3660 for w in (a, b)),
                     "calendar_mismatch", "日均值需要有效的业务日数。")
@@ -189,10 +179,12 @@ def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | 
 
 def analyze_v2(graph: DefinitionGraph | ReleaseWrapperV2, request: ExecutionRequestV2, target: ExecutionResultV2,
                reference: ExecutionResultV2 | None = None, *, options: AnalysisOptions | None = None,
-               disabled: tuple[str, ...] = (), version: VersionEvidence | None = None) -> Json:
+               disabled: tuple[str, ...] = (), version: VersionEvidence | None = None,
+               release: ReleaseWrapperV2 | None = None) -> Json:
     """Discharge the analysis requirements against the two sealed V2 outputs."""
-    release = graph if isinstance(graph, ReleaseWrapperV2) else None
-    if release is not None:
+    if isinstance(graph, ReleaseWrapperV2):
+        require(release is None or graph == release, "release_mismatch", "执行发布身份不一致。")
+        release = graph
         graph = release.definition
     options = options or AnalysisOptions()
     require(not options.groups or options.groups == request.groups, "different_grain", "分析与执行的维度不同。")

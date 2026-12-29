@@ -83,9 +83,11 @@ def seal(s: AsyncSession, p: Principal, rel: Release, action: TallyAction, *, ki
          ) -> TallyRecord:
     record_id = uid or new_id()
     until = utcnow() + timedelta(days=rel.d.binding.retention_days)
+    unified = kind == "analysis_v2"
+    scoped = not unified and hasattr(rel.d, "program")
     data = {**body, "id": record_id, "release": rel.row.id, "manifest": rel.row.fingerprint,
-            **({"scoped": True} if hasattr(rel.d, "program") else {}),
-            "method_manifest": editions.active(kind, hasattr(rel.d, "program")),
+            **({"unified": True} if unified else {"scoped": True} if scoped else {}),
+            "method_manifest": editions.active(kind, scoped, unified=unified),
             "actor_id": identity(p), "action": action.id, "attempt": action.attempt, "kind": kind,
             "purpose": action.purpose, "parents": parents, "run_id": run_id, "expires_at": until.isoformat()}
     if material is not None:
@@ -135,7 +137,8 @@ class Dispatch:
 
     async def begin(self, coordinate: str, *, queries: int, request_hash: str) -> None:
         require(not self.pending and 0 < queries <= self.budget["queries"] - self.cost["queries"]
-                and self.cost["rows"] < self.budget["rows"], "budget_exhausted", "没有剩余查询或行数额度。")
+                and (self.row.kind == "query_v2" or self.cost["rows"] < self.budget["rows"]),
+                "budget_exhausted", "没有剩余查询或行数额度。")
         self.pending = {"coordinate": coordinate, "queries": queries, "request_hash": request_hash}
         await self._checkpoint("read_dispatched", self.pending)
 
@@ -148,7 +151,7 @@ class Dispatch:
         self.pending = None
         await self._checkpoint("read_received", {"coordinate": coordinate, "queries": queries,
                                                   "rows": rows, "evidence": evidence})
-        require(queries <= ceiling and self.cost["rows"] <= self.budget["rows"],
+        require(queries <= ceiling and (self.row.kind == "query_v2" or self.cost["rows"] <= self.budget["rows"]),
                 "budget_exceeded", "实际读取超过批准额度。")
 
     def finish(self, result: TallyRecord, **cost: int) -> None:

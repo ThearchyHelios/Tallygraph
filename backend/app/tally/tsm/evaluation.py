@@ -5,11 +5,26 @@ from fractions import Fraction
 from math import prod
 from typing import Mapping
 
-from ..contracts import exact, number, require
+from ..contracts import Json, Period, exact, number, require
 from ..v2_contracts.tsm_ir import DefinitionGraph
 from .model import ModelRevision
 
 Model = ModelRevision | DefinitionGraph
+
+
+def _month(window: Json) -> bool:
+    try:
+        period = Period(start=window["start"], end=window["end"])
+    except (ValueError, KeyError):
+        return False
+    a, b = period.start, period.end
+    return (period.days == window["days"] and a.day == b.day == 1
+            and (b.year - a.year) * 12 + b.month - a.month == 1)
+
+
+def comparable_windows(mode: str, target: Json, reference: Json) -> bool:
+    return (target["days"] == reference["days"] or mode == "daily_rate"
+            or mode == "calendar_month" and _month(target) and _month(reference))
 
 
 def checked_unit(model: Model, *, ordered: list[str] | None = None) -> str:

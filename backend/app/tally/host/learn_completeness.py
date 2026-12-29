@@ -8,6 +8,7 @@ from pydantic import Field
 
 from ..tsm.graph import Program
 from ..tse import calendar, qualified
+from ..tse.assurance import trust_label as label
 from ..tse.request import tree
 from ..v2_contracts.tse_plan import AssuranceReceipt
 from ..tsm.binding import DayBinding, TableRef
@@ -130,13 +131,8 @@ def levels(task, report):
     return output
 
 
-def label(level):
-    return {"L1": "L1 · 仅探索，未验证完整性", "L2": "L2 · 已核对批次，未验证逐键完整性",
-            "L3": "L3 · 已核对独立清单与逐日业务键"}[level]
-
-
 class ControlledProgram(Program):
-    """Compatibility projection for the existing TSE reader while the plan executor lands."""
+    """Include the approved daily controls in study and scoped replay projections."""
     def links(self, axes=None):
         links = super().links(axes)
         control = self.evidence.get("control") or {}

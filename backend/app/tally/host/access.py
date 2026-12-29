@@ -15,67 +15,12 @@ from app.db.models_tally import TallyEvent, TallyHead, TallyRegistration, TallyR
 from ..contracts import Json, Refusal, digest, require
 from ..tse.reader import domain
 from ..tsm.binding import Definition
+from ..tsm.glossary import GlossaryRenderer
 from ..tsm import graph
 from ..tsm.capabilities import restriction
 from ..v2_contracts.tsm_ir import BusinessGlossary, DefinitionGraph, GlossaryTerm, PredicateExpr
 
 GLOSSARY_VERSION = "tally.business-glossary/2"
-
-
-class _LocalRenderer:
-    """Deterministic contract bridge for staged installations without tsm.glossary."""
-    def render_predicate(self, expr, glossary):
-        if expr is None:
-            return "无附加限制"
-        if expr.op == "leaf":
-            a = expr.leaf
-            op = {"eq": "等于", "ne": "不等于", "gt": "大于", "lt": "小于", "ge": "不小于", "le": "不大于",
-                  "in": "属于", "not_in": "不属于", "is_null": "为空", "present": "非空"}[a.op]
-            values = "、".join(f"「{glossary.value_label(a.term_id, v)}」" for v in a.values)
-            return glossary.label_of(a.term_id) + op + values
-        if expr.op == "not":
-            return "非（" + self.render_predicate(expr.children[0], glossary) + "）"
-        join = " 且 " if expr.op == "all" else " 或 "
-        return "（" + join.join(self.render_predicate(c, glossary) for c in expr.children) + "）"
-
-    def render_definition(self, g):
-        if g.scalar_only:
-            return g.name + "（工作流输出）", "按批准的工作流范围"
-        def render(expr):
-            return self.render_predicate(expr, g.glossary)
-        names = {"sum": "求和", "count": "计数", "distinct": "去重计数", "min": "最小值",
-                 "max": "最大值", "latest": "最新值", "avg": "均值"}
-        values = {}
-        for key, op in g.operands.items():
-            measure = g.glossary.label_of(op.measure_term) if op.measure_term else "业务记录"
-            values[key] = measure + names[op.op] + ("（" + render(op.where) + "）" if op.where else "")
-        symbols = {"divide": " ÷ ", "multiply": " × ", "subtract": " − ", "add": " + "}
-        for key in g.topological_order():
-            if key in g.formulas:
-                node = g.formulas[key]
-                values[key] = (node.constant_value or node.label if node.op not in symbols else
-                               "（" + symbols[node.op].join(values[n] for n in node.inputs) + "）")
-        population = [render(g.evaluation_scope.population)] if g.evaluation_scope.population else []
-        population.extend(f.label + "：" + render(f.population) for f in g.facts.values() if f.population)
-        summary = " 且 ".join(population) or render(None)
-        text = values[g.output] + "。总体" + summary + "。"
-        policy = g.assurance
-        if policy.batch_controls or policy.effective_rosters():
-            control = "按日控制总数" if policy.batch_controls else "独立清单"
-            days = "允许已核实的空日" if policy.allow_empty_days else "不允许空日"
-            text += f"企业底线 {policy.enterprise_floor}，发布门槛 {policy.minimum_publish_level}，{days}，{control}。"
-        return text, summary
-
-    def render_diff(self, before, after):
-        return " → ".join(self.render_definition(g)[0] for g in (before, after))
-
-
-try:
-    from ..tsm.glossary import GlossaryRenderer
-except ModuleNotFoundError as exc:
-    if exc.name != "app.tally.tsm.glossary":
-        raise
-    GlossaryRenderer = _LocalRenderer
 
 
 def logical_id(column):

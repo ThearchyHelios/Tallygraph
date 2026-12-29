@@ -15,7 +15,6 @@ from app.db.models import DataSource, SourceSnapshot
 from app.db.models_tally import TallyEvent, TallyLearningAction as Action, TallyStudy
 from app.tally.contracts import Refusal, digest
 from app.tally.host import learn_signing, learning, learning_checks, learning_turn, trials
-from app.tally.host.learn_guard_reads import current_read
 from app.tally.host.trials import Trial
 from tests.test_tally_learning_runtime import task, turn, unsigned_proposal
 from tests.test_tally_trial_feedback import study
@@ -52,9 +51,9 @@ async def sources(task, tmp_path):
         await engine.engines.invalidate(source_id, broadcast=False)
 
 
-def callback(t, *, modify=None):
+def callback(t, op, *, modify=None):
     async def read():
-        raw, receipts, vector = await learning_checks.read_projection(t.s, t.p, t.links)
+        raw, receipts, vector = await learning_checks.read_projection(t.s, t.p, t.links, meter=op.read_meter)
         if modify:
             modify(receipts)
         return {"summary": {k: len(v) for k, v in raw.items()}, "receipts": receipts, "vector": vector}
@@ -89,7 +88,7 @@ async def test_managed_probe_cites_the_physical_query_and_reuse(sources):
     assert query["statement_hash"] == receipt["statement_hash"] and read["vector"] == digest(value["vector"])
     assert counts["adopted_rows"] == counts["rows"] == 3
     assert counts["cache_hits"] == counts["queries"] == counts["reads"] == 1
-    assert not counts["read_unknown"] and not counts["query_unknown"] and not current_read.get()
+    assert not counts["read_unknown"] and not counts["query_unknown"] and op.read_meter is None
     await op.abort(RuntimeError())
 
 
@@ -122,9 +121,9 @@ async def test_no_read_without_probe_permission_and_no_cross_purpose_cache(sourc
     value = await profile.ainvoke(dict(table="T1", columns=["day"]))
     assert value["status"] == "permission"
     assert op.resources["used"]["denied"] == 1 and not op.usage["reads"]
-    await op.evidence("trial", {"key": 1}, callback(t))
+    await op.evidence("trial", {"key": 1}, callback(t, op))
     with pytest.raises(Refusal) as exc:
-        await op.evidence("probe", {"key": 1}, callback(t))
+        await op.evidence("probe", {"key": 1}, callback(t, op))
     assert exc.value.status == 403
     assert op.resources["used"]["queries"] == 2 and op.resources["used"]["cache_hits"] == 0
     assert not op.usage["reads"][-1]["dispatched"]
@@ -136,7 +135,7 @@ async def test_learning_projection_cannot_bypass_the_reservation(sources):
     op = turn(t)
     await op.reserve()
     with pytest.raises(Refusal) as exc:
-        await callback(t)()
+        await callback(t, op)()
     assert exc.value.code == "trial_receipt" and not op.resources["used"]["queries"]
     await op.abort(ValueError())
 
@@ -150,7 +149,7 @@ async def test_projection_must_be_within_catalog_before_query(sources, invalid):
             "snapshot": {"snapshot_id": None}, "table": {"table": "absent"}}
     t.links["T2"] = t.links["T2"].model_copy(update=edit[invalid])
     with pytest.raises(Refusal) as exc:
-        await op.evidence("trial", {}, callback(t))
+        await op.evidence("trial", {}, callback(t, op))
     assert exc.value.status == 403 and not op.resources["used"]["queries"]
     assert not op.resources["used"]["read_unknown"]
     await op.abort(exc.value)
@@ -192,8 +191,8 @@ async def test_partial_reads_survive_refusal_abort_and_reopen(sources, second, m
 
     monkeypatch.setattr(engine, "run_query", run)
     with pytest.raises(asyncio.CancelledError if second == "cancel" else Refusal) as exc:
-        await op.evidence("trial", {"purpose": "compute"}, callback(t))
-    assert not current_read.get()
+        await op.evidence("trial", {"purpose": "compute"}, callback(t, op))
+    assert op.read_meter is None
     await op.abort(exc.value)
     action, counts = await stored(op, t)
     received = second in ("truncated", "shape", "revoked")
@@ -230,7 +229,7 @@ async def test_complete_read_is_not_necessarily_adopted(sources, failure):
         receipts[0]["row_count"] += 1
 
     with pytest.raises(Refusal) as exc:
-        await op.evidence("trial", {}, callback(t, modify=edit))
+        await op.evidence("trial", {}, callback(t, op, modify=edit))
     await op.abort(exc.value)
     action, counts = await stored(op, t)
     assert action.status == "failed" and action.usage["reads"][0]["complete"]
@@ -301,12 +300,12 @@ async def test_one_turn_rejects_overlapping_read_and_late_lease(sources):
     async def paused():
         gate.set()
         await resumed.wait()
-        return await callback(t)()
+        return await callback(t, op)()
 
     running = asyncio.create_task(op.evidence("trial", {}, paused))
     await asyncio.wait_for(gate.wait(), 3)
     with pytest.raises(Refusal) as parallel:
-        await op.evidence("trial", {}, callback(t))
+        await op.evidence("trial", {}, callback(t, op))
     assert parallel.value.code == "busy_study"
     async with t.sessions() as s:
         await s.execute(update(Action).where(Action.id == op.action_id).values(expires_at=utcnow()))
@@ -327,13 +326,13 @@ async def test_probe_cache_is_not_permission_for_a_later_turn(sources):
     t = sources
     first = turn(t, share_values=True, request_id="first")
     await first.reserve()
-    await first.evidence("probe", {"projection": "events"}, callback(t))
+    await first.evidence("probe", {"projection": "events"}, callback(t, first))
     state = await first.finish({**first.state, "progress": {"status": "review"}})
     await learning.save(t.s, t.p, t.row, state, turn=first)
     later = turn(t, share_values=False, request_id="next")
     await later.reserve()
     with pytest.raises(Refusal) as exc:
-        await later.evidence("probe", {"projection": "events"}, callback(t))
+        await later.evidence("probe", {"projection": "events"}, callback(t, later))
     assert exc.value.status == 403 and not later.resources["used"]["cache_hits"]
     await later.abort(exc.value)
 
@@ -353,7 +352,7 @@ async def test_revocation_during_checkpoint_is_a_known_non_dispatch(sources, mon
 
     monkeypatch.setattr(op, "persist", revoke)
     with pytest.raises(Refusal) as exc:
-        await op.evidence("trial", {}, callback(t))
+        await op.evidence("trial", {}, callback(t, op))
     assert exc.value.code == "scope_changed"
     await op.abort(exc.value)
     action, counts = await stored(op, t)

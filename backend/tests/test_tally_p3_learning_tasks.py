@@ -138,9 +138,9 @@ async def test_new_measured_evidence_limits_the_amendment_menu(configured, wire,
 async def test_new_answer_rebinds_rule_and_descendants_without_granting_new_authority(configured, wire):
     t = configured
     wire.responses.extend([submit(t), submit(t)])
-    prior, _, first = await begin(t)
+    prior, event, first = await begin(t)
     before = tasks(prior, first)
-    uid = prior["learning_events"][0]["task_id"]
+    uid = event["task_id"]
     wire.responses.extend([submit(t), submit(t)])
     answer = learning.Continue(revision=1, response="补充待核实的依据", answer_kind="correction",
                                consent=t.body.consent)

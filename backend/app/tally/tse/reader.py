@@ -228,28 +228,70 @@ async def read(session: AsyncSession, links: dict[str, Link], vector: Json, prin
     return rows, receipts
 
 
+class _CountedCursor:
+    """Count the rows actually streamed, without materializing a second copy."""
+    def __init__(self, cursor, receipt):
+        self.cursor, self.receipt = cursor, receipt
+
+    async def one(self):
+        row = await self.cursor.one()
+        self.receipt["rows"] += 1
+        return row
+
+    async def __aiter__(self):
+        async for row in self.cursor:
+            self.receipt["rows"] += 1
+            yield row
+
+
 class V2Dispatch:
     """Meter business statements, including proof inputs, without buffering detail results."""
 
-    def __init__(self, batches, query_budget, function_failures=None):
+    def __init__(self, batches, query_budget, function_failures=None, *, meter: Meter | None = None):
         self.batches = batches
         self.knowledge_cutoff = datetime.now(UTC)
         self.function_failures = function_failures or {}
         self.query_budget = query_budget
         self.reads = []
         self.raw_counts = {}
+        self.meter = meter
+        self.open_cursors = 0
 
     @asynccontextmanager
     async def stream(self, statement):
         require(len(self.reads) < self.query_budget, "query_budget", "核验与计算超过查询预算。")
-        self.reads.append({"source_id": statement.source_id, "nodes": statement.node_ids,
-                           "statement_digest": statement.statement_digest})
+        # A streaming L3 anti-join holds two ordered cursors simultaneously.
+        # Reserve their shared ceiling once and settle both physical receipts.
+        start = len(self.reads)
+        charge = self.meter and not self.open_cursors
+        if charge:
+            uid = new_id()
+            await self.meter.begin(uid, queries=self.query_budget - start, request_hash=statement.statement_digest)
+        receipt = {"source_id": statement.source_id, "nodes": statement.node_ids,
+                   "statement_digest": statement.statement_digest, "rows": 0}
+        self.reads.append(receipt)
+        self.open_cursors += 1
+        confirmed = False
         try:
             async with engine.stream_tally_query(self.batches[statement.source_id], statement) as cursor:
-                yield cursor
+                try:
+                    yield _CountedCursor(cursor, receipt)
+                except Refusal:
+                    # A proof can fail after receiving rows. Charge this read
+                    # even though there will be no publishable result.
+                    confirmed = True
+                    raise
+            confirmed = True
         except SQLAlchemyError:
             # SQLite replaces UDF exceptions with a generic OperationalError.
             # Restore the domain refusal here so failed proofs still get receipts.
             if errors := self.function_failures.get(statement.source_id):
+                confirmed = True
                 raise errors[0] from None
             raise
+        finally:
+            self.open_cursors -= 1
+            if charge and confirmed:
+                reads = self.reads[start:]
+                await self.meter.received(uid, queries=len(reads), rows=sum(r["rows"] for r in reads),
+                                          evidence={"statements": reads})

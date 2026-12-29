@@ -225,10 +225,10 @@ async def test_invalid_second_reply_cannot_repair_or_replace_first(isolated, wir
 async def test_only_unrelated_original_facts_can_be_forwarded(isolated, wire, prior_proposal, response, forward):
     t = isolated
     wire.responses.extend([plain(t, name="PRIVATE_CHOICE"), plain(t)] if prior_proposal else [reply("{"), reply("{")])
-    prior, _, _ = await begin(t)
+    prior, event, _ = await begin(t)
     assert bool(prior.get("proposal")) is prior_proposal
     wire.responses.extend([plain(t), plain(t)])
-    uid = prior["learning_events"][0]["task_id"]
+    uid = event["task_id"]
     request = learning.Continue(revision=1, response=response, answer_kind="fact", consent=t.body.consent)
     result = await learning.respond(t.s, t.p, uid, request)
     assert not result["progress"]["can_submit"]

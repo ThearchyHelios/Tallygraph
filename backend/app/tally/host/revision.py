@@ -47,7 +47,8 @@ async def fork(s, p, uid, body):
     feedback = lead = None
     if body.analysis:
         row = (await records.load(s, p, body.analysis))[body.analysis]
-        require(row.kind == "analysis" and row.release_id == uid, "wrong_source", "请从同一发布的原件发起修订。")
+        require(row.kind in {"analysis", "analysis_v2"} and row.release_id == uid,
+                "wrong_source", "请从同一发布的原件发起修订。")
         prior = await probing.latest(s, p, row.id)
         feedback = {"record": row.id, "probe": prior.id if prior else None}
         if prior:

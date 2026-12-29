@@ -236,6 +236,14 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
     builder = p.at_least("builder")
     excluded = []
     changes = await notices(s, graph, p=p, excluded=excluded)
+    if row.kind == "analysis_v2":
+        # Keep unmasked partitions, source metadata and statement receipts in
+        # the sealed record. Only the post-attribution projection is public.
+        public = {key: data[key] for key in (
+            "id", "kind", "plan_id", "trust_label", "assurance", "engine", "aggregate_rows",
+            "parent_total", "parent_operands", "analysis", "claims", "displayed_rows", "hidden_net")}
+        return dict(**public, record_id=uid, release_id=row.release_id, action_id=row.action_id,
+                    fingerprint=row.fingerprint, notices=changes)
     out = {"id": uid, "kind": row.kind, "created_at": row.created_at.isoformat(), "actor": row.actor,
            "expires_at": row.expires_at.isoformat(), "parents": row.parents, "purpose": row.purpose,
            "fingerprint": row.fingerprint, "release": descriptor(rel, p), "action_id": row.action_id,

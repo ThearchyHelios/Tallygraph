@@ -1,4 +1,4 @@
-"""TallyGraph 1.0. The HTTP transport does not calculate claims or select a service identity."""
+"""TallyGraph. The HTTP transport does not calculate claims or select a service identity."""
 from __future__ import annotations
 
 from typing import Annotated, Literal
@@ -25,6 +25,7 @@ from app.tally.host import (
 )
 from app.tally.host import agent, intent, learning, probing, revision, trials
 from app.tally.v2_contracts.tsm_ir import DefinitionGraph
+from app.tally.v2_contracts.tse_plan import ExecutionRequestV2
 from app.tally.host.access import authorize, describe, descriptor, event, identity, manager
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
@@ -70,6 +71,12 @@ class Activation(Contract):
 class Reanalyze(Contract):
     request: followup.Reuse
     key: Member
+
+
+class ExecuteV2(Contract):
+    request: ExecutionRequestV2
+    key: Member
+    plan_id: Member | None = None
 
 
 class Supplement(Contract):
@@ -238,6 +245,21 @@ async def factory(s: Session, p: Actor) -> Json:
 @router.post("/resolve")
 async def resolve_question(body: questions.Question, s: Session, p: Actor) -> Json:
     return await questions.resolve(s, p, body)
+
+
+@router.post("/v2/plan", tags=["TallyGraph 2.0"])
+async def plan_v2(body: ExecutionRequestV2, s: Session, p: Actor) -> Json:
+    return await service.plan_v2(s, p, body)
+
+
+@router.post("/v2/execute", tags=["TallyGraph 2.0"])
+async def execute_v2(body: ExecuteV2, s: Session, p: Actor) -> Json:
+    return await service.execute_v2(s, p, body.request, key=body.key, plan_id=body.plan_id)
+
+
+@router.post("/v2/records/{uid}/verify", tags=["TallyGraph 2.0"])
+async def verify_v2(uid: str, s: Session, p: Actor) -> Json:
+    return await service.verify_v2(s, p, uid)
 
 
 @router.post("/plan")
