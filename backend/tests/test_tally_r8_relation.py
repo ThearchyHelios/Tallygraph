@@ -11,8 +11,8 @@ from app.db.base import SessionLocal, new_id
 from app.db.models import DataSource, Provider, SourceSnapshot
 from app.providers import factory
 from app.tally.contracts import Refusal, digest
-from app.tally.host import agent, learn_eligibility, learning, trials
-from app.tally.host.learn_sources import Sources
+from app.tally.host import (agent, learn_dispositions, learn_eligibility,
+                            learn_registration, learn_signing, learning, trials)
 from tests.test_tally_r4_guard_models import reply, wire  # noqa: F401
 
 DAY = "2037-03-11"
@@ -109,8 +109,19 @@ async def study(request, scratch_source, tmp_path, monkeypatch, wire):
                     dict(kind="measure", slot="left", quote=quote),
                 ])
             body = learning.Begin(sources=sources, consent=consent, zone="UTC", materials=text, request_id=new_id())
-            wire.responses.extend(reply(json.dumps(plan, ensure_ascii=False)) for _ in range(6))
+            # Independent transport fixture: from the two physical projections,
+            # never from the candidate's potentially swapped columns.
+            alternative = dict(name=title, unit="", axes={}, fact=dict(table="T1", day="stamp", keys=[*common, x]),
+                               roster=dict(table="T2", day="stamp", keys=[*common, y]),
+                               variants=[dict(quote=quote, meaning=title, left=term)])
+            if grounded:
+                alternative["grounding"] = dict(version=1, claims=[
+                    dict(kind="source", slot="fact", table="T1", quote=FACT),
+                    dict(kind="source", slot="roster", table="T2", quote=ROSTER),
+                    dict(kind="measure", slot="left", quote=quote)])
+            wire.responses.extend(reply(json.dumps(p, ensure_ascii=False)) for p in (plan, alternative))
             saved = await learning.begin(session, person, body)
+            assert not saved["progress"]["can_submit"] and not wire.responses
             return saved, plan
 
         yield begin, person, consent, wire, members, amounts
@@ -118,37 +129,48 @@ async def study(request, scratch_source, tmp_path, monkeypatch, wire):
         await session.commit()
 
 
-async def check_eligibility(person, saved, eligible):
+async def check_unsigned(person, saved):
     async with SessionLocal() as session:
         task = await learning.study(session, person, saved["id"], saved["revision"])
         assert learning.view(task)["progress"] == saved["progress"]
-        decision = trials.Decision(revision=task.revision, index=0, independent=True, basis="合成技术核验")
-        if eligible:
-            assert (await trials.decide(session, person, task.id, decision, preview=True))["risk"] == "new"
-        else:
-            with pytest.raises(Refusal):
-                await trials.decide(session, person, task.id, decision, preview=True)
-        assert learn_eligibility.current(task) is eligible
+        assert not learn_eligibility.current(task) and not task.live_signature
+        assert not saved["progress"]["can_submit"]
+        assert not saved["progress"]["verification"]["submit"]
+        state = learn_signing.projection(task)["current"]
+        assert learn_registration.confirmed(state) is None
+        assert not learn_registration.coverage(state)
+        option, = learn_registration.options(state["mandate"])
+        assert [option["execution"][role] for role in ("fact", "roster")] == [
+            saved["proposal"][role] for role in ("fact", "roster")]
+        await learn_signing._independent_receipt(session, task, state)
+        with pytest.raises(Refusal) as refused:
+            await trials.decide(session, person, task.id, trials.Decision(
+                revision=task.revision, index=0, independent=False, basis="复核未签草案"), preview=True)
+        assert refused.value.code == "pending_knowledge"
+        return learn_dispositions.checklist(state, option)
 
 
 def check_result(saved, members, amounts, *, substitution=False):
     trial = saved["trial"]
     result, = trial["feedback"]["results"]
     assert trial["feedback"]["period"] == PERIOD
-    if substitution:
-        assert result["issue"]["code"] == "population_gap"
-        proof = result["issue"]["proof"]
-        assert not proof["complete"] and not proof["external"]["complete"]
-        assert [e["reason"] for e in proof["external"]["errors"]] == ["missing"]
-    else:
-        proof = result["proof"]
-        assert proof["complete"] and proof["external"]["complete"]
-        assert result["value"] == str(sum(map(int, amounts)))
+    proof = result["proof"]
+    assert proof["complete"] and "external" not in proof
+    assert result["value"] == str(sum(map(int, amounts)))
     assert proof["observed"] == proof["expected"] == len(members)
     assert proof["keys"] == digest(members)
     records = [(key, dict(scope=True, population=True, left=True, values={"left": amount}))
                for key, amount in zip(members, amounts, strict=True)]
     assert proof["membership"] == digest(records)
+    # The untrusted report can differ without changing either original. This
+    # is the pure set comparator; no attestation or registration is created.
+    reference = [*members]
+    if substitution:
+        reference[-1] = (*reference[-1][:-1], {"B9": "C8", "U6": "U8"}[reference[-1][-1]])
+    external = dict(id="comparison-only", period=PERIOD, members=digest(reference))
+    compared, _ = learn_registration.compare_external(external, PERIOD, result, dict(records))
+    assert compared["proof"]["external"]["complete"] is (not substitution)
+    assert "external" not in result["proof"]
 
 
 @pytest.mark.parametrize("case,grounded", [
@@ -159,54 +181,62 @@ def check_result(saved, members, amounts, *, substitution=False):
 async def test_counterevidence_is_specific_to_the_endpoints(study, case, grounded):
     begin, person, _, wire, members, amounts = study
     saved, plan = await begin(case, grounded=grounded)
-    eligible = case in {"base", "unrelated", "reversed_counter", "reversed_link", "past"}
-    progress = saved["progress"]
+    checks = await check_unsigned(person, saved)
     counts = saved["resources"]["used"]
-    assert progress["can_submit"] is eligible, (progress["reason"], counts)
-    await check_eligibility(person, saved, eligible)
-    if eligible:
-        assert counts["read_dispatches"] == len(wire.requests) == 1
-        relation = saved["knowledge"]["relation"]
-        assert relation["pair"] == {slot: plan[slot] for slot in ("fact", "roster")}
-        book = Sources(saved)
-        refs = [book.read(r) for r in relation["references"]]
-        assert all(text and "不对应" not in text for text in refs)
-        assert any("对应" in text for text in refs)
-        assert [book.read(r) for r in relation["independence"]] == [ROSTER]
-        check_result(saved, members, amounts)
+    assert counts["read_dispatches"] == 1 and len(wire.requests) == 2
+    assert checks["independent"] == "compared" and checks["paragraphs"][0]["text"] == saved["materials"]
+    for role in ("fact", "roster"):
+        assert all(saved["proposal"][role][key] == value for key, value in plan[role].items())
+    if case in {"same_name", "swapped"}:
+        result, = saved["trial"]["feedback"]["results"]
+        assert result["issue"]["code"] == "population_gap" and "census" in checks["missing"]
+        assert any(d["path"].startswith("roster") for d in checks["differences"])
     else:
-        assert not saved.get("trial") and not counts["read_dispatches"]
+        check_result(saved, members, amounts)
+    if grounded:
+        assert bool(checks["differences"]) is (case == "wrong_ref")
+    else:
+        assert any(d["path"] == "grounding.claims" for d in checks["differences"])
 
 
 @pytest.mark.parametrize("case", ["separate", "missing_day", "no_origin", "copy", "substitution"])
 async def test_endpoint_and_set_guards(study, case):
     begin, person, _, _, members, amounts = study
     saved, _ = await begin(case)
-    await check_eligibility(person, saved, case == "separate")
-    if case in {"separate", "substitution"}:
-        check_result(saved, members, amounts, substitution=case == "substitution")
+    checks = await check_unsigned(person, saved)
+    assert checks["paragraphs"][0]["text"] == saved["materials"]
+    assert checks["differences"] and not saved["progress"]["registration"]["actions"]
+    check_result(saved, members, amounts, substitution=case == "substitution")
 
 
 @pytest.mark.parametrize("case", ["base", "unrelated"])
 async def test_same_receipt_loses_eligibility_after_withdrawal(study, case):
     begin, person, consent, wire, members, amounts = study
     first, plan = await begin(case)
-    assert first["progress"]["can_submit"], first["progress"]["reason"]
+    await check_unsigned(person, first)
     uid = first["id"]
     action = trials.Trial(revision=first["revision"], period=PERIOD, request_id=new_id())
     async with SessionLocal() as session:
         saved = await trials.trial(session, person, uid, action)
-        assert saved["progress"]["manual"]["scheduled"][0]["status"] == "reused"
+        assert not saved["progress"]["can_submit"]
+        assert saved["trial"]["receipts"] != first["trial"]["receipts"]
         check_result(saved, members, amounts)
     async with SessionLocal() as session:
         replay = await trials.trial(session, person, uid, action)
-        assert replay == saved and len(wire.requests) == 1
+        assert replay == saved and len(wire.requests) == 2
         x, y = plan["fact"]["keys"][-1], plan["roster"]["keys"][-1]
         change = learning.Continue(revision=saved["revision"], consent=consent, answer_kind="correction",
+                                   issue_id=saved["progress"]["issue_id"],
                                    response=f"撤回 T1 {x} 对应 T2 {y} 的声明。", request_id=new_id())
+        wire.responses.extend(reply(json.dumps(plan, ensure_ascii=False)) for _ in range(2))
         revised = await learning.respond(session, person, uid, change)
+        assert not revised["progress"]["can_submit"]
+        assert revised["materials"] == saved["materials"] and revised["answers"][-1]["response"] == change.response
+        assert revised["progress"]["issue_id"] != saved["progress"]["issue_id"]
+        assert revised["inventory"]["version"] != saved["inventory"]["version"]
         assert revised["resources"]["used"]["read_dispatches"] == saved["resources"]["used"]["read_dispatches"]
-    await check_eligibility(person, revised, False)
+    checks = await check_unsigned(person, revised)
+    assert checks["paragraphs"][-1]["text"] == change.response
     async with SessionLocal() as session:
         old = await trials.trial(session, person, uid, action)
         assert old["historical"] and not old["progress"]["can_submit"]
@@ -214,5 +244,5 @@ async def test_same_receipt_loses_eligibility_after_withdrawal(study, case):
         assert learning.view(await learning.study(session, person, uid)) == revised
         with pytest.raises(Refusal) as stale:
             await trials.decide(session, person, uid, trials.Decision(
-                revision=saved["revision"], index=0, independent=True, basis="已撤回"), preview=True)
+                revision=saved["revision"], index=0, independent=False, basis="旧版本"), preview=True)
         assert stale.value.status == 409
