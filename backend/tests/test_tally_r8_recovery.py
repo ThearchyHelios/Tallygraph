@@ -10,7 +10,10 @@ from tests.m6_interviews import interview, predicate, wire  # noqa: F401
 
 
 @pytest.fixture(params=[("滤片", "shade", "backing"), ("排期", "stage", "room")], ids=["optics", "theatre"])
-async def example(request, interview):
+async def example(request, interview, monkeypatch):
+    from tests.m6_metering import watch
+
+    physical = watch(monkeypatch)
     title, x, y = request.param
     quote = f"第一输入按记录计数，第一输入只计 {x}=AA。"
     text = (f"计算{title}记录数。T1 为实际记录，T2 是独立应报清单。"
@@ -21,11 +24,15 @@ async def example(request, interview):
                                left=dict(op="count", field=None, where=predicate(x, "eq", "AA")))])
     first = await interview.begin(text, plan, {x: ["AA", "BB"], y: ["XX", "AA"]},
                                   day="stamp", key="serial", tables=("details", "schedule"))
-    return interview, first
+    return interview, first, physical
 
 
 async def test_confirm_the_current_action_before_a_new_local_trial(example):
-    flow, first = example
+    from tests.m6_metering import peer, reopen
+
+    flow, first, physical = example
+    other_actor = await peer(flow)
+    await reopen(flow, first.view, physical, reads=1, hits=0, queries=2, rows=4)
     assert "trial_after" not in first.view["progress"]["verification"]
     # Use an independent, unblocked study as the positive control for a fresh
     # and idempotent manual trial. It must not clear the disputed operation.
@@ -34,6 +41,7 @@ async def test_confirm_the_current_action_before_a_new_local_trial(example):
         control = await learning.begin(session, flow.actor, flow.body.model_copy(update={"request_id": new_id()}))
     normal = await flow.reload(control)
     assert control["id"] != first.view["id"] and normal.state["materials"] == first.state["materials"]
+    await reopen(flow, control, physical, reads=1, hits=0, queries=2, rows=4)
     before = len(flow.transport.requests)
     async with flow.sessions() as session:
         body = trials.Trial(revision=1, request_id="local-control")
@@ -45,6 +53,8 @@ async def test_confirm_the_current_action_before_a_new_local_trial(example):
         assert await trials.trial(session, flow.actor, control["id"], body) == measured
     assert len(flow.transport.requests) == before
 
+    normal = await reopen(flow, measured, physical, reads=2, hits=0, queries=4, rows=8)
+    assert len(physical) == 6
     uid = first.view["id"]
     started = asyncio.Event()
 
@@ -61,11 +71,22 @@ async def test_confirm_the_current_action_before_a_new_local_trial(example):
             async with flow.sessions() as other:
                 active = next(a for a in await learning_turn.actions(other, flow.actor) if a["study"] == uid)
                 assert active["status"] == "active"
+                assert active["revision"] == 2 and active["usage"]["attempt"] == 1
+                assert not active["usage"]["reads"] and not active["usage"].get("acknowledged")
+                assert len(physical) == 6 and len(flow.transport.requests) == before + 1
+                with pytest.raises(Refusal) as repeated:
+                    await learning.respond(other, flow.actor, uid, answer)
+                assert repeated.value.code == "already_dispatched" and repeated.value.details["state"] == "active"
+                assert repeated.value.details["action"] == active["action"]
+                with pytest.raises(Refusal) as denied:
+                    await learning.study(other, other_actor, uid)
+                assert denied.value.code == "study_missing" and not await learning_turn.actions(other, other_actor)
                 busy = learning.view(await learning.study(other, flow.actor, uid))["progress"]
                 assert not busy["can_submit"] and not busy["verification"]["trial_basis"]
                 with pytest.raises(Refusal) as error:
                     await trials.trial(other, flow.actor, uid, trials.Trial(revision=1, request_id="too-early"))
-                assert error.value.code == "busy_study"
+                assert error.value.code == "busy_study" and error.value.details["action"] == active["action"]
+                assert len(physical) == 6 and len(flow.transport.requests) == before + 1
         finally:
             sending.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -88,3 +109,27 @@ async def test_confirm_the_current_action_before_a_new_local_trial(example):
         assert [a["status"] for a in history] == ["unknown", "saved"]
         assert history[0]["counts"]["model_unknown"] == 1
         assert len(flow.transport.requests) == calls
+        assert history[0]["counts"]["model_dispatches"] == 1 and history[0]["counts"]["model_returns"] == 0
+        assert history[0]["counts"]["reads"] == history[0]["counts"]["retries"] == 0
+        assert history[0]["counts"]["output_unknown"] == 1
+        assert not history[0]["usage"].get("acknowledged")
+    # Both real IDs are outside the disputed operation's active revision.
+    # A valid acknowledgement is intentionally never constructed or issued.
+    for wrong in (first.event["action_id"], normal.event["action_id"]):
+        assert wrong != last["action"]
+        async with flow.sessions() as session:
+            attempt = trials.Trial(revision=1, request_id=new_id(), acknowledge_action=wrong)
+            with pytest.raises(Refusal) as stale:
+                await trials.trial(session, flow.actor, uid, attempt)
+            assert (stale.value.status, stale.value.code) == (409, "stale_confirmation")
+            row = await learning.study(session, flow.actor, uid, revision=1)
+            assert row.state["learning_events"] == first.events and not row.live_signature
+            progress = learning.view(row)["progress"]
+            assert not progress["can_submit"] and progress["verification"]["trial_after"] == last["action"]
+            assert [a for a in await learning_turn.actions(session, flow.actor) if a["study"] == uid] == history
+            assert not await learning_turn.actions(session, other_actor)
+        assert len(physical) == 6 and len(flow.transport.requests) == calls == before + 1
+    async with flow.sessions() as session:
+        assert await trials.trial(session, flow.actor, control["id"], body) == measured
+        assert [a for a in await learning_turn.actions(session, flow.actor) if a["study"] == uid] == history
+    assert len(physical) == 6 and len(flow.transport.requests) == calls

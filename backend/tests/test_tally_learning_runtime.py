@@ -607,46 +607,56 @@ async def test_multi_candidate_reuse_keeps_the_complete_comparison_and_its_open_
     ({}, 1), ({"projection": "other"}, 2), ({"period": {"start": "2025-01-03", "end": "2025-01-04"}}, 2),
     ({"rule": "unproven"}, 2), ({"method": "changed"}, 2)])
 async def test_selected_option_can_cite_a_prior_read_without_transferring_other_alternatives(
-        task, trial_reads, override, expected):
-    # Exercise the original manual action with an actual projection. Selecting a
-    # display slice does not sign a decision or attach it to a later study.
+        task, monkeypatch, override, expected):
     days = {"start": "2025-01-01", "end": "2025-01-03"}
-    body = task.body.model_copy(update={"materials": "编号 9 或所有记录"})
-    proposal = await unsigned_proposal(task.s, task.p, body, question="是否仅计编号 9？", variants=[
-        dict(meaning="部分", quote="编号 9", left=dict(op="count"), population=dict(field="seq", op="eq", values=[9])),
-        dict(meaning="全部", quote="所有记录", left=dict(op="count"))])
-    opened = await learning.save(task.s, task.p, None, proposal)
-    uid = opened["id"]
-    original = await trials.trial(task.s, task.p, uid, Trial(revision=1))
-    assert not original["progress"]["can_submit"]
-    assert original["trial"]["feedback"]["results"][0]["issue"]["code"] == "empty_population"
-    with pytest.raises(Refusal):
-        trials.single_result(original["trial"], 0)
-    row = await learning.study(task.s, task.p, uid, revision=2)
-    state = deepcopy(row.state)
-    op = learning_turn.Turn(task.s, task.p, state, row, Trial(revision=2, period=override.get("period", days)), "trial")
-    await op.reserve()
+    from tests.m6_interviews import single
+    from tests.m6_metering import (
+        alias_diagnostic, manual_pair, next_proposal, reopen, runtime_pair, watch, whole_diagnostic,
+    )
+
+    plan = dict(name="备选", unit="项", axes={}, fact=dict(table="T1", keys=["seq"], day="day"),
+                roster=dict(table="T2", keys=["seq"], day="day"), question="是否仅计编号 9？", variants=[
+                    dict(meaning="部分", quote="编号 9", left=dict(op="count"),
+                         population=dict(field="seq", op="eq", values=[9])),
+                    dict(meaning="全部", quote="所有记录", left=dict(op="count"))])
+    calls = watch(monkeypatch)
     try:
-        _, links, _ = await trials._plan(task.s, task.p, row)
-        key = trials._trial_key(state, days, original["trial"]["method"], links)
-
-        async def read():
-            raw, receipts, vector = await trials.read_projection(task.s, task.p, links)
-            # New scope read only. Do not reuse any result as proof of the old rule.
-            return dict(receipts=receipts, vector=vector, rows=len(raw["base"]))
-
-        evidence = await op.evidence("trial", {**key, **override}, read)
-        assert len(trial_reads) == expected
-        if expected == 1:
-            assert op.resources["used"]["cache_hits"] == 1
-            assert evidence["receipts"] == original["trial"]["receipts"]
-            chosen = trials.single_result(evidence, 1)["feedback"]
-            assert not chosen["examples"] and not chosen["comparisons"] and "effects" not in chosen
-            assert len(chosen["results"]) == 1 and chosen["results"][0]["value"] == "3"
-        else:
-            assert "feedback" not in evidence and evidence["receipts"] != original["trial"]["receipts"]
+        flow, view = await runtime_pair(task, plan, monkeypatch)
+        initial = await reopen(flow, view, calls, reads=1, hits=0, queries=1, rows=6)
+        assert initial.state["trial"]["feedback"]["period"] == days
+        assert initial.results[0]["issue"]["code"] == "empty_population"
+        assert initial.results[1]["value"] == "3"
+        request, measured, pair = await manual_pair(flow, initial, calls, period=days, reads=2, hits=0,
+                                                    queries=2, rows=12)
+        assert len(pair.results) == 2
+        with pytest.raises(Refusal, match="完整试算"):
+            trials.single_result(pair.state["trial"], 0)
+        display = trials.single_result(pair.state["trial"], 1)["feedback"]
+        assert not display["comparisons"] and not display["examples"] and "effects" not in display
+        assert display["results"] == [measured.results[1]]
+        # The public path has no choices map. Narrowing the proposal is a
+        # fresh computation, independent of the display slice checked above.
+        narrow = await next_proposal(flow, pair, "单列所有记录用于对照。", single(plan, 1))
+        chosen = await reopen(flow, narrow, calls, reads=3, hits=1, queries=3, rows=18)
+        assert chosen.results == display["results"] and chosen.state["locations"] == [pair.state["locations"][1]]
+        assert chosen.state["trial"]["receipts"] != measured.state["trial"]["receipts"]
+        assert chosen.state["trial"]["feedback"]["effects"]["complete"] == [True]
+        assert chosen.state["trial"]["feedback"]["comparisons"] == []
+        _, saved, repeated = await manual_pair(flow, chosen, calls, period=days, reads=4, hits=1,
+                                               queries=4, rows=24)
+        assert saved.results == repeated.results == [measured.results[1]]
+        restored_view = await next_proposal(flow, repeated, "列出本批两个原始解释。", plan)
+        both = await reopen(flow, restored_view, calls, reads=4, hits=3, queries=4, rows=24, origin=initial)
+        assert both.results == initial.results
+        async with flow.sessions() as session:
+            receipt = await trials.trial(session, flow.actor, view["id"], request)
+            assert receipt["historical"] and receipt["trial"] == measured.state["trial"]
+            assert receipt["resources"] == measured.view["resources"] and not receipt["progress"]["can_submit"]
+        assert len(calls) == 4
+        await alias_diagnostic(flow, both, chosen, calls, override, expected)
+        await whole_diagnostic(flow, both, measured, calls, override, expected)
     finally:
-        await op.abort(Refusal("diagnostic", "只核对原始读取，不生成决定。"))
+        await data_engine.engines.invalidate(task.src.id, broadcast=False)
 
 
 async def test_unresolved_receipt_cannot_be_pushed_out_of_the_recovery_window(task):

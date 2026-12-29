@@ -67,12 +67,19 @@ async def test_grounded_receipt_tracks_exact_interpretation(interview):
     await reload_study(interview, first.view)
 
 
-async def test_earlier_manual_request_returns_the_original_receipt_without_renewing_it(example, interview):
+async def test_earlier_manual_request_returns_the_original_receipt_without_renewing_it(example, interview, monkeypatch):
+    from tests.m6_metering import intent_keys, isolated_replay, reopen, watch
+
+    physical = watch(monkeypatch)
     study = await example([("AA", "J"), ("BB", "K")])
+    await reopen(interview, study.view, physical, reads=1, hits=0, queries=1, rows=4)
     request = trials.Trial(revision=study.view["revision"], request_id=new_id())
     calls = len(interview.transport.requests)
     saved = await manual(interview, study, request_id=request.request_id)
+    await reopen(interview, saved.view, physical, reads=2, hits=0, queries=2, rows=8)
     latest = await manual(interview, saved)
+    await reopen(interview, latest.view, physical, reads=2, hits=1, queries=2, rows=8, origin=saved)
+    assert latest.view["revision"] > saved.view["revision"]
     assert saved.results == latest.results == study.results
     uid = study.view["id"]
     async with interview.sessions() as session:
@@ -90,6 +97,9 @@ async def test_earlier_manual_request_returns_the_original_receipt_without_renew
             await learning.study(session, interview.actor, uid, saved.view["revision"])
         assert (stale.value.status, stale.value.code) == (409, "stale_study")
     assert len(interview.transport.requests) == calls
+    other = await isolated_replay(interview, latest, saved, request, physical)
+    intent_keys(interview.actor, other, uid, saved.view["revision"])
+    assert calls == len(interview.transport.requests) and len(physical) == 2
 
 
 async def test_original_comparison_never_uses_a_newer_or_ambiguous_trial(interview):

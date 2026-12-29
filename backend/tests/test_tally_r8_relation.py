@@ -13,6 +13,7 @@ from app.providers import factory
 from app.tally.contracts import Refusal, digest
 from app.tally.host import (agent, learn_dispositions, learn_eligibility,
                             learn_registration, learn_signing, learning, trials)
+from tests.m6_interviews import interview  # noqa: F401
 from tests.test_tally_r4_guard_models import reply, wire  # noqa: F401
 
 DAY = "2037-03-11"
@@ -322,39 +323,73 @@ async def test_endpoint_and_set_guards(study, case):
 
 
 @pytest.mark.parametrize("case", ["base", "unrelated"])
-async def test_same_receipt_loses_eligibility_after_withdrawal(study, case):
-    begin, person, consent, wire, members, amounts = study
-    first, plan = await begin(case)
-    await check_unsigned(person, first)
-    uid = first["id"]
-    action = trials.Trial(revision=first["revision"], period=PERIOD, request_id=new_id())
-    async with SessionLocal() as session:
-        saved = await trials.trial(session, person, uid, action)
-        assert not saved["progress"]["can_submit"]
-        assert saved["trial"]["receipts"] != first["trial"]["receipts"]
-        check_result(saved, members, amounts)
-    async with SessionLocal() as session:
-        replay = await trials.trial(session, person, uid, action)
-        assert replay == saved and len(wire.requests) == 2
-        x, y = plan["fact"]["keys"][-1], plan["roster"]["keys"][-1]
-        change = learning.Continue(revision=saved["revision"], consent=consent, answer_kind="correction",
-                                   issue_id=saved["progress"]["issue_id"],
-                                   response=f"撤回 T1 {x} 对应 T2 {y} 的声明。", request_id=new_id())
-        wire.responses.extend(reply(json.dumps(plan, ensure_ascii=False)) for _ in range(2))
-        revised = await learning.respond(session, person, uid, change)
-        assert not revised["progress"]["can_submit"]
-        assert revised["materials"] == saved["materials"] and revised["answers"][-1]["response"] == change.response
-        assert revised["progress"]["issue_id"] != saved["progress"]["issue_id"]
-        assert revised["inventory"]["version"] != saved["inventory"]["version"]
-        assert revised["resources"]["used"]["read_dispatches"] == saved["resources"]["used"]["read_dispatches"]
-    checks = await check_unsigned(person, revised)
-    assert checks["paragraphs"][-1]["text"] == change.response
-    async with SessionLocal() as session:
-        old = await trials.trial(session, person, uid, action)
+@pytest.mark.parametrize("study", ["locker", "bench"])
+async def test_same_receipt_loses_eligibility_after_withdrawal(study, case, interview, monkeypatch):
+    from copy import deepcopy
+
+    from app.tally.host import learn_registration
+    from tests.m6_evidence import coordinates
+    from tests.m6_metering import (
+        check_independent, isolated_replay, manual_pair, next_proposal, open_relation,
+        ready, refused_preview, relation_result, reopen, watch,
+    )
+
+    physical = watch(monkeypatch)
+    first, members, amounts, mapping, opposite = await open_relation(interview, study, case)
+    dual = study == "bench"
+    count = 2 if dual else 1
+    await reopen(interview, first.view, physical, reads=1, hits=0, queries=count, rows=4)
+    ready(first, dual)
+    relation_result(first, members, amounts)
+    assert not (await check_independent(interview, first, preview=True))["differences"]
+    position = coordinates(first, mapping)[1]["position"]
+    if opposite:
+        assert coordinates(first, opposite)[1]["position"]["start"] == position["end"]
+
+    action, saved, again = await manual_pair(interview, first, physical, period=PERIOD, reads=2,
+                                            hits=0, queries=2*count, rows=8)
+    relation_result(saved, members, amounts)
+    assert len(interview.transport.requests) == 2
+    assert len(physical) == 2*count and saved.results == again.results
+    x = first.state["proposal"]["fact"]["keys"][-1]
+    y = first.state["proposal"]["roster"]["keys"][-1]
+    reply_text = f"撤回 T1 {x} 对应 T2 {y} 的声明。"
+    revised = await next_proposal(interview, again, reply_text, interview.plan, kind="correction")
+    current = await reopen(interview, revised, physical, reads=2, hits=2, queries=2*count, rows=8, origin=first)
+    assert current.events[:-1] == again.events and current.state["locations"] == first.state["locations"]
+    assert current.state["answers"][-1]["issue_id"] == again.offer["issue_id"]
+    assert current.state["answers"][-1]["answer_kind"] == "correction"
+    assert coordinates(current, mapping)[1]["position"] == position
+    checked = await check_independent(interview, current, preview=True)
+    assert checked["paragraphs"][-1]["text"] == reply_text
+    assert [(d["path"], d["kind"]) for d in checked["differences"]] == [("answers[0]", "unavailable")]
+    assert reply_text not in str(json.loads(interview.transport.requests[-1].content)["messages"])
+    assert current.view["resources"]["used"]["read_dispatches"] == saved.view["resources"]["used"]["read_dispatches"]
+    relation_result(current, members, amounts)
+    ready(current, dual)
+    async with interview.sessions() as session:
+        uid = first.view["id"]
+        old = await trials.trial(session, interview.actor, uid, action)
         assert old["historical"] and not old["progress"]["can_submit"]
-        assert old["trial"] == saved["trial"] and old["resources"] == saved["resources"]
-        assert learning.view(await learning.study(session, person, uid)) == revised
-        with pytest.raises(Refusal) as stale:
-            await trials.decide(session, person, uid, trials.Decision(
-                revision=saved["revision"], index=0, independent=False, basis="旧版本"), preview=True)
-        assert stale.value.status == 409
+        assert old["trial"] == saved.state["trial"] and old["resources"] == saved.view["resources"]
+        assert learning.view(await learning.study(session, interview.actor, uid)) == current.view
+        await refused_preview(session, interview.actor, uid, saved.view["revision"])
+    assert len(physical) == 2*count and len(interview.transport.requests) == 4
+
+    # An explicit open roster issue changes structural readiness even if
+    # the calculations still use the same eligible row set.
+    disputed = deepcopy(interview.plan)
+    disputed["issues"] = [dict(slot="roster", kind="material", quote=mapping)]
+    held = await next_proposal(interview, current, "核对同一声明的现行依据。", disputed)
+    latest = await reopen(interview, held, physical, reads=2, hits=3, queries=2*count, rows=8, origin=first)
+    assert latest.state["notices"][0]["quote"] == mapping and latest.results == first.results
+    assert not learn_registration.eligible_offer(latest.state, latest.state["mandate"])
+    differences = (await check_independent(interview, latest))["differences"]
+    assert {(d["path"], d["kind"]) for d in differences} == {
+        ("notices", "unresolved"), ("answers[0]", "unavailable"), ("answers[1]", "unavailable")}
+    delta, = [d for d in differences if d["path"] == "notices"]
+    assert delta["path"] == "notices" and delta["kind"] == "unresolved"
+    assert delta["first"][0]["quote"] == mapping and not delta["second"]
+    assert latest.events[:len(again.events)] == again.events
+    await isolated_replay(interview, latest, saved, action, physical)
+    assert len(physical) == 2*count and len(interview.transport.requests) == 6

@@ -51,7 +51,10 @@ async def repeated(flow, first):
 
 
 @pytest.mark.parametrize("mode", ["support", "substitute", "missing", "other_day", "background"])
-async def test_external_evidence_limits_manual_and_automatic_trials(example, interview, mode):
+async def test_external_evidence_limits_manual_and_automatic_trials(example, interview, mode, monkeypatch, request):
+    from tests.m6_metering import compare_rosters, manual_pair, ready, reopen, watch
+
+    physical = watch(monkeypatch)
     notice = {"support": f"{DAY} 应报名单为 K0、K1。", "substitute": f"{DAY} 应报名单为 K0、K2。",
               "missing": "本批每日应报 3 个成员。", "other_day": "2037-03-12 应报名单为 K0、K1。",
               "background": f"历史版本：{DAY} 应报名单为 K0、K2。"}[mode]
@@ -73,13 +76,18 @@ async def test_external_evidence_limits_manual_and_automatic_trials(example, int
         assert first.state["grounding"]["claims"][-1]["quote"] == notice
     result = measured(first)
     assert "external" not in result["proof"]
-    again = await repeated(interview, first)
+    await reopen(interview, first.view, physical, reads=2, hits=0, queries=2, rows=6, probes=1)
+    ready(first, False)
+    _, saved, again = await manual_pair(interview, first, physical, period=PERIOD, reads=3, hits=0,
+                                        queries=3, rows=10, probes=1)
+    assert again.view["resources"]["used"]["trials"] == saved.view["resources"]["used"]["trials"] == 2
     assert again.state["grounding"] == first.state["grounding"]
     if mode == "support":
         altered = deepcopy(first.events)
         altered[0]["payload"]["materials"] = first.state["materials"].replace("K1", "K2")
         with pytest.raises(ValueError, match="event"):
             learning_events.project(altered)
+    await compare_rosters(interview, physical, request.node.callspec.params["example"], mode)
 
 
 @pytest.mark.parametrize("mode", ["support", "opposite", "conflict", "missing", "partial", "unrelated", "denied"])
