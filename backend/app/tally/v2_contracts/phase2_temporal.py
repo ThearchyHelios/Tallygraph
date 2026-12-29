@@ -236,7 +236,16 @@ class RelationProbeSpec(Contract):
     valid_from_col: Column | None = None
     valid_to_col: Column | None = None
     known_at_col: Column | None = None
+    dim_revision_col: Column | None = Field(default=None, exclude_if=lambda v: v is None)
+    dim_cancelled_col: Column | None = Field(default=None, exclude_if=lambda v: v is None)
     fact_day_col: Column | None = None
+    fact_known_at_col: Column | None = Field(default=None, exclude_if=lambda v: v is None)
+    fact_key_cols: list[Column] = Field(default_factory=list, max_length=8, exclude_if=lambda v: not v)
+    fact_revision_mode: Literal["unique", "latest", "increments"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    fact_revision_col: Column | None = Field(default=None, exclude_if=lambda v: v is None)
+    fact_cancelled_col: Column | None = Field(default=None, exclude_if=lambda v: v is None)
     period: Period | None = None
     as_of: datetime | None = None
 
@@ -248,6 +257,14 @@ class RelationProbeSpec(Contract):
         right_cols = [p.dim_col for p in self.join_keys]
         if len(set(left_cols)) != len(left_cols) or len(set(right_cols)) != len(right_cols):
             raise ValueError("关联探针键列不得重复。")
+        if len(set(self.fact_key_cols)) != len(self.fact_key_cols):
+            raise ValueError("fact_key_cols 不得重复。")
+        if self.fact_day_col and self.fact_day_col in self.fact_key_cols:
+            raise ValueError("fact_key_cols 不得包含 fact_day_col。")
+        if self.fact_revision_mode in ("latest", "increments") and not (self.fact_revision_col and self.fact_key_cols):
+            raise ValueError(f"{self.fact_revision_mode} 事实生命周期探针必须同时提供 fact_revision_col 与 fact_key_cols。")
+        if self.fact_revision_col and self.fact_revision_mode is None:
+            raise ValueError("指定 fact_revision_col 时必须提供 fact_revision_mode。")
         if self.temporal_mode == "scd2_interval":
             if not (self.valid_from_col and self.valid_to_col and self.fact_day_col):
                 raise ValueError("scd2_interval 关联探针必须提供 valid_from_col、valid_to_col 与 fact_day_col。")
@@ -299,6 +316,9 @@ class ProbeContrastSummary(Contract):
 
     probe_kind: Literal["relation_cardinality", "temporal_coverage"]
     table: TableTag
+    diagnostic_mode: Literal["closed", "raw_only"] = Field(
+        default="closed", exclude_if=lambda v: v == "closed"
+    )
     input_rows: int = Field(ge=0)
     matched_rows: int = Field(default=0, ge=0)
     unmatched_rows: int = Field(default=0, ge=0)
