@@ -556,6 +556,102 @@ async def test_distinct_grouped_by_measure_counts_only_unique_qualified_visible_
     assert result.parent_total == "1"
 
 
+@pytest.mark.parametrize("cross", [False, True], ids=["same-source", "cross-source"])
+@pytest.mark.parametrize(
+    "kind, policy",
+    [
+        ("number", "allow_null"),
+        ("boolean", "allow_null"),
+        ("code", "allow_null"),
+        ("text", "unknown_member"),
+        ("identity", "unknown_member"),
+        ("code", "unknown_member"),
+    ],
+)
+async def test_distinct_static_lookup_keeps_display_groups_and_replays_typed_keys(db, cross, kind, policy, monkeypatch):
+    await db.execute(
+        "DELETE FROM {departments} WHERE dept <> 'new'",
+        "ALTER TABLE {departments} ADD rank_n INTEGER",
+        "UPDATE {departments} SET rank_n=0",
+        "UPDATE {orders} SET staff=12 WHERE k=2",
+    )
+    # Only a text-like unknown_member policy supplies an actual operand value.
+    supplied = policy == "unknown_member"
+    data = _definition(
+        db,
+        _op("distinct", "dept", missing="reject" if supplied else "zero"),
+        roles=[("dept", "static")],
+        cross=cross,
+        unmatched=policy,
+    ).wire()
+    data["glossary"]["terms"]["dept"]["value_kind"] = kind
+    if kind in {"number", "boolean"}:
+        data["binding"]["relations"]["dept_edge"]["exposed_terms"]["dept"] = "rank_n"
+    child = _release("staff", DefinitionGraph.model_validate(data))
+    dag = _bundle(_parent("root", {"level": child}), child)
+    ex = await db.executor(cross=cross)
+    q = request(release_id="root", groups=["dept"])
+    native = await execute_composite(dag, q, executor=ex)
+    reference = await execute_composite(dag, q, executor=ex, force_reference_engine=True)
+    assert native.parent_result.full_partitions == reference.parent_result.full_partitions
+    matched = {"number": "0", "boolean": "false"}.get(kind, "new")
+    expected = "1" if kind in {"number", "boolean"} else "2"
+    # The planner streams cross-source and typed numeric lookups. A static
+    # same-source code lookup can push down the full aggregate on all engines.
+    pushed = not cross and not supplied and (kind == "code" or kind == "boolean" and db.dialect == "sqlite")
+    _offline(monkeypatch)
+    for result, mode in ((native, "sql_pushdown" if pushed else "hybrid_streaming"), (reference, "python_exact_ref")):
+        leaf_result = result.child_results["staff"]
+        assert leaf_result.replay_material["decision"]["engine"] == mode
+        assert leaf_result.assurance.fact_proofs["orders"].join_proofs[0].unmatched_rows == 1
+        assert leaf_result.parent_total == result.parent_result.parent_total == expected
+        assert leaf_result.replay_material["reduction_states"]["distinct"]["parent"] == {
+            "qualified": 3,
+            "valid": 3 if supplied else 2,
+        }
+        for receipt in (leaf_result, result.parent_result):
+            assert {row["groups"]["dept"]: row["value"] for row in receipt.displayed_rows} == {
+                matched: "1",
+                "__unknown__": "1",
+            }
+        verify_replay_proofs(
+            child.definition,
+            q.model_copy(update={"release_id": "staff"}),
+            leaf_result,
+            release_fingerprint=child.fingerprint,
+        )
+        verify_composite_replay(CompositeExecutionResultV3.model_validate(result.wire()), q)
+
+
+@pytest.mark.parametrize("kind", ["number", "boolean"])
+async def test_distinct_direct_typed_group_rejects_reserved_literal_even_when_resealed(db, kind):
+    await db.execute(
+        "ALTER TABLE {orders} ADD rank_n INTEGER",
+        "UPDATE {orders} SET rank_n=0, channel='__unknown__'",
+    )
+    definition = _definition(
+        db, _op("distinct", "rank_n", missing="zero"), terms={"rank_n": kind}, types={"rank_n": "INTEGER"}
+    )
+    q = request(groups=["rank_n"])
+    result = await _parity(db, definition, q)
+    assert result.parent_total == "1"
+    # An unconditional conversion to None would accept this fake zero group.
+    for row in [*result.full_partitions, *result.displayed_rows]:
+        row["members"][0] = row["groups"]["rank_n"] = row["rank_n"] = "__unknown__"
+    result.replay_material.update(parent_digest=_parent_digest(result), partition_digest=digest(result.full_partitions))
+    _reseal(result)
+    with pytest.raises(Refusal) as error:
+        verify_replay_proofs(definition, q, result)
+    assert error.value.code == "replay_proof"
+
+    direct = _definition(db, _op("distinct", "channel", missing="zero"), terms={"channel": kind})
+    ex = await db.executor()
+    for reference in (False, True):
+        with pytest.raises(Refusal) as error:
+            await ex.run(direct, request(groups=["channel"]), force_reference_engine=reference)
+        assert error.value.code in {"reserved_member", "not_numeric", "boolean_type"}
+
+
 @pytest.mark.parametrize("groups", [[], ["region"]])
 async def test_reduction_counts_dates_and_display_are_bound_to_the_receipt(db, groups, monkeypatch):
     await db.execute("UPDATE {orders} SET amount=NULL WHERE k=1")

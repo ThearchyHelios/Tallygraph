@@ -251,10 +251,21 @@ def _check_distinct(graph, op, groups, rows, column, supports, weights):
     require(max(parts, default=0) <= total <= sum(parts, Fraction()),
             "partition_gap", "父去重基数超出分组上下界。")
     if op.measure_term in groups:
+        from . import facts
+
         kind = graph.glossary.terms[op.measure_term].value_kind
+        is_lookup_term = op.measure_term not in graph.binding.facts[op.fact_id].term_columns
+        supplied_unknown_literal = is_lookup_term and kind in {"text", "identity", "code"} and any(
+            edge.from_fact == op.fact_id and op.measure_term in edge.exposed_terms
+            and edge.unmatched_policy == "unknown_member" for edge in graph.binding.relations.values()
+        )
         keys = set()
         for row, value in zip(rows, parts, strict=True):
             raw = row["groups"][op.measure_term]
+            # Undo the display label only for the lookup's missing operand.
+            # Its zero can coincide with a real 0 or False in another group.
+            if is_lookup_term and not supplied_unknown_literal and raw == facts.UNKNOWN_MEMBER:
+                raw = None
             require(value in (0, 1) and not (value and raw is None and op.missing != "zero"),
                     "partition_gap", "按度量分组的去重基数与分组键不符。")
             if value:
