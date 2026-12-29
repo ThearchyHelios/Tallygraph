@@ -1,0 +1,492 @@
+"""Real managed reads through the frozen V2 contracts, including exact differential checks."""
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import time
+from datetime import date
+from decimal import Decimal
+from fractions import Fraction
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+import sqlglot
+from pydantic import ValidationError
+from sqlglot import exp
+
+from app.data import table_versions
+from app.tally.contracts import Refusal, digest
+from app.tally.tse import database
+from app.tally.tse.executor_v2 import PlanExecutor, execute_request
+from app.tally.tse.planner_v2 import build_logical_plan
+from app.tally.tse.pushdown import compile_physical_plan
+from app.tally.v2_contracts import (
+    AggregateNode, AlignNode, DefinitionGraph, ExecutionRequestV2, FilterNode, NumericPolicy,
+    PlanExecutor as PlanProtocol, PredicateExpr, TypedParam,
+)
+
+FRIDAY = "2026-01-02"
+PERIOD = dict(start=FRIDAY, end="2026-01-03")
+ACTOR = SimpleNamespace(role="user", username="finance", groups=())
+FACTS = [
+    (1, "EAST", "ONLINE", "PAID", 50, 1),
+    (2, "EAST", "STORE", "PAID", 25, 1),
+    (3, "WEST", "ONLINE", "PAID", 10, 1),
+    (4, "WEST", None, "PAID", 15, 1),
+    (5, "WEST", "ONLINE", "VOID", 999, 1),
+    (6, "WEST", "ONLINE", "PAID", 101, 2),
+]
+CONTROL = dict(source_id="sales", fact_id="orders", control_table="totals", control_day_column="d",
+               control_count_column="n")
+WATERMARK = dict(source_id="sales", fact_id="orders", table="batches", watermark_column="watermark",
+                 watermark_closed_at_col="closed_at", max_lateness_minutes=60)
+
+
+def leaf(term, op, *values):
+    return dict(op="leaf", leaf=dict(term_id=term, op=op, values=list(values)))
+
+
+def request(**changes):
+    return ExecutionRequestV2.model_validate(dict(
+        release_id="rr", period=PERIOD, groups=["region"], requested_assurance="L2",
+        scope_filters=leaf("tenant", "eq", 1), display=dict(filters=[dict(dimension="region", members=["EAST"])]),
+    ) | changes)
+
+
+def graph(*, controls=(CONTROL,), roster=None, numeric=None, draft=False, joins=False):
+    terms = {"day": ("date", "date"), "id": ("identity", "identity"), "region": ("dimension", "code"),
+             "channel": ("attribute", "code"), "status": ("attribute", "text"), "amount": ("measure", "number"),
+             "tenant": ("attribute", "number")}
+    fields = {k: k for k in terms}
+    relations = {}
+    if joins:
+        del fields["region"]
+        relations["location"] = dict(edge_id="location", from_fact="orders", to_source_id="sales",
+                                     to_table="locations", role="location", join_keys=[("region", "code")],
+                                     exposed_terms={"region": "name"})
+    operand = dict(fact_id="orders", measure_term="amount", unit="CNY")
+    return DefinitionGraph.model_validate(dict(
+        lifecycle="draft_explore" if draft else "published", object_id="online", name="Share", owner="finance",
+        glossary=dict(terms={k: dict(term_id=k, display_name=k, kind=kind, value_kind=value_kind)
+                             for k, (kind, value_kind) in terms.items()}),
+        evaluation_scope=dict(population=leaf("status", "eq", "PAID"), calendar_zone="UTC"),
+        facts={"orders": dict(fact_id="orders", label="Orders", grain_terms=["id"], day_term="day",
+                              population=leaf("tenant", "gt", "0"))},
+        operands={"num": dict(**operand, operand_id="num", label="Online", where=dict(op="all", children=[
+            dict(op="not", children=[leaf("channel", "eq", "STORE")]), leaf("amount", "gt", "0.00")])),
+                  "den": dict(**operand, operand_id="den", label="Total")},
+        formulas={"ratio": dict(node_id="ratio", label="Ratio", op="divide", inputs=["num", "den"])},
+        output="ratio", display_format="percent", policy=dict(ratio=["num", "den"], compare="percentage_points"),
+        numeric=numeric or {}, assurance=dict(minimum_publish_level="L3" if roster else "L2",
+                                             batch_controls=list(controls), roster=roster),
+        binding=dict(calendar=dict(zone="UTC"), relations=relations, facts={
+            "orders": dict(fact_id="orders", source_id="sales", table="orders", day_column="day", term_columns=fields)
+        })))
+
+
+def source(tmp_path, *, rows=FACTS, data_type="INTEGER"):
+    path = tmp_path / "sales.db"
+    with sqlite3.connect(path) as db:
+        db.execute(f"CREATE TABLE orders (day DATE, id INTEGER, region TEXT, channel TEXT, status TEXT, "
+                   f"amount {data_type}, tenant INTEGER)")
+        db.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?, ?)", [(FRIDAY, *row) for row in rows])
+        db.execute("CREATE TABLE totals(d DATE, n INTEGER)")
+        db.executemany("INSERT INTO totals VALUES (?, ?)", [(FRIDAY, len(rows)), ("2026-01-03", 0), ("2026-01-04", 0)])
+        db.executescript("""
+            CREATE TABLE batches(watermark TEXT, closed_at TEXT);
+            INSERT INTO batches VALUES ('2026-01-03T00:00:00Z', '2026-01-03T01:00:00Z');
+            CREATE TABLE locations(code TEXT, name TEXT);
+            INSERT INTO locations VALUES ('EAST', 'EAST'), ('WEST', 'WEST');
+        """)
+    db.close()
+    return table_versions.SourceView(id="sales", name="Sales", origin="manual", database=str(path), immutable=False)
+
+
+def independent(tmp_path, ids=range(1, 7)):
+    path = tmp_path / "obligations.db"
+    keys = [(FRIDAY, str(i)) for i in ids]
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE roster(d DATE, k TEXT)")
+        db.executemany("INSERT INTO roster VALUES (?,?)", keys)
+    db.close()
+    ref = dict(source_id="expected", table="roster", snapshot_id="snap-01", day_column="d", key_columns=["k"],
+               fact_id="orders", content_digest=digest(sorted(keys)), independent_attested=True)
+    snapshot = table_versions.SourceView(id="expected", name="Roster", database=str(path), snapshot_id="snap-01",
+                                         expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    return ref, snapshot
+
+
+def executor(*sources):
+    return PlanExecutor({s.id: s for s in sources}, principal=ACTOR)
+
+
+def equal(left, right):
+    assert left.replay_material["decision"]["engine"] == "sql_pushdown"
+    assert right.replay_material["decision"]["engine"] == "python_exact_ref"
+    for key in ("parent_total", "parent_operands", "full_partitions", "displayed_rows", "hidden_net", "assurance"):
+        assert getattr(left, key) == getattr(right, key)
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", "postgres", "mysql", "oracle"])
+def test_all_values_are_bound_including_negation_and_join(dialect):
+    definition = graph(joins=True)
+    poison = " x' OR 1=1 ; -- "
+    req = request(scope_filters=leaf("status", "not_in", poison, "abc"))
+    logical = build_logical_plan(definition, req, release_fingerprint="a" * 32)
+    assert [n.kind for n in logical.nodes.values()] == [
+        "scan", "join", "filter", "aggregate", "formula_eval", "assurance_check", "display_project"]
+    population = next(n for n in logical.nodes.values() if isinstance(n, FilterNode))
+    assert population.stage == "population"
+    assert population.predicate.children == [definition.evaluation_scope.population,
+                                            definition.facts["orders"].population, req.scope_filters]
+    agg, = [n for n in logical.nodes.values() if isinstance(n, AggregateNode)]
+    assert agg.retain_parent_total and [a.filter_expr for a in agg.accumulators] == [definition.operands["num"].where, None]
+    plan = compile_physical_plan(definition, logical, dialect=dialect, actor_domain="u", source_pins={"sales": "v"})
+    assert plan.decision.sql_three_valued_guard and plan.decision.row_limit_mode == "unbounded_pushdown"
+    statement, = plan.statements
+    parsed = sqlglot.parse_one(statement.sql, read=dialect)
+    assert not list(parsed.find_all(exp.Literal))
+    assert {p.name for p in parsed.find_all(exp.Placeholder)} == {p.name for p in statement.params}
+    assert all(isinstance(p, TypedParam) for p in statement.params)
+    assert {poison, "abc", "STORE", "PAID", FRIDAY, PERIOD["end"], "0.00"} <= {p.value for p in statement.params}
+    assert not any(s in statement.sql for s in (poison, "abc", "STORE", "PAID", FRIDAY))
+    assert all(parsed.find(cls) for cls in (exp.Group, exp.Count, exp.Sum, exp.Join, exp.Where, exp.Case))
+    assert set(statement.node_ids) == set(plan.decision.pushed_node_ids)
+
+
+@pytest.mark.parametrize("joins", [False, True])
+async def test_real_ratio_full_partition_hidden_net_and_null_under_not(tmp_path, joins):
+    ex = executor(source(tmp_path))
+    assert isinstance(ex, PlanProtocol)
+    definition, req = graph(joins=joins), request()
+    result = await ex.run(definition, req)
+    equal(result, await ex.run(definition, req, force_reference_engine=True))
+    assert Fraction(result.parent_total) == Fraction(3, 5)
+    assert result.parent_operands == {"num": "60", "den": "100"}
+    assert [r["value"] for r in result.full_partitions] == ["2/3", "2/5"]
+    assert [r["region"] for r in result.displayed_rows] == ["EAST"]
+    assert result.hidden_net["masked_members"] == 1 and result.hidden_net["contribution_pp"] == "10"
+    assert result.hidden_net["operands"] == result.full_partitions[1]["operands"] == {"num": "10", "den": "25"}
+    assert sum(Fraction(r["contribution"]) for r in result.full_partitions) == Fraction(result.parent_total)
+    assert result.assurance.achieved_level == "L2" and result.assurance.control_digest
+    assert result.assurance.trust_label.startswith("L2") and result.assurance.claim_limits
+    assert result.replay_material["aggregate_rows"] == 3
+
+
+async def test_500k_real_rows_are_aggregated_in_sql_and_match_exact_reference(tmp_path):
+    sales = source(tmp_path, rows=[])
+    with sqlite3.connect(sales.database) as db:
+        db.executescript("""
+            WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<500000)
+            INSERT INTO orders SELECT '2026-01-02', i, CASE WHEN i%2=0 THEN 'EAST' ELSE 'WEST' END,
+                CASE WHEN i%4=0 THEN 'ONLINE' ELSE 'STORE' END, 'PAID', 2, 1 FROM ids;
+            UPDATE totals SET n=500000 WHERE d='2026-01-02';
+        """)
+    ex, definition, req = executor(sales), graph(), request()
+    started = time.perf_counter()
+    result = await ex.run(definition, req)
+    elapsed = time.perf_counter() - started
+    print(f"500k SQLite pushdown with daily controls and uniqueness: {elapsed:.3f}s")
+    assert elapsed < 5
+    assert result.replay_material["parent_support"] == {"orders": 500000}
+    assert result.replay_material["aggregate_rows"] == 3
+    assert result.replay_material["decision"]["row_limit_mode"] == "unbounded_pushdown"
+    assert result.parent_operands == {"num": "250000", "den": "1000000"} and result.parent_total == "1/4"
+    equal(result, await ex.run(definition, req, force_reference_engine=True))
+
+
+@pytest.mark.parametrize("rounding,expected", [("HALF_EVEN", "0.1234"), ("HALF_UP", "0.1235")])
+async def test_real_column_quantized_once_before_predicate(tmp_path, rounding, expected):
+    sales = source(tmp_path, rows=[(1, "EAST", "ONLINE", "PAID", 0.12345, 1)], data_type="REAL")
+    ex = executor(sales)
+    for ref in (False, True):
+        with pytest.raises(Refusal) as err:
+            await ex.run(graph(), request(), force_reference_engine=ref)
+        assert err.value.code == "binary_precision"  # live metadata, even if physical_types was omitted
+    policy = NumericPolicy(mode="bounded_decimal", decimal_scale=4, rounding=rounding)
+    definition = graph(numeric=policy)
+    definition.operands["num"].where = PredicateExpr.model_validate(leaf("amount", "gt", "0.12344"))
+    result = await ex.run(definition, request())
+    equal(result, await ex.run(definition, request(), force_reference_engine=True))
+    assert Fraction(result.parent_operands["den"]) == Decimal(expected)
+    assert result.parent_total == ("1" if rounding == "HALF_UP" else "0")
+    assert result.assurance.numeric_mode == "bounded_decimal"
+    with pytest.raises(ValidationError):
+        PredicateExpr.model_validate(leaf("amount", "gt", 0.12345))
+
+
+async def test_l1_explore_only_and_l2_closed_watermark(tmp_path):
+    sales = source(tmp_path)
+    ex = executor(sales)
+    draft = graph(controls=[], draft=True)
+    one = await ex.run(draft, request(requested_assurance="L1"))
+    assert one.assurance.achieved_level == "L1" and one.assurance.claim_limits
+    with pytest.raises(Refusal, match="探索"):
+        await ex.run(draft, request(purpose="report", requested_assurance="L1"))
+    with pytest.raises(Refusal, match="完整度"):
+        await ex.run(draft, request())
+    two = await ex.run(graph(controls=[WATERMARK]), request())
+    assert two.assurance.achieved_level == "L2" and two.assurance.control_digest
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE batches SET closed_at='2026-01-03T00:59:59.999999999Z'")
+    with pytest.raises(Refusal, match="水位"):
+        await ex.run(graph(controls=[WATERMARK]), request())
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE totals SET n=4 WHERE d=?", (FRIDAY,))
+    with pytest.raises(Refusal, match="逐日"):
+        await ex.run(graph(), request())  # compares six raw keys, not the four selected by P
+
+
+async def test_independent_roster_weekend_requires_explicit_zero_obligations(tmp_path):
+    sales = source(tmp_path)
+    ref, snapshot = independent(tmp_path)
+    ex = executor(sales, snapshot)
+    definition = graph(roster=ref)
+    req = request(period=dict(start=FRIDAY, end="2026-01-05"), requested_assurance="L3")
+    result = await ex.run(definition, req)
+    equal(result, await ex.run(definition, req, force_reference_engine=True))
+    assert result.assurance.achieved_level == "L3" and result.assurance.claim_limits
+    assert result.assurance.verified_empty_days == [date(2026, 1, 3), date(2026, 1, 4)]
+    assert not result.assurance.missing_days
+    assert table_versions.tally_v2_snapshots(definition.wire()) == {"snap-01"}
+    for changed in (graph(roster=ref, controls=[]), graph(roster=ref)):
+        if changed.assurance.batch_controls:
+            changed.assurance.allow_empty_days = False
+        with pytest.raises(Refusal) as error:
+            await ex.run(changed, req)
+        assert error.value.details["assurance"]["missing_days"] == ["2026-01-03", "2026-01-04"]
+    with pytest.raises(Refusal, match="摘要"):
+        await ex.run(graph(roster=dict(ref, content_digest="x" * 64)), req)
+
+
+@pytest.mark.parametrize("ids,extra_rows,issue", [
+    ([1, 2, 3, 4, 5, 6, 7], [], "missing_keys_count"),
+    ([1, 2, 3, 4, 6], [], "extra_keys_count"),
+    ([1, 2, 3, 4, 5, 6], [FACTS[4]], "duplicate_keys_count"),
+    ([1, 2, 3, 4, 5, 5, 6], [], "duplicate_keys_count"),
+])
+async def test_l3_checks_both_directions_and_duplicates_before_filters(tmp_path, ids, extra_rows, issue):
+    sales = source(tmp_path, rows=FACTS + extra_rows)
+    ref, snapshot = independent(tmp_path, ids)
+    with pytest.raises(Refusal) as err:
+        await executor(sales, snapshot).run(graph(roster=ref, controls=[]), request(requested_assurance="L3"))
+    assert err.value.code == "population_gap"
+    assert err.value.details["assurance"][issue] == 1
+    assert err.value.details["assurance"]["achieved_level"] != "L3"
+
+
+async def test_two_facts_align_only_after_per_fact_aggregation(tmp_path):
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.executescript("""
+            CREATE TABLE costs(day DATE, id INTEGER, region TEXT, channel TEXT, status TEXT,
+                               amount INTEGER, tenant INTEGER);
+            INSERT INTO costs SELECT * FROM orders WHERE id IN (1, 2, 3);
+            UPDATE costs SET amount=2;
+        """)
+    data = graph(controls=[], draft=True).wire()
+    data["facts"]["costs"] = dict(data["facts"]["orders"], fact_id="costs")
+    data["binding"]["facts"]["costs"] = dict(data["binding"]["facts"]["orders"], fact_id="costs", table="costs")
+    data["operands"]["den"]["fact_id"] = "costs"
+    definition, req = DefinitionGraph.model_validate(data), request(requested_assurance="L1")
+    logical = build_logical_plan(definition, req)
+    align, = [n for n in logical.nodes.values() if isinstance(n, AlignNode)]
+    assert len(align.input_ids) == 2 and all(isinstance(logical.nodes[i], AggregateNode) for i in align.input_ids)
+    ex = executor(sales)
+    result = await ex.run(definition, req)
+    equal(result, await ex.run(definition, req, force_reference_engine=True))
+    assert result.parent_operands == {"num": "60", "den": "6"}
+    assert [row["operands"]["den"] for row in result.full_partitions] == ["4", "2"]
+    assert result.replay_material["parent_support"] == {"orders": 4, "costs": 3}
+
+
+async def test_join_multiplicity_checked_before_population(tmp_path):
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.execute("INSERT INTO locations VALUES ('WEST','EAST')")
+    with pytest.raises(Refusal) as err:
+        await executor(sales).run(graph(joins=True), request())
+    assert err.value.code == "join_fanout"
+
+
+async def test_parameter_or_logical_tampering_cannot_reach_dispatch(tmp_path, monkeypatch):
+    ex = executor(source(tmp_path))
+    definition, req = graph(), request()
+    logical = ex.build_logical_plan(definition, req, release_fingerprint="a" * 32)
+    plan = ex.compile_physical_plan(definition, logical, actor_domain=ex.actor_domain,
+                                    source_pins=ex.source_pins, dialect="sqlite")
+    monkeypatch.setattr("app.data.tally_readonly.batch", lambda *_: pytest.fail("opened connection"))
+    plan.statements[0].params[0].value = "2020-01-01"
+    with pytest.raises(Refusal) as err:
+        await ex.execute(definition, plan)
+    assert err.value.code == "projection_changed"
+    logical.nodes["aggregate_0"].accumulators[0].filter_expr = None
+    with pytest.raises(Refusal) as err:
+        ex.compile_physical_plan(definition, logical, actor_domain=ex.actor_domain,
+                                 source_pins=ex.source_pins, dialect="sqlite")
+    assert err.value.code == "invalid_plan"
+
+
+async def test_sum_min_max_avg_distinct_conditional_counts_and_null_guard(tmp_path):
+    sales = source(tmp_path)
+    data = graph().wire()
+    data["operands"] = {
+        name: dict(operand_id=name, label=name, op=name, fact_id="orders",
+                   measure_term="channel" if name == "distinct" else None if name == "count" else "amount",
+                   missing="skip" if name == "distinct" else "reject",
+                   where=dict(op="not", children=[leaf("channel", "eq", "STORE")]) if name == "count" else None)
+        for name in ("count", "distinct", "sum", "min", "max", "avg")}
+    data.update(formulas=dict(all_ops=dict(node_id="all_ops", label="All", op="add", inputs=list(data["operands"]))),
+                policy={}, output="all_ops")
+    definition = DefinitionGraph.model_validate(data)
+    ex, req = executor(sales), request(display=None)
+    result = await ex.run(definition, req)
+    equal(result, await ex.run(definition, req, force_reference_engine=True))
+    assert result.parent_operands == dict(sum="100", min="10", max="50", avg="25", count="2", distinct="2")
+    assert result.full_partitions[0]["avg"] == "75/2"
+    assert [r["count"] for r in result.full_partitions] == ["1", "1"]
+
+
+async def test_managed_entrypoint_pins_scope_query_budget_and_reference_side(tmp_path):
+    sales = source(tmp_path)
+
+    class Session:
+        async def get(self, model, sid, **kw):
+            assert sid == sales.id
+            return sales
+
+    req = request(period=dict(start="2026-01-04", end="2026-01-05"), reference_period=PERIOD)
+    result = await execute_request(Session(), ACTOR, graph(), req, side="reference")
+    assert result.parent_total == "3/5" and result.replay_material["period"] == PERIOD
+    with pytest.raises(Refusal) as error:
+        await execute_request(Session(), ACTOR, graph(), request(query_budget=1))
+    assert error.value.code == "query_budget"
+    with pytest.raises(Refusal) as error:
+        await execute_request(Session(), ACTOR, graph(), req, source_pins={"sales": "changed"})
+    assert error.value.code == "source_changed"
+
+
+def test_native_wire_types():
+    from datetime import time as clock
+
+    guid = uuid4()
+    assert database._wire(guid, "UUID", "postgres") == str(guid)
+    assert database._wire(123, "INT4", "postgres") == 123
+    assert database._wire(123, "INT8", "postgres") == 123
+    assert database._wire("X ", "BPCHAR", "postgres") == "X "
+    assert database._wire(clock(1, 2, 3), "TIME", "postgres") == "01:02:03"
+
+
+async def test_mysql_view_privileges_checked_as_views_and_sqlite_views_are_opt_in(tmp_path):
+    from app.tally.tse.projection import Relation
+
+    async def reflect(*args):
+        return {"amount": {"type": "INT8"}}
+
+    async def permissions(*args):
+        return [("amount", "select,update", None, "VIEW")]
+
+    conn, mysql = SimpleNamespace(execute=permissions, run_sync=reflect), SimpleNamespace(kind="mysql")
+    await database._metadata(conn, mysql, Relation(None, "orders", {"amount": "INT8"}, True, False, frozenset()),
+                             {"amount"})
+    with pytest.raises(Refusal, match="权限"):
+        await database._metadata(conn, mysql, Relation(None, "orders", {"amount": "INT8"}, False, False, frozenset()),
+                                 {"amount"})
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.execute("CREATE VIEW effective_orders AS SELECT * FROM orders")
+    ex, definition = executor(sales), graph()
+    binding = definition.binding.facts["orders"]
+    binding.table = "effective_orders"
+    assert (await ex.run(definition, request())).parent_total == "3/5"
+    binding.allow_views = False
+    with pytest.raises(Refusal) as denied:
+        await ex.run(definition, request())
+    assert denied.value.code == "view_policy"
+    definition.facts["orders"].revision_mode = "effective_view"
+    binding.effective_view_proof = "upstream reconciled"
+    assert (await ex.run(definition, request())).parent_total == "3/5"
+
+
+async def test_malformed_day_cannot_disappear_outside_p(tmp_path):
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.execute("INSERT INTO orders VALUES ('not-a-day', 7, 'WEST', 'ONLINE', 'VOID', 10, 1)")
+    with pytest.raises(Refusal) as err:
+        await executor(sales).run(graph(), request())
+    assert err.value.code == "bad_business_date"
+
+
+async def test_immutable_roster_pin_digest_rechecked_at_dispatch(tmp_path):
+    sales = source(tmp_path)
+    ref, snapshot = independent(tmp_path)
+    ex = executor(sales, snapshot)
+    with sqlite3.connect(snapshot.database) as db:
+        db.execute("DELETE FROM roster WHERE k='5'")
+    with pytest.raises(Refusal) as failed:
+        await ex.run(graph(roster=ref), request())
+    assert failed.value.code == "snapshot_changed"
+
+
+async def test_empty_day_is_not_a_missing_sum_or_an_implicit_zero(tmp_path):
+    sales = source(tmp_path, rows=[])
+    ref, snapshot = independent(tmp_path, ids=[])
+    definition = graph(roster=ref).wire()
+    definition.update(operands={"den": definition["operands"]["den"]}, policy={}, formulas={}, output="den")
+    definition = DefinitionGraph.model_validate(definition)
+    ex = executor(sales, snapshot)
+    for ref_engine in (True, False):
+        result = await ex.run(definition, request(), force_reference_engine=ref_engine)
+        assert result.parent_total == "0" and not result.full_partitions
+        assert result.assurance.verified_empty_days == [date.fromisoformat(FRIDAY)]
+        assert result.assurance.achieved_level == "L3"
+
+
+async def test_simple_watermark_and_unrelated_batch_cannot_certify_later_mark(tmp_path):
+    sales = source(tmp_path)
+    control = dict(WATERMARK)
+    del control["watermark_closed_at_col"]
+    control["max_lateness_minutes"] = 0
+    ex = executor(sales)
+    assert (await ex.run(graph(controls=[control]), request())).assurance.achieved_level == "L2"
+    with sqlite3.connect(sales.database) as db:
+        db.execute("UPDATE batches SET closed_at=NULL")
+        db.execute("INSERT INTO batches VALUES ('2026-01-02T09:00:00Z','2026-01-03T06:00:00Z')")
+    with pytest.raises(Refusal) as error:
+        await ex.run(graph(controls=[WATERMARK]), request())
+    assert error.value.code == "open_watermark"
+
+
+async def test_latest_rev_and_nanosecond_as_of_before_qualification(tmp_path):
+    sales = source(tmp_path)
+    with sqlite3.connect(sales.database) as db:
+        db.executescript("""
+            ALTER TABLE orders ADD COLUMN revision INTEGER DEFAULT 1;
+            ALTER TABLE orders ADD COLUMN known TEXT DEFAULT '2026-01-02T12:00:00Z';
+            INSERT INTO orders VALUES ('2026-01-02', 1,'EAST','STORE','PAID',30,1,2,'2026-01-02T12:00:00.000000001Z');
+        """)
+    data = graph().wire()
+    data["facts"]["orders"]["revision_mode"] = "latest"
+    data["binding"]["facts"]["orders"].update(known_at_column="known", revision_column="revision")
+    definition, ex = DefinitionGraph.model_validate(data), executor(sales)
+    at_cut = request(as_of="2026-01-02T12:00:00Z")
+    before = await ex.run(definition, at_cut)
+    equal(before, await ex.run(definition, at_cut, force_reference_engine=True))
+    assert before.parent_total == "3/5"
+    after = await ex.run(definition, request())
+    assert after.parent_operands == {"num": "10", "den": "80"}
+
+
+async def test_prompt_and_pins_cannot_bypass_masks_or_scope(tmp_path):
+    sales = source(tmp_path)
+    sales.options["mask_columns"] = ["amount"]
+    with pytest.raises(Refusal) as masked:
+        await executor(sales).run(graph(), request())
+    assert masked.value.code == "masked_input"
+    sales.options.clear()
+    ex = executor(sales)
+    sales.enabled = False
+    with pytest.raises(Refusal) as disabled:
+        await ex.run(graph(), request())
+    assert disabled.value.code == "readonly_unavailable"

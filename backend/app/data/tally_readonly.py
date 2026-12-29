@@ -78,7 +78,9 @@ async def _setup(conn: AsyncConnection, kind: str, deadline: float) -> None:
             await execute(f"SET SESSION max_statement_time = {ms / 1000:.3f}")
         else:
             await execute(f"SET SESSION max_execution_time = {ms}")
-        await execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        # @@session.transaction_read_only reflects session defaults, not a
+        # one-shot START TRANSACTION modifier. This connection is never reused.
+        await execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         await execute("START TRANSACTION READ ONLY")
         settings = await execute(
             "SELECT @@session.tx_read_only, @@session.time_zone, ROUND(@@session.max_statement_time * 1000)"
@@ -140,3 +142,43 @@ async def connection(source: Any, seconds: float) -> AsyncIterator[AsyncConnecti
                     await conn.rollback()
         finally:
             await db.dispose()
+
+
+def dialect(source: Any) -> str:
+    if source.kind in LOCAL:
+        return "sqlite"
+    if source.kind in POSTGRES:
+        return "postgres"
+    if source.kind in MYSQL:
+        return "mysql"
+    if source.kind == "oracle":
+        return "oracle"
+    raise ReadUnavailable
+
+
+class ReadBatch:
+    """Keep proof, schema checks and aggregates on one verified snapshot per source."""
+
+    def __init__(self, conn: AsyncConnection, source: Any, seconds: float):
+        if not claim_read(conn, source, seconds):
+            raise ReadUnavailable
+        self.source = source
+        self.conn = conn
+        self._transaction = conn.get_transaction()
+        self._task = asyncio.current_task()
+
+    def checked_connection(self, source_id: str, provider: str) -> AsyncConnection:
+        conn = self.conn
+        if (source_id != self.source.id or provider != dialect(self.source)
+                or conn.closed or conn.invalidated or not conn.in_transaction()
+                or conn.get_transaction() is not self._transaction or asyncio.current_task() is not self._task):
+            raise ReadUnavailable
+        return conn
+
+
+@asynccontextmanager
+async def batch(source: Any, seconds: float) -> AsyncIterator[ReadBatch]:
+    """Supports resolved upload snapshots and live read-only relational connections."""
+    timeout = min(seconds, engine.query_timeout(source))
+    async with connection(source, timeout) as conn:
+        yield ReadBatch(conn, source, timeout)

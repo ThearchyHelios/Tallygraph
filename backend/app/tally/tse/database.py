@@ -1,9 +1,11 @@
 """Execute a bound projection only after checking live metadata on its read transaction."""
 from __future__ import annotations
 
+import re
 import time
+from uuid import UUID
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time as clock_time, timedelta
 from decimal import Decimal
 
 from sqlalchemy import inspect, text
@@ -14,9 +16,9 @@ from app.data.guard import QueryLimits, SqlRejected
 
 from ..contracts import Period, Refusal, digest, number, require
 from ..tsm.binding import FactBinding
-from ..tsm.predicates import reject_float, storage
+from ..tsm.predicates import reject_float
 from .calendar import locate
-from .projection import Link, Projection, Relation, check_source, columns, compile_bound, policies, verify_schema
+from .projection import Link, Projection, Relation, check_source, columns, compile_bound, policies, storage, verify_schema
 
 
 def _reflect(sync, rel):
@@ -25,7 +27,7 @@ def _reflect(sync, rel):
     return {str(c["name"]): introspect.column_entry(c, sync.dialect) for c in entries}
 
 
-async def _metadata(conn, source, rel: Relation, required: set[str]) -> None:
+async def _metadata(conn, source, rel: Relation, required: set[str], *, numeric=None) -> None:
     """Inspect only bound objects. Failure to read metadata or SELECT privileges is fatal."""
     kind = source.kind
     params = {"schema": rel.schema, "name": rel.name}
@@ -57,8 +59,9 @@ async def _metadata(conn, source, rel: Relation, required: set[str]) -> None:
                 WHERE c.TABLE_SCHEMA=COALESCE(:schema,DATABASE()) AND c.TABLE_NAME=:name
             """), params)
             granted = {col for col, rights, provider, table_type in permissions
-                       if "select" in rights.lower().split(",") and provider == "InnoDB"
-                       and not rel.view and table_type == "BASE TABLE"}
+                       if "select" in {r.strip() for r in rights.lower().split(",")}
+                       and ((rel.view and table_type == "VIEW")
+                            or (not rel.view and provider == "InnoDB" and table_type == "BASE TABLE"))}
         elif kind == "oracle":
             # ALL_TAB_COLUMNS alone can be visible through non-SELECT grants.
             permissions = await conn.execute(text("""
@@ -77,7 +80,8 @@ async def _metadata(conn, source, rel: Relation, required: set[str]) -> None:
     require(required <= live.keys(), "schema_changed", "数据库缺少绑定列。")
     for col in required:
         actual = live[col]["type"]
-        storage(actual)
+        if not (numeric and numeric.mode == "bounded_decimal" and binary_type(actual)):
+            storage(actual)
         declared = "".join(actual.upper().split())
         cached = "".join(rel.types[col].upper().split())
         require((declared == cached or kind in ro.LOCAL and {declared, cached} == {"INT", "INTEGER"})
@@ -85,11 +89,54 @@ async def _metadata(conn, source, rel: Relation, required: set[str]) -> None:
                 "schema_changed", "数据库列类型或标识符已改变，请重新同步并确认绑定。")
 
 
+def binary_type(physical):
+    return isinstance(physical, str) and bool(re.fullmatch(
+        r"(?:FLOAT[48]?|REAL|DOUBLE(?: PRECISION)?|BINARY_FLOAT|BINARY_DOUBLE)"
+        r"(?:\(\d+(?:, *\d+)?\))?(?: UNSIGNED)?", physical.strip(), re.I))
+
+
+def validate_fact_types(builder, types):
+    """Do not rely on lossy implicit native casts for calendar or arithmetic inputs."""
+    binding = builder.binding
+    day = types[binding.day_column]
+    family = storage(day)
+    local = builder.dialect == "sqlite"
+    if binding.day_kind == "business_date":
+        require(family == "date" or local and family == "text", "native_clock", "请使用业务日列。")
+    else:
+        require(family == "timestamp" or local and family == "text"
+                or builder.dialect == "oracle" and family == "date",
+                "native_clock", "发生时刻的物理类型不符。")
+        if not local:
+            physical = day.upper()
+            zoned = (builder.dialect == "mysql" and physical.startswith("TIMESTAMP")
+                     or builder.dialect == "postgres" and
+                     ("WITH TIME ZONE" in physical or physical.startswith("TIMESTAMPTZ")))
+            require(zoned == (binding.day_kind == "instant"), "native_clock", "时间戳与已批准的转换方式不符。")
+    for t in builder.branch.scan.projected_terms:
+        col = binding.term_columns[t]
+        kind = builder.graph.glossary.terms[t].value_kind
+        if binary_type(types[col]):
+            require(kind == "number" and builder.graph.numeric.mode == "bounded_decimal",
+                    "binary_precision", "只有绑定精度的计量值允许二进制浮点列。")
+        elif kind == "number":
+            family = storage(types[col])
+            require(family == "number" or family == "text" and (local or col in binding.physical_types),
+                    "physical_type", "精确数值文本需要显式类型绑定。")
+
+
 def _wire(value, physical, kind):
     if value is None:
         return None
     reject_float(value)
     family = storage(physical)
+    if physical.upper() == "UUID" and isinstance(value, UUID):
+        return str(value)
+    if family == "text" and physical.upper().startswith("TIME") and isinstance(value, clock_time):
+        return value.isoformat()
+    if kind in ro.MYSQL and physical.upper().startswith("TIME") and isinstance(value, timedelta):
+        require(timedelta(0) <= value < timedelta(days=1), "physical_type", "TIME 不是一天内的时刻。")
+        return (datetime.min + value).time().isoformat()
     if family == "number":
         require(type(value) in (int, Decimal), "physical_type", "要求精确整数或十进制驱动值。")
         number(value)
@@ -193,3 +240,114 @@ async def execute(source, branches, periods, principal, limits: QueryLimits, exp
         raise Refusal("snapshot_changed", "快照完整性核验失败。") from None
     except Exception:
         raise Refusal("read_unavailable", "无法完成严格只读事务、元数据检查或完整查询，未改用其他路径。") from None
+
+
+async def verify_table(batch, table, required, *, declared=None, numeric=None, allow_views=False,
+                       require_view=False):
+    """Validate every physical input (including proof tables) on the consumption transaction."""
+    from app.data.names import name_key
+    from .pushdown import split_table
+
+    source = batch.source
+    conn = batch.checked_connection(source.id, ro.dialect(source))
+    schema, name = split_table(table)
+    masked = {name_key(c.split(".")[-1]) for c in engine.masked_columns(source.options)}
+    require(required and not any(name_key(c) in masked for c in required),
+            "masked_input", "不允许读取受保护的字段。", status=403)
+    cache = getattr(source, "schema_cache", None) or {}
+    if cache or source.kind not in ro.LOCAL:
+        from app.data import catalog
+        key = catalog.resolve_table_name(cache, table)
+        entry = (cache.get("tables") or {}).get(key)
+        require(entry and not cache.get("failed"), "table_missing", "请同步结构并核对绑定。")
+        namespace = entry.get("schema") or key.rpartition(".")[0] or None
+        require(key.split(".")[-1] == name and (not schema or namespace == schema)
+                and (schema or not namespace or namespace == "main" or key == table),
+                "table_mismatch", "来源命名空间不一致。")
+        entries = entry["columns"]
+        types = {c["name"]: c.get("type") for c in entries}
+        rel = Relation(schema, name, types, bool(entry.get("is_view")), bool(entry.get("quote_name")),
+                       frozenset(c["name"] for c in entries if c.get("quote_name")))
+        require(required <= types.keys(), "schema_changed", "绑定字段已改变。")
+        await _metadata(conn, source, rel, required, numeric=numeric)
+    else:
+        require(schema in {None, "main"}, "table_mismatch", "只允许读取主库中的表。")
+        obj = (await conn.execute(text("SELECT type FROM main.sqlite_schema WHERE name=:name"),
+                                  {"name": name})).scalar_one_or_none()
+        require(obj in {"table", "view"}, "table_missing", "未找到事实表或视图。")
+        rows = await conn.execute(text("SELECT name, type FROM pragma_table_xinfo(:name, 'main')"),
+                                  {"name": name})
+        types = dict(rows.all())
+        rel = Relation(schema, name, types, obj == "view", False, frozenset())
+        require(required <= types.keys(), "schema_changed", "缺少绑定字段。")
+    require((allow_views or not rel.view) and (not require_view or rel.view),
+            "view_policy", "表与视图授权或已生效证明不一致。")
+    for col in required:
+        actual = types[col]
+        if not (numeric and numeric.mode == "bounded_decimal" and binary_type(actual)):
+            storage(actual)
+        expected = (declared or {}).get(col)
+        if expected:
+            require(_normalized(expected) == _normalized(actual), "schema_changed", "绑定字段类型已改变。")
+    return types
+
+
+def _normalized(t):
+    t = "".join(t.upper().split())
+    return {"INT": "INTEGER", "INT4": "INTEGER", "INT8": "BIGINT",
+            "FLOAT8": "DOUBLEPRECISION", "DOUBLE": "DOUBLEPRECISION"}.get(t, t)
+
+
+async def register_v2_functions(batch, graph):
+    """Connection-local deterministic SQLite functions. No database state is changed."""
+    from functools import lru_cache
+    from .aggregate import ingest_numeric
+    from .calendar import cut, instant_key
+
+    conn = batch.checked_connection(batch.source.id, "sqlite")
+    driver = await engine._driver(conn)
+    scale = 10 ** (graph.numeric.decimal_scale or 0)
+    cal = graph.binding.calendar
+    failures = []
+
+    def numeric(raw):
+        if type(raw) is int:
+            return raw * scale
+        value = ingest_numeric(raw, graph.numeric) * scale
+        require(value.denominator == 1, "numeric_precision", "请为精确小数文本绑定列类型。")
+        return value.numerator
+
+    def compare(value, literal):
+        right = number(literal) * scale
+        return int(value > right) - int(value < right)
+
+    def boolean(raw):
+        require(raw in (0, 1, "true", "false"), "boolean_type", "布尔字段的取值不合法。")
+        return int(raw in (1, "true"))
+
+    def closure(raw):
+        if isinstance(raw, str) and len(raw) == 10:
+            day = locate(raw, "business_date", cal)[0]
+            raw = cut(day + timedelta(days=1), cal)
+        return instant_key(raw, cal)
+
+    def nullable(fn):
+        def call(*args):
+            if None in args:
+                return None
+            try:
+                return fn(*args)
+            except Refusal as exc:
+                failures.append(exc)
+                raise
+        return lru_cache(maxsize=2048, typed=True)(call)
+
+    for name, size, function in (
+        ("tg_num", 1, numeric), ("tg_cmp", 2, compare), ("tg_bool", 1, boolean),
+        ("tg_instant", 1, lambda raw: locate(raw, "instant", cal)[0].isoformat()),
+        ("tg_local_time", 1, lambda raw: locate(raw, "local_time", cal)[0].isoformat()),
+        ("tg_known", 1, lambda raw: instant_key(raw, cal, offset=True)),
+        ("tg_closure", 1, closure),
+    ):
+        await driver.create_function(name, size, nullable(function), deterministic=True)
+    return failures

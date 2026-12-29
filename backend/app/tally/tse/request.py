@@ -99,3 +99,45 @@ def obligations(d, q):
             "query": scope(q), "roles": {f.dimension: d.program.roles.get(f.dimension) for f in q.filters},
             "types": {k: v.wire() for k, v in d.program.domains.items()},
             "inputs": {k: v.wire() for k, v in d.program.rule.inputs().items()}}
+
+
+def predicate_v2(expr, glossary):
+    """Bind exact literals once, then reuse TSM's three-valued tree interpreter."""
+    import operator
+
+    from ..contracts import number
+    from ..tsm.predicates import evaluate
+
+    leaves = []
+    compare = {"gt": operator.gt, "ge": operator.ge, "lt": operator.lt, "le": operator.le}
+
+    def lower(node):
+        if node.op == "not":
+            return {"not": lower(node.children[0])}
+        if node.op != "leaf":
+            return {node.op: [lower(c) for c in node.children]}
+        atom = node.leaf
+        numeric = glossary.terms[atom.term_id].value_kind == "number"
+        values = tuple(number(v) if numeric else v for v in atom.values)
+        leaves.append((atom.term_id, atom.op, values))
+        return len(leaves) - 1
+
+    logic = lower(expr) if expr else None
+
+    def matches(row):
+        def read(index):
+            term, op, values = leaves[index]
+            raw = row[term]
+            if op == "present":
+                return raw is not None
+            if op == "is_null":
+                return raw is None
+            if raw is None:
+                return None
+            if op in compare:
+                return compare[op](raw, values[0])
+            return (raw in values) == (op in {"eq", "in"})
+
+        return evaluate(logic, read) is True
+
+    return matches

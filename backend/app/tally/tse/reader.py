@@ -224,3 +224,19 @@ async def read(session: AsyncSession, links: dict[str, Link], vector: Json, prin
                          "columns": result.columns, "content": digest(result.rows), "layout": receipt_layout,
                          "windows": _windows(branches, rows, periods)})
     return rows, receipts
+
+
+class V2Dispatch:
+    """Meter business statements, including proof inputs, without buffering detail results."""
+
+    def __init__(self, batches, query_budget):
+        self.batches = batches
+        self.query_budget = query_budget
+        self.reads = []
+        self.raw_counts = {}
+
+    def stream(self, statement):
+        require(len(self.reads) < self.query_budget, "query_budget", "核验与计算超过查询预算。")
+        self.reads.append({"source_id": statement.source_id, "nodes": statement.node_ids,
+                           "statement_digest": statement.statement_digest})
+        return engine.stream_tally_query(self.batches[statement.source_id], statement)

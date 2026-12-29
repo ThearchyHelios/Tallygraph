@@ -128,3 +128,29 @@ def materialize(model: ModelRevision, fact_id: str, link: FactBinding, records: 
                                         g: labels[g][members[g]] for g in groups},
                                     "coordinate": [item["query_id"], item["index"]]})
     return collected
+
+
+def normalized_value(value, kind, numeric):
+    """Reference ingest is deliberately independent of SQL comparisons and aggregation."""
+    from .aggregate import ingest_numeric
+
+    if value is None:
+        return None
+    if kind == "number":
+        return ingest_numeric(value, numeric)
+    pred.reject_float(value)
+    if kind == "boolean":
+        require(value in (True, False, "true", "false"), "boolean_type", "无效的布尔值。")
+        return value in (True, "true")
+    if kind == "date":
+        try:
+            require(type(value) is date or type(value) is str and date.fromisoformat(value).isoformat() == value,
+                    "bad_business_date", "业务日须使用日期。")
+        except ValueError:
+            raise Refusal("bad_business_date", "业务日须使用日期。") from None
+    return str(value)
+
+
+def group_key(values):
+    require(all(v is not None and str(v).strip() for v in values), "missing_role", "分组成员缺失。")
+    return tuple(str(v).lower() if type(v) is bool else str(v) for v in values)

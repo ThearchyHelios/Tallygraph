@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC
+import re
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -12,11 +13,24 @@ from app.data.sql_identifiers import _format_col_ref, _format_table_ref
 
 from ..contracts import Json, Period, Refusal, digest, require
 from ..tsm.binding import Column, DayBinding, EvidenceBinding, FactBinding
-from ..tsm.predicates import check_clock, storage
+from ..tsm.predicates import check_clock, storage as semantic_storage
 from .calendar import cut, resolve
 
 Link = FactBinding | EvidenceBinding
 _identifier = TypeAdapter(Column)
+
+
+def storage(physical):
+    """Driver aliases absent from older semantic declarations. TIME is never a date."""
+    if isinstance(physical, str):
+        spec = " ".join(physical.upper().split())
+        if spec in {"INT2", "INT4", "INT8"}:
+            return "number"
+        if re.fullmatch(r"TIMESTAMP\([7-9]\)(?: WITH(?:OUT)? TIME ZONE)?", spec):
+            return "timestamp"
+        if re.fullmatch(r"UUID|BPCHAR(?:\(\d+\))?|TIME(?:\([0-9]\))?(?: WITH(?:OUT)? TIME ZONE)?", spec):
+            return "text"
+    return semantic_storage(physical)
 
 
 def columns(link: Link) -> list[str]:

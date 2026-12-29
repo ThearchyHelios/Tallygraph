@@ -9,8 +9,21 @@ from ..contracts import Constraint, Json, Period, condition, digest, require
 from .request import Request, tree
 from ..tsm.binding import Definition, Tables, Workflow
 from ..tsm.predicates import conjunction, literals, member_filter
+from ..v2_contracts.tsm_ir import DefinitionGraph
 from .materials import negotiate
 from .calendar import resolve
+
+
+def v2_source_requirements(graph: DefinitionGraph) -> dict[str, str | None]:
+    """The host must authorize and pin proof sources as well as the facts they attest."""
+    pins = {}
+    bindings = [graph.binding.facts[fid] for fid in graph.facts]
+    for ref in [*bindings, *graph.assurance.effective_rosters(), *graph.assurance.batch_controls]:
+        fixed = getattr(ref, "snapshot_id", None)
+        if fixed and pins.get(ref.source_id):
+            require(pins[ref.source_id] == fixed, "version_conflict", "同一来源不能混用不同快照。")
+        pins[ref.source_id] = fixed or pins.get(ref.source_id)
+    return pins
 
 
 def scope(filters: list[Constraint]) -> list[Json]:

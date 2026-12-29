@@ -21,9 +21,10 @@ def localize(t: datetime, cal: Calendar) -> datetime:
     return local
 
 
-# A datetime parser alone accepts a date at midnight and silently truncates sub-microseconds.
+# Calendar cuts have microsecond resolution. Floor (never round up) the fractional
+# tail so that 23:59:59.999999999 stays on the correct side of a business cut.
 _ISO_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}"
-                       r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?")
+                       r"(?::[0-9]{2}(?:\.[0-9]{1,9})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?")
 
 
 def instant(value: Any, cal: Calendar, *, kind: TimeKind | None = None, offset: bool = False) -> datetime:
@@ -32,8 +33,8 @@ def instant(value: Any, cal: Calendar, *, kind: TimeKind | None = None, offset: 
             t = value
         else:
             require(isinstance(value, str) and _ISO_TIME.fullmatch(value) and not value.endswith("-00:00"),
-                    "bad_instant", "发生时刻须有完整日期和时间，精度最多为微秒。")
-            t = datetime.fromisoformat(value)
+                    "bad_instant", "发生时刻须有完整日期和时间，精度最多为纳秒。")
+            t = datetime.fromisoformat(re.sub(r"(\.\d{6})\d{1,3}", r"\1", value))
         require(not (offset or kind == "instant") or t.utcoffset() is not None,
                 "offset_required", "实际时刻列缺少时区偏移。")
         require(kind != "local_time" or t.tzinfo is None,
@@ -45,6 +46,14 @@ def instant(value: Any, cal: Calendar, *, kind: TimeKind | None = None, offset: 
 
 def cut(day: date, cal: Calendar) -> datetime:
     return localize(datetime.combine(day, cal.exceptions.get(day, cal.cutoff)), cal)
+
+
+def instant_key(value: Any, cal: Calendar, *, offset=False) -> str:
+    """Fixed-width UTC for SQLite comparisons at a knowledge/closure boundary."""
+    at = instant(value, cal, offset=offset)
+    fraction = re.search(r"\.(\d{1,9})", value) if isinstance(value, str) else None
+    nanos = fraction[1].ljust(9, "0")[6:] if fraction else "000"
+    return at.replace(tzinfo=None).isoformat(timespec="microseconds") + nanos + "Z"
 
 
 def resolve(period: Period, cal: Calendar) -> Json:

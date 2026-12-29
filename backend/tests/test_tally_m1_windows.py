@@ -276,3 +276,12 @@ async def test_changed_plan_is_rejected_before_connection(read_inputs, monkeypat
     with pytest.raises(Refusal) as error:
         await database.execute(*read_inputs[:-1], "different")
     assert error.value.code == "projection_changed"
+
+
+def test_nanosecond_floor_does_not_cross_midnight_or_discard_offset():
+    cal = Calendar(zone="Asia/Shanghai")
+    day, at = calendar.locate("2026-01-02T15:59:59.999999999Z", "instant", cal)
+    assert day == date(2026, 1, 2) and at.microsecond == 999999
+    assert calendar.locate("2026-01-03T00:00:00.000000001+08:00", "instant", cal)[0] == date(2026, 1, 3)
+    with pytest.raises(Refusal, match="纳秒"):
+        calendar.locate("2026-01-03T00:00:00.0000000001Z", "instant", cal)

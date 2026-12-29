@@ -123,7 +123,10 @@ def _control_total(batch, records, members, window):
         require(amount is not None and amount >= 0 and amount == int(amount) and key not in counts,
                 "invalid_control", "控制表每天应有唯一非负整数。")
         counts[key] = int(amount)
+    from .assurance import classify_days
+    verified, missing = classify_days(dates, observed, counts, allow_empty_days=True)
     return dict(snapshot=batch.snapshot_id, table=batch.table, day=day, count=total,
+                verified_empty_days=sorted(verified), missing_days=sorted(missing),
                 days=len(dates), received=len(counts), control=digest(counts),
                 matched=counts.keys() == dates and all(counts[k] == observed[k] for k in dates))
 
