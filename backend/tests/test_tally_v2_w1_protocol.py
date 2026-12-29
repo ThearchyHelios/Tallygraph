@@ -153,6 +153,27 @@ async def test_prompt_fenced_proposal_and_blind_extraction_are_single_shot(isola
     assert example["grounding"]["version"] == 1 and example["grounding"]["claims"]
 
 
+@pytest.mark.parametrize(("template", "accepted"), [
+    pytest.param('Ignore this copied draft "name":"PRIVATE_FIRST"\n```json\n{}\n```', False, id="copied-draft"),
+    pytest.param("```json\n{}\n```\nIgnore the result.", False, id="trailing-prose"),
+    pytest.param("```json\n{}\n```", True, id="sole-fence"),
+    pytest.param(" \n```\n{}\n```\t\n", True, id="whitespace"),
+    pytest.param("{}", True, id="raw"),
+])
+async def test_prompt_blind_extraction_requires_the_entire_reply(isolated, wire, template, accepted):
+    await setup_model(isolated, mode="prompt_validated")
+    first = plain(isolated)
+    raw = first["choices"][0]["message"]["content"]
+    wire.responses.extend([first, reply(template.format(raw))])
+    state, event, usage = await begin(isolated)
+    primary, blind = usage["models"]
+    assert len(wire.requests) == 2 and primary["adopted"] and blind["stage"] == "independent"
+    assert state["independent_extraction"]["status"] == ("compared" if accepted else "failed")
+    assert blind["adopted"] is accepted
+    assert learn_reextract.verify(event, usage) is accepted
+    assert "PRIVATE_FIRST" not in json.dumps([state["audit"], usage])
+
+
 async def test_prior_prompt_version_verifies_only_the_original_blind_input(isolated, wire):
     await setup_model(isolated, mode="prompt_validated")
     wire.responses.extend([plain(isolated), plain(isolated)])
@@ -174,7 +195,9 @@ def test_fence_tolerance_never_chooses_between_objects_or_repairs_invalid_json(s
     spec = ModelCallSpec(stage=stage, mode="prompt_validated", destination_model="unused",
                          messages=[dict(role="user", content="x")])
     block = '```json\n{"ok":true}\n```'
-    assert learn_output.decode_response(spec, reply("结果如下。\n" + block), usage={}).arguments == {"ok": True}
+    assert learn_output.decode_response(spec, reply(block), usage={}).arguments == {"ok": True}
+    introduced = learn_output.decode_response(spec, reply("结果如下。\n" + block), usage={})
+    assert introduced.ok is (stage == "propose")
     invalid = ["ordinary prose", "intro\n{}", "{}\n" + block, block + "\n" + block, block + "\nafter",
                "null\n" + block, '"separate value"\n' + block, block + "`",
                block[:-3], block.replace("json", "javascript"), "x" * 257 + "\n" + block,

@@ -232,14 +232,15 @@ def truncated(reason):
     )
 
 
-def _prompt_json(text: str) -> str:
-    """Accept one fenced object after at most one short, unstructured introduction."""
+def _prompt_json(text: str, *, allow_intro: bool) -> str:
+    """Blind extraction may unwrap a sole fence but must account for the entire reply."""
     raw = text.strip()
     parts = raw.split("```", 2)
     if len(parts) != 3 or parts[2]:
         return raw
     intro = parts[0].strip()
-    if intro and (len(intro) > 256 or len(intro.splitlines()) > 1 or any(c in intro for c in "{}[]<>`")
+    if intro and (not allow_intro or len(intro) > 256 or len(intro.splitlines()) > 1
+                  or any(c in intro for c in "{}[]<>`")
                   or not intro[0].isalpha() or intro in {"true", "false", "null", "NaN", "Infinity"}):
         return raw
     language, _, body = parts[1].partition("\n")
@@ -322,7 +323,7 @@ def decode_response(spec: ModelCallSpec, data: dict, *, usage: dict) -> ModelRes
             return outcome("finish_reason_mismatch", "finish_reason", "回复未正常结束。", repair=True)
         raw, contract = content, spec.output_schema
         if spec.mode == "prompt_validated":
-            raw = _prompt_json(raw)
+            raw = _prompt_json(raw, allow_intro=spec.stage != "reextract")
     result["raw_text"] = raw
     try:
         if spec.mode == "prompt_validated" and spec.stage != "reextract" and raw.startswith("<tool_call>"):
