@@ -7,12 +7,15 @@ from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 import pytest
 
+from app.db.base import new_id
+from app.db.models_tally import TallyHead, TallyRelease
 from app.tally.contracts import Refusal, digest
 from app.tally.host import (
-    active_learning, agent, learn_coverage, learn_inventory, learn_output, learn_reextract, learning,
+    access, active_learning, agent, governance, learn_coverage, learn_inventory, learn_output, learn_reextract, learning,
     learning_checks, learning_turn,
 )
 from app.tally.tsm.knowledge import Proposal, PublishedMetric, semantic_projection
+from app.tally.v2_contracts import DefinitionGraph
 from tests import test_tally_p2_host_bitemporal_ui as host
 from tests.test_tally_learning_runtime import task  # noqa: F401
 from tests.test_tally_p3_native_tools import call
@@ -76,6 +79,127 @@ async def catalog(isolated, tmp_path, monkeypatch):
 
 async def begin(t):
     return await opened(t, await learning.begin(t.s, t.p, t.body))
+
+
+def derived_release(t, base, object_id, unit, *, version=1, divisor=None):
+    """Seed a separate active binding with the fixture's live controls and an unlabeled output."""
+    manifest = deepcopy(base.row.manifest)
+    g = manifest["definition"]
+    g.update(object_id=object_id, unit="", output="result")
+    g["binding"]["key"] = f"binding_{version}"
+    operand, = g["operands"].values()
+    operand["unit"] = ""
+    g["glossary"]["terms"][operand["measure_term"]]["unit"] = unit
+    if divisor:
+        factor = dict(op="metric_ref", metric_ref=dict(release_id=divisor.id, object_id=divisor.object_id,
+                                                        version=divisor.version, fingerprint=divisor.fingerprint))
+    else:
+        factor = dict(op="constant", constant_value="2")
+    g["formulas"] = dict(factor=dict(node_id="factor", label="系数", **factor),
+                         result=dict(node_id="result", label="结果", op="divide" if divisor else "multiply",
+                                     inputs=[operand["operand_id"], "factor"]))
+    graph = DefinitionGraph.model_validate(g)
+    rid, family = new_id(), governance.family(graph)
+    manifest.update(release_id=rid, family=family, version=version, definition=graph.wire())
+    row = TallyRelease(**access.signer(t.p), id=rid, family=family, space_id=graph.space_id, object_id=object_id,
+                       binding_key=graph.binding.key, version=version, manifest=manifest, fingerprint=digest(manifest),
+                       draft_id=new_id())
+    t.s.add_all([row, TallyHead(family=family, release_id=rid)])
+    return row
+
+
+def binary_candidate(op):
+    raw = candidate()
+    raw["unit"] = ""
+    variant, = raw["variants"]
+    variant["formulas"].pop()
+    variant["formulas"][-1]["op"] = op
+    variant["output"] = "gross"
+    return raw
+
+
+@pytest.mark.parametrize("op", ["add", "subtract"])
+async def test_begin_rejects_unlabeled_products_with_different_dimensions(catalog, wire, op):
+    t = catalog
+    money = derived_release(t, t.releases[0], "sales", "CNY")
+    weight = derived_release(t, t.releases[1], "weight", "kg")
+    await t.s.commit()
+    t.body.published_metrics = [money.id, weight.id]
+    wire.responses.extend(response("prompt", "unused", binary_candidate(op)) for _ in range(2))
+    state, event, usage = await begin(t)
+    assert state["proposal_failed"] and not state.get("proposal") and not learn_reextract.verify(event, usage)
+    assert [m["decision"] for m in usage["models"]] == ["repair", "refused"]
+    assert not usage["reads"]
+    assert [state["published_metrics"][tag]["unit_map"] for tag in ("M1", "M2")] == [{"CNY": 1}, {"kg": 1}]
+    assert all(b"unit_map" not in r.content and b"private_" not in r.content for r in wire.requests)
+
+
+async def test_begin_rejects_sibling_revisions_in_one_variant(catalog, wire):
+    t = catalog
+    versions = [derived_release(t, release, "sales", "CNY", version=i)
+                for i, release in enumerate(t.releases, 1)]
+    await t.s.commit()
+    t.body.published_metrics = [row.id for row in versions]
+    wire.responses.extend(response("prompt", "unused", binary_candidate("add")) for _ in range(2))
+    state, event, usage = await begin(t)
+    assert state["proposal_failed"] and not state.get("proposal") and not learn_reextract.verify(event, usage)
+    assert [m["decision"] for m in usage["models"]] == ["repair", "refused"]
+    with pytest.raises(ValidationError, match="修订"):
+        active_learning.candidate(state, binary_candidate("divide"))
+    # Two independent alternatives may each use a different revision.
+    raw = binary_candidate("add")
+    variant, = raw["variants"]
+    raw["variants"] = [dict(variant, formulas=[node], output=node["node_id"]) for node in variant["formulas"][:2]]
+    raw["question"] = "采用哪一版销售额？"
+    assert len(active_learning.candidate(state, raw)["proposal"]["variants"]) == 2
+
+
+async def test_nested_units_and_transitive_revisions_are_pinned_but_never_prompted(catalog, wire):
+    t = catalog
+    sales, other = [derived_release(t, release, "sales", "CNY", version=i)
+                    for i, release in enumerate(t.releases, 1)]
+    rate = derived_release(t, t.releases[0], "rate", "kg", divisor=sales)
+    await t.s.commit()
+    t.body.published_metrics = [rate.id, sales.id]
+    raw = dict(binary_candidate("multiply"), unit="kg")
+    wire.responses.extend(response("prompt", "unused", raw) for _ in range(2))
+    state, event, usage = await begin(t)
+    check_study(state, event, usage)
+    pin = state["proposal"]["variants"][0]["formulas"][0]["metric_ref"]
+    assert pin["unit_map"] == {"kg": 1, "CNY": -1} and pin["dependencies"] == {"sales": sales.id}
+    assert all(key not in req.content.decode() for req in wire.requests
+               for key in ("unit_map", "dependencies", "private_", sales.id, rate.id))
+    with pytest.raises(ValidationError, match="单位"):
+        active_learning.candidate(state, dict(raw, unit="CNY"))
+    changed = await learning.published_metrics(t.s, t.p, [rate.id, other.id], zone="UTC", object_id="parent")
+    with pytest.raises(ValidationError, match="修订"):
+        active_learning.candidate(dict(state, published_metrics=changed), raw)
+    head = await t.s.get(TallyHead, sales.family)
+    head.paused = True
+    await t.s.commit()
+    with pytest.raises(Refusal) as error:
+        await learning.published_metrics(t.s, t.p, [rate.id], zone="UTC", object_id="parent")
+    assert error.value.code == "paused"
+
+
+def test_unlabeled_unit_requires_a_resolved_map_and_cannot_be_rewritten():
+    state = inputs()
+    money, cost = state["published_metrics"].values()
+    money.update(unit="", unit_map={"CNY": 1})
+    cost.update(unit="")
+    raw = binary_candidate("add")
+    with pytest.raises(ValidationError, match="量纲"):
+        active_learning.candidate(state, raw)
+    cost.update(unit_map={})
+    with pytest.raises(ValidationError, match="单位"):
+        active_learning.candidate(state, raw)
+    cost.update(unit_map={"CNY": 1})
+    a, b, _ = raw["variants"][0]["formulas"]
+    a["unit"] = "CNY"
+    assert active_learning.candidate(state, raw)["proposal"]
+    b["unit"] = "kg"
+    with pytest.raises(ValidationError, match="单位"):
+        active_learning.candidate(state, raw)
 
 
 def check_study(state, event, usage):

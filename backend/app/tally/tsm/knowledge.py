@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from graphlib import CycleError, TopologicalSorter
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, NamedTuple, Self
 
 from pydantic import (
     ConfigDict, Field, StrictBool, StrictInt, StringConstraints, ValidationInfo, field_validator, model_validator,
@@ -10,9 +10,10 @@ from pydantic import (
 
 from ..contracts import Contract, Key, Label, Member, Refusal, digest, exact, number
 from ..v2_contracts import (
-    FormulaNode, JoinKeyPair, MetricRef, RelationProbeSpec, RosterBinding, RuleLayer, SemanticProjectionDigest, TableTag,
+    DefinitionGraph, FormulaNode, JoinKeyPair, MetricRef, RelationProbeSpec, RosterBinding, RuleLayer,
+    SemanticProjectionDigest, TableTag,
 )
-from ..v2_contracts.phase3_planning import _combine_unit_maps, _unit_map
+from ..v2_contracts.phase3_planning import _MAX_METRIC_RELEASES, _combine_unit_maps, _unit_map
 from .binding import Column, DateKind
 from . import predicates
 
@@ -61,25 +62,108 @@ class Input(Contract):
 
 
 MetricTag = Annotated[str, StringConstraints(pattern=r"^M([1-9]|[12][0-9]|3[0-2])$", strip_whitespace=False)]
+UnitMap = dict[Annotated[str, Field(min_length=1, max_length=40)], StrictInt]
 
 
-class MetricRefProposal(MetricRef):
+class _Unit(NamedTuple):
+    label: str
+    dimensions: UnitMap
+
+
+def _checked_unit(declared: str, label: str = "", dimensions: UnitMap | None = None) -> _Unit:
+    """A label can supply a missing unit, but cannot change an inferred base dimension."""
+    if declared and label and label != declared:
+        raise ValueError("声明单位与推导结果不一致。")
+    if declared and dimensions and len(dimensions) == 1 and 1 in dimensions.values() and declared not in dimensions:
+        raise ValueError("声明单位与推导量纲不一致。")
+    return _Unit(declared or label, dimensions or _unit_map(declared or label))
+
+
+class _MetricPin(MetricRef):
+    """Host-only dimensions and transitive object revisions. An empty map means proven dimensionless."""
+    model_config = ConfigDict(frozen=True)
+    unit: str = Field(max_length=40)
+    unit_map: UnitMap | None = Field(default=None, exclude_if=lambda v: v is None)
+    dependencies: dict[Key, Member] = Field(default_factory=dict, max_length=_MAX_METRIC_RELEASES - 1,
+                                            exclude_if=lambda v: not v)
+
+    @model_validator(mode="after")
+    def resolved(self) -> Self:
+        if self.unit_map is None and not self.unit:
+            raise ValueError("无单位标签的发布指标必须提供已核验的量纲。")
+        if self.unit_map is not None and (0 in self.unit_map.values() or self.unit and not self.unit_map):
+            raise ValueError("发布指标量纲无效。")
+        _checked_unit(self.unit, dimensions=self.unit_map)
+        if self.object_id in self.dependencies or self.release_id in self.dependencies.values():
+            raise ValueError("发布指标不得依赖自身。")
+        return self
+
+
+def _revisions(refs):
+    """Each candidate is one DAG. Shared children are legal, sibling revisions are not."""
+    objects = {}
+    for ref in refs:
+        for oid, rid in [(ref.object_id, ref.release_id), *ref.dependencies.items()]:
+            if objects.setdefault(oid, rid) != rid:
+                raise ValueError("同一候选不得同时使用一个业务对象的多个修订。")
+    if len(objects) > _MAX_METRIC_RELEASES or len(set(objects.values())) != len(objects):
+        raise ValueError("发布版本身份不一致或依赖数量超过上限。")
+    return objects
+
+
+def _formula_unit(node: FormulaNode, units: dict[str, _Unit], ref: _MetricPin | None) -> _Unit:
+    """Use the same bottom-up dimensional rules for published graphs and proposed variants."""
+    if node.op == "metric_ref":
+        if ref is None:
+            raise ValueError("未解析引用指标的量纲。")
+        return _checked_unit(node.unit, ref.unit, ref.unit_map)
+    if node.op == "constant":
+        return _checked_unit(node.unit)
+    children = [units[i].dimensions for i in node.inputs]
+    label = ""
+    if node.op in ("add", "subtract"):
+        labels = {units[i].label for i in node.inputs if units[i].label}
+        if any(c != children[0] for c in children[1:]) or len(labels) > 1:
+            raise ValueError("组合公式不能直接加减不同单位。")
+        label = next(iter(labels), "")
+    return _checked_unit(node.unit, label, _combine_unit_maps(node.op, children))
+
+
+class MetricRefProposal(_MetricPin):
     """Only the host writes pins. A provider sees the study-local tag."""
 
-    model_config = ConfigDict(frozen=True)
     metric_tag: MetricTag
-    unit: str = Field(max_length=40)
 
 
-class PublishedMetric(MetricRef):
-    model_config = ConfigDict(frozen=True)
+class PublishedMetric(_MetricPin):
     name: Label
-    unit: str = Field(max_length=40)
     assurance_level: Literal["L2", "L3"]
     lifecycle: Literal["published"] = "published"
 
+    @classmethod
+    def from_graph(cls, graph: DefinitionGraph, children: dict[str, PublishedMetric], **pin) -> Self:
+        units = {}
+        if not graph.scalar_only:
+            for key in graph.topological_order():
+                if key in graph.operands:
+                    op = graph.operands[key]
+                    source = (graph.glossary.terms[op.measure_term].unit
+                              if op.measure_term and op.op not in ("count", "distinct") else "")
+                    units[key] = _checked_unit(op.unit, source)
+                else:
+                    node = graph.formulas[key]
+                    child = children.get(node.metric_ref.release_id) if node.metric_ref else None
+                    units[key] = _formula_unit(node, units, child)
+        label, dimensions = (_checked_unit(graph.unit) if graph.scalar_only
+                             else _checked_unit(graph.unit, *units[graph.output]))
+        # Preserve the existing wire when the label alone carries the complete map.
+        return cls(**pin, object_id=graph.object_id, name=graph.name, lifecycle=graph.lifecycle,
+                   assurance_level=graph.assurance.minimum_publish_level, unit=label,
+                   unit_map=None if label and dimensions == _unit_map(label) else dimensions,
+                   dependencies=_revisions(children.values()))
+
     def pin(self, tag: str) -> MetricRefProposal:
-        return MetricRefProposal(metric_tag=tag, unit=self.unit, **self.model_dump(include=set(MetricRef.model_fields)))
+        return MetricRefProposal(metric_tag=tag, **self.model_dump(include=set(_MetricPin.model_fields)))
 
 
 def metric_catalog(snapshot, *, object_id=None, previous=None) -> dict[str, MetricRefProposal]:
@@ -89,7 +173,8 @@ def metric_catalog(snapshot, *, object_id=None, previous=None) -> dict[str, Metr
         raise ValueError("发布指标目录编号无效。")
     refs = {tag: PublishedMetric.model_validate(entry).pin(tag) for tag, entry in snapshot.items()}
     if (len({ref.release_id for ref in refs.values()}) != len(refs)
-            or any(ref.object_id == object_id or ref.release_id == previous for ref in refs.values())):
+            or any(ref.object_id == object_id or ref.release_id == previous or object_id in ref.dependencies
+                   or previous in ref.dependencies.values() for ref in refs.values())):
         raise ValueError("发布指标不可重复或指向自身。")
     return refs
 
@@ -121,8 +206,7 @@ def _formula_projection(nodes, output, operands, unit):
             or not any(node.metric_ref for node in nodes)):
         raise ValueError("组合公式须指定唯一节点、已发布指标和有效输出。")
     hashes = {name: name for name in operands}
-    labels = {name: term.unit or "" for name, term in operands.items()}
-    units = {name: _unit_map(label) for name, label in labels.items()}
+    units = {name: _checked_unit(term.unit or "") for name, term in operands.items()}
     depths = dict.fromkeys(operands, 0)
     used = {output}
     canonical = {}
@@ -140,13 +224,9 @@ def _formula_projection(nodes, output, operands, unit):
         depths[key] = 1 + max((depths[i] for i in node.inputs), default=0)
         if depths[key] > 16:
             raise ValueError("组合公式超过 16 层。")
-        part = {"op": node.op}
-        label = node.unit
+        units[key] = _formula_unit(node, units, node.metric_ref)
+        part = {"op": node.op, "unit": units[key].label}
         if node.metric_ref:
-            if node.unit and node.unit != node.metric_ref.unit:
-                raise ValueError("不可改写发布指标单位。")
-            label = node.metric_ref.unit
-            inferred = _unit_map(label)
             # Tag assignment is catalog presentation. The immutable pin is semantic.
             part["metric_ref"] = node.metric_ref.model_dump(mode="json", exclude={"metric_tag"})
         elif node.op == "constant":
@@ -154,16 +234,7 @@ def _formula_projection(nodes, output, operands, unit):
                 part["constant_value"] = exact(number(node.constant_value))
             except Refusal as exc:
                 raise ValueError(exc.message) from None
-            inferred = _unit_map(node.unit)
         else:
-            children = [units[i] for i in node.inputs]
-            if node.op in ("add", "subtract"):
-                names = {labels[i] for i in node.inputs if labels[i]}
-                if (any(c != children[0] for c in children[1:]) or len(names) > 1
-                        or names and label and label not in names):
-                    raise ValueError("组合公式不能直接加减不同单位。")
-                label = label or next(iter(names), "")
-            inferred = _combine_unit_maps(node.op, children)
             args = [hashes[i] for i in node.inputs]
             part["inputs"] = sorted(args) if node.op in ("multiply", "add") else args
             if node.op == "divide":
@@ -173,17 +244,11 @@ def _formula_projection(nodes, output, operands, unit):
                     value = number(divisor.constant_value)
                     if not value or (node.denominator == "positive" and value < 0):
                         raise ValueError("分母常量不符合指定的取值范围。")
-        if node.unit and len(inferred) == 1 and 1 in inferred.values() and node.unit not in inferred:
-            raise ValueError("组合公式单位与推导结果不一致。")
-        units[key] = inferred or _unit_map(label)
-        labels[key] = part["unit"] = label
         hashes[key] = digest(part)
         canonical[hashes[key]] = part
     if used != graph.keys() | operands.keys():
         raise ValueError("组合公式不能包含未参与输出的计算项。")
-    if unit and ((labels[output] and labels[output] != unit)
-                 or len(units[output]) == 1 and 1 in units[output].values() and unit not in units[output]):
-        raise ValueError("提议单位与公式输出不一致。")
+    _checked_unit(unit, *units[output])
     return dict(formulas=[canonical[k] for k in sorted(canonical)], output=hashes[output])
 
 
@@ -263,6 +328,8 @@ class Interpretation(Contract):
     def computation(self) -> Self:
         if bool(self.formulas) != bool(self.output):
             raise ValueError("组合公式须同时指定 formulas 和 output。")
+        if self.formulas:
+            _revisions(node.metric_ref for node in self.formulas if node.metric_ref)
         if not self.formulas and (not self.left or any(part.unit is not None for part in self.inputs().values())):
             raise ValueError("未声明组合公式时须提供 left，计算项不另设单位。")
         return self

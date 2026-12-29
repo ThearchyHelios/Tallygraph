@@ -18,6 +18,8 @@ from ..tse import reader
 from ..tsm.binding import FactBinding, Table, TableRef
 from ..tsm.knowledge import MetricTag, Proposal, PublishedMetric, composite, metric_catalog
 from ..v2_contracts import DefinitionGraph
+from ..v2_contracts.phase3_planning import _MAX_METRIC_DAG_DEPTH, _MAX_METRIC_RELEASES
+from ..v2_contracts.tsm_ir import _ASSURANCE_RANK
 from ..tsm import graph, predicates
 from . import agent, learn_completeness, learn_eligibility, learn_registration, learn_signing, learning_turn
 from .access import current_sources, identity, manager, validate_actor
@@ -156,8 +158,15 @@ async def published_metrics(s, p, choices, *, zone, object_id, previous=None) ->
         selected = {f"M{i + 1}": rid for i, rid in enumerate(choices)}
     require(0 < len(selected) <= 32 and len(set(selected.values())) == len(selected),
             "metric_catalog", "请选择至多 32 个不同的已发布指标。")
-    result = {}
-    for tag, rid in selected.items():
+    resolved = {}
+
+    async def resolve(rid, path, seen):
+        # Only the selected roots get tags. Reopen nested pins under the same grant.
+        seen.add(rid)
+        require(rid not in path and len(path) < _MAX_METRIC_DAG_DEPTH and len(seen) <= _MAX_METRIC_RELEASES,
+                "metric_unavailable", "发布指标依赖循环或超出上限。")
+        if rid in resolved:
+            return resolved[rid]
         # SQLAlchemy may still hold the release from a previous checkpoint.
         row = await s.get(TallyRelease, rid, populate_existing=True)
         try:
@@ -171,15 +180,29 @@ async def published_metrics(s, p, choices, *, zone, object_id, previous=None) ->
                     and definition.binding.calendar.zone == zone,
                     "metric_scope", "指标身份、工作区或业务时区与本次授权不一致。", status=403)
             await access.check_release_labels(s, definition, definition)
-            unit = definition.unit
-            if not unit and not definition.scalar_only:
-                unit = definition.inferred_units()[definition.output]
-            result[tag] = PublishedMetric(
-                release_id=row.id, object_id=row.object_id, version=row.version, fingerprint=row.fingerprint,
-                name=definition.name, unit=unit, assurance_level=definition.assurance.minimum_publish_level,
-                lifecycle=definition.lifecycle).wire()
+            children, depth = {}, 1
+            floor = _ASSURANCE_RANK[definition.assurance.minimum_publish_level]
+            for node in definition.formulas.values():
+                if not (ref := node.metric_ref):
+                    continue
+                child, calendar, height = await resolve(ref.release_id, (*path, rid), seen)
+                require((child.object_id, child.version, child.fingerprint) ==
+                        (ref.object_id, ref.version, ref.fingerprint) and calendar == definition.binding.calendar
+                        and _ASSURANCE_RANK[child.assurance_level] >= floor and height < _MAX_METRIC_DAG_DEPTH,
+                        "metric_unavailable", "无法核对依赖指标的固定版本、日历或保障级别。", status=403)
+                children[ref.release_id] = child
+                depth = max(depth, height + 1)
+            metric = PublishedMetric.from_graph(definition, children, release_id=rid, version=row.version,
+                                                fingerprint=row.fingerprint)
+            resolved[rid] = metric, definition.binding.calendar, depth
+            return resolved[rid]
         except (KeyError, TypeError, ValueError, AttributeError):
             raise Refusal("metric_unavailable", "无法核对指标的发布凭据。", status=403) from None
+
+    result = {}
+    for tag, rid in selected.items():
+        metric, _, _ = await resolve(rid, (), set())
+        result[tag] = metric.wire()
     require(expected is None or expected == result, "scope_changed", "已发布指标目录发生变化。", status=409)
     return result
 
