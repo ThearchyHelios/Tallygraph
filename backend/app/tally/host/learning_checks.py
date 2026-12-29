@@ -326,29 +326,26 @@ def _relation_summary(spec, raw, left, right, grain, cal):
 
     needs_grain = historical or grain or spec.fact_revision_mode or spec.fact_cancelled_col
     if ((cutoff and not (spec.fact_known_at_col and spec.known_at_col))
-            or (needs_grain and not (grain and spec.fact_revision_mode))
+            or (needs_grain and not (spec.fact_day_col and grain and spec.fact_revision_mode))
             or (spec.fact_revision_mode == "unique" and spec.fact_revision_col)):
         return raw_only()
 
     counts = Counter()
     days = {}
+    facts = []
+    for row in _visible_rows(raw[spec.table], spec.fact_known_at_col, cutoff, cal, counts):
+        day = _day(row[spec.fact_day_col], cal) if spec.fact_day_col else None
+        key = _key(row, grain) if grain else None
+        if grain:
+            require(key is not None, "missing_identity", "事实键缺失，不能还原归属。")
+            # The wire cannot distinguish day_scoped from reject_moved_day.
+            # Check all visible days before revisions, cancellation or windowing.
+            if days.setdefault(key, day) != day:
+                return raw_only()
+        facts.append((key, day, row))
 
-    def fact_rows():
-        for row in _visible_rows(raw[spec.table], spec.fact_known_at_col, cutoff, cal, counts):
-            day = _day(row[spec.fact_day_col], cal) if spec.fact_day_col else None
-            key = _key(row, grain) if grain else None
-            if grain:
-                require(key is not None, "missing_identity", "事实键缺失，不能还原归属。")
-                if days.setdefault(key, day) != day:
-                    counts["moved"] += 1
-            yield key, day, row
-
-    versions = _revision_rows(fact_rows(), spec.fact_revision_mode, spec.fact_revision_col, cal)
+    versions = _revision_rows(facts, spec.fact_revision_mode, spec.fact_revision_col, cal)
     facts = list(_uncancelled(versions, spec.fact_cancelled_col))
-    if historical and counts["moved"]:
-        # The probe has no moved_day_policy. Do not silently pick day_scoped
-        # where reject_moved_day would produce a different decision.
-        return raw_only()
 
     def dim_rows():
         for row in _visible_rows(raw[spec.dimension_table], spec.known_at_col, cutoff, cal, counts):
@@ -532,8 +529,14 @@ def probe_key(state, method, name, args, tables):
     key = dict(version=1, method=method, tool=name, args=args,
                tables=digest({tag: state["tables"][tag] for tag in tables}))
     if name == "check_relation_cardinality":
-        # A pre-closure receipt can never stand in for a restored population.
-        key.update(version=2, zone=state.get("zone") or Calendar().zone)
+        # Invalidate pre-guard receipts. Bind the host's policies here because
+        # RelationProbeSpec cannot carry them in the model's arguments.
+        proposal = state.get("proposal") or {}
+        facts = (proposal.get("fact"), *proposal.get("extra_facts", ()))
+        policies = {fact.get("fact_id") or (fact["table"] if i else "base"):
+                    fact.get("moved_day_policy") or "day_scoped"
+                    for i, fact in enumerate(facts) if fact and fact["table"] == args["table"]}
+        key.update(version=3, zone=state.get("zone") or Calendar().zone, moved_day_policies=policies)
     return key
 
 

@@ -379,6 +379,54 @@ async def test_moved_day_without_a_representable_identity_policy_declines_contra
     assert summary.diagnostic_mode == "raw_only" and not summary.contrasts
 
 
+async def test_as_of_cannot_hide_moved_employee_by_omitting_fact_day(catalog):
+    args = dict(table="T1", dimension_table="T2", role="dept", join_keys=EDGE["join_keys"],
+                temporal_mode="as_of", as_of="2025-01-09T00:00Z", known_at_col="seen",
+                fact_known_at_col="seen", fact_key_cols=["employee"], fact_revision_mode="latest",
+                fact_revision_col="oid")
+    for request in (dict(args, fact_day_col="d"), args):
+        result = await probe(catalog, "check_relation_cardinality", request)
+        assert result.diagnostic_mode == "raw_only" and result.contrasts == []
+        assert not result.matched_rows and not result.unmatched_rows
+
+
+@pytest.mark.parametrize("mode", ["unique", "increments", "latest"])
+async def test_fact_grain_always_requires_day_even_without_a_cutoff(catalog, mode):
+    args = dict(table="T1", dimension_table="T2", role="dept", join_keys=EDGE["join_keys"],
+                fact_key_cols=["oid"], fact_revision_mode=mode, fact_revision_col=None if mode == "unique" else "rev")
+    result = await probe(catalog, "check_relation_cardinality", args)
+    assert result.diagnostic_mode == "raw_only" and result.contrasts == []
+
+
+@pytest.mark.parametrize("intervals", [True, False])
+async def test_unwindowed_moved_keys_decline_both_policies_and_separate_inquiry_cache(catalog, intervals):
+    from app.tally.editions import active
+
+    state, turn, _ = catalog
+    turn.uid, turn.actor, turn.vector = "study", "actor", {}
+    turn.body = turn.execution_request = None
+    method = active("observation", True)["fingerprint"]
+    state["proposal"] = obj = candidate()
+    fact = obj["extra_facts"][0]
+    fact.update(revision_mode="latest", revision_col="target")
+    edge = dict(from_fact="plan", role="dept", dimension_table="T2", join_keys=[dict(fact_col="id", dim_col="emp")])
+    obj["relations"] = [dict(EDGE, **edge) if intervals else edge]
+    tags = set()
+    for policy in ("day_scoped", "reject_moved_day"):
+        fact["moved_day_policy"] = policy
+        name, args, tag, _ = next(learn_inquiry._probes(state, method, turn))
+        assert (args["table"], args["dimension_table"], args["period"], args["as_of"]) == ("T3", "T2", None, None)
+        assert args["fact_day_col"] == "d" and args["fact_key_cols"] == ["id"]
+        assert args["temporal_mode"] == ("scd2_interval" if intervals else "static")
+        assert bool(args["exposed_field"]) is intervals
+        result = await probe(catalog, name, args)
+        assert result.diagnostic_mode == "raw_only" and result.contrasts == []
+        assert not result.matched_rows and not result.unmatched_rows
+        assert learn_inquiry._tag(turn, "probe", turn.calls[-1]) == tag
+        tags.add(tag)
+    assert len(tags) == 2
+
+
 async def test_missing_fact_knowledge_never_falls_back_to_current_coverage(catalog):
     state, turn, _ = catalog
     state["proposal"] = candidate()
@@ -651,9 +699,10 @@ async def test_real_meter_budget_and_reuse_match_inquiry_handles(isolated):
         state = op.state
         state["proposal"]["relations"] = [dict(role="register", dimension_table="T2",
                                                join_keys=[dict(fact_col="seq", dim_col="seq")])]
-        state["proposal"]["fact"]["revision_mode"] = "unique"
+        state["proposal"]["fact"].update(revision_mode="unique", moved_day_policy="day_scoped")
         from app.tally.editions import active
-        choices = list(learn_inquiry._probes(state, active("observation", True)["fingerprint"], op))
+        method = active("observation", True)["fingerprint"]
+        choices = list(learn_inquiry._probes(state, method, op))
         tools = {t.name: t for t in learning_checks.make_tools(op.s, op.p, state, op)}
         (name, args, binding, _), (next_name, next_args, _, _) = choices[:2]
         assert name == "check_relation_cardinality" and next_name == "check_temporal_coverage"
@@ -663,6 +712,14 @@ async def test_real_meter_budget_and_reuse_match_inquiry_handles(isolated):
         assert op.usage["reads"][-1]["key"] == binding
         assert response == await tools[name].ainvoke(args)
         assert [r["status"] for r in op.usage["reads"]] == ["received", "reused"]
+        # Identical wire arguments under the other policy must require a fresh
+        # read, which this reservation no longer has the query budget to make.
+        state["proposal"]["fact"]["moved_day_policy"] = "reject_moved_day"
+        _, changed_args, changed_key, _ = next(learn_inquiry._probes(state, method, op))
+        assert changed_args == args and changed_key != binding
+        with pytest.raises(Refusal) as error:
+            await tools[name].ainvoke(changed_args)
+        assert error.value.code == "read_budget" and op.usage["reads"][-1]["key"] == changed_key
         with pytest.raises(Refusal) as error:
             await tools[next_name].ainvoke(next_args)
         assert error.value.code == "read_budget" and op.resources["used"]["queries"] == 1
