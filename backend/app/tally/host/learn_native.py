@@ -72,7 +72,8 @@ def _revision(task, strict):
     params = learn_output._object(**fields)
     if not strict:
         params["required"] = [key for key in fields if key in proposal["required"]]
-    return _function("revise_" + task, learn_tasks.PROMPTS[task] + "只重交本项。不修改其他已核对字段。",
+    description = f"只提交 {', '.join(fields)}。禁止其他参数、外层包装或重发完整候选。" + learn_tasks.PROMPTS[task]
+    return _function("revise_" + task, description,
                      _closed(params, contract["$defs"]))
 
 
@@ -118,6 +119,15 @@ class Menu:
 
     def prepare(self, item, messages):
         options = self.options()
+        # A scoped repair changes the permitted function. Bind the wire hint
+        # to this exact menu before budgeting and sealing the serialized call.
+        if self.stage != "independent" and messages and messages[0]["role"] == "system":
+            functions = options["tools"]
+            name = functions[0]["function"]["name"] if len(functions) == 1 else None
+            hint = learn_tasks.native_hint(self.turn.usage["model"], self.turn.binding.mode, name)
+            if hint:
+                messages[0]["content"] += hint
+                item["input"] = digest([m["content"] for m in messages])
         require(len(_compact(options)) + len(_compact(messages)) <= 42000,
                 "agent_incomplete", "材料和函数菜单超过上下文预算，请缩小本次材料范围。")
         item.update(schema=digest(options), native_messages=digest(messages),

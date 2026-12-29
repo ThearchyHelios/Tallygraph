@@ -229,6 +229,8 @@ async def _roster(dispatch, builder, roster, evidence):
     actual = dispatch.batches[binding.source_id].source
     batch = dispatch.batches[roster.source_id]
     source = batch.source
+    require(not await database.same_relation(dispatch.batches[binding.source_id], binding.table, batch, roster.table),
+            "invalid_control", "应报清单不能复用事实表本身。")
     require(roster.independent_attested and source.id != actual.id and source.origin == "upload"
             and source.immutable and source.snapshot_id == roster.snapshot_id
             and source.snapshot_id != getattr(actual, "snapshot_id", None)
@@ -281,6 +283,9 @@ async def _roster(dispatch, builder, roster, evidence):
 
 async def _control(dispatch, builder, control, days, evidence):
     batch = dispatch.batches[control.source_id]
+    fact = builder.binding
+    require(not await database.same_relation(dispatch.batches[fact.source_id], fact.table, batch, control.control_table),
+            "invalid_control", "按日控制数必须来自独立的物理控制表，不能复用事实表本身。")
     b = SQL(ro.dialect(batch.source))
     cols = [control.control_day_column, control.control_count_column]
     require(all(cols) and len(set(cols)) == 2, "invalid_control", "逐日控制总量缺少日期或总数列。")

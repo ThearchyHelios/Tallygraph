@@ -5,9 +5,11 @@ import ipaddress
 import os
 import re
 import time
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time as clock_time, timedelta
 from decimal import Decimal
+from itertools import combinations
 from uuid import UUID
 
 from sqlalchemy import inspect, text
@@ -232,11 +234,42 @@ def _checked_plan(source, branches, periods, principal, expected_hash) -> Projec
     return plan
 
 
-async def execute(source, branches, periods, principal, limits: QueryLimits, expected_hash: str):
+@asynccontextmanager
+async def independent_sessions(sources, bindings, timeout):
+    """Check all proof pairs before any facts or controls are read, on the actual read connections."""
+    if len(bindings) < 2:
+        yield {}
+        return
+    sessions = {}
+    try:
+        async with AsyncExitStack() as stack:
+            try:
+                for sid, source in sources.items():
+                    seconds = min(timeout, engine.query_timeout(source))
+                    conn = await stack.enter_async_context(ro.connection(source, seconds))
+                    sessions[sid] = ro.ReadSession(conn, source, seconds)
+                for left, right in combinations(bindings, 2):
+                    require(not await same_relation(sessions[left.source_id], left.table,
+                                                    sessions[right.source_id], right.table),
+                            "control_scope", "实收、应报与按日控制数必须来自独立的物理表。")
+            except (Refusal, engine.SnapshotTampered, TimeoutError):
+                raise
+            except Exception:
+                raise Refusal("invalid_control", "无法核对控制表的物理身份。") from None
+            yield sessions
+    except TimeoutError:
+        raise Refusal("read_timeout", "只读查询超时，未使用部分结果。") from None
+    except engine.SnapshotTampered:
+        raise Refusal("snapshot_changed", "快照完整性核验失败。") from None
+
+
+async def execute(source, branches, periods, principal, limits: QueryLimits, expected_hash: str, *, session=None):
     _checked_plan(source, branches, periods, principal, expected_hash)
     started = time.monotonic()
     try:
-        async with ro.connection(source, limits.timeout_seconds) as conn:
+        context = (nullcontext(session.checked_connection(source.id, ro.dialect(source))) if session
+                   else ro.connection(source, limits.timeout_seconds))
+        async with context as conn:
             read = BoundRead(conn, branches, periods, expected_hash, started)
             return await engine.run_query(source, read, limits=limits, principal=principal)
     except (Refusal, SqlRejected):

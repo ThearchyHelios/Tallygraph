@@ -274,6 +274,31 @@ async def test_real_column_quantized_once_before_predicate(tmp_path, rounding, e
         PredicateExpr.model_validate(leaf("amount", "gt", 0.12345))
 
 
+async def test_dated_control_must_be_a_distinct_physical_relation_across_source_ids(tmp_path):
+    sales = source(tmp_path, rows=[FACTS[0]])
+    alias = tmp_path / "alias.db"
+    alias.hardlink_to(sales.database)
+    other = table_versions.SourceView(id="alias", name="Alias", origin="manual", database=str(alias),
+                                      immutable=False)
+    ex = executor(sales, other)
+    for control in (CONTROL, WATERMARK):
+        valid = await ex.run(graph(controls=[dict(control, source_id="alias")]), request())
+        assert valid.assurance.achieved_level == "L2"
+    # The sole row's tenant is 1, so even the fraudulent count would match exactly.
+    invalid = dict(CONTROL, source_id="alias", control_table="orders", control_day_column="day",
+                   control_count_column="tenant")
+    with pytest.raises(Refusal) as err:
+        await ex.run(graph(controls=[invalid]), request())
+    assert err.value.code == "invalid_control"
+    roster, _ = independent(tmp_path, [1])
+    roster.update(table="orders", day_column="day", key_columns=["id"])
+    pinned = table_versions.SourceView(id="expected", name="Roster", database=str(alias), snapshot_id="snap-01",
+                                       expected_sha256=hashlib.sha256(alias.read_bytes()).hexdigest())
+    with pytest.raises(Refusal) as err:
+        await executor(sales, pinned).run(graph(controls=[], roster=roster), request(requested_assurance="L3"))
+    assert err.value.code == "invalid_control"
+
+
 async def test_l1_explore_only_and_l2_closed_watermark(tmp_path):
     sales = source(tmp_path)
     ex = executor(sales)

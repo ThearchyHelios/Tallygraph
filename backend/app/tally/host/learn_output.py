@@ -77,7 +77,7 @@ def _portable(node, strict):
     return {k: node[k] for k in ("type", "enum", "$ref") if k in node}
 
 
-def schema(stage, tools, *, strict=True):
+def schema(stage, tools, *, strict=True, table_tags=()):
     """Compile the actual learning wire, including the input expression tree before normalization."""
     if stage == "inquiry":
         return _object(action_id={"type": "string"}, fingerprint={"type": "string"})
@@ -118,6 +118,35 @@ def schema(stage, tools, *, strict=True):
     action = actions[0] if stage == "independent" else {"anyOf": actions}
     root = _portable(_object(action=action), strict)
     root["$defs"] = {name: _portable(spec, strict) for name, spec in defs.items()}
+    if not strict:
+        definition = root["$defs"]["Claim"]
+        definition["properties"] = {"kind": definition["properties"]["kind"], **definition["properties"]}
+    if table_tags:
+        # Put the discriminator first so a constrained decoder can select the
+        # correct vocabulary before generating the slot. Field paths are dynamic.
+        fields = root["$defs"]["Claim"]["properties"].copy()
+        fields.pop("kind")
+        path = fields.pop("slot")
+        # Tags are host-generated protocol symbols (T1, T2, ...). Physical
+        # names and source data never become part of the transport schema.
+        table = {"type": "string", "enum": list(table_tags)}
+        root["$defs"]["Relation"]["properties"]["table"] = table
+        fields["table"] = {"anyOf": [table, {"type": "null"}]}
+        for key in ("start", "branch", "variant"):
+            fields[key]["anyOf"].sort(key=lambda opt: opt.get("type") != "null")
+
+        def claim(kinds, slots, **required):
+            return _object(kind=dict(type="string", enum=kinds),
+                           slot=dict(type="string", enum=slots) if slots else path,
+                           **(fields | required))
+
+        root["$defs"]["Claim"] = {"anyOf": [
+            claim(["source"], ["fact", "roster"], table=table),
+            claim(["identity"], ["time", "identity"], field={"type": "string"}),
+            claim(["measure"], ["left", "right"]),
+            claim(["requirement"], ["goal", "scope"]),
+            claim(["axis", "condition", "exception"], []),
+        ]}
     return root
 
 

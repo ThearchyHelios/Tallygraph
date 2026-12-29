@@ -175,11 +175,11 @@ def dialect(source: Any) -> str:
     raise ReadUnavailable
 
 
-class ReadBatch:
-    """Keep proof, schema checks and aggregates on one verified snapshot per source."""
+class ReadSession:
+    """Inspect metadata before the one-shot business read claims this transaction."""
 
     def __init__(self, conn: AsyncConnection, source: Any, seconds: float):
-        if not claim_read(conn, source, seconds):
+        if conn.info.get("tally_readonly") != (id(source), seconds, asyncio.current_task(), conn.get_transaction()):
             raise ReadUnavailable
         self.source = source
         self.conn = conn
@@ -193,6 +193,15 @@ class ReadBatch:
                 or conn.get_transaction() is not self._transaction or asyncio.current_task() is not self._task):
             raise ReadUnavailable
         return conn
+
+
+class ReadBatch(ReadSession):
+    """Keep proof, schema checks and aggregates on one verified snapshot per source."""
+
+    def __init__(self, conn: AsyncConnection, source: Any, seconds: float):
+        super().__init__(conn, source, seconds)
+        if not claim_read(conn, source, seconds):
+            raise ReadUnavailable
 
 
 @asynccontextmanager

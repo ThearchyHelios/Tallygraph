@@ -146,15 +146,13 @@ class Meter(Protocol):
 async def read(session: AsyncSession, links: dict[str, Link], vector: Json, principal: Any,
                *, periods: Iterable[Period], row_budget: int, timeout: int, action: str,
                meter: Meter, attempt: int = 1, projection=None) -> tuple[dict[str, list[Json]], list[Json]]:
-    rows: dict[str, list[Json]] = {k: [] for k in links}
-    receipts: list[Json] = []
     periods = tuple(periods)
     require(links and set(vector) == set(by_source(links)) and type(timeout) in (int, float)
             and 0 < timeout <= 300 and type(row_budget) is int and 0 < row_budget <= 250000
             and all(isinstance(p, Period) for p in periods),
             "read_plan", "来源、时限或行数上限与读取契约不一致。")
-    remaining = row_budget
-    for sid, branches in by_source(links).items():
+
+    async def resolve(sid, branches):
         expected = vector[sid]
         src = await session.get(DataSource, sid, populate_existing=True)
         require(src and src.enabled and src.readonly and domain(src, principal) == expected["domain"],
@@ -179,6 +177,30 @@ async def read(session: AsyncSession, links: dict[str, Link], vector: Json, prin
         require({k: verify_schema(source.schema_cache, src, v, windowed=bool(periods))
                  for k, v in branches.items()} == expected["schemas"],
                 "schema_changed", "来源字段结构已发生变化。")
+        return source
+
+    # A study's fact, optional roster and optional dated totals are DayBindings.
+    # Source IDs alone cannot establish independence across aliases or sockets.
+    daily = [link for link in links.values() if isinstance(link, DayBinding)]
+    groups = by_source(links)
+    sources = {}
+    if len(daily) > 1:
+        for link in daily:
+            if link.source_id not in sources:
+                sources[link.source_id] = await resolve(link.source_id, groups[link.source_id])
+    async with database.independent_sessions(sources, daily, timeout) as checked:
+        return await _consume(session, groups, vector, principal, periods, row_budget, timeout,
+                              action, meter, attempt, projection, resolve, checked)
+
+
+async def _consume(session, groups, vector, principal, periods, row_budget, timeout,
+                   action, meter, attempt, projection, resolve, checked):
+    rows: dict[str, list[Json]] = {k: [] for group in groups.values() for k in group}
+    receipts: list[Json] = []
+    remaining = row_budget
+    for sid, branches in groups.items():
+        expected = vector[sid]
+        source = checked[sid].source if sid in checked else await resolve(sid, branches)
         approved = branches
         branches = _project(approved, expected, projection, periods)
         compiled = sql_plan.compile_bound(source, branches, periods, principal)
@@ -190,7 +212,7 @@ async def read(session: AsyncSession, links: dict[str, Link], vector: Json, prin
                              timeout_seconds=min(timeout, engine.query_timeout(source)))
         await meter.begin(query_id, queries=1, request_hash=digest([statement, expected]))
         # begin() checkpoints the action and may release its transaction. Refresh
-        # the source again before opening the business connection.
+        # the source again before consuming the business projection.
         current = await session.get(DataSource, sid, populate_existing=True)
         require(current and current.enabled and current.readonly and domain(current, principal) == expected["domain"],
                 "source_changed", "派发时来源或权限已改变。", status=409)
@@ -203,7 +225,8 @@ async def read(session: AsyncSession, links: dict[str, Link], vector: Json, prin
         require({k: verify_schema(live_schema, current, v, windowed=bool(periods))
                  for k, v in approved.items()} == expected["schemas"],
                 "schema_changed", "派发时的字段或绑定已改变。", status=409)
-        result = await database.execute(source, branches, periods, principal, limits, statement)
+        result = await database.execute(source, branches, periods, principal, limits, statement,
+                                        **({"session": checked[sid]} if sid in checked else {}))
         await meter.received(query_id, queries=1, rows=result.row_count, evidence={
             "statement_hash": digest(result.sql), "elapsed_ms": result.elapsed_ms,
             "snapshot": expected["snapshot"], "truncated": result.truncated})

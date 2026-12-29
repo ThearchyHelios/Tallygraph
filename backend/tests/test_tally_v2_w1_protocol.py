@@ -83,7 +83,11 @@ async def test_qwen4_lm_studio_optional_keys_whitespace_index_and_verbatim_repla
     state, event, usage = await begin(t, share_values=True)
     assert state["proposal"]["variants"][0]["right"] is None and learn_reextract.verify(event, usage)
     first, retry, blind = [json.loads(r.content) for r in wire.requests]
-    assert first["enable_thinking"] is False and first["chat_template_kwargs"] == {"enable_thinking": False}
+    for payload in (first, retry, blind):
+        assert payload["reasoning_effort"] == "low" and payload["max_tokens"] == 3200
+        assert payload["enable_thinking"] is False and payload["chat_template_kwargs"] == {"enable_thinking": False}
+    assert '[TOOL_REQUEST]{"name":"submit_proposal"' in blind["messages"][0]["content"]
+    assert usage["models"][0]["input"] == digest([m["content"] for m in first["messages"]])
     function = next(f["function"] for f in first["tools"] if f["function"]["name"] == "submit_proposal")
     params = function["parameters"]
     assert function["strict"] is False
@@ -98,6 +102,31 @@ async def test_qwen4_lm_studio_optional_keys_whitespace_index_and_verbatim_repla
     assert usage["models"][0]["diagnostic"]["input_tokens"] is None
     assert usage["models"][0]["diagnostic"]["output_tokens"] is None
     assert state["resources"]["used"]["output_unknown"] == 1
+
+
+@pytest.mark.parametrize("mode", ["json_schema", "prompt_validated"])
+async def test_qwen4_json_budget_and_bound_blind_claims(isolated, wire, mode):
+    model = "qwen/qwen4-35b-a3b"
+    await setup_model(isolated, model, mode)
+    response = (reply(json.dumps({"action": {"proposal": proposal(isolated)}})) if mode == "json_schema"
+                else plain(isolated))
+    response["model"] = model
+    wire.responses.extend([response, deepcopy(response)])
+    state, event, usage = await begin(isolated)
+    assert len(wire.requests) == 2 and learn_reextract.verify(event, usage)
+    assert state["independent_extraction"]["status"] == "compared"
+    for request in wire.requests:
+        payload = json.loads(request.content)
+        assert payload["reasoning_effort"] == "none" and payload["max_tokens"] == 3200
+        assert payload["enable_thinking"] is False and payload["chat_template_kwargs"] == {"enable_thinking": False}
+        if mode == "json_schema":
+            contract = payload["response_format"]["json_schema"]["schema"]
+            for change in (dict(kind="measure", slot="measure"), dict(table="physical_name"), dict(table=None)):
+                invalid = proposal(isolated)
+                invalid["grounding"]["claims"][0].update(change)
+                assert not Draft202012Validator(contract).is_valid({"action": {"proposal": invalid}})
+        else:
+            assert "response_format" not in payload
 
 
 @pytest.mark.parametrize("model", ["deepseek-chat", "glm-4", "moonshotai/kimi-k2", "doubao-pro"])

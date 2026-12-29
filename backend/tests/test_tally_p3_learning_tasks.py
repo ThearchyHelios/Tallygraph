@@ -5,7 +5,8 @@ import httpx2
 import pytest
 
 from app.tally.contracts import digest
-from app.tally.host import learn_reextract, learn_tasks, learning
+from app.tally.host import active_learning, agent, learn_reextract, learn_tasks, learning
+from tests.test_tally_m1_registration import proposed, structural
 from tests.test_tally_learning_runtime import task
 from tests.test_tally_p3_model_output import proposal
 from tests.test_tally_p3_native_tools import call, configured, menu, submit
@@ -52,6 +53,24 @@ def invalid(t, name):
     return obj
 
 
+@pytest.mark.parametrize(("change", "field"), [
+    (dict(basis={"fact.table": "T1.amount"}), "basis.fact.table"),
+    (dict(aside=[dict(quote="SUM(T1.amount)", reason="计量")]), "aside[0].quote"),
+    (dict(issues=[dict(slot="scope", quote="SUM(T1.amount)")]), "issues[0].quote"),
+    (dict(grounding=dict(version=1, claims=[dict(kind="measure", slot="time", quote="αβ")])),
+     "grounding.claims[0].slot"),
+    (dict(grounding=dict(version=1, claims=[dict(kind="requirement", slot="scope", quote="αβ", table="T2")])),
+     "grounding.claims[0].table"),
+    (dict(axes={"d": "业务日"}), "axes"),
+    (dict(types={"id": "identity"}), "types[0].key"),
+])
+def test_candidate_repair_identifies_location_without_echoing_generated_notes(change, field):
+    obj = dict(proposed(), roster=None, **change)
+    with pytest.raises(agent.Repair) as error:
+        active_learning.candidate(structural(), obj)
+    assert field in str(error.value) and "SUM(T1.amount)" not in str(error.value)
+
+
 @pytest.mark.parametrize("name", ["relations", "fields", "rules", "draft"])
 async def test_only_the_failed_scope_can_be_replaced(configured, wire, name):
     t = configured
@@ -71,6 +90,25 @@ async def test_only_the_failed_scope_can_be_replaced(configured, wire, name):
     assert state["resources"]["used"]["model_dispatches"] == 3
     nodes = tasks(state, usage)
     assert {n: v["runs"] for n, v in nodes.items()} == {n: 2 if n == name else 1 for n in nodes}
+
+
+@pytest.mark.parametrize("earlier", ["relations", "fields", "rules"])
+async def test_draft_notes_never_preempt_a_failing_dependency(configured, wire, earlier):
+    t = configured
+    broken = invalid(t, earlier)
+    broken["basis"] = [{"key": "left", "value": "SUM(T1.amount)"}]
+    fixes = [call("revise_" + name, {k: proposal(t)[k] for k in learn_tasks.FIELDS[name]})
+             for name in (earlier, "draft")]
+    wire.responses.extend([call("submit_proposal", broken), *fixes, submit(t)])
+    _, event, usage = await begin(t)
+    assert [m.get("repair_task") for m in usage["models"][:2]] == [earlier, "draft"]
+    assert learn_reextract.verify(event, usage)
+    for name, request in zip((earlier, "draft"), wire.requests[1:3], strict=True):
+        tool, = json.loads(request.content)["tools"]
+        assert tool["function"]["name"] == "revise_" + name
+        assert set(tool["function"]["parameters"]["properties"]) == set(learn_tasks.FIELDS[name])
+        assert all(key in tool["function"]["description"] for key in learn_tasks.FIELDS[name])
+    assert "basis.left" in json.loads(wire.requests[2].content)["messages"][-1]["content"]
 
 
 @pytest.mark.parametrize("change", ["different_task", "extra"])

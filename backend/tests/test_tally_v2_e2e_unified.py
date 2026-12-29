@@ -21,7 +21,7 @@ from app.db.base import new_id, utcnow
 from app.db.models import DataSource, User
 from app.db.models_tally import TallyAction, TallyEvent, TallyObligation, TallyRecord, TallyRegistration
 from app.tally.contracts import Period, Refusal, digest, number
-from app.tally.host import access, actions, governance, learn_registration, learning, records, revision, service, trials
+from app.tally.host import access, actions, governance, learn_registration, learning, probing, records, revision, service, trials
 from app.tally.tse import executor_v2, reader
 from app.tally.v2_contracts import DefinitionGraph, DisplaySpec, ExecutionRequestV2
 from tests import test_tally_m1_registration as fixtures
@@ -370,6 +370,9 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Refusal) as changed:
                 await service.verify_v2(self.s, self.actor, row.id)
             assert changed.exception.code == "receipt_gap"
+            with self.assertRaises(Refusal) as probe:
+                await probing.inspect(self.s, self.actor, row.id)
+            assert probe.exception.code == "receipt_gap"
 
     async def test_private_identifiers_are_not_units_names_or_public_vocabulary(self):
         rel = await self.flagship("L2")
@@ -432,6 +435,66 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
                 learn_registration.PacketRequest(revision=1, variant_index=0, period=BASE, batch=BATCH))
         assert collision.exception.code == "private_label"
 
+    async def test_dated_control_identity_rechecked_at_packet_registration_trial_and_execution(self):
+        fact, totals, alias = (settings.data_dir / f"{name}.sqlite" for name in ("fact", "totals", "alias"))
+        for path in (fact, totals):
+            with closing(sqlite3.connect(path)) as db, db:
+                db.executescript("""
+                    CREATE TABLE sales(control_day DATE, order_key TEXT, amount INTEGER, control_count INTEGER);
+                    INSERT INTO sales VALUES ('2026-01-01','A',7,1);
+                """)
+                schema = {"sales": {"columns": [dict(name=r[1], type=r[2])
+                                                for r in db.execute("PRAGMA table_info(sales)")]}}
+
+        def point_to(path):
+            alias.unlink(missing_ok=True)
+            alias.hardlink_to(path)
+
+        point_to(totals)
+        sources = [DataSource(id=new_id(), name=new_id(), kind="sqlite", readonly=True, origin="manual",
+                              database=str(path), schema_cache={"tables": schema}) for path in (fact, alias)]
+        self.s.add_all(sources)
+        await self.s.commit()
+        choices = [learning.Source(source_id=src.id, table="sales") for src in sources]
+        text = "按业务日汇总发生金额。"
+        prop = dict(name="发生金额", unit="元", axes={}, fact=dict(table="T1", day="control_day", keys=["order_key"]),
+                    variants=[dict(meaning=text, quote=text, left=dict(op="sum", field="amount"))])
+
+        async def begin():
+            return await learning.begin_manual(self.s, self.actor, learning.ManualStudy(
+                sources=choices, zone="UTC", materials=text, proposal=prop))
+
+        study = await begin()
+        uid = study["id"]
+        request = learn_registration.PacketRequest(revision=1, variant_index=0, period=BASE, batch=BATCH)
+        packet = await learn_registration.build_review_packet(self.s, self.actor, uid, request)
+        cmd = fixtures.packet_command(packet)
+        point_to(fact)
+        with self.assertRaises(Refusal) as denied:
+            await learn_registration.build_review_packet(self.s, self.actor, uid, request)
+        assert denied.exception.code == "control_scope"
+        with self.assertRaises(Refusal) as denied:
+            await learn_registration.register_v2(self.s, self.actor, cmd)
+        assert denied.exception.code == "control_scope"
+        point_to(totals)
+        packet = await learn_registration.build_review_packet(self.s, self.actor, uid, request)
+        signed = await learn_registration.register_v2(self.s, self.actor, fixtures.packet_command(packet))
+        point_to(fact)
+        with self.assertRaises(Refusal) as denied:
+            await trials.trial(self.s, self.actor, uid, trials.Trial(revision=signed["revision"], request_id=new_id()))
+        assert denied.exception.code == "control_scope"
+        point_to(totals)
+        rel = await self.publish(await begin(), "L2")
+        q = ExecutionRequestV2(release_id=rel.row.id, period=BASE)
+        plan = await service.plan_v2(self.s, self.actor, q)
+        record = await service.execute_v2(self.s, self.actor, q, plan_id=plan["plan_id"], key=new_id())
+        assert record["parent_total"] == "7"
+        point_to(fact)
+        with self.assertRaises(Refusal) as denied:
+            await service.execute_v2(self.s, self.actor, q, plan_id=plan["plan_id"], key=new_id())
+        assert denied.exception.code == "invalid_control"
+        assert (await service.verify_v2(self.s, self.actor, record["id"]))["verified"]
+
     async def test_signed_l2_flagship_fences_and_offline_parity(self):
         rel = await self.flagship("L2")
         q, result = await self.comparison(rel, "L2", self.actor)
@@ -460,10 +523,59 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
                     await service.verify_v2(self.s, self.actor, row.id)
                 assert drift.exception.code == ("scope_changed" if key == "vector" else "analysis_mismatch")
 
+    async def test_v2_probe_requires_a_verified_displayed_contribution(self):
+        await self.source("L2")
+        text = "按区域核对符合资格的金额。"
+        eligible = dict(field="private_eligible", op="eq", values=[1])
+        proposal = dict(name="符合资格的金额", unit="元", axes={"private_region": "区域"},
+                        fact=dict(table="T1", day="private_day", keys=["private_key"]),
+                        variants=[dict(meaning=text, quote=text,
+                                       left=dict(op="sum", field="private_amount", where=[[eligible]]))])
+        study = await learning.begin_manual(self.s, self.actor, learning.ManualStudy(
+            sources=self.choices, zone="UTC", materials=text, proposal=proposal))
+        rel = await self.publish(study, "L2")
+        q = ExecutionRequestV2(release_id=rel.row.id, period=TARGET, reference_period=BASE, groups=[REGION],
+                               display=DisplaySpec(filters=[dict(dimension=REGION, members=["WEST"])]))
+        original = await service.execute_v2(self.s, self.actor, q, key=new_id())
+        assert original["analysis"]["views"]["C05"]["check"] == "verified"
+        state, _ = await probing.inspect(self.s, self.actor, original["id"])
+        focus = state["focus"]
+        assert (focus["member"], focus["subject"], focus["net"], focus["unit"]) == ("WEST", ["WEST"], "10", "元")
+        tied = await service.execute_v2(self.s, self.actor, q.model_copy(update={"display": None}), key=new_id())
+        state, _ = await probing.inspect(self.s, self.actor, tied["id"])
+        assert set(state["focus"]["members"]) == {"EAST", "WEST"} and state["focus"]["subject"] is None
+        solo = await service.execute_v2(self.s, self.actor, q.model_copy(update={"reference_period": None}), key=new_id())
+        with self.assertRaises(Refusal) as no_comparison:
+            await probing.inspect(self.s, self.actor, solo["id"])
+        assert no_comparison.exception.code == "no_proof"
+
     async def test_signed_restatement_and_historical_verification(self):
         rel = await self.flagship("L2")
-        q = ExecutionRequestV2(release_id=rel.row.id, period=TARGET, reference_period=BASE, groups=[REGION])
+        _, client = await self.api_client(self.actor)
+        q = ExecutionRequestV2(release_id=rel.row.id, period=TARGET, reference_period=BASE, groups=[REGION],
+                               display=DisplaySpec(filters=[dict(dimension=REGION, members=["EAST"])], limit=1))
         original = await service.execute_v2(self.s, self.actor, q, key=new_id())
+        probe = f"records/{original['id']}/probe"
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("reopened the business source")):
+            response = await client.get(probe)
+        assert response.status_code == 200
+        focus = response.json()["focus"]
+        assert (focus["axis"], focus["member"], focus["net"], focus["unit"]) == ("区域", "EAST", "10", "个百分点")
+        assert focus["level"] == "partition" and focus["keys"] == ["区域"] and focus["subject"] == ["EAST"]
+        assert focus["window"] == TARGET.wire() and "WEST" not in response.text and "private_" not in response.text
+        evidence = DataSource(id=new_id(), name=new_id(), kind="sqlite", readonly=True, origin="upload")
+        await table_versions.publish_upload(self.s, evidence, b"d,k,x\n2026-01-02,EAST,x\n", "evidence.csv")
+        await self.s.refresh(evidence)
+        body = dict(source=dict(source_id=evidence.id, table=next(iter(evidence.schema_cache["tables"]))),
+                    lineage="independent", materials="Check x", consent=self.request().consent.wire())
+        replies = iter([dict(hypotheses=["A", "B"], tests=[dict(
+            question="x", quote="Check x", relation=dict(table="T1", keys=["k"], day="d"),
+            condition=dict(field="x", op="eq", values=["x"]), expect=["yes", "no"])], need="more"),
+            dict(next="check again")])
+        with self.transport(lambda _: next(replies)):
+            checked = (await client.post(probe, json=body)).raise_for_status().json()
+        assert checked["focus"] == focus and checked["history"]
+        assert (await client.get(probe + "/verify")).raise_for_status().json()["verified"]
         single = await service.execute_v2(self.s, self.actor, q.model_copy(update={"reference_period": None}),
                                           key=new_id())
         fork = await revision.fork(self.s, self.actor, rel.row.id, revision.Revise(refresh=True, analysis=original["id"]))
@@ -473,7 +585,6 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
         result = await service.execute_v2(self.s, self.actor, request, plan_id=plan["plan_id"], key=new_id())
         assert result["analysis"]["views"]["C10"]["restated"] == result["analysis"]["comparison"]["value"] == "20"
         assert "C10" in {c["kind"] for c in result["claims"]}
-        _, client = await self.api_client(self.actor)
         route = f"records/{original['id']}/restate"
         body = dict(release_id=revised.row.id)
         preview = (await client.post(route, json=body)).raise_for_status().json()
@@ -483,6 +594,8 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
         after = (await client.post(route, json=body)).raise_for_status().json()
         assert after["origin"] == preview["origin"]
         assert after["analysis"]["views"]["C10"]["restated"] == "20"
+        assert (await client.post(f"v2/records/{after['id']}/verify", json={})).raise_for_status().json()["verified"]
+        assert (await client.get(probe + "/verify")).raise_for_status().json()["verified"]
         assert (await self.s.get(TallyRecord, after["id"])).parents == [original["id"]]
         assert (await client.post(route, json=body)).json() == after
         single_route = f"records/{single['id']}/restate"

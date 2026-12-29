@@ -28,6 +28,33 @@ class Agenda(Contract):
     need: str = Field(min_length=1, max_length=600)
 
 
+def focus_v2(graph, request, view):
+    """Focus only on displayed contributions. The evidence key is the partition, never a fact ID."""
+    groups = request["groups"]
+    require(groups and request.get("reference_period") and view["check"] == "verified",
+            "no_proof", "需要已核验的两期分区贡献。")
+    axes = [graph.glossary.label_of(g) for g in groups]
+    result = dict(level="partition", keys=axes, axis=axes[0] if len(axes) == 1 else axes,
+                  window=request["period"], unit=view["unit"], member=None, subject=None)
+    rows = view["rows"]
+    magnitude = max((abs(number(r["net"])) for r in rows), default=0)
+    leaders = [r for r in rows if abs(number(r["net"])) == magnitude]
+
+    def member(row):
+        return row["members"][0] if len(groups) == 1 else row["members"]
+
+    if not magnitude or len(leaders) != 1:
+        return dict(result, members=[member(r) for r in leaders],
+                    limit="展示分区中没有唯一的非零首要贡献，无法选定取证分区。")
+    leader, = leaders
+    identity = leader["members"]
+    result.update(member=member(leader), net=leader["net"])
+    if len(identity) != len(axes) or any(value is None for value in identity):
+        return dict(result, limit="分组键不完整，不能指定取证分区。")
+    return dict(result, subject=list(map(str, identity)),
+                limit="仅对展示分区按分组键核对独立证据。净贡献属于该分区，不能据此归因到个人或单条记录。")
+
+
 def focus(d, endpoints, materials):
     """Reconcile object terms to the selected partition before proposing any investigation."""
     from fractions import Fraction

@@ -102,13 +102,20 @@ async def _open_chain(s, p, uid, *, writing, checking):
     graph = await records.load(s, p, uid)
     row = graph[uid]
     rel = await authorize(s, p, row.release_id, purpose="investigation", historical=not writing)
-    require(isinstance(rel.d, Scoped) and row.kind == "analysis", "wrong_anchor", "请选择学习发布的正式分析。")
-    op = contribution(rel.d.model)
-    if writing:
+    require(isinstance(rel.d, Scoped) and row.kind in ("analysis", "analysis_v2"),
+            "wrong_anchor", "请选择学习发布的正式分析。")
+    unified = row.kind == "analysis_v2"
+    if unified:
+        # Includes the action seals and a complete offline TAE replay. The V2
+        # anchor holds both execution receipts, not V1 endpoint record IDs.
+        await service.verify_v2(s, p, uid)
+        definition = service._wrapper(rel).definition
+    op = contribution(definition if unified else rel.d.model)
+    require(op and op in row.body["analysis"]["views"], "no_proof", "需要已核验的两期贡献分析。")
+    if writing or unified:
         service.check_enabled(rel, {op, "C09"})
         await records.ensure_usable(s, graph, {op, "C09"})
-    require(op in row.body["analysis"]["views"], "no_proof", "需要已核验的两期贡献分析。")
-    sides = row.body["endpoints"]
+    sides = {} if unified else row.body["endpoints"]
     endpoints = {k: graph[v].body["endpoint"] for k, v in sides.items()}
     material = {k: await records.materials(s, graph[v]) for k, v in sides.items()}
     chain = list(await s.scalars(rounds(p, uid).limit(probe_replay.MAX_ROUNDS + 1)
@@ -123,11 +130,13 @@ async def _open_chain(s, p, uid, *, writing, checking):
         method = editions.active("probe")
     except (KeyError, Refusal):
         method = None
+    anchors = graph.keys() if unified else (uid, *sides.values())
     dependencies = {
         "release": rel.row.fingerprint, "analysis": uid,
         "records": {k: {"fingerprint": graph[k].fingerprint,
                         "method": (graph[k].body.get("method_manifest") or {}).get("fingerprint"),
-                        "material": graph[k].body.get("material_hash")} for k in (uid, *sides.values())},
+                        "material": (digest(graph[k].body["results"]) if graph[k].kind == "analysis_v2"
+                                     else graph[k].body.get("material_hash"))} for k in anchors},
         "probe": method and method["fingerprint"], "sqlite": sqlite3.sqlite_version, "sqlalchemy": sqlalchemy.__version__,
     }
     original = anchor and method is not None
@@ -178,7 +187,8 @@ async def _open_chain(s, p, uid, *, writing, checking):
     require(not writing or original, "historical_probe", "旧版调查仅可查阅。请按已核对的语义版本重新计算。")
     state = prior.details if prior else {}
     if original:
-        subject = probes.focus(rel.d, endpoints, material)
+        subject = (probes.focus_v2(definition, row.body["request"], row.body["analysis"]["views"][op])
+                   if unified else probes.focus(rel.d, endpoints, material))
         require(not prior or state.get("focus") == subject, "focus_drift", "调查对象或贡献依据已变化，请重新核对。")
         state = {**state, "id": prior.id if prior else None, "focus": subject}
     else:
@@ -201,7 +211,10 @@ def context(state, rel, asset, notes, *, legacy=False, archived=False):
     previous = state.get("hypotheses")
     aliases = {f"H{i+1}": text for i, text in enumerate(previous or [])}
     confirmed = probes.confirmed(state.get("propositions", {}), state.get("history", []))
-    goal = {"线索": {k: focus[k] for k in ("axis", "member", "keys", "subject", "local", "unit")},
+    partition = focus.get("level") == "partition" and "net" in focus and "local" not in focus
+    fields = ("axis", "member", "keys", "subject")
+    fields += ("net", "unit", "level", "limit") if partition else ("local", "unit")
+    goal = {"线索": {k: focus[k] for k in fields},
             "本期": [focus["window"][k] for k in ("start", "end")],
             "正式定义": rel.d.model.description if legacy else render(rel.d)[0], "证据说明": notes,
             "T1": {"name": asset["table"], "columns": asset["columns"]},
@@ -209,6 +222,8 @@ def context(state, rel, asset, notes, *, legacy=False, archived=False):
             "此前核查": [[v["text"], v["status"], v["pending"]] for v in state.get("verdict", [])]}
     prompt = PROMPT + ("\n已固定解释。hypotheses 只填写编号数组 " + str(list(aliases))
                            + "，不重复输出文字。按该编号顺序给出预测。" if aliases else "")
+    if partition:
+        prompt += "\n调查对象仅为当前展示分区，keys 按顺序对应分组字段。分区净贡献不能作为单条记录或个人的变化。"
     return prompt, goal
 
 
