@@ -80,12 +80,14 @@ async def reserve(s: AsyncSession, p: Principal, rel: Release, *, kind: str, pur
 
 def method_manifest(kind, body, scoped=False, unified=False):
     """Use the frozen Phase 1 registry for its original editions only."""
-    from ..tae.analysis import EDITION_V2_2
+    from ..tae.analysis import EDITION_V2_2, EDITION_V3
     manifest = editions.active(kind, scoped, unified=unified)
-    if unified and kind == "analysis_v2" and body.get("analysis", {}).get("edition") == EDITION_V2_2:
-        manifest.update(edition=EDITION_V2_2, fingerprint=EDITION_V2_2)
+    edition = body.get("analysis", {}).get("edition")
+    if unified and kind == "analysis_v2" and edition in (EDITION_V2_2, EDITION_V3):
+        manifest.update(edition=edition, fingerprint=edition)
     if unified and kind == "version" and body.get("bitemporal"):
-        manifest.update(edition="tae.bitemporal/2.2.0", fingerprint="tae.bitemporal/2.2.0")
+        edition = "tae.bitemporal/3.0.0" if any("dag" in r for r in body.get("results", {}).values()) else "tae.bitemporal/2.2.0"
+        manifest.update(edition=edition, fingerprint=edition)
     return manifest
 
 
@@ -108,6 +110,9 @@ def seal(s: AsyncSession, p: Principal, rel: Release, action: TallyAction, *, ki
             "method_manifest": method_manifest(kind, body, scoped, unified),
             "actor_id": identity(p), "action": action.id, "attempt": action.attempt, "kind": kind,
             "purpose": action.purpose, "parents": parents, "run_id": run_id, "expires_at": until.isoformat()}
+    if action.reserved.get("full_results"):
+        from .records import result_digest
+        data["committed_result_digest"] = result_digest(data["results"])
     if material is not None:
         fingerprint = digest(material)
         s.add(TallyMaterial(record_id=record_id, content_hash=fingerprint, content=material, expires_at=until))
@@ -137,16 +142,26 @@ async def execution_seal(s, action, results):
                 and data["queries"] == len(group) and data["rows"] == sum(q["rows"] for q in group),
                 "receipt_gap", "读取回执与动作或实收消耗不一致。")
         statements.extend(group)
-    actual = [q for side in ("target", "reference", "00", "01", "10", "11") if side in results
-              for q in results[side]["replay_material"]["queries"]]
-    require(statements and digest(statements) == digest(actual), "receipt_gap", "读取顺序或执行语句与回执不符。")
-    return {"sides": {side: digest(value) for side, value in results.items()},
+    from .records import result_digest, statements_of
+    reused = action.reserved.get("reused", {})
+    actual = [q for side in ("target", "reference", "00", "01", "10", "11")
+              if side in results and side not in reused for q in statements_of(results[side])]
+    require((statements or set(reused) == set(results)) and digest(statements) == digest(actual),
+            "receipt_gap", "读取顺序或执行语句与回执不符。")
+    seal = {"sides": {side: digest(value) for side, value in results.items()},
             "reads": digest([[row.id, row.details] for row in rows])}
+    if action.reserved.get("full_results"):
+        seal.update(committed_result_digest=result_digest(results), reused=reused)
+    return seal
 
 
 async def verify_execution(s, action, results, cost):
     """The independent commit event and the action must attest the same receipts."""
     seal = await execution_seal(s, action, results)
+    if action.reserved.get("full_results"):
+        record = await s.get(TallyRecord, action.result_id)
+        require(record, "record_unavailable", "原件已不可用。", status=409)
+        seal["record_fingerprint"] = record.fingerprint
     commits = list(await s.scalars(select(TallyEvent).where(
         TallyEvent.subject_id == action.id, TallyEvent.kind == "committed").execution_options(populate_existing=True)))
     require(len(commits) == 1 and commits[0].actor_id == action.actor_id
@@ -174,6 +189,10 @@ class Dispatch:
             for uid in self.budget["registrations"]:
                 controls = self.budget.get("control_digests", {}).get(uid)
                 await require_active_registration(self.session, uid, controls_digest=controls)
+        for family, generation in self.budget.get("dependency_heads", {}).items():
+            child = await self.session.get(TallyHead, family, populate_existing=True)
+            require(child and not child.paused and child.generation == generation,
+                    "approval_changed", "依赖发布或允许操作已变化。", status=409)
         head = await self.session.get(TallyHead, self.budget["family"], populate_existing=True)
         require(head and not head.paused and head.generation == self.budget["generation"],
                 "approval_changed", "执行期间生效版本或允许操作已变更。", status=409)
@@ -249,6 +268,8 @@ async def dispatch(s: AsyncSession, p: Principal, action: TallyAction) -> AsyncI
             require(result and result.action_id == uid, "bad_result", "动作和结果的坐标不符。")
             if current.kind in ("query_v2", "bitemporal"):
                 work.cost["execution"] = await execution_seal(s, current, result.body["results"])
+                if current.reserved.get("full_results"):
+                    work.cost["execution"]["record_fingerprint"] = result.fingerprint
             await s.execute(update(TallyPin).where(TallyPin.action_id == uid).values(expires_at=result.expires_at))
             current.result_id, current.state, current.consumed = work.result, "committed", work.cost
             s.add(event(p, uid, "committed", result=work.result, cost=work.cost))

@@ -1,6 +1,7 @@
 """Compare proposed interpretations on a single managed read. A trial cannot publish."""
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timedelta
 from itertools import combinations
 from types import SimpleNamespace
@@ -10,9 +11,10 @@ from pydantic import Field, StrictBool
 from app.db.base import new_id, utcnow
 from ..contracts import Contract, Label, Member, Period, Refusal, digest, display, number, require
 from ..editions import active
-from ..tse import assurance, calendar, executor_v2, qualified, reader
-from ..tsm.knowledge import Proposal, semantic_projection
-from ..v2_contracts import ConsequenceContrast, ExecutionRequestV2, ExecutionResultV2
+from ..tse import assurance, calendar, composite, executor_v2, qualified, reader
+from ..tsm.knowledge import Proposal, composite as has_formula, semantic_projection
+from ..tsm.metrics import references
+from ..v2_contracts import CompositeExecutionResultV3, ConsequenceContrast, ExecutionRequestV2, ExecutionResultV2
 from ..tsm.binding import Calendar
 from ..tsm.graph import compile_rule
 from . import access, governance, learn_completeness, learn_eligibility, learn_omissions, learn_registration, learning
@@ -42,8 +44,97 @@ class Decision(Contract):
     readers: list[Member] = Field(default_factory=list, max_length=500)
 
 
+async def project_study(s, p, view, task=None):
+    """Expose the DAG-aware registration and keep replay materials in the journal."""
+    from . import learn_signing
+    if not has_formula(view.get("proposal")):
+        return view
+    trial = view.get("trial") or {}
+    for entry in trial.get("feedback", {}).get("results", []):
+        entry.pop("composite", None)
+        entry.pop("execution", None)
+        if entry.get("proof"):
+            entry["proof"] = access.public_observation(entry["proof"])
+    for key in ("receipts", "vector"):
+        trial.pop(key, None)
+    if view.get("historical"):
+        return view
+    task = task or await learning.study(s, p, view["id"])
+    if not getattr(task, "learning_head", None) or task.revision != view["revision"]:
+        return view
+    current = learn_signing.projection(task)
+    enabled = bool(not task.in_flight and task.registration_grant)
+    reg = learn_registration.present(current["current"], current, enabled)
+    if reg:
+        progress = view["progress"]
+        progress.update(registration=reg, issue_id=reg["issue_id"], observation_allowed=False)
+        active = getattr(task, "registration", None)
+        if active:
+            reg.update(lifecycle=active.status, assurance_level=active.assurance_level,
+                       sealed_trial_id=active.sealed_trial_id, re_review_required=active.re_review_required)
+            view["trust_label"] = learn_completeness.label(active.assurance_level if progress["can_submit"] else "L1")
+            if active.re_review_required:
+                progress.update(trial_readonly=True, reason="试算出现了新的差异。", resume="请重新核对审核包并登记。")
+        progress["verification"]["trial_basis"] = bool(
+            enabled and active and not active.re_review_required and learn_registration.confirmed(task.state))
+    return view
+
+
 async def trial(s, p, uid, body):
-    return await learning.manual_trial(s, p, uid, body, evaluate)
+    task = await learning.study(s, p, uid)
+    if has_formula(task.state.get("proposal")):
+        return await composite_turn(s, p, task, body)
+    return await learning._advance(s, p, task, deepcopy(task.state), body, evaluate=evaluate)
+
+
+async def composite_turn(s, p, task, body):
+    """Composite decisions use the same fenced learning journal with a DAG trial, never L1 local exploration."""
+    from . import learn_signing, learning_turn
+    selection = getattr(body, "selection", None)
+    state = deepcopy(task.state)
+    learning._require_current(task)
+    turn = learning_turn.Turn(s, p, state, task, body, "answer" if selection else "trial")
+    async with learn_eligibility.reservation(task.id):
+        prior = await turn.reserve()
+    if prior:
+        return prior if selection else learning._trial_response(prior)
+    try:
+        if selection:
+            verified = (await learn_registration.verify_packet(s, p, task, selection.registration)
+                        if selection.action == "register" else None)
+            control = verified and verified["control"]
+            pending = state
+            if verified:
+                selected, _ = learn_registration.selected(state["mandate"], {"index": control["variant"]}, control)
+                pending = dict(state, proposal=selected)
+            grant = await learn_signing.authority(s, p, pending, control)
+            state.pop("inquiry", None)
+            state["interview_open"] = False
+            learn_registration.apply_selection(state, body.issue_id, selection, task_id=turn.uid,
+                                                revision=turn.revision, action_id=turn.action_id,
+                                                actor=access.identity(p), authority=grant, verified=verified)
+        else:
+            signed = learn_registration.confirmed(state)
+            require(signed and not body.observation and body.additional_status is None
+                    and not getattr(task.registration, "re_review_required", False),
+                    "registration_missing", "组合试算须先确认同版审核包。")
+            require(await learn_signing.authority(s, p, state) == signed["authority"],
+                    "grant_changed", "登记授权已变化。", status=403)
+            period = Period.model_validate(signed["agreement"]["period"])
+            require(body.period in (None, period), "period_changed", "期间变更需要重新登记。")
+            if body.reported is not None:
+                state["reported"] = body.reported.wire()
+            state["trial"] = await evaluate(s, p, state, turn, period)
+            state["inquiry"] = dict(ask=False, decisions=[])
+        state.pop("reconciliation", None)
+        if state.get("reported") and state.get("trial"):
+            state["reconciliation"] = learn_omissions.discrepancy(
+                state["reported"], state["trial"], state["proposal"]["unit"])
+        result = await learning.save(s, p, task, await turn.finish(state), turn=turn)
+    except BaseException as exc:
+        await turn.abort(exc)
+        raise
+    return result if selection else learning._trial_response(result)
 
 
 async def _plan(s, p, task):
@@ -375,10 +466,11 @@ async def decide(s, p, uid, body, *, preview=False):
     require(vector and (level == "L2" or body.independent), "no_control", "请确认独立应报依据与同批次快照。")
     # Re-resolve exactly the union projection used in the trial, including the
     # prior if compared. Never run another customer query at decision time.
-    native = bool(signed["agreement"].get("fact_controls"))
+    native = "by_fact" in signed["control"]
     if native:
         graph = learn_completeness.graph_for(state, overrides=signed["control"]["overrides"])
-        current = await access.graph_metadata(s, p, graph)
+        _, vector_now = await _trial_inputs(s, p, graph)
+        current = {"vector": vector_now}
         old = (await authorize(s, p, state["previous"])).d if state.get("previous") else None
     else:
         _, links, old = await _plan(s, p, task)
@@ -393,7 +485,7 @@ async def decide(s, p, uid, body, *, preview=False):
                 "glossary": signed["glossary"], "trust_label": learn_completeness.label(level),
                 "registration": learn_registration.review_receipt(state),
                 "pins": {k: digest([v["snapshot"], v["sha"], v["source"]]) for k, v in vector.items()},
-                "location": state["locations"][body.index], "feedback": trial["feedback"],
+                "location": state["locations"][body.index], "feedback": governance.review_feedback(trial["feedback"]),
                 "receipts": digest(trial["receipts"]), "actor": p.username or "工作区"}
     inherited = {}
     owner = p.username or "工作区"
@@ -421,18 +513,33 @@ async def decide(s, p, uid, body, *, preview=False):
     return await governance.submit(s, d, p, expected=state.get("previous"), operation=operation)
 
 
-def _trial_request(state, graph, period, as_of):
+async def _trial_inputs(s, p, graph):
+    if not references(graph):
+        return None, (await access.graph_metadata(s, p, graph))["vector"]
+    bundle, children = await governance.resolve_metrics(s, p, governance.candidate_wrapper(graph))
+    if any("C02" in r.head.disabled for r in children.values()):
+        from ..tae.axes import discover_axes
+        require(not discover_axes(graph, bundle=bundle).common_axes,
+                "operation_disabled", "依赖指标的分组已暂停，请恢复后再试算。", status=409)
+    _, vector = await governance.metric_metadata(s, p, bundle, children)
+    return bundle, vector
+
+
+def _trial_request(state, graph, period, as_of, bundle=None):
     from ..tsm.evaluation import dimensions
     # Exercise all common dimensions in the accounting proof. Role terms
     # available to only one branch are projected by graph_for(trial=True).
     common = sorted(k for k in dimensions(graph) if all(
         k in graph.binding.facts[f].term_columns or any(e.from_fact == f and k in e.exposed_terms
                                                        for e in graph.binding.relations.values()) for f in graph.facts))
+    if bundle:
+        from ..tae.axes import discover_axes
+        common = [a.term_id for a in discover_axes(graph, bundle=bundle).common_axes]
     return ExecutionRequestV2(release_id=state["object"], period=period, as_of=as_of, groups=common[:8],
                               requested_assurance=(state.get("control") or {}).get("level", "L1"), query_budget=64)
 
 
-def _graph_result(graph, result, request):
+def _graph_result(graph, result, request, composite_result=None):
     proof = result.assurance
     require(result.parent_total is not None, "no_value", "试算没有可核对的母体总值。")
     amount = number(result.parent_total)
@@ -440,8 +547,16 @@ def _graph_result(graph, result, request):
     rows = sum(p.raw_row_count for p in proof.fact_proofs.values())
     # Aggregation proves totals, not a census of categories excluded by a rule.
     census = dict(complete=False, period=request.period.wire(), rows=rows, fields=[], groups=[])
-    return dict(value=result.parent_total, display=display(amount * (100 if graph.display_format == "percent" else 1), 4)
-                + graph.unit, inputs=inputs, types={}, census=census, execution=result.wire(),
+    execution = result.wire()
+    extra = {}
+    if composite_result:
+        # The learning inventory enumerates local proof inputs only. The full
+        # independent execution is retained unchanged for composite replay.
+        local = composite_result.hybrid_local_results.get(request.release_id)
+        execution["replay_material"]["proof_inputs"] = local.wire()["replay_material"]["proof_inputs"] if local else {}
+        extra["composite"] = composite_result.wire()
+    return dict(**extra, value=result.parent_total, display=display(amount * (100 if graph.display_format == "percent" else 1), 4)
+                + graph.unit, inputs=inputs, types={}, census=census, execution=execution,
                 proof=dict(complete=proof.achieved_level != "L1", observed=rows, expected=rows if proof.control_digest else None,
                            membership=result.replay_material["partition_digest"], assurance=proof.wire()))
 
@@ -450,14 +565,20 @@ async def run_graph(s, p, state, period, as_of, *, turn=None, index=0, overrides
     control = state.get("control") or {}
     graph = learn_completeness.graph_for(state, index, trial=True,
                                          overrides=control.get("overrides") if overrides is None else overrides)
-    request = _trial_request(state, graph, period, as_of)
-    vector = (await access.graph_metadata(s, p, graph))["vector"]
+    bundle, vector = await _trial_inputs(s, p, graph)
+    request = _trial_request(state, graph, period, as_of, bundle)
     pins = {sid: v["snapshot"] or v["source"] for sid, v in vector.items()}
     meter = learning.TrialMeter(s, p, turn)
-    result = await executor_v2.execute_request(s, p, graph, request, side="trial", source_pins=pins, meter=meter)
-    assurance.verify_replay_proofs(graph, request, result, side="trial")
+    full = None
+    if bundle:
+        full = await composite.execute_composite_request(s, p, bundle, request, side="trial", source_pins=pins, meter=meter)
+        composite.verify_composite_replay(full, request, side="trial")
+        result = full.parent_result
+    else:
+        result = await executor_v2.execute_request(s, p, graph, request, side="trial", source_pins=pins, meter=meter)
+        assurance.verify_replay_proofs(graph, request, result, side="trial")
     statements = [q for event in meter.receipts for q in event["evidence"]["statements"]]
-    require(statements and statements == result.replay_material["queries"], "trial_receipt", "试算读取顺序与回执不符。")
+    require(statements and statements == result.replay_material["dependency_queries" if bundle else "queries"], "trial_receipt", "试算读取顺序与回执不符。")
     action = turn.action_id if turn else new_id()
     receipts = []
     for entry in meter.receipts:
@@ -467,7 +588,41 @@ async def run_graph(s, p, state, period, as_of, *, turn=None, index=0, overrides
                                  domain=vector[sid]["domain"], query_id=entry["query_id"] + "/" + str(i),
                                  row_count=stmt["rows"], statement_hash=stmt["statement_digest"],
                                  truncated=False, content=digest(stmt), statement=stmt))
-    return _graph_result(graph, result, request), vector, receipts
+    return _graph_result(graph, result, request, full), vector, receipts
+
+
+async def _metric_evidence(turn, key, read):
+    """No raw-table grant or memo reuse. Meter a fresh execution of the signed metric closure only."""
+    import asyncio
+    from time import monotonic
+    from .learn_guard_reads import ReadMeter
+
+    turn.settled()
+    await turn.check()
+    require(turn.kind == "trial" and key.get("post_registration_action") == turn.action_id
+            and turn.resources["remaining"]["reads"] > 0, "read_budget", "需要已登记试算和可用额度。")
+    item = dict(kind="trial", key=digest([turn.vector, key]), status="reserved", at=utcnow().isoformat(),
+                adopted=False, dispatched=False)
+    turn.usage["reads"].append(item)
+    await turn.persist()
+    started = monotonic()
+    try:
+        await turn.check()
+        async with asyncio.timeout(max(0, (turn.deadline - utcnow()).total_seconds())):
+            value = await read()
+        ReadMeter(turn, item).verify(value)
+        await turn.check()
+        item.update(digest=digest(value), status="received", adopted=True)
+        turn.memo[item["key"]] = dict(source=turn.action_id, digest=item["digest"], value=deepcopy(value))
+    except BaseException as exc:
+        pending = any("evidence" not in q for q in item.get("trial_queries", ()))
+        item.update(status="unknown" if pending else "refused", complete=False,
+                    code=exc.code if isinstance(exc, Refusal) else "trial_failed")
+        raise
+    finally:
+        item["ms"] = round((monotonic() - started) * 1000)
+        await turn.persist()
+    return value
 
 
 async def _graph_trial(s, p, task, turn, period):
@@ -498,7 +653,8 @@ async def _graph_trial(s, p, task, turn, period):
                         examples=[], prior=None, different=None, previous_fields={}, changed_batch_or_mapping=False)
         return dict(feedback=feedback, receipts=receipts, vector=vector)
 
-    evidence = await turn.evidence("trial", key, read)
+    evidence = (await _metric_evidence(turn, key, read) if has_formula(state["proposal"])
+                else await turn.evidence("trial", key, read))
     result = dict(**evidence, method=method, rule=digest(state["proposal"]))
     return dict(**result, binding=_binding(task, result))
 
@@ -509,25 +665,35 @@ def verify_trial_graph(state, signed):
     feedback = trial["feedback"]
     vector = trial["vector"]
     assets = [state["tables"][t] for t in learn_registration.bound_tags(state["proposal"], control)]
-    pins = {a["source_id"] for a in assets} == vector.keys() and all(
+    graph = learn_completeness.graph_for(state, trial=True, overrides=control["overrides"])
+    local = {a["source_id"] for a in assets}
+    pins = (local <= vector.keys() if references(graph) else local == vector.keys()) and all(
         (v := vector[a["source_id"]])["snapshot"] == a["snapshot_id"] and (not v["snapshot"] or v["sha"])
         and (v["source"], v["domain"]) == (a["source"], a["domain"]) for a in assets)
     if not pins or not feedback.get("graph_trial") or len(feedback["results"]) != 1:
         return pins, False
     entry, = feedback["results"]
-    result = ExecutionResultV2.model_validate(entry["execution"])
-    graph = learn_completeness.graph_for(state, trial=True, overrides=control["overrides"])
-    request = _trial_request(state, graph, signed["agreement"]["period"], control["as_of"])
-    proof = assurance.verify_replay_proofs(graph, request, result, side="trial")
-    queries = result.replay_material["queries"]
+    full = CompositeExecutionResultV3.model_validate(entry["composite"]) if references(graph) else None
+    request = _trial_request(state, graph, signed["agreement"]["period"], control["as_of"], full.dag if full else None)
+    if full:
+        require(full.dag.parent_release == governance.candidate_wrapper(graph),
+                "trial_changed", "试算的父定义与登记不一致。")
+        composite.verify_composite_replay(full, request, side="trial")
+        result = full.parent_result
+        proof = result.assurance
+        queries = result.replay_material["dependency_queries"]
+    else:
+        result = ExecutionResultV2.model_validate(entry["execution"])
+        proof = assurance.verify_replay_proofs(graph, request, result, side="trial")
+        queries = result.replay_material["queries"]
     require(feedback["period"] == request.period.wire() and feedback["as_of"] == control["as_of"]
-            and _graph_result(graph, result, request) == entry and learn_eligibility.receipts_match(trial)
+            and _graph_result(graph, result, request, full) == entry and learn_eligibility.receipts_match(trial)
             and result.replay_material["source_pins"] == {sid: v["snapshot"] or v["source"] for sid, v in vector.items()}
             and len(trial["receipts"]) == len(queries) and all(
                 (r["statement"], r["source_id"], r["row_count"], r["content"], r["statement_hash"]) ==
                 (q, q["source_id"], q["rows"], digest(q), q["statement_digest"])
                 for r, q in zip(trial["receipts"], queries)), "trial_receipt", "试算与原始读取凭据不一致。")
-    bindings = signed["agreement"]["fact_controls"]
+    bindings = signed["agreement"].get("fact_controls", {})
     return pins, (proof.achieved_level == signed["agreement"]["assurance_level"]
                   and bindings.keys() == graph.facts.keys() and all(
                       b["row_count"] == fp.raw_row_count and b["mode"].startswith(fp.achieved_level)
@@ -542,7 +708,14 @@ def graph_contrasts(graph, result):
     lifecycles = {"rows": "原始行", "latest": "最新修订", "increments": "连续增量",
                   "unique": "唯一业务键", "effective_view": "上游生效视图"}
     rows = []
-    for fid, proof in result["proof"]["assurance"]["fact_proofs"].items():
+    if full := result.get("composite"):
+        closure = full["watermark_closure"]
+        rows.append(ConsequenceContrast(
+            contrast_id=digest(closure), summary="固定发布与共同水位",
+            variant_values={"总值": result["display"], "最低保障": closure["minimum_achieved_level"],
+                            "共同水位": closure.get("common_watermark") or "尚未闭合"},
+            affected_row_count=0))
+    for fid, proof in result["proof"]["assurance"].get("fact_proofs", {}).items():
         for join in proof["join_proofs"]:
             rows.append(ConsequenceContrast(
                 contrast_id=join["proof_digest"],

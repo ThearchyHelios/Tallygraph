@@ -33,7 +33,7 @@ export function Definition({ release: r }: { release: Release }) {
       <h2>{r.name}</h2><p>{r.description || r.basis}</p></div>
     {r.formula && <div className="tg-flow">
       {Object.entries(r.formulas).map(([k, node]) => <div key={k}>
-        <b>{node.label}</b><span>=</span>{node.op === 'constant' ? node.value :
+        <b>{node.label}</b><span>=</span>{node.op === 'metric_ref' ? '固定版本引用 · ' + k : node.op === 'constant' ? node.value :
           node.inputs.map((x: string) => nodes[x]?.label ?? x).join(signs[node.op])}
         {node.op === 'divide' && <small>分母{node.denominator === 'positive' ? '大于 0' : '不为 0'}</small>}
       </div>)}
@@ -41,8 +41,8 @@ export function Definition({ release: r }: { release: Release }) {
     <dl className="tg-grid-list">
       <dt>业务总体</dt><dd>{r.population}</dd>
       <dt>时间口径</dt><dd>{r.calendar.zone} · {r.calendar.cutoff} 切日</dd>
-      <dt>可选维度</dt><dd>{Object.values(r.dimensions).map(d => d.label).join('、') || '仅总值'}</dd>
-      <dt>执行路径</dt><dd>{r.paths.map(p => pathLabel(p.kind)).join('、')}</dd>
+      <dt>可选维度</dt><dd>{r.composite ? '预览时核对各输入的公共维度' : Object.values(r.dimensions).map(d => d.label).join('、') || '仅总值'}</dd>
+      <dt>执行路径</dt><dd>{r.composite ? '按固定依赖逐项核验' : r.paths.map(p => pathLabel(p.kind)).join('、')}</dd>
       <dt>负责人</dt><dd>{r.owner}</dd>
       <dt>版本依据</dt><dd>{r.basis}</dd>
     </dl>

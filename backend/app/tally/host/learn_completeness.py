@@ -292,7 +292,8 @@ def graph_for(state, index=0, *, owner="工作区", review=None, readers=(), ove
 
     proposal = Proposal.model_validate(state["proposal"])
     variant = proposal.variants[index]
-    main = proposal.fact.fact_id or "base"
+    main = (proposal.fact.fact_id or "base") if proposal.fact else None
+    population = None
     control = state.get("control") or {}
     controls = control.get("by_fact", {})
     tables = state["tables"]
@@ -301,8 +302,8 @@ def graph_for(state, index=0, *, owner="工作区", review=None, readers=(), ove
     axes, types = proposal.axes, proposal.types
     inputs = variant.inputs()
     layers = [r.model_copy(deep=True) for r in proposal.rule_layers + variant.rule_layers]
-    ratio = bool(variant.right)
-    percent = ratio and proposal.unit == "%"
+    ratio = bool(variant.right and not variant.formulas)
+    percent = (ratio or bool(variant.formulas)) and proposal.unit == "%"
     labels = {"dimension": "维度", "date": "业务日", "identity": "业务键", "measure": "度量", "attribute": "属性"}
     private = {name.casefold() for t in tables.values() for name in (t["table"], *t["columns"])}
     exposure = {}
@@ -379,7 +380,7 @@ def graph_for(state, index=0, *, owner="工作区", review=None, readers=(), ove
             population = compile_expression(variant.population, ids, domains)
         for slot, op in local.items():
             operands[slot] = dict(operand_id=slot, fact_id=fid, op=op.op, measure_term=ids.get(op.field),
-                                  where=compile_expression(op.where, ids, domains), unit="" if ratio else proposal.unit,
+                                  where=compile_expression(op.where, ids, domains), unit=(op.unit or "") if variant.formulas else "" if ratio else proposal.unit,
                                   label=("分子" if slot == "left" else "分母") if ratio else proposal.name)
         physical = names | {c for c in (fact.known_at_col, fact.revision_col, fact.cancelled_col) if c}
         physical.update(a for edge in edges.values() if edge.from_fact == fid for a, _ in edge.join_keys)
@@ -419,22 +420,38 @@ def graph_for(state, index=0, *, owner="工作区", review=None, readers=(), ove
                                 table=table["table"], key_columns=r["keys"], day_column=r["day"],
                                 day_kind=r.get("date_kind", "business_date"), content_digest=ctl["roster_digest"],
                                 independent_attested=bool(independent)))
+    formulas = {"result": dict(node_id="result", label="比率", op="divide", inputs=["left", "right"],
+                               unit=proposal.unit)} if ratio else {}
+    if variant.formulas:
+        from .learn_inventory import checked_refs
+        checked_refs(state, proposal.wire())
+        for node in variant.formulas:
+            entry = node.wire()
+            if ref := node.metric_ref:
+                entry["metric_ref"] = ref.model_dump(include={"object_id", "release_id", "version", "fingerprint"})
+                name = state["published_metrics"][ref.metric_tag]["name"]
+                terms.setdefault(ref.object_id, GlossaryTerm(term_id=ref.object_id, kind="measure",
+                                                              display_name=name, value_kind="number", unit=ref.unit))
+            formulas[node.node_id] = entry
     provenance = dict(evidence=review or {"control": control})
+    if review and variant.formulas:
+        provenance["published_metrics"] = state["published_metrics"]
     if review:
         tags = learn_registration.bound_tags(proposal, control)
         provenance.update(study=review["study"], revision=review["revision"], proposal=proposal.wire(),
                           sources={t: {k: tables[t][k] for k in ("source_id", "table", "snapshot_id")} for t in tags},
                           semantic_projection=semantic_projection(proposal, fact_controls=control["fact_controls"]).wire())
     allowed = ["C01", "C02", "C03", "C04", "C10", *(["C06", "C07"] if ratio else ["C05"])]
-    if sum(t.kind == "dimension" for t in terms.values()) >= 2:
+    if variant.formulas:
+        allowed.extend(["C06", "C07"])
+    if variant.formulas or sum(t.kind == "dimension" for t in terms.values()) >= 2:
         allowed.append("C08")
     return compile_authoring(DefinitionGraph(
         lifecycle="published" if review else "draft_explore", object_id=state["object"], owner=owner,
         name=proposal.name, unit=proposal.unit, display_format="percent" if percent else "number",
         space_id=state.get("space_id", "workspace"), glossary=dict(terms=terms), facts=facts, operands=operands,
         evaluation_scope=dict(population=population, calendar_zone=calendar.zone), rule_layers=layers,
-        output="result" if ratio else "left", formulas={"result": dict(
-            node_id="result", label="比率", op="divide", inputs=["left", "right"], unit=proposal.unit)} if ratio else {},
+        output=variant.output or ("result" if ratio else "left"), formulas=formulas,
         binding=dict(facts=paths, calendar=calendar, relations=edges, readers=list(readers),
                      uses=["explore", "workflow", "restate"], basis=(review or {}).get("basis", "")),
         policy=dict(allowed=allowed, compare="percentage_points" if percent else "difference",

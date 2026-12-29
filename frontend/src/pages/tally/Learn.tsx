@@ -37,7 +37,7 @@ export function ModelChoice({ providers, value, change, learning = false }: {
     </p>}
     {selected && <label className="tg-pick"><input type="checkbox" checked={!!value.approved}
       onChange={e => change({ ...value, approved: e.target.checked })} />
-      {learning ? '我有权并同意将本次材料、历次回答、问题、已有规则和所选表的目录交给 ' + selected.host :
+      {learning ? '我有权并同意将本次材料、历次回答、问题、已有规则、所选表的目录及所选发布指标的业务信息交给 ' + selected.host :
         '我有权将本次材料、问题、目录及必要的受限探查摘要交给 ' + selected.host + '，允许模型在只读范围内探查'}</label>}
   </div>
 }
@@ -103,8 +103,13 @@ function Proposal({ item, confirmed }: { item: Data; confirmed: boolean }) {
   return <section className="tg-stack">
     <div>
       <h2>{prop.name} · {prop.unit}</h2>
-      <p>明细　{name(prop.fact.table)} · 按 {prop.fact.day} 归期（{item.zone}） · 身份 {prop.fact.keys.join('、')}</p>
-      <p>核对依据　{batch ? batch.control_table + ' · 每日批次总数' : prop.roster ? name(prop.roster.table) + ' · ' + [prop.roster.day, ...prop.roster.keys].join('、') : '尚缺'}</p>
+      {prop.fact ? <p>明细　{name(prop.fact.table)} · 按 {prop.fact.day} 归期（{item.zone}） · 身份 {prop.fact.keys.join('、')}</p>
+        : <p>仅引用已发布指标 · 按依赖版本核对（{item.zone}）</p>}
+      <p>核对依据　{batch ? batch.control_table + ' · 每日批次总数' : prop.roster ? name(prop.roster.table) + ' · ' + [prop.roster.day, ...prop.roster.keys].join('、') : prop.fact ? '尚缺' : '沿用各项已登记的核对依据'}</p>
+      {item.published_metrics && <div className="tg-line">
+        {Object.entries<Data>(item.published_metrics).map(([tag, m]) =>
+          <span className="tg-pick" key={tag}>{tag} · {m.name} · v{m.version} · {m.assurance_level}</span>)}
+      </div>}
     </div>
     {prop.variants.map((v: Data, i: number) => <div className="tg-note" key={i}>
       <Explanation value={v} definition={registration?.options.find(o => registration.confirmed_option
@@ -125,6 +130,7 @@ export function Learn({ sources, refresh, reload, review }: {
   const [shareTrial, shareResults] = useState(false)
   const [shareValues, shareData] = useState(false)
   const [picked, select] = useState<string[]>([])
+  const [metrics, setMetrics] = useState<string[]>([])
   const [params, setParams] = useSearchParams()
   const initial = params.get('study') || ''
   const index = useRemote<Data>('/learning', refresh)
@@ -144,8 +150,12 @@ export function Learn({ sources, refresh, reload, review }: {
   const tables = sources.sources.flatMap(s => Object.keys(s.tables).map(table =>
     ({ name: s.name, table, source_id: s.id, id: s.id + '/' + table })))
   const selected = tables.filter(t => picked.includes(t.id))
+  const published: Data[] = (catalog.data?.releases || []).filter((r: Data) =>
+    r.graph_format === 'tallygraph/2' && r.active && !r.paused && r.calendar?.zone === zone)
+  const available = metrics.filter(id => published.some(r => r.release_id === id))
   const access = { consent, share_trial: shareTrial, share_values: shareValues }
   const begin = { ...access, zone, materials: text, observed_only: observedOnly,
+    ...(available.length && { published_metrics: available }),
     sources: selected.map(({ table, source_id }) => ({ table, source_id })) }
   const recovery = recoveryFor(actions, item?.id, beginChoice, acknowledged, begin, pending)
   const { last, active, unsaved, uncertain, changed, needsSelection } = recovery
@@ -162,7 +172,7 @@ export function Learn({ sources, refresh, reload, review }: {
     if (!preserveText) edit('')
     remember(undefined)
     changeConsent(next?.id === item?.id ? { ...consent, approved: false } : {})
-    if (next?.id !== item?.id) { select([]); setObservedOnly(false) }
+    if (next?.id !== item?.id) { select([]); setMetrics([]); setObservedOnly(false) }
     if ((next?.id || '') !== initial) {
       const query = new URLSearchParams(params)
       if (next) query.set('study', next.id)
@@ -262,11 +272,23 @@ export function Learn({ sources, refresh, reload, review }: {
           onClick={() => revise(r.release_id)}>修订 {r.name} · v{r.version}</button>)}</div>
     </details>}
     {!item && <Field label="业务日期所属时区（IANA，需使用已归期的日期列）">
-      <input className="field" value={zone} onChange={e => { setAcknowledged(''); pickZone(e.target.value) }} /></Field>}
+      <input className="field" value={zone} onChange={e => { setAcknowledged(''); setMetrics([]); pickZone(e.target.value); changeConsent({ ...consent, approved: false }) }} /></Field>}
     {!item && <label className="tg-pick"><input type="checkbox" checked={observedOnly}
       onChange={e => { setObservedOnly(e.target.checked); changeConsent({ ...consent, approved: false }) }} />
       只探索可见记录，保留所有未决项。本任务不能转为正式登记或送审。</label>}
     {item?.observed_only && <p>本任务只探索可见记录。待证事项仍然有效，结果不能送审或发布。</p>}
+    {!item && published.length > 0 && <fieldset className="tg-toggles">
+      <legend>引用已发布指标（同一时区，可单独选择或与明细合用）</legend>
+      {published.map(r => <label key={r.release_id}>
+        <input type="checkbox" checked={available.includes(r.release_id)}
+          disabled={available.length >= 32 && !available.includes(r.release_id)}
+          onChange={e => {
+            setMetrics(e.target.checked ? [...available, r.release_id] : available.filter(id => id !== r.release_id))
+            changeConsent({ ...consent, approved: false })
+          }} />
+        {r.name} · v{r.version} · {r.trust_label}
+      </label>)}
+    </fieldset>}
     {!item && <fieldset className="tg-toggles"><legend>{observedOnly ? '选择本次探索的数据来源' : '选择明细和按日控制表或独立应报清单'}</legend>
       {tables.map(t => <label key={t.id}><input type="checkbox" checked={picked.includes(t.id)}
         onChange={e => {
@@ -274,7 +296,7 @@ export function Learn({ sources, refresh, reload, review }: {
           changeConsent({ ...consent, approved: false })
         }} />
         {t.name} · {t.table}</label>)}
-      {!tables.length && <span>请先在数据目录接入只读表。</span>}
+      {!tables.length && !published.length && <span>请先在数据目录接入只读表，或选择有已发布指标的时区。</span>}
     </fieldset>}
     {stale && <p className="tg-warn">版本或来源已变更，请先读取最新进度，核对内容后再继续。</p>}
     {item && !stale && <>
@@ -331,7 +353,7 @@ export function Learn({ sources, refresh, reload, review }: {
       {needsSelection && !active && !checking && <p className="tg-warn">恢复相同输入时，请先选择具体的未明操作。</p>}
       <div className="tg-line">
         <button className="btn btn-primary" disabled={stale || blocked || !approved || !text.trim() || (!item &&
-          (text.trim().length < 5 || !selected.length || selected.length > 12 || !zone.trim()))}
+          (text.trim().length < 5 || (!selected.length && !available.length) || selected.length > 12 || !zone.trim()))}
           onClick={submit}>{item ? '提交新材料并继续学习' : uncertain ? '以新编号重新发起首次学习' : '开始学习'}</button>
         {item?.proposal_failed && !item.proposal && <button className="btn" type="button"
           disabled={stale || blocked || !approved || !!text || shareTrial || shareValues}

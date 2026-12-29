@@ -72,9 +72,9 @@ function Result({ result: r, name }: { result: Data; name: string }) {
           (v: string | string[]) => Array.isArray(v) ? v.join(' · ') : v).join('，')}</span>}</p>)}
     <Raw title="核对失败原因与待补材料" data={r.issue} />
   </div>
-  if (r.proof.assurance?.fact_proofs && r.proof.qualified == null) return <div className="tg-note tg-stack">
+  if (r.proof.assurance && r.proof.qualified == null) return <div className="tg-note tg-stack">
     <div className="tg-line"><b>{name}　{r.display}</b><TrustBadge label={r.proof.assurance.achieved_level} /></div>
-    {Object.values<Data>(r.proof.assurance.fact_proofs).map(p => <div key={p.fact_id}>
+    {Object.values<Data>(r.proof.assurance.fact_proofs ?? {}).map(p => <div key={p.fact_id}>
       <p>事实 {p.fact_id} · 实收 {p.raw_row_count} 条 · 已核实空日 {p.verified_empty_days.length} 天</p>
       {p.join_proofs.map((j: Data) => <p key={j.edge_id}>角色 {j.role} · 匹配 {j.joined_rows - j.unmatched_rows} 条 · 未匹配 {j.unmatched_rows} 条</p>)}
     </div>)}

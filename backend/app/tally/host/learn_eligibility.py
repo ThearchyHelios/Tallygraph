@@ -45,8 +45,18 @@ def receipts_match(trial):
     """A missing or truncated read is not an empty result."""
     vector = trial.get("vector") or {}
     receipts = trial.get("receipts") or []
-    if not vector or {r.get("source_id") for r in receipts} != set(vector):
+    observed = {r.get("source_id") for r in receipts}
+    if not vector or not observed or not observed <= set(vector):
         return False
+    if observed != set(vector):
+        # Child-only role lookups can be pinned without being read at the common
+        # trial grain. verify_trial_graph replays the full DAG and all statements.
+        entries = trial.get("feedback", {}).get("results", [])
+        if not entries or any(not entry.get("composite") for entry in entries):
+            return False
+        if observed != {q["source_id"] for entry in entries for q in
+                        entry["composite"]["parent_result"]["replay_material"]["dependency_queries"]}:
+            return False
     return all(
         receipt.get("truncated") is False and type(receipt.get("row_count")) is int
         and receipt["row_count"] >= 0 and receipt.get("content")

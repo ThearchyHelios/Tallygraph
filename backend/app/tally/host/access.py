@@ -49,6 +49,15 @@ def logical_id(column):
     return "t_" + digest(column)[:16]
 
 
+# These strings are business vocabulary, never SQL, connection strings or credentials.
+_PRIVATE_TEXT = re.compile(
+    r"(?<![a-z0-9])(?:select\s+\S|insert\s+into\b|delete\s+from\b|update\s+\S+\s+set\b|"
+    r"(?:create|drop|alter|truncate)\s+(?:table|view|database)\b|[a-z][\w+.-]*://|"
+    r"(?:passw(?:or)?d|pwd|(?:access[_ -]?)?token|(?:client[_ -]?)?secret|api[_ -]?key|authorization)"
+    r"['\"]?\s*[:=]|bearer\s+\S)"
+)
+
+
 def check_labels(identifiers, labels):
     """Check every public label against the whole bound catalog, including other tables."""
     def canonical(value):
@@ -61,53 +70,78 @@ def check_labels(identifiers, labels):
     for label in labels:
         if label:
             text = canonical(label)
+            require(not _PRIVATE_TEXT.search(text), "private_label", "业务名称、单位或展示标签不能包含查询语句或连接信息。")
             tokens = re.findall(r"[a-z0-9_$]+", text)
             require(text not in private and private.isdisjoint(tokens) and not any(name in text for name in compound),
                     "private_label", "业务名称、单位或展示标签不能包含物理字段名或表名。")
 
 
-async def catalog_identifiers(s, tables):
+async def catalog_identifiers(s, tables, *, whole_sources=False):
     """Include masked and unprojected columns, without adding them to any model input."""
     private = set()
     catalogs = {}
     for item in tables:
         table = item["table"]
-        private.add(table)
+        private.update((table, item.get("source_id")))
         private.update(item.get("columns", ()))
         snapshot = item.get("snapshot_id")
         key = (SourceSnapshot, snapshot) if snapshot else (DataSource, item["source_id"])
         if key not in catalogs:
             catalog = await s.get(*key, populate_existing=True)
             catalogs[key] = ((catalog.schema_cache if catalog else None) or {}).get("tables", {})
-        private.update(c["name"] for c in catalogs[key].get(table, {}).get("columns", ()))
+            if whole_sources:
+                private.update(catalogs[key])
+                private.update(c["name"] for schema in catalogs[key].values() for c in schema.get("columns", ()))
+        if whole_sources:
+            require(table in catalogs[key], "source_unavailable", "无法核对依赖指标的来源目录。", status=409)
+        else:
+            private.update(c["name"] for c in catalogs[key].get(table, {}).get("columns", ()))
     return private
 
 
-async def check_release_labels(s, d, definition, *, labels=()):
+def _bound_tables(d):
     if isinstance(d, DefinitionGraph):
         pins = graph_pins(d)
-        tables = (dict(source_id=sid, snapshot_id=pins[sid], table=table)
-                  for sid, table, _ in graph_fields(d).values())
+        for sid, table, columns in graph_fields(d).values():
+            yield dict(source_id=sid, snapshot_id=pins[sid], table=table, columns=columns)
     else:
-        tables = (link.wire() for link in d.program.links().values())
-    check_public_graph(definition, identifiers=await catalog_identifiers(s, tables), labels=labels)
+        for link in d.program.links().values():
+            yield link.wire()
 
 
-def check_public_graph(g, *, identifiers=(), labels=()):
-    private = set(identifiers)
+async def check_release_labels(s, d, definition, *, labels=(), children=None):
+    """Validate every public field against the union of physical catalogs, in both directions."""
+    deps = list((children or {}).values())
+    tables = (table for bound in (d, *(r.d for r in deps)) for table in _bound_tables(bound))
+    private = await catalog_identifiers(s, tables, whole_sources=bool(deps))
+    public = list(labels)
+    for g in [definition, *(DefinitionGraph.model_validate(r.row.manifest["definition"]) for r in deps)]:
+        private.update(_physical_names(g))
+        public.extend(_public_labels(g))
+        if children is not None:  # V3 also exposes rejected term IDs and formula coordinates.
+            public.extend([*g.glossary.terms, *g.operands, *g.formulas])
+    check_labels(private, public)
+
+
+def _physical_names(g):
+    private = set()
     for path in g.binding.facts.values():
-        private.update((path.table, path.day_column, path.revision_column, path.known_at_column,
+        private.update((path.source_id, path.table, path.day_column, path.revision_column, path.known_at_column,
                         path.cancelled_column, *path.term_columns.values(), *path.physical_types))
     for relation in g.binding.relations.values():
         private.update((relation.to_source_id, relation.to_table, relation.valid_from_col, relation.valid_to_col,
                         relation.known_at_col, relation.revision_col, relation.cancelled_col, *relation.physical_types,
                         *relation.exposed_terms.values(), *(name for pair in relation.join_keys for name in pair)))
     for roster in g.assurance.effective_rosters():
-        private.update((roster.table, roster.day_column, *roster.key_columns))
+        private.update((roster.source_id, roster.table, roster.day_column, *roster.key_columns))
     for batch in g.assurance.batch_controls:
-        private.update((batch.table, batch.control_table, batch.control_day_column, batch.control_count_column,
+        private.update((batch.source_id, batch.table, batch.control_table, batch.control_day_column, batch.control_count_column,
                         batch.watermark_column, batch.watermark_closed_at_col))
-    public = [g.name, g.unit, *g.aliases, *labels]
+    return private
+
+
+def _public_labels(g):
+    public = [g.name, g.unit, *g.aliases]
     # Dimension identifiers are public query coordinates, including role terms.
     public.extend(k for k, term in g.glossary.terms.items() if term.kind == "dimension")
     if g.binding.relations or len(g.facts) > 1 or g.provenance.get("semantic_projection"):
@@ -118,7 +152,11 @@ def check_public_graph(g, *, identifiers=(), labels=()):
         public.extend((term.display_name, term.unit, *term.codebook.values()))
     for node in (*g.facts.values(), *g.operands.values(), *g.formulas.values()):
         public.extend((node.label, getattr(node, "unit", "")))
-    check_labels(private, public)
+    return public
+
+
+def check_public_graph(g, *, identifiers=(), labels=()):
+    check_labels(_physical_names(g).union(identifiers), [*_public_labels(g), *labels])
 
 
 def vocabulary(d, labels=None):
@@ -288,22 +326,26 @@ async def require_publishable(s, row):
     require(row.manifest.get("format") == "tallygraph/2" and row.manifest.get("trust_label") == label,
             "trust_label", "发布缺少有效的保障标识。", status=409)
     evidence = row.manifest["definition"]["provenance"]["evidence"]["registration"]
-    await require_active_registration(s, evidence["id"], controls_digest=_registered_controls(evidence))
+    controls = _registered_controls(evidence, local=bool(row.manifest["definition"].get("facts")))
+    await require_active_registration(s, evidence["id"], controls_digest=controls)
 
 
-def _registered_controls(registration):
+def _registered_controls(registration, *, local=True):
     if "semantic_projection" not in registration:
         return None
     controls = registration.get("fact_controls")
-    require(controls and digest(controls) == registration["semantic_projection"]["controls_digest"],
+    require(isinstance(controls, dict) and bool(controls) == local
+            and digest(controls) == registration["semantic_projection"]["controls_digest"],
             "registration_changed", "逐事实核对依据与已签认的执行定义不符。", status=409)
     return digest(controls)
 
 
 def registration_budget(releases):
-    receipts = [r.definition.provenance["evidence"]["registration"] for r in releases if r]
-    budget = {"registrations": [reg["id"] for reg in receipts]}
-    controls = {reg["id"]: _registered_controls(reg) for reg in receipts if "semantic_projection" in reg}
+    receipts = [(r.definition.provenance["evidence"]["registration"], bool(r.definition.facts))
+                for r in releases if r]
+    budget = {"registrations": [reg["id"] for reg, _ in receipts]}
+    controls = {reg["id"]: _registered_controls(reg, local=local)
+                for reg, local in receipts if "semantic_projection" in reg}
     if controls:
         budget["control_digests"] = controls
     return budget
@@ -346,7 +388,7 @@ def decode(data):
     meta = g.provenance
     evidence = {**meta["evidence"], "glossary": g.glossary.wire()}
     ctl = evidence["control"]
-    if (meta.get("semantic_projection") or g.binding.relations or g.rule_layers or set(g.facts) != {"base"}
+    if (meta.get("semantic_projection") or any(n.metric_ref for n in g.formulas.values()) or g.binding.relations or g.rule_layers or set(g.facts) != {"base"}
             or any(b.known_at_column or b.revision_column or b.cancelled_column for b in g.binding.facts.values())):
         # Native V2 graphs cannot be losslessly expressed by the historical scoped projection.
         from ..tsm.ir import compile_authoring
@@ -493,6 +535,11 @@ async def current_sources(s: AsyncSession, p: Principal, vector: Json) -> None:
 def descriptor(release: Release, p: Principal) -> Json:
     d, row, head = release.d, release.row, release.head
     if isinstance(d, DefinitionGraph):
+        if any(n.metric_ref for n in d.formulas.values()):
+            # The synchronous gateway cannot reopen dependency grants or catalogs.
+            # Return only the handle until presented_descriptor has checked both.
+            return dict(**release.context, composite=True, graph_format=d.format, learned=True, needs_types=False,
+                        active=head.release_id == row.id, paused=head.paused, uses=[], operations=[])
         return _graph_descriptor(release)
     m, b = d.model, d.binding
     description, population = describe(d)
@@ -620,6 +667,7 @@ def _graph_descriptor(release):
         k in g.binding.facts[f].term_columns or any(e.from_fact == f and k in e.exposed_terms
                                                     for e in g.binding.relations.values()) for f in g.facts)]
     return dict(**release.context, graph_format=g.format, learned=True, needs_types=False,
+                **({"composite": True} if any(n.metric_ref for n in g.formulas.values()) else {}),
                 active=head.release_id == row.id, paused=head.paused, space_id=g.space_id, object_id=g.object_id,
                 binding_key=g.binding.key, name=g.name, aliases=g.aliases, description=description, population=population,
                 owner=g.owner, unit=g.unit, format=g.display_format, digits=g.digits, output=g.output, basis=description,
@@ -632,6 +680,46 @@ def _graph_descriptor(release):
                 formulas={k: dict(label=v.label, inputs=v.inputs, op=v.op) for k, v in g.formulas.items()},
                 trust_label=row.manifest["trust_label"], supports_as_of=all(
                     b.known_at_column for b in g.binding.facts.values()))
+
+
+async def presented_descriptor(s: AsyncSession, p: Principal, rel: Release, *, labels=()) -> Json:
+    """Only serialize composite vocabulary after reopening the entire authorized closure."""
+    from . import governance
+    if not isinstance(rel.d, DefinitionGraph):
+        return descriptor(rel, p)
+    children = None
+    if any(node.metric_ref for node in rel.d.formulas.values()):
+        _, children = await governance.resolve_metrics(s, p, governance.release_wrapper(rel),
+                                                       manifest=rel.row.manifest, purpose=None, historical=True)
+    await check_release_labels(s, rel.d, rel.d, labels=labels, children=children)
+    return _graph_descriptor(rel)
+
+
+def disabled_axes(axes):
+    from ..v2_contracts import AxisDiscoveryResult, AxisRejection
+    rejected = [AxisRejection(term_id=a.term_id, code="policy_disabled", reason="当前发布或依赖已暂停分组。")
+                for a in axes.common_axes]
+    return AxisDiscoveryResult(required_facts=axes.required_facts, criterion=axes.criterion,
+                               rejected_axes=[*axes.rejected_axes, *rejected])
+
+
+def public_dag(bundle):
+    """Only authorized business nodes and edges, never manifests or execution bindings."""
+    from ..tsm.metrics import references
+    root = bundle.parent_release
+    return dict(parent_release_id=root.release_id, dependency_digest=bundle.dependency_digest,
+                topological_releases=bundle.topological_releases,
+                nodes=[dict(release_id=r.release_id, name=r.definition.name, version=r.version,
+                            minimum_publish_level=r.definition.assurance.minimum_publish_level,
+                            has_local_facts=bool(r.definition.facts), references=references(r.definition))
+                       for r in [*(bundle.resolved_releases[k] for k in bundle.topological_releases), root]])
+
+
+def public_closure(closure):
+    wire = closure.wire()
+    wire["dependencies"] = [{k: v for k, v in pin.items() if k != "source_pins"}
+                            for pin in wire["dependencies"]]
+    return wire
 
 
 def _public_fact_proof(proof):

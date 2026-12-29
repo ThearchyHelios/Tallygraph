@@ -137,3 +137,13 @@
 .tg-options label { min-height: 34px; border-bottom: 1px solid var(--hairline); cursor: pointer; }
 .tg-root form.tg-line, .tg-root form .tg-line:has(.tg-field) { align-items: end; }
 .tg-root form.tg-line > .tg-field { flex: 1 1 200px; }
+
+.tg-dependencies { display: grid; gap: 10px; list-style: none; padding: 0; }
+.tg-dependencies li {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--border-strong); overflow-wrap: anywhere;
+}
+.tg-dependencies li:first-child { border-color: var(--accent); }
+.tg-dependencies .tg-pick { background: var(--bg-elev); padding: 4px 8px; border-radius: 6px; }
+.tg-cancellation { background: var(--bg-elev); }
+.tg-cancellation .tg-pill { margin-inline-start: 8px; }

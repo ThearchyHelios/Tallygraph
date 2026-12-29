@@ -17,7 +17,7 @@ from ..v2_contracts.host_storage import (
     ConsequenceContrast, RegistrationCommandV2, RegistrationRecord, ReviewPacket, RosterBinding,
 )
 from ..v2_contracts.tsm_ir import BatchControlRef
-from ..tsm.knowledge import Proposal, Relation, semantic_projection
+from ..tsm.knowledge import Proposal, Relation, composite, semantic_projection
 from ..v2_contracts import RuleConflictWitness, SemanticProjectionDigest
 from .access import KnowledgeInstant
 from . import learn_obligation_core as core
@@ -124,6 +124,8 @@ def atoms(rule):
 def scope_of(state):
     scope = [state["object"], state.get("previous"), state.get("base"), state.get("feedback"),
              state["zone"], state["tables"]]
+    if state.get("published_metrics"):
+        scope.append(state["published_metrics"])
     if state.get("observed_only"):
         scope.append("observed_only")
     return digest(scope)
@@ -189,13 +191,16 @@ def present(state, event, allowed):
     from ..tsm.graph import compile_rule
     choices = list(options(m))
     task = SimpleNamespace(id=m["task_id"], revision=m["revision"], state=dict(state, proposal=m["original"]))
-    labels = state["tables"][m["original"]["fact"]["table"]].get("labels")
+    fact = m["original"]["fact"]
+    labels = state["tables"][fact["table"]].get("labels") if fact else None
     for choice in choices:
         review = {"glossary": signed["glossary"]} if signed.get("option_id") == choice["id"] else None
         if "semantic_projection" in choice["execution"]:
             # A draft effective view has no operator attestation until the packet.
             from .learn_completeness import graph_for
             draft = Proposal.model_validate(m["original"])
+            if draft.variants[choice["index"]].formulas:
+                choice["execution"]["composite"] = True
             edges = draft.relations + draft.variants[choice["index"]].relations
             if (all(e.terms() for e in edges)
                     and not any(f.revision_mode == "effective_view" for f in draft.facts().values())):
@@ -213,8 +218,8 @@ def present(state, event, allowed):
             "options": choices, "actions": available, "enterprise_floor": floor(),
             "receipt": receipt, "period": signed.get("agreement", {}).get("period"),
             "confirmed_option": signed.get("option_id"),
-            **({"fact_controls": signed["agreement"]["fact_controls"], "as_of": signed["control"].get("as_of")}
-               if signed.get("agreement", {}).get("fact_controls") else {})}
+            **({"fact_controls": signed["agreement"].get("fact_controls", {}), "as_of": signed["control"].get("as_of")}
+               if "by_fact" in signed.get("control", {}) else {})}
 
 
 def _control(state, request, *, fact=None, fid="base"):
@@ -425,6 +430,9 @@ async def register_v2(s, p, cmd: RegistrationCommandV2):
     require(m, "registration_unavailable", "没有待登记解释。")
     request = learning.Continue(revision=task.revision, request_id=cmd.packet_id, issue_id=m["issue_id"],
                                 selection=Selection(action="register", version=m["version"], registration=cmd))
+    if composite(task.state.get("proposal")):
+        from .trials import composite_turn
+        return await composite_turn(s, p, task, request)
     return await learning._advance(s, p, task, deepcopy(task.state), request)
 
 
@@ -475,7 +483,7 @@ def confirmed(state):
     if (not option or not eligible_offer(state, m)
             or selected(m, option, signed["control"]) != (state.get("proposal"), state.get("locations"))
             or signed["rule"] != execution(state["proposal"], 0, fact_controls=signed["agreement"].get("fact_controls"))
-            or signed["agreement"].get("fact_controls") != signed["control"].get("fact_controls")
+            or signed["agreement"].get("fact_controls", {}) != signed["control"].get("fact_controls", {})
             or state.get("control") != signed["control"]
             or signed["policy"] != digest(policy(state, signed)["controls"])
             or signed["actor"] != m["actor"] or m["scope"] != scope_of(state)
@@ -516,7 +524,8 @@ def _spec(rule):
         yield path, value, ["human"]
     yield "@decision", "chosen", ["human"]
     yield "@source", "literal", ["literal"]
-    yield "@control", "independent" if rule["roster"] else "dated_count", ["human", "catalog"]
+    basis = "pinned_metrics" if not rule["fact"] else "independent" if rule["roster"] else "dated_count"
+    yield "@control", basis, ["human", "catalog"]
     yield "@coverage", "exact", ["human", "tse"]
     yield "@execution", digest(rule), ["tse", "derivation"]
 
@@ -572,7 +581,7 @@ def _facts(state, signed):
     trial = state.get("trial") or {}
     feedback = trial.get("feedback") or {}
     vector = trial.get("vector") or {}
-    if signed["agreement"].get("fact_controls"):
+    if "by_fact" in signed["control"]:
         from .trials import verify_trial_graph
         return verify_trial_graph(state, signed)
     assets = [state["tables"][tag] for tag in (signed["rule"]["fact"]["table"], signed["control"]["tag"])]
@@ -677,7 +686,7 @@ def review_receipt(state):
                 assurance_level=signed["agreement"]["assurance_level"], sealed_trial_id=state["resources"]["action"],
                 omission_review=digest(signed["agreement"]["exception_dispositions"]),
                 **({"semantic_projection": signed["rule"]["semantic_projection"],
-                    "fact_controls": signed["agreement"]["fact_controls"]} if signed["agreement"].get("fact_controls") else {}))
+                    "fact_controls": signed["agreement"].get("fact_controls", {})} if "by_fact" in signed["control"] else {}))
 
 
 def edge(session, upstream, key, downstream, target, relation="derives_from"):
@@ -749,11 +758,14 @@ async def persist(s, task, state, last):
         data.pop("created_at")
         s.add(TallyRegistration(**data))
         await s.flush()
-        tags = {signed["rule"]["fact"]["table"], signed["control"]["tag"]}
-        if batch := signed["control"].get("batch_tag"):
-            tags.add(batch)
-        if signed["agreement"].get("fact_controls"):
+        if "by_fact" in signed["control"]:
             tags = bound_tags(state["proposal"], signed["control"])
+            for ref in Proposal.model_validate(state["proposal"]).metric_refs().values():
+                edge(s, "release", ref.release_id, "registration", key)
+        else:
+            tags = {signed["rule"]["fact"]["table"], signed["control"]["tag"]}
+            if batch := signed["control"].get("batch_tag"):
+                tags.add(batch)
         assets = [state["tables"][t] for t in tags]
         for field, name in (("source_id", "source"), ("snapshot_id", "snapshot")):
             for item in {a[field] for a in assets if a.get(field)}:
@@ -841,7 +853,21 @@ def bound_tags(proposal, control):
 
 
 async def _graph_control(s, state, request, prop):
-    facts, main = prop.facts(), prop.fact.fact_id or "base"
+    from .learn_signing import floor
+    from .learn_inventory import checked_refs
+    facts = prop.facts()
+    chosen = dict(prop.wire(), variants=[prop.variants[request.variant_index].wire()])
+    refs = checked_refs(state, chosen)
+    child_level = min((state["published_metrics"][k]["assurance_level"] for k in refs), default="L3")
+    require(child_level >= floor(), "assurance_floor", "依赖发布未达到工作区保障要求。")
+    if prop.fact is None:
+        require(refs and not (request.batch or request.roster or request.fact_controls or request.effective_view_proofs),
+                "control_scope", "纯组合指标只能沿用固定依赖的核对依据。")
+        require(not request.as_of or request.as_of <= utcnow(), "future_cutoff", "不能使用未来的知识时点。")
+        return dict(level=child_level, floor=floor(), by_fact={}, roster=None,
+                    allow_empty_days=request.allow_empty_days, variant=request.variant_index,
+                    as_of=request.wire().get("as_of"), effective_view_proofs={}, overrides=request.glossary_overrides)
+    main = prop.fact.fact_id or "base"
     require(request.fact_controls.keys() <= facts.keys() and
             (main not in request.fact_controls or not (request.batch or request.roster)),
             "control_scope", "请为每个已声明事实单独指定一次控制依据。")
@@ -865,11 +891,31 @@ async def _graph_control(s, state, request, prop):
             require(snap and not snap.retired_at and snap.db_sha256, "roster_digest", "独立清单快照不可用。")
             ctl["roster_digest"] = snap.db_sha256
         by_fact[fid] = ctl
-    level = min(c["level"] for c in by_fact.values())
+    level = min(child_level, *(c["level"] for c in by_fact.values()))
     return dict(level=level, floor=by_fact[main]["floor"], tag=by_fact[main]["tag"], by_fact=by_fact,
                 roster=by_fact[main].get("roster"), allow_empty_days=request.allow_empty_days,
                 variant=request.variant_index, as_of=request.wire().get("as_of"),
                 effective_view_proofs=request.effective_view_proofs, overrides=request.glossary_overrides)
+
+
+def _dependency_control(result, level, vector):
+    for rid in result["dag"]["topological_releases"]:
+        child = result["dag"]["resolved_releases"][rid]["definition"]
+        receipt = result["child_results"][rid]["assurance"]
+        policy = child["assurance"]
+        rosters = policy["rosters"] + ([policy["roster"]] if policy["roster"] else [])
+        controls = rosters if level == "L3" else policy["batch_controls"]
+        for ctrl in controls:
+            proof = receipt["fact_proofs"][ctrl["fact_id"]]
+            if proof["achieved_level"] != level:
+                continue
+            sid = ctrl["source_id"]
+            return RosterBinding(mode="L3_roster_snapshot" if level == "L3" else "L2_batch_control",
+                                 source_id=sid, table=ctrl.get("control_table") or ctrl.get("table"),
+                                 snapshot_id=vector[sid]["snapshot"], row_count=proof["raw_row_count"],
+                                 content_digest=ctrl.get("content_digest") or proof["control_digest"],
+                                 allow_empty_days=policy["allow_empty_days"])
+    raise Refusal("no_control", "无法核实依赖发布的完整性依据。")
 
 
 async def _graph_packet(s, p, task, request, packet_id, option, identifiers):
@@ -910,7 +956,11 @@ async def _graph_packet(s, p, task, request, packet_id, option, identifiers):
     projection = semantic_projection(prop, fact_controls=control["fact_controls"])
     grant = await learn_signing.authority(s, p, preview, control)
     require(grant, "registration_authority", "登记依据或授权已变更。", status=403)
-    recommended = next(b for b in bindings.values() if b.mode.startswith(control["level"]))
+    recommended = next((b for b in bindings.values() if b.mode.startswith(control["level"])), None)
+    if recommended is None:
+        # RegistrationCommandV2 requires a real control at the declared floor even
+        # when every fact belongs to a pinned child. Never invent a local roster.
+        recommended = _dependency_control(result["composite"], control["level"], vector)
     exceptions = _exceptions(state, option, request.period.wire(), result, result["census"])
     contrasts = trials.graph_contrasts(graph, result)
 
