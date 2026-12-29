@@ -853,6 +853,22 @@ class CompositeExecutionResultV3(Contract):
 
                         rec_idx = 0
                         controls_list = f_in["controls"]
+                        expected_suffix: list[tuple[str, int]] = []
+                        for ctrl in fact_ctrls:
+                            if ctrl.control_table:
+                                expected_suffix.append((ctrl.source_id, closure.period.days))
+                            if ctrl.watermark_column:
+                                expected_suffix.append((ctrl.source_id, 1))
+                        if len(assurance_qs) < len(expected_suffix) + 1:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的 assurance 读取数量不足以覆盖基础核验与批次控制。")
+                        split_at = len(assurance_qs) - len(expected_suffix)
+                        prefix_qs, suffix_qs = assurance_qs[:split_at], assurance_qs[split_at:]
+                        for q_item, (exp_sid, exp_rows) in zip(suffix_qs, expected_suffix, strict=True):
+                            if q_item["source_id"] != exp_sid or q_item["rows"] != exp_rows:
+                                raise ValueError(
+                                    f"发布 {rid} 事实 {fid} 的批次控制读取来源或行数与控制声明不一致。"
+                                )
+
                         if roster is not None:
                             if rec_idx >= len(controls_list):
                                 raise ValueError(f"发布 {rid} 事实 {fid} 缺少独立应报清单证明记录。")
@@ -870,10 +886,16 @@ class CompositeExecutionResultV3(Contract):
                                 or digest(r_rec[4]) != digest(non_zero_daily)
                             ):
                                 raise ValueError(f"发布 {rid} 事实 {fid} 的独立清单证明记录与应报清单或逐日计数不符。")
-                            roster_reads = [q for q in assurance_qs if q["source_id"] == roster.source_id]
-                            if not roster_reads or not all(q["rows"] == r_rec[3] for q in roster_reads):
-                                raise ValueError(f"发布 {rid} 事实 {fid} 的清单读取行数与清单证明记录不一致。")
+                            expected_roster_reads = 2 if roster.content_digest != r_rec[2] else 1
+                            roster_reads = [q for q in prefix_qs if q["source_id"] == roster.source_id]
+                            if len(roster_reads) != expected_roster_reads or not all(q["rows"] == r_rec[3] for q in roster_reads):
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的清单读取次数或行数与清单证明记录不一致。")
+                            if any(q["source_id"] not in (fb.source_id, roster.source_id) for q in prefix_qs):
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的基础核验读取包含非事实/清单来源。")
                             rec_idx += 1
+                        else:
+                            if any(q["source_id"] != fb.source_id for q in prefix_qs):
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的基础核验读取包含非事实来源。")
                         for ctrl in fact_ctrls:
                             if ctrl.control_table:
                                 if rec_idx >= len(controls_list):

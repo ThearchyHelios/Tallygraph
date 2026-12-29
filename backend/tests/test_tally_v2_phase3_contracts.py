@@ -150,14 +150,23 @@ def _sealed_result(
             raw_fin = (proof_inputs or {}).get(fid, {})
             f_in = {**raw_fin, "daily_counts": raw_fin.get("daily_counts", daily_full), "controls": raw_fin.get("controls", [])}
             p_inputs[fid] = f_in
-            ctrls_s = {c.source_id for c in g.assurance.batch_controls if c.fact_id == fid}
-            ros_s = {r.source_id for r in g.assurance.effective_rosters() if r.fact_id == fid}
-            f_sources = sorted({fb.source_id} | ctrls_s | ros_s)
+            f_ctrls = [c for c in g.assurance.batch_controls if c.fact_id == fid]
+            f_ros = [r for r in g.assurance.effective_rosters() if r.fact_id == fid]
+            assurance_reads = [(fb.source_id, sum(1 for v in f_in["daily_counts"].values() if v > 0))]
+            if (requested or level) != "L1":
+                for r in f_ros:
+                    assurance_reads.append((r.source_id, sum(f_in["daily_counts"].values())))
+                for c in f_ctrls:
+                    if c.control_table:
+                        assurance_reads.append((c.source_id, period.days))
+                    if c.watermark_column:
+                        assurance_reads.append((c.source_id, 1))
             stmt_digests = []
-            for s_idx, sid in enumerate(f_sources):
+            for s_idx, (sid, r_cnt) in enumerate(assurance_reads):
                 sd = digest([rel.release_id, fid, sid, s_idx])
                 stmt_digests.append(sd)
-                queries.append({"fact_id": fid, "statement_digest": sd, "source_id": sid, "nodes": ["assurance"], "rows": 1})
+                queries.append({"fact_id": fid, "statement_digest": sd, "source_id": sid, "nodes": ["assurance"], "rows": r_cnt})
+            f_sources = sorted({sid for sid, _ in assurance_reads})
             scan_sd = digest([rel.release_id, fid, "scan"])
             queries.append({"fact_id": fid, "statement_digest": scan_sd, "source_id": fb.source_id, "nodes": ["scan_0"], "rows": 1})
             c_digest = digest([fid, {sid: pins[sid] for sid in f_sources}, f_in["controls"], f_in["daily_counts"]]) if level != "L1" else None
