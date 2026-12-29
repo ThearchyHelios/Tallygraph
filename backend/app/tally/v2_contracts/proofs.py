@@ -69,6 +69,9 @@ class CompiledRuleSchedule(Contract):
     target_scope: Key = "population"
     period: Period
     slices: list[RuleWindowSlice] = Field(min_length=1, max_length=_MAX_RULE_SLICES)
+    lowered_mode: Literal["single_predicate", "piecewise_slices"] = Field(
+        default="single_predicate", exclude_if=lambda v: v == "single_predicate"
+    )
     lowered_predicate: PredicateExpr | None = None
     mdd_proof_digest: str = Field(min_length=16, max_length=128)
     conflicts: list[RuleConflictWitness] = Field(default_factory=list, max_length=32)
@@ -83,10 +86,21 @@ class CompiledRuleSchedule(Contract):
             if prev.period.end != curr.period.start:
                 raise ValueError("规则时间切片之间存在空洞或重叠。")
         has_active = any(s.active_layer_ids for s in self.slices)
-        if has_active and self.lowered_predicate is None:
-            raise ValueError("存在生效规则层时必须产出 lowered_predicate。")
-        if not has_active:
-            if len(self.slices) != 1 or self.lowered_predicate is not None or self.slices[0].effective_predicate is not None:
+        if has_active:
+            if self.lowered_mode == "single_predicate" and self.lowered_predicate is None:
+                raise ValueError("存在生效规则层时必须产出 lowered_predicate。")
+            if self.lowered_mode == "piecewise_slices":
+                if self.lowered_predicate is not None:
+                    raise ValueError("piecewise_slices 模式下 lowered_predicate 必须为空。")
+                if len(self.slices) < 2:
+                    raise ValueError("piecewise_slices 模式仅适用于至少 2 个时间切片的分段计划。")
+        else:
+            if (
+                self.lowered_mode != "single_predicate"
+                or len(self.slices) != 1
+                or self.lowered_predicate is not None
+                or self.slices[0].effective_predicate is not None
+            ):
                 raise ValueError("无生效规则层时必须为单一全期间恒等切片且 lowered_predicate 为 None。")
         return self
 

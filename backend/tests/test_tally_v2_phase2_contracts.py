@@ -444,6 +444,21 @@ def test_rule_schedule_bitemporal_restatement_and_probe_hardened_guards():
         slices=[RuleWindowSlice(period=JAN)], lowered_predicate=None, mdd_proof_digest="b" * 32,
     )
     assert ident.lowered_predicate is None
+    # Piecewise schedule mode supports up to 129 slices without relaxing the 128-node PredicateExpr bound.
+    p1 = Period(start=date(2026, 1, 1), end=date(2026, 1, 16))
+    p2 = Period(start=date(2026, 1, 16), end=date(2026, 2, 1))
+    pw = CompiledRuleSchedule(
+        fact_id="orders", day_term="biz_day", period=JAN, lowered_mode="piecewise_slices",
+        slices=[RuleWindowSlice(period=p1, active_layer_ids=["base_paid"], effective_predicate=leaf),
+                RuleWindowSlice(period=p2)],
+        lowered_predicate=None, mdd_proof_digest="c" * 32,
+    )
+    assert pw.lowered_mode == "piecewise_slices" and pw.lowered_predicate is None
+    with pytest.raises(ValidationError):
+        CompiledRuleSchedule(
+            fact_id="orders", day_term="biz_day", period=JAN, lowered_mode="piecewise_slices",
+            slices=[s_ok], lowered_predicate=None, mdd_proof_digest="c" * 32,
+        )
 
     # RuleConflictWitness distinguishes proved counterexample vs mdd_unknown_fail_closed.
     w_proved = RuleConflictWitness(

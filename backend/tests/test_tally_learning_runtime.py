@@ -350,7 +350,7 @@ async def test_reasoning_hint_failure_cannot_double_send(task, monkeypatch):
     await x.reserve()
     with x.model_scope() as binding, pytest.raises(Refusal) as caught:
         await x.invoke(await binding.resolve(), [HumanMessage(content="sample")])
-    assert caught.value.code == "model_error" and len(calls) == 1
+    assert caught.value.code == "model_format_rejected" and len(calls) == 1
     assert calls[0]["thinking"] == {"type": "disabled"}
 
 

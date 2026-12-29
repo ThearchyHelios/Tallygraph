@@ -1,6 +1,6 @@
 # TallyGraph TSM 2.0 — Phase 2 Synchronized Contracts & Acceptance Redlines (R1-Hardened)
 
-**Branch**: `arch/tsm2-phase2` (branched cleanly from tag `tsm2-phase1-accepted@81dd2e89`; Phase 1 preserved worktrees `P`/`H3`/`L` remain 100% read-only untouched).  
+**Branch**: `arch/tsm2-phase2` (branched cleanly from tag `tsm2-phase1-accepted@81dd2e89`; Phase 1 preserved worktrees `P`/`H3`/`L` remain 100% read-only untouched).
 **Frozen Contract Package (Strictly Acyclic Layering)**:
 - Tier 0: `backend/app/tally/v2_contracts/tsm_ir.py`
 - Tier 1: `backend/app/tally/v2_contracts/proofs.py` & `llm_protocol.py`

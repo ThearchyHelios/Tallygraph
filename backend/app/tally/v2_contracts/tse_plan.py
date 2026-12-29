@@ -18,7 +18,7 @@ from pydantic import Field, StrictBool, StrictInt, model_validator
 
 from ..contracts import Contract, Json, Key, Member, Period, Purpose, Refusal, number
 from ..tsm.binding import Column
-from .proofs import FactAssuranceProof
+from .proofs import CompiledRuleSchedule, FactAssuranceProof
 from .tsm_ir import (
     AssuranceLevel,
     DefinitionGraph,
@@ -71,7 +71,16 @@ class FilterNode(Contract):
     node_id: Key
     input_id: Key
     stage: Literal["population"] = "population"
-    predicate: PredicateExpr
+    predicate: PredicateExpr | None = None
+    rule_schedule: CompiledRuleSchedule | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def require_predicate_or_schedule(self) -> Self:
+        if self.predicate is None and self.rule_schedule is None:
+            raise ValueError("FilterNode 必须至少提供 predicate 或 rule_schedule 之一。")
+        if self.rule_schedule is not None and self.rule_schedule.target_scope != "population":
+            raise ValueError("FilterNode 的 rule_schedule 必须作用于 population。")
+        return self
 
 
 class AggregateAccumulator(Contract):
@@ -81,6 +90,13 @@ class AggregateAccumulator(Contract):
     op: Literal["sum", "count", "distinct", "min", "max", "latest", "avg"]
     measure_term: Key | None = None
     filter_expr: PredicateExpr | None = None
+    rule_schedule: CompiledRuleSchedule | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def match_schedule_scope(self) -> Self:
+        if self.rule_schedule is not None and self.rule_schedule.target_scope != self.operand_id:
+            raise ValueError("AggregateAccumulator 的 rule_schedule 作用域必须与 operand_id 一致。")
+        return self
 
 
 class AggregateNode(Contract):
