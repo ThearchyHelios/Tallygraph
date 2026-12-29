@@ -4,8 +4,10 @@ from __future__ import annotations
 from datetime import date
 
 from ..contracts import digest, exact, number, require
+from ..v2_contracts.phase3_planning import MetricDagBundle
 from ..v2_contracts.tsm_ir import BusinessGlossary, DefinitionGraph, GlossaryTerm, PredicateExpr
 from .identity import layer_semantics
+from .metrics import verified_bundle
 
 _COMPARISON = {"eq": "=", "ne": "≠", "gt": ">", "ge": "≥", "lt": "<", "le": "≤",
                "in": "属于", "not_in": "不属于", "is_null": "为空", "present": "有值"}
@@ -129,13 +131,15 @@ class GlossaryRenderer:
                          + self.render_predicate(layer.predicate, graph.glossary))
         return "。".join(parts)
 
-    def _calculation(self, graph: DefinitionGraph) -> str:
+    def _calculation(self, graph: DefinitionGraph, bundle: MetricDagBundle | None = None) -> str:
         if graph.scalar_only:
             return "固定工作流输出" + (f"（{_unit(graph, graph.unit)}）" if graph.unit else "")
         # Name nodes once, in DAG order, to avoid exponential expansion of shared subexpressions.
         names, lines = {}, []
         facts = sorted(graph.facts)
         units = graph.inferred_units()
+        child_units = verified_bundle(graph, bundle).resolved_units() if bundle else {}
+        metric_numbers = {}
         for i, key in enumerate(graph.topological_order(), 1):
             names[key] = f"第{i}项"
             if graph.policy.ratio and key in graph.policy.ratio:
@@ -156,7 +160,14 @@ class GlossaryRenderer:
                 if node.op == "constant":
                     text = exact(number(node.constant_value))
                 elif node.op == "metric_ref":
-                    text = f"固定引用指标（版本 {node.metric_ref.version}）"
+                    ref = node.metric_ref
+                    index = metric_numbers.setdefault(ref.release_id, len(metric_numbers) + 1)
+                    term = graph.glossary.terms.get(ref.object_id)
+                    name = term.display_name if term else f"指标 {index}"
+                    text = f"固定引用「{name}」（版本 {ref.version}）"
+                    if bundle:
+                        child = bundle.resolved_releases[ref.release_id].definition
+                        units[key] = units[key] or _unit(child, child_units[ref.release_id])
                 else:
                     text = _ARITHMETIC[node.op].join(names[ref] for ref in node.inputs)
                     if node.op == "divide":
@@ -165,10 +176,11 @@ class GlossaryRenderer:
             lines.append(f"{names[key]} = {text}" + (f" [{unit}]" if unit else ""))
         return "。".join(lines)
 
-    def render_definition(self, graph: DefinitionGraph) -> tuple[str, str]:
+    def render_definition(self, graph: DefinitionGraph, *, bundle: MetricDagBundle | None = None) -> tuple[str, str]:
         population = self._population(graph)
         roles = _relations(graph)
-        description = (f"共同总体为{population}。{roles + '。' if roles else ''}{self._calculation(graph)}。{_calendar(graph)}。"
+        calculation = self._calculation(graph, bundle)
+        description = (f"共同总体为{population}。{roles + '。' if roles else ''}{calculation}。{_calendar(graph)}。"
                        f"{_precision(graph)}。{_assurance(graph)}。")
         return description, population
 

@@ -7,7 +7,11 @@ from ..contracts import AnalysisOptions, Json, Period, Refusal, digest, exact, n
 from ..tsm.capabilities import dependencies
 from ..tsm.evaluation import Model, additive, checked_unit, dimensions, evaluate, measures, ratio_of
 from ..tsm.identity import execution_coordinates
-from ..v2_contracts import DefinitionGraph, ExecutionRequestV2, ExecutionResultV2, FactAssuranceProof, ReleaseWrapperV2
+from ..tsm.metrics import references
+from ..v2_contracts import (
+    CompositeExecutionResultV3, DefinitionGraph, ExecutionRequestV2, ExecutionResultV2, FactAssuranceProof,
+    ReleaseWrapperV2, local_fact_subgraph,
+)
 
 MATERIALS = {
     "C01": ["精确原值", "合法执行坐标"],
@@ -84,7 +88,7 @@ def requirements(model: Model, options: AnalysisOptions, comparing: bool, *,
 
 
 def _verified_values(graph: DefinitionGraph, raw: Json, support: dict[str, int], *,
-                     period: Period, parent=False) -> Json:
+                     period: Period, parent=False, composite=False) -> Json:
     """Aggregates are exact wire values. Never round them a second time in TAE."""
     states, values = {}, {}
     for key, op in graph.operands.items():
@@ -110,8 +114,12 @@ def _verified_values(graph: DefinitionGraph, raw: Json, support: dict[str, int],
             require(type(raw.get(key)) in (int, str), "missing_metric", "缺少引用指标原值。")
             values[key] = number(raw[key])
             states[key] = {"value": exact(values[key]), "operation": node.op}
+    certified = frozenset(k for k, op in graph.operands.items()
+                          if composite and op.domain == "positive" and values[k] == 0)
+    for key in certified:
+        states[key]["certified_zero"] = True
     try:
-        formula = {k: exact(v) for k, v in evaluate(graph, values).items()}
+        formula = {k: exact(v) for k, v in evaluate(graph, values, certified_zeros=certified).items()}
     except Refusal as exc:
         if parent or exc.code != "denominator_domain":
             raise
@@ -262,7 +270,7 @@ def _verify_support(graph: DefinitionGraph, result: ExecutionResultV2, parents: 
 
 def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2, *, side: str | None = None,
                      request: ExecutionRequestV2 | None = None, release: ReleaseWrapperV2 | None = None,
-                     inputs: DefinitionGraph | None = None) -> Json:
+                     inputs: DefinitionGraph | None = None, _composite=False) -> Json:
     checked_unit(graph)
     if side is None:
         side = result.replay_material.get("side")
@@ -293,7 +301,7 @@ def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2, *, side:
     require(isinstance(parents, dict) and parents.keys() == graph.facts.keys(),
             "membership_gap", "缺少各事实的独立父级计数。")
     _verify_support(graph, result, parents, period)
-    parent = _verified_values(graph, result.parent_operands, parents, period=period, parent=True)
+    parent = _verified_values(graph, result.parent_operands, parents, period=period, parent=True, composite=_composite)
     require(number(parent["value"]) == number(result.parent_total), "endpoint_mismatch",
             "独立父级操作数不能还原原值。")
     return parent
@@ -312,15 +320,19 @@ def same_execution_domain(base: ExecutionResultV2, target: ExecutionResultV2) ->
             "different_scope", "两端执行的授权、发布或筛选范围不同。")
 
 
-def execution_endpoint(graph: DefinitionGraph, result: ExecutionResultV2, groups: list[str], *, side: str | None = None,
-                       request: ExecutionRequestV2 | None = None, release: ReleaseWrapperV2 | None = None) -> Json:
+def execution_endpoint(graph: DefinitionGraph, result: ExecutionResultV2 | CompositeExecutionResultV3,
+                       groups: list[str], *, side: str | None = None,
+                       request: ExecutionRequestV2 | None = None, release: ReleaseWrapperV2 | None = None,
+                       _composite=False) -> Json:
     """Adapt *only* independent parent aggregates and the full partition.
 
     The frozen wire supports flat logical columns or separate members/operands.
     Keep the actual assurance receipt and full-partition digest. Group totals
     alone are never represented as a key-level L3 membership proof.
     """
-    parent = execution_parent(graph, result, side=side, request=request, release=release)
+    if isinstance(result, CompositeExecutionResultV3):
+        return composite_endpoint(graph, result, groups, side=side, request=request, release=release)
+    parent = execution_parent(graph, result, side=side, request=request, release=release, _composite=_composite)
     require(len(groups) == len(set(groups)) and set(groups) <= dimensions(graph),
             "different_grain", "执行维度须为不重复的已核准角色。")
     require(len(result.full_partitions) <= graph.policy.max_groups, "too_many_groups", "实收分区超过批准上限。")
@@ -357,7 +369,7 @@ def execution_endpoint(graph: DefinitionGraph, result: ExecutionResultV2, groups
             for fid, n in support.items()), "small_group", "事实分区样本量不足或缺少样本量证明。")
         for fid, n in support.items():
             counts[fid] += n
-        cell = _verified_values(graph, values, support, period=period)
+        cell = _verified_values(graph, values, support, period=period, composite=_composite)
         if "value" in row and ("value" not in graph.operands or values is not row):
             supplied = row["value"]
             require((supplied is None and cell["value"] is None) or
@@ -376,3 +388,132 @@ def execution_endpoint(graph: DefinitionGraph, result: ExecutionResultV2, groups
     return {"id": result.plan_id, "kind": "actual", "parent": parent, "groups": groups, "cells": cells,
             "partition": proof, "coverage": {"execution": {"complete": receipt.achieved_level != "L1"}},
             "assurance": receipt.wire(), "parent_origin": "independent_reduction"}
+
+
+def _composite_cells(graph, groups, result, local, children):
+    """Join only certified complete partitions by full member identity, never by row order."""
+    if not groups:
+        return []
+    sources = list(children.values()) + ([local] if local else [])
+    indices = [{tuple(row["members"]): row for row in point["cells"]} for point in sources]
+    require(indices and indices[0] and all(idx.keys() == indices[0].keys() for idx in indices),
+            "unaligned_members", "引用指标未提供完全对齐的成员分区，不能补零。")
+    require(len(result.full_partitions) == len(indices[0]) and result.replay_material.get("partition_complete", True),
+            "unaligned_members", "已核验的联合分区未覆盖所有子指标成员。")
+    require(len(indices[0]) <= graph.policy.max_groups, "too_many_groups", "复合指标分区超过批准上限。")
+    cells = []
+    for key in sorted(indices[0]):
+        parts = [idx[key] for idx in indices]
+        raw = {name: row["value"] for name, row in zip(children, parts[:len(children)], strict=True)}
+        require(None not in raw.values(), "undefined_intermediate", "引用指标的成员原值未定义。")
+        support = min(row["support"] for row in parts)
+        require(all(not p["support"] or p["support"] >= graph.policy.min_group_size for p in parts),
+                "small_group", "复合指标的成员支持度不足。")
+        values = {**raw, **(parts[-1]["states"] if local else {})}
+        # Local fact counts and count domains were already verified on their
+        # own fact-backed subgraph. Do not infer them from cross-source support.
+        inputs = {k: number(v["value"] if isinstance(v, dict) else v) for k, v in values.items()}
+        states = {**(parts[-1]["states"] if local else {}),
+                  **{k: {"operation": "metric_ref", "value": v} for k, v in raw.items()}}
+        try:
+            zeros = frozenset(k for k, s in states.items() if s.get("certified_zero"))
+            formula = {k: exact(v) for k, v in evaluate(graph, inputs, certified_zeros=zeros).items()}
+            cell = {"value": formula[graph.output], "formula": formula}
+        except Refusal as exc:
+            if exc.code != "denominator_domain":
+                raise
+            cell = {"value": None, "formula": {}, "undefined": exc.code}
+        cells.append({**cell, "states": states, "members": list(key), "labels": parts[0]["labels"],
+                      "support": support})
+    return cells
+
+
+def composite_endpoint(graph: DefinitionGraph, result: CompositeExecutionResultV3, groups: list[str], *,
+                       side: str | None = None, request: ExecutionRequestV2 | None = None,
+                       release: ReleaseWrapperV2 | None = None) -> Json:
+    """Normalize a verified DAG bottom-up. Synthetic parents carry no child operands on the wire."""
+    try:
+        result = CompositeExecutionResultV3.model_validate(result.wire())
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        raise Refusal("invalid_composite", "复合指标的依赖、来源、闭合水位或执行证明不一致。") from None
+    dag = result.dag
+    parent = dag.parent_release
+    require(parent.definition == graph and (release is None or release == parent),
+            "release_mismatch", "执行发布与复合指标身份不一致。")
+    material = result.parent_result.replay_material
+    side = side or material.get("side")
+    if request is None:
+        request = ExecutionRequestV2(
+            release_id=parent.release_id, period=result.watermark_closure.period,
+            reference_period=result.watermark_closure.period if side == "reference" else None,
+            purpose=material["purpose"], scope_filters=material.get("scope_filters"),
+            groups=groups, as_of=result.watermark_closure.as_of,
+            requested_assurance=result.parent_result.assurance.requested_level,
+        )
+    require(groups == request.groups and len(set(groups)) == len(groups),
+            "different_grain", "复合指标的执行维度与请求不一致。")
+    expected = execution_coordinates(graph, request, side)
+    require(all(k in material and (digest(material[k]) == digest(v) or
+                                  k == "as_of" and v is not None and _same_instant(material[k], request.as_of))
+                for k, v in expected.items()), "different_scope", "复合指标执行回执与请求坐标不一致。")
+
+    points, primitives, certified = {}, {}, []
+    for rid in [*dag.topological_releases, parent.release_id]:
+        is_parent = rid == parent.release_id
+        rel = parent if is_parent else dag.resolved_releases[rid]
+        res = result.parent_result if is_parent else result.child_results[rid]
+        g, refs = rel.definition, references(rel.definition)
+        require(not g.provenance.get("replay_only"), "not_approved", "引用指标仅获准历史回放。")
+        require(res.assurance.achieved_level >= request.requested_assurance,
+                "insufficient_assurance", "引用指标完整性未达到请求门槛。")
+        require(res.assurance.numeric_mode == g.numeric.mode, "numeric_policy", "引用指标数值精度与口径不同。")
+        if g.scalar_only:
+            require(rid not in primitives, "player_mismatch", "跨指标基础量身份不唯一。")
+            points[rid] = {"parent": {"value": res.parent_total}, "partition": {}, "cells": []}
+            primitives[rid] = res.parent_total
+            continue
+        local = None
+        if g.facts:
+            local = execution_endpoint(
+                local_fact_subgraph(g) if refs else g, result.hybrid_local_results[rid] if refs else res,
+                groups, side=side, request=request.model_copy(update={"release_id": rid}),
+                release=None if refs else rel, _composite=True,
+            )
+            for key, raw in res.parent_operands.items():
+                name = key if is_parent else f"{rid}:{key}"
+                require(name not in primitives, "player_mismatch", "跨指标基础量身份不唯一。")
+                primitives[name] = raw
+                if local["parent"]["states"][key].get("certified_zero"):
+                    certified.append(name)
+        if not refs:
+            points[rid] = local
+            continue
+        if "partition_digest" in res.replay_material:
+            require(res.replay_material["partition_digest"] == digest(res.full_partitions),
+                    "membership_gap", "复合指标完整分区与原始摘要不一致。")
+        children = {key: points[child] for key, child in sorted(refs.items())}
+        counts = local["partition"]["parent_support"] if local else {}
+        raw = {**res.parent_operands, **{k: p["parent"]["value"] for k, p in children.items()}}
+        values = _verified_values(g, raw, counts, period=result.watermark_closure.period, parent=True, composite=True)
+        require(number(values["value"]) == number(res.parent_total),
+                "endpoint_mismatch", "引用指标不能还原独立父值。")
+        issue = {}
+        try:
+            cells = _composite_cells(g, groups, res, local, children)
+        except Refusal as exc:
+            # A failure to establish a common partition cannot invalidate
+            # the independently verified parent or manufacture a cell.
+            issue = {"partition_issue": exc.wire()}
+            cells = []
+        receipt = res.assurance.wire()
+        proof = {"plan_id": res.plan_id, "assurance": receipt, "parent_support": counts,
+                 "full_partition": digest(res.full_partitions), "dependency_digest": dag.dependency_digest,
+                 "children": {k: digest(p["partition"]) for k, p in children.items()},
+                 "local": digest(local["partition"]) if local else None,
+                 "graph_fingerprint": digest(g.wire()), "domain": execution_domain(res), "side": side}
+        proof["verified_cells"] = digest([proof, values, groups, cells])
+        points[rid] = {"id": res.plan_id, "kind": "actual", "parent": values, "groups": groups,
+                       "cells": cells, "partition": proof, "assurance": receipt,
+                       "coverage": {"execution": {"complete": res.assurance.achieved_level != "L1"}},
+                       "parent_origin": "independent_reduction", **issue}
+    return {**points[parent.release_id], "primitive_values": primitives, "certified_zeros": sorted(certified)}

@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Literal
 
 from ..contracts import Json, Purpose, digest, exact, require
+from ..v2_contracts.phase3_planning import MetricDagBundle
 from ..v2_contracts.tsm_ir import (
     AnalysisPolicyV2, AssurancePolicy, BusinessGlossary, DefinitionGraph, EntityRelation,
     EvaluationScope, FactBindingV2, FactSpec, FormulaNode, GlossaryTerm, NumericPolicy,
@@ -21,13 +22,13 @@ from .knowledge import Expression, Proposal
 from .predicates import Domain, literals
 
 
-def compile_authoring(authoring: DefinitionGraph | Json) -> DefinitionGraph:
+def compile_authoring(authoring: DefinitionGraph | Json, *, bundle: MetricDagBundle | None = None) -> DefinitionGraph:
     """Re-validate the whole wire document, even after mutable draft edits or model_copy."""
     wire = authoring.wire() if isinstance(authoring, DefinitionGraph) else authoring
     graph = DefinitionGraph.model_validate(wire)
     require(not graph.provenance.get("replay_only") or graph.lifecycle == "draft_explore",
             "legacy_replay", "历史回放口径须重新建模后才能发布。")
-    checked_unit(graph)
+    checked_unit(graph, bundle=bundle)
     return graph
 
 

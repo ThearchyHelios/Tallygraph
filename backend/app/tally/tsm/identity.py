@@ -5,8 +5,10 @@ witnesses. Older definitions have release-local slots until reviewed.
 """
 from . import predicates
 from ..contracts import digest, exact, require
+from ..v2_contracts.phase3_planning import MetricDagBundle
 from ..v2_contracts.tse_plan import ExecutionRequestV2
 from ..v2_contracts.tsm_ir import DefinitionGraph, RuleLayer
+from .metrics import verified_bundle
 
 
 def execution_coordinates(graph: DefinitionGraph, request: ExecutionRequestV2, side: str) -> dict:
@@ -24,12 +26,16 @@ def layer_semantics(layer: RuleLayer) -> dict:
             "overrides": sorted(layer.overrides)}
 
 
-def executable_identity(graph: DefinitionGraph) -> str:
+def executable_identity(graph: DefinitionGraph, *, bundle: MetricDagBundle | None = None) -> str:
     """C10 rule identity. The full graph seal above still authenticates each release.
 
     A new label, approval or glossary revision cannot produce a different
     observation. Snapshot pins belong to C10's input axis, mappings to its rule axis.
     """
+    # Formula pins commit to the entire child definition or its manifest,
+    # including all further pins. Resolution order and reuse are immaterial.
+    if bundle is not None:
+        verified_bundle(graph, bundle)
     logical = meaning(graph)
     rule = {k: logical[k] for k in ("facts", "operands", "formulas", "output", "unit", "evaluation_scope", "numeric")}
     rule["terms"] = logical["glossary"]["terms"]
