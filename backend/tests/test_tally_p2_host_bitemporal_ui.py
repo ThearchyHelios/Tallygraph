@@ -53,7 +53,7 @@ def proposal(*, roles=True, rule=False, multi=False):
                                right=dict(op="sum", field="private_goal", fact_id="plan") if multi else None)])
 
 
-class PhaseTwo(unittest.IsolatedAsyncioTestCase):
+class PhaseTwoFixture(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = fixtures.Offline.asyncSetUp
     api_client = unified.UnifiedPipeline.api_client
 
@@ -150,6 +150,8 @@ class PhaseTwo(unittest.IsolatedAsyncioTestCase):
             await governance.review(self.s, self.actor, draft.id, step=step, reason="核准", fingerprint=draft.fingerprint)
         return await governance.publish(self.s, self.actor, draft.id)
 
+
+class PhaseTwo(PhaseTwoFixture):
     async def test_roles_and_pure_data(self):
         await self.setup_sources(immutable=True)
         rel = await self.publish(proposal())

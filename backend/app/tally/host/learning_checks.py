@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING
 from pydantic import Field
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.data import tally_readonly
 from app.data.engine import SnapshotTampered
 from app.data.table_versions import SnapshotMissing
+from app.db.models import DataSource
 
 from ..contracts import Contract, Refusal, digest, number, require
 from ..editions import active
@@ -540,6 +542,27 @@ def probe_key(state, method, name, args, tables):
     return key
 
 
+async def _bind_probe_clocks(s, link, columns, zone, day, known_at):
+    """Give the unwindowed probe reader the same native clocks as graph execution."""
+    native = {col: columns[col] for col in (day, known_at)
+              if col and predicates.storage(columns[col]) == "timestamp"}
+    if not native:
+        return
+    source = await s.get(DataSource, link.source_id)
+    require(source and source.kind in tally_readonly.SUPPORTED, "unknown_source", "来源已不可用。")
+    dialect = tally_readonly.dialect(source)
+    modes = {col: "instant" if calendar.native_instant(dialect, physical) else "local_time"
+             for col, physical in native.items()}
+    link._calendar = Calendar(zone=zone)
+    if day in modes:
+        link.date_column = day
+    # A projection's first slot can itself be the knowledge timestamp.
+    if link.date_column in modes:
+        link.date_kind = modes[link.date_column]
+    if known_at in modes:
+        link.known_at, link.known_at_kind = known_at, modes[known_at]
+
+
 def make_tools(s, p, state, turn) -> list[BaseTool]:
     """The actor, snapshot and destination consent never come from tool arguments."""
     from langchain_core.tools import tool
@@ -559,7 +582,7 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
             kinds[day] = "date"
         return names, domains(table, names + ([dependent] if dependent is not None else []), kinds)
 
-    async def run(name, args, prepare):
+    async def run(name, args, prepare, *, clocks=()):
         record = {"tool": name, "table": args["table"], "args": args}
         probes.append(record)
         if getattr(turn, "share_values", False) is not True:
@@ -570,6 +593,9 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
         try:
             projection, summarize = prepare()
             links = {table: learning.projection(catalog[table], sorted(cols)) for table, cols in projection.items()}
+            for table, day, known_at in clocks:
+                await _bind_probe_clocks(s, links[table], catalog[table]["columns"],
+                                         state.get("zone") or Calendar().zone, day, known_at)
         except agent.Repair:
             record["status"] = "rejected"
             raise
@@ -693,7 +719,10 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
             grain = domains(spec.table, keys, dict.fromkeys(keys, "identity")) if keys else {}
             return projection, lambda raw: _relation_summary(spec, raw, left, right, grain, cal)
 
-        return await run("check_relation_cardinality", spec.wire(), prepare)
+        return await run("check_relation_cardinality", spec.wire(), prepare, clocks=(
+            (spec.table, spec.fact_day_col, spec.fact_known_at_col),
+            (spec.dimension_table, None, spec.known_at_col),
+        ))
 
     @tool(args_schema=TemporalProbeSpec)
     async def check_temporal_coverage(**kwargs) -> dict:
@@ -707,7 +736,8 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
             cal = Calendar(zone=state.get("zone") or Calendar().zone)
             return {spec.table: columns}, lambda raw: _temporal_summary(spec, raw[spec.table], keys, cal)
 
-        return await run("check_temporal_coverage", spec.wire(), prepare)
+        return await run("check_temporal_coverage", spec.wire(), prepare,
+                         clocks=[(spec.table, spec.day_col, spec.known_at_col)])
 
     return [profile, check_identity, check_correspondence, check_distribution,
             check_relation_cardinality, check_temporal_coverage]
