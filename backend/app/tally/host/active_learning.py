@@ -9,8 +9,9 @@ from typing import Literal
 from pydantic import Field, ValidationError
 
 from ..contracts import Contract, Refusal, digest, require
+from ..tsm.knowledge import Proposal
 from ..v2_contracts.llm_protocol import ModelDecodeDiagnostic
-from . import agent, learning, trials
+from . import agent, trials
 from .learn_protocol import Grounding
 from .learning_checks import make_tools as tools_for
 from . import learn_inquiry
@@ -38,16 +39,20 @@ class Notes(Contract):
 
 def proposal_diagnostic(error: ValidationError, item, *, recoverable=True) -> ModelDecodeDiagnostic:
     """Report protocol field names and constraints only. Data and dynamic keys stay private."""
-    from ..tsm.knowledge import Input, Interpretation, Proposal, Relation, Test
+    from ..tsm.knowledge import Fact, Input, Interpretation, Relation, RelationCandidate, Test
+    from ..v2_contracts import JoinKeyPair, PredicateExpr, PredicateLeaf, RuleLayer
     from .learn_protocol import Claim
 
-    known = {key for cls in (Proposal, Relation, Interpretation, Input, Test, Notes,
+    known = {key for cls in (Proposal, Relation, Fact, RelationCandidate, JoinKeyPair, RuleLayer,
+                              PredicateExpr, PredicateLeaf, Interpretation, Input, Test, Notes,
                               Issue, Aside, Grounding, Claim) for key in cls.model_fields}
     prefix = "grounding." if error.title == "Grounding" else ""
     issues = []
     for problem in error.errors(include_url=False)[:4]:
         location = problem["loc"]
-        if len(location) > 1 and location[0] in {"axes", "types", "basis"}:
+        if "exposed_terms" in location:
+            path = "relations.*.exposed_terms.*"
+        elif len(location) > 1 and location[0] in {"axes", "types", "basis"}:
             path = f"{location[0]}.*"
         else:
             path = ".".join(str(x) if isinstance(x, int) or (
@@ -66,7 +71,8 @@ def proposal_diagnostic(error: ValidationError, item, *, recoverable=True) -> Mo
         elif reason == "extra_forbidden":
             parent = location[:-1]
             if parent in (("fact",), ("roster",)):
-                reason += " 只允许 " + ", ".join(Relation.model_fields) + "。axes、types、variants、grounding 放在顶层"
+                model = Fact if parent == ("fact",) else Relation
+                reason += " 只允许 " + ", ".join(model.model_fields) + "。axes、types、variants、grounding 放在顶层"
             elif len(parent) == 2 and parent[0] == "variants" and isinstance(parent[1], int):
                 reason += " 每项只允许 " + ", ".join(Interpretation.model_fields)
             elif prefix and len(parent) == 2 and parent[0] == "claims" and isinstance(parent[1], int):
@@ -188,6 +194,8 @@ class _SourceMismatch(agent.Repair):
 
 def candidate(state, obj, *, compile_rule=None):
     """Parse only typed fields and literal locations. No model-supplied approval fields."""
+    from . import learn_tasks
+
     if not isinstance(obj, dict):
         raise agent.Repair("$ 必须是单个 JSON 候选对象。")
     raw = {k: v for k, v in obj.items() if k not in Notes.model_fields}
@@ -195,7 +203,7 @@ def candidate(state, obj, *, compile_rule=None):
     question = set(raw) == {"question"} and isinstance(raw["question"], str) and 0 < len(raw["question"].strip()) <= 700
     # Check a proposed rule in dependency order before focusing a notes-only repair.
     if not question:
-        answer = compile_rule(raw) if compile_rule else learning.validate_proposal(raw, state["tables"], text)
+        answer = compile_rule(raw) if compile_rule else learn_tasks.validate_candidate(raw, state["tables"], text)
         if state.get("observed_only") and answer["proposal"].get("roster"):
             raise agent.Repair("roster 必须为 null，本任务仅允许探索实收记录。")
     notes = Notes.model_validate({k: v for k, v in obj.items() if k in Notes.model_fields})
@@ -255,14 +263,20 @@ def candidate(state, obj, *, compile_rule=None):
                     raise agent.Repair(f"{path}.slot 应为 axes.列名，field 须与实际分组列一致，日期用 kind=identity、slot=time。")
                 if claim.kind == "identity":
                     links = [answer["proposal"][r] for r in ("fact", "roster")]
+                    if claim.table:
+                        links.extend(answer["proposal"].get("extra_facts", []))
                     bound = [link for link in links if link and (not claim.table or claim.table == link["table"])]
                     if (slot not in ("identity", "time") or not claim.field or not bound
                             or not all(claim.field in (x["keys"] if slot == "identity" else [x["day"]])
                                        for x in bound)):
                         raise agent.Repair(f"{path}.slot 日期填 time、键填 identity，table 和 field 对应实际来源的 day 或 keys。")
                 if claim.kind in ("condition", "exception", "measure", "axis") and claim.table:
-                    if claim.table != answer["proposal"]["fact"]["table"]:
-                        raise agent.Repair(f"{path}.table 执行分量仅可绑定 fact.table。")
+                    parent = answer["proposal"]["fact"]
+                    if slot in ("left", "right") and (fid := rule[slot].get("fact_id")):
+                        parent = next((f for f in answer["proposal"].get("extra_facts", [])
+                                       if (f.get("fact_id") or f["table"]) == fid), parent)
+                    if claim.table != parent["table"]:
+                        raise agent.Repair(f"{path}.table 执行分量须绑定实际计算项所属的事实表。")
         answer["grounding"] = grounding.wire()
     # A repeated literal may be located by an explicit proposal interval.
     # It cannot be projected onto all matching sources or resolve a business choice.
@@ -341,10 +355,16 @@ async def _investigate(state, turn, context, tools, finish, audit, flow=None):
                     "question", "factored_day"):
             state.pop(key, None)
         state.update(amended)
-        if state["proposal"].get("roster") and turn.resources["remaining"]["reads"]:
+        if _automatic_trial(state["proposal"], turn):
             state["trial"] = await trials.evaluate(turn.s, turn.p, state, turn)
         report = await learn_inquiry.inspect(state, turn)
     return report
+
+
+def _automatic_trial(proposal, turn):
+    # Preserve the scoped-2 automatic trial only where it covers the entire proposal.
+    return (proposal.get("roster") and turn.resources["remaining"]["reads"]
+            and not Proposal.model_validate(proposal).extended())
 
 
 async def run(s, p, state, consent, turn):
@@ -384,7 +404,7 @@ async def run(s, p, state, consent, turn):
         "unresolved": "列出会改变业务定义的未决定事项。执行时填入的参数和系统已有的限制不属于待定口径。"
     }
     if state.get("retry_of"):
-        from ..tsm.knowledge import Input, Interpretation, Proposal, Relation
+        from ..tsm.knowledge import Input, Interpretation, Relation
         from .learn_protocol import Claim
         context["按原材料重新组织一次候选"] = {
             "说明": "检查每层必填字段。每个 variants 元素均须有 left 对象，分母另填 right。保留全部约束。",
@@ -468,7 +488,7 @@ async def run(s, p, state, consent, turn):
                                         turn=turn, trace=trace)
         state.update(answer, audit=audit)
         proposal = state.get("proposal") or {}
-        if proposal.get("roster") and turn.resources["remaining"]["reads"]:
+        if _automatic_trial(proposal, turn):
             # Let a consented native contrast use the existing select_evidence
             # menu. Eager evaluation otherwise consumes its handle before inquiry.
             contrast = (native and turn.share_values and turn.share_trial and len(proposal["variants"]) > 1

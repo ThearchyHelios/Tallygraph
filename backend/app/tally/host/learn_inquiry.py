@@ -15,6 +15,8 @@ from app.db.models_tally import TallyLearningAction as Action, TallyStudy
 from ..contracts import digest, require
 from ..editions import active
 from ..tse import reader
+from ..tsm.knowledge import Proposal, semantic_projection
+from ..v2_contracts import TemporalProbeSpec
 from . import learn_consequences, learn_eligibility, learn_registration as registry
 from . import learn_signing, learning_turn, trials
 
@@ -188,13 +190,44 @@ async def _observation(state, turn, method, period):
 
 
 def _probes(state, method, turn):
+    from .learning_checks import probe_key
+
     prop = state["proposal"]
     fact, roster = prop["fact"], prop.get("roster")
 
     def probe(kind, args, tables, purpose):
-        key = dict(version=1, method=method, tool=kind, args=args,
-                   tables=digest({tag: state["tables"][tag] for tag in tables}))
+        key = probe_key(state, method, kind, args, tables)
         return kind, args, _tag(turn, "probe", key), purpose
+
+    proposal = Proposal.model_validate(prop)
+    facts = proposal.facts()
+    if proposal.extended():
+        request = turn.execution_request
+        period = request.period if request else getattr(turn.body, "period", None)
+        as_of = request.as_of if request else None
+        for edge in [*proposal.relations, *(e for v in proposal.variants for e in v.relations)]:
+            if edge.temporal_anchor == "period_end" and period is None:
+                continue
+            if (edge.temporal_mode == "as_of" or edge.temporal_anchor == "as_of_date") and as_of is None:
+                continue
+            parent = facts[edge.from_fact] if edge.from_fact else proposal.fact
+            spec = edge.probe(parent, period=period, as_of=as_of)
+            yield probe("check_relation_cardinality", spec.wire(), [spec.table, spec.dimension_table],
+                        "role_attribution")
+        for link in facts.values():
+            if link.revision_mode in ("rows", "effective_view") or (as_of and not link.known_at_col):
+                # TemporalProbeSpec cannot express this historical read. Never
+                # substitute today's coverage for the requested cutoff.
+                continue
+            if not (link.revision_mode or link.known_at_col or link.cancelled_col or link.moved_day_policy):
+                continue
+            temporal = TemporalProbeSpec(
+                table=link.table, day_col=link.day, key_cols=link.keys, revision_mode=link.revision_mode or "unique",
+                revision_col=link.revision_col, cancelled_col=link.cancelled_col, known_at_col=link.known_at_col,
+                period=period, as_of=as_of,
+                require_continuous_increments=link.revision_mode == "increments",
+            )
+            yield probe("check_temporal_coverage", temporal.wire(), [link.table], "revision_coverage")
 
     for role in ("fact", "roster"):
         link = prop.get(role)
@@ -206,15 +239,19 @@ def _probes(state, method, turn):
         args = dict(table=fact["table"], day=fact["day"], keys=list(fact["keys"]),
                     other_table=roster["table"], other_day=roster["day"], other_keys=list(roster["keys"]))
         yield probe("check_correspondence", args, [fact["table"], roster["table"]], "observed_keys")
-    fields = set()
-    for v in prop["variants"]:
-        for expr in [v["population"], *(v[s]["where"] for s in ("left", "right") if v[s])]:
-            fields.update(t["field"] for branch in expr for t in branch)
-        fields.update(v[s]["field"] for s in ("left", "right") if v[s] and v[s]["field"])
-    fields = sorted(fields)
-    for offset in range(0, len(fields), 8):
-        args = dict(table=fact["table"], columns=fields[offset:offset + 8])
-        yield probe("profile", args, [fact["table"]], "observed_columns")
+    fields = {f.table: set() for f in facts.values()}
+    for variant in proposal.variants:
+        fields[proposal.fact.table].update(t.field for branch in variant.population for t in branch)
+        for part in variant.inputs().values():
+            table = facts[part.fact_id].table if part.fact_id else proposal.fact.table
+            fields[table].update(t.field for branch in part.where for t in branch)
+            if part.field:
+                fields[table].add(part.field)
+    for table, columns in fields.items():
+        names = sorted(columns)
+        for offset in range(0, len(names), 8):
+            args = dict(table=table, columns=names[offset:offset + 8])
+            yield probe("profile", args, [table], "observed_columns")
 
 
 def _actions(state, turn, fingerprint, period, method, trial_tag, probe, targets):
@@ -298,6 +335,9 @@ async def inspect(state, turn):
     prop = state.get("proposal") or {}
     variants = prop.get("variants", [])
     shape = {k: prop.get(k) for k in ("name", "unit", "fact", "roster", "axes", "types")}
+    extended = bool(variants and Proposal.model_validate(prop).extended())
+    if extended:
+        shape["semantic_projection"] = semantic_projection(prop).combined_digest
     scope = digest([turn.uid, turn.vector, registry.scope_of(state), shape])
     method = active("observation", True)["fingerprint"]
     request = getattr(turn.body, "period", None)
@@ -313,6 +353,9 @@ async def inspect(state, turn):
         reason = "missing_proposal"
     elif not prop.get("roster"):
         reason = "missing_roster"
+    elif extended and not state.get("trial"):
+        # A legacy single-fact diagnostic cannot attest a role, lifecycle or rule-layer choice.
+        reason = "trial_missing"
     elif not turn.pinned:
         reason = "unfixed_snapshot"
     else:
@@ -361,7 +404,7 @@ async def inspect(state, turn):
 
     await turn.check()
     need = any(d["status"] == "necessary" for d in decisions)
-    probe = bool(variants and (reason in {"incomplete_observation", "missing_roster"}
+    probe = bool(variants and (extended or reason in {"incomplete_observation", "missing_roster"}
                                or any(x["kind"] == "fact" for x in state.get("notices", []))))
     targets = [g["id"] for g in pending if g["reason"] in {
         "unverified_notice", "trial_missing", "missing_roster", "incomplete_observation"}]
