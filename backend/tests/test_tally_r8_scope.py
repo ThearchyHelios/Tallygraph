@@ -1,10 +1,13 @@
-"""Effective citations and membership through the real Host on disposable uploads."""
+"""Compare independently supplied scope with actual membership on disposable uploads.
+
+The reference is a second proposed interpretation. Neither the prose nor agreement
+between both interpretations grants a signature or advances the study to review.
+"""
 import pytest
 
 from app.db.base import SessionLocal, new_id
 from app.tally.contracts import Refusal, digest
-from app.tally.host import learning, trials
-from app.tally.host.learn_sources import Sources
+from app.tally.host import learn_eligibility, learn_reextract, learn_signing, learning, trials
 from tests.test_tally_r5_logic_trial import scripted, study, wire  # noqa: F401
 
 
@@ -40,13 +43,14 @@ def scenario(t, version, plan):
     return body, proposal, actions, ratio
 
 
-def check_members(result, ratio, active):
+def check_members(result, ratio, plan):
     # Independently enumerate the four day/serial keys, including rows outside scope.
     all_rows = {0, 1, 2, 3}
-    population = {0, 1} if active and not ratio else all_rows
-    sides = {"left": {0, 2} & population}
+    scope = {"keep": {0, 1}, "inverse": {2, 3}, "omit": all_rows, "shift": all_rows}[plan]
+    population = all_rows if ratio else scope
+    sides = {"left": ({0} if plan == "shift" else {0, 2}) & population}
     if ratio:
-        sides["right"] = {0, 1} if active else all_rows
+        sides["right"] = scope
     members = []
     for i in sorted(all_rows):
         state = dict(population=i in population, scope=i in population)
@@ -58,25 +62,73 @@ def check_members(result, ratio, active):
     assert proof["expected"] == proof["observed"] == 4 and proof["complete"]
     assert proof["membership"] == digest(members)
     assert proof["qualified"] == {side: len(keys) for side, keys in sides.items()}
-    assert result["value"] == ("1" if active else "1/2" if ratio else "2")
+    if ratio:
+        assert result["value"] == {"keep": "1", "inverse": "1", "omit": "1/2", "shift": "1/4"}[plan]
+    else:
+        assert result["value"] == str(len(sides["left"]))
 
 
-async def examine(t, body, proposal):
-    scripted(t, *([proposal] * 6))
+def second_reading(t, *, scoped, citation=None):
+    # Construct the independent proposal from the scenario annotation, not
+    # by inverting, copying or parsing the first proposed expression.
+    ratio = t.names[0] == "plot"
+    x, y = t.names
+    p, q = t.rows[0][2:]
+    condition = dict(field=x, op="eq", values=[p])
+    quote = "分子计数。分母计数。" if ratio else "第一输入计数。"
+    rule = dict(quote=citation or quote, meaning="符合条件的记录比率" if ratio else "符合条件的记录数",
+                left=dict(op="count", where=dict(field=y, op="eq", values=[q])))
+    if ratio:
+        rule["right"] = dict(op="count", where=condition if scoped else None)
+    elif scoped:
+        rule["population"] = condition
+    link = dict(day="stamp", keys=["serial"])
+    return dict(name="记录比率" if ratio else "记录数", unit="", axes={}, variants=[rule],
+                fact=dict(table="T1", **link), roster=dict(table="T2", **link))
+
+
+async def examine(t, body, proposal, plan, *, scoped, citation=None, unresolved=None):
+    second = second_reading(t, scoped=scoped, citation=citation)
+    if unresolved:
+        second["unresolved"] = [unresolved]
+    scripted(t, proposal, second)
     item = await learning.begin(t.s, t.p, body)
+    assert not item["progress"]["can_submit"]
     calls = len(t.wire.requests)
     async with SessionLocal() as session:
         same = await learning.begin(session, t.p, body)
         row = await learning.study(session, t.p, item["id"], item["revision"])
-        saved = learning.view(row)
-        assert same == saved == item
-        decision = trials.Decision(revision=item["revision"], index=0, independent=True, basis="合成原件核对")
-        if item["progress"]["can_submit"]:
-            assert (await trials.decide(session, t.p, row.id, decision, preview=True))["risk"] == "new"
-        else:
-            with pytest.raises(Refusal):
-                await trials.decide(session, t.p, row.id, decision, preview=True)
-    assert len(t.wire.requests) == calls == item["resources"]["used"]["model_dispatches"]
+        assert same == learning.view(row) == item
+        assert not learn_eligibility.current(row) and not row.live_signature
+        state = learn_signing.projection(row)["current"]
+        await learn_signing._independent_receipt(session, row, state)
+        review = learn_reextract.review(state)
+        assert review["status"] == "compared"
+        paths = {d["path"] for d in review["pending"]}
+        expected = {"grounding.claims"}
+        ratio = t.names[0] == "plot"
+        if (plan == "keep") != scoped or plan == "inverse":
+            expected.add("variants[0].right" if ratio else "variants[0].population")
+        if plan == "shift":
+            expected.add("variants[0].left")
+        if citation:
+            first = proposal["variants"][0]["quote"]
+            assert item["locations"] == [[body.materials.index(first), body.materials.index(first) + len(first)]]
+            start = body.materials.index(citation)
+            assert state["independent_extraction"]["positions"] == [[start, start + len(citation)]]
+            if first != citation:
+                expected.add("variants[0].position")
+        if unresolved:
+            expected.add("unresolved")
+        assert paths == expected
+        assert not item["progress"]["verification"]["submit"]
+        decision = trials.Decision(revision=item["revision"], index=0, independent=False, basis="未登记的范围")
+        with pytest.raises(Refusal) as refused:
+            await trials.decide(session, t.p, row.id, decision, preview=True)
+        assert refused.value.code == "pending_knowledge"
+    assert len(t.wire.requests) == calls == item["resources"]["used"]["model_dispatches"] == 2
+    assert not t.wire.responses
+    check_members(item["trial"]["feedback"]["results"][0], ratio, plan)
     return item
 
 
@@ -92,34 +144,14 @@ async def examine(t, body, proposal):
 async def test_retraction_and_fresh_authority(study, version, active, plan):
     t = study
     body, proposal, actions, ratio = scenario(t, version, plan)
-    item = await examine(t, body, proposal)
-    book = Sources(item)
-    valid = plan == ("keep" if active else "omit")
-    trial = item.get("trial")
-    result = trial["feedback"]["results"][0] if trial else {}
-    citations = {k: book.cite(actions[k]) for k in version}
-    current = [k for k in ("P", "S", "R") if k in version and book.disposition(*citations[k][:2])["active"]]
-    progress = item["progress"]
-    if trial and plan in ("keep", "omit"):
-        check_members(result, ratio, plan == "keep")
-    assert progress["can_submit"] is valid, (current, result.get("value"), progress["reason"], item["knowledge"]["gaps"])
-    assert current == list(active)
-    if "X" in version:
-        status = book.disposition(*citations["S"][:2])
-        assert status["currency"] == "retired"
-        assert status["basis"] == [citations["S"], citations["X"]]
-        assert status["opposition"] == [citations["W"], citations["X"]]
-    if not valid:
-        assert not trial and item["knowledge"]["gaps"]
-        return
-    assert trial
-    claim, = item["knowledge"]["claims"]
-    slot = ("right." if ratio else "population.") + t.names[0]
-    assert claim["support"].get(slot, []) == ([book.cite(actions[active])] if active else [])
+    item = await examine(t, body, proposal, plan, scoped=bool(active))
+    assert all(actions[token] in item["materials"] for token in version)
+    trial = item["trial"]
     if version == "PWSX":
         update = trials.Trial(revision=item["revision"], request_id=new_id())
         latest = await trials.trial(t.s, t.p, item["id"], update)
-        assert latest["progress"]["can_submit"]
+        assert not latest["progress"]["can_submit"]
+        check_members(latest["trial"]["feedback"]["results"][0], ratio, plan)
         assert await trials.trial(t.s, t.p, item["id"], update) == latest
         old = await learning.begin(t.s, t.p, body)
         assert old["historical"] and not old["progress"]["can_submit"]
@@ -133,10 +165,6 @@ async def test_retraction_and_fresh_authority(study, version, active, plan):
 async def test_only_the_new_occurrence_supports_the_same_execution(study, citation):
     body, proposal, actions, ratio = scenario(study, "PWSXR", "keep")
     proposal["variants"][0]["quote"] = actions[citation]
-    item = await examine(study, body, proposal)
-    if citation == "R":
-        assert item["progress"]["can_submit"]
-        check_members(item["trial"]["feedback"]["results"][0], ratio, True)
-    else:
-        assert not item["progress"]["can_submit"] and not item.get("trial")
-        assert any(g["slot"] == "goal" for g in item["knowledge"]["gaps"])
+    item = await examine(study, body, proposal, "keep", scoped=True, citation=actions["R"])
+    assert body.materials.index(actions["S"]) < body.materials.index(actions["R"])
+    assert item["progress"]["registration"]["confirmed_option"] is None
