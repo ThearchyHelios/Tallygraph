@@ -760,4 +760,7 @@ async def respond(s, p, uid, request: Continue):
 
 async def manual_trial(s, p, uid, body, evaluate):
     row = await study(s, p, uid)
+    if composite(row.state.get("proposal")):
+        from .trials import composite_turn
+        return await composite_turn(s, p, row, body)
     return await _advance(s, p, row, deepcopy(row.state), body, evaluate=evaluate)

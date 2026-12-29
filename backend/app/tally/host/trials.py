@@ -81,10 +81,7 @@ async def project_study(s, p, view, task=None):
 
 
 async def trial(s, p, uid, body):
-    task = await learning.study(s, p, uid)
-    if has_formula(task.state.get("proposal")):
-        return await composite_turn(s, p, task, body)
-    return await learning._advance(s, p, task, deepcopy(task.state), body, evaluate=evaluate)
+    return await learning.manual_trial(s, p, uid, body, evaluate)
 
 
 async def composite_turn(s, p, task, body):
