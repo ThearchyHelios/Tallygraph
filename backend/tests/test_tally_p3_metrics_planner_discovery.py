@@ -725,8 +725,13 @@ async def _sqlite_pair(tmp_path, *, nonadditive=False, misaligned=False, filtere
                 referenced_nodes=[f"{parent.release_id}:{key}"], unit="CNY", achieved_level="L2",
                 source_pins=executor.source_pins, latest_closed_watermark=wm, parent_total=child.parent_total,
             ))
-        closure = CommonWatermarkClosure(parent_release_id=parent.release_id, parent_fingerprint=parent.fingerprint,
-                                         period=period, dependencies=pins, common_watermark=wm, minimum_achieved_level="L2")
+        closure = CommonWatermarkClosure(
+            parent_release_id=parent.release_id, parent_fingerprint=parent.fingerprint,
+            period=period, dependencies=pins, common_watermark=wm, minimum_achieved_level="L2",
+            parent_has_local_facts=hybrid,
+            parent_local_watermark=wm if hybrid else None,
+            parent_local_achieved_level="L2" if hybrid else None,
+        )
         if hybrid:
             local = local_fact_subgraph(parent.definition)
             expense_result = await executor.run(local, q, release_fingerprint=digest(local.wire()), side=side)
