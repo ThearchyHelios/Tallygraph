@@ -11,9 +11,6 @@ from app.apps import publications
 from app.core import artifact_store
 from app.data.rls import has_rls_policies
 from app.db.models import Artifact, DataSource, Run, Workflow as NativeWorkflow, WorkflowPublication
-from app.engine.evidence_reader import read_sealed
-from app.ledger import querycore
-from app.tools.datasource import MASK_RESULTS_OPTION
 
 from ..contracts import Json, Refusal, digest, exact, number, require
 from ..tse.planning import Bound, workflow_inputs
@@ -23,6 +20,8 @@ from ..tsm.predicates import FLOAT_REMEDY, reject_float
 
 
 async def publication(session: AsyncSession, p: Workflow, principal: Principal, *, formal: bool) -> Json:
+    from app.ledger import querycore
+
     purpose = querycore.HOST_PURPOSE if formal else querycore.DEFAULT_PURPOSE
     native = await session.get(NativeWorkflow, p.workflow_id, populate_existing=True)
     event = await session.get(WorkflowPublication, p.publication_id)
@@ -50,6 +49,8 @@ async def publication(session: AsyncSession, p: Workflow, principal: Principal, 
 
 
 async def preview(session: AsyncSession, bound: Bound, p: Workflow, principal: Principal) -> Json:
+    from app.ledger import querycore
+
     formal = bound.purpose != "explore"
     meta = await publication(session, p, principal, formal=formal)
     purpose = querycore.HOST_PURPOSE if formal else querycore.DEFAULT_PURPOSE
@@ -77,6 +78,8 @@ async def verify_original(session: AsyncSession, receipt: Json, principal: Princ
     run = await session.get(Run, run_id)
     require(receipt["execution_run_id"] == run_id and run and run.status == "succeeded" and await can_read_run(principal, run),
             "run_unavailable", "无权读取这次原生执行或运行未成功。", status=403)
+    from app.engine.evidence_reader import read_sealed
+
     sealed = await read_sealed(run_id)
     require(sealed.trusted, "run_unsealed", "原生执行封存未通过。")
     publication_ref = receipt["publication"]
@@ -109,6 +112,9 @@ async def verify_original(session: AsyncSession, receipt: Json, principal: Princ
 
 async def execute(session: AsyncSession, bound: Bound, p: Workflow, choice: Json, principal: Principal,
                   action_id: str, *, meter: Meter, parent_run_id: str | None = None) -> tuple[Json, list[Json]]:
+    from app.ledger import querycore
+    from app.tools.datasource import MASK_RESULTS_OPTION
+
     meta = choice["source"]
     q, m = bound.request, bound.definition.model
     versions = {k: {"snapshot": v["snapshot"], "name": v["name"]}

@@ -8,7 +8,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from app.data import catalog, engine, guard, rls, tally_readonly as ro
 from app.data.names import name_key
-from app.data.semantic_metrics import _format_col_ref, _format_table_ref
+from app.data.sql_identifiers import _format_col_ref, _format_table_ref
 
 from ..contracts import Json, Period, Refusal, digest, require
 from ..tsm.binding import Column, DayBinding, EvidenceBinding, FactBinding

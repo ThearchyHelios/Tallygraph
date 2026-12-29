@@ -3,14 +3,12 @@ from __future__ import annotations
 
 import asyncio
 
-import app.harness  # Registers the platform Harness package.
-from agentlab_harness.agent import AgentProfile
-from agentlab_harness.agent.structured import Repair, run_structured
+import app.harness_path  # noqa: F401
+from agentlab_harness.dispatch import Repair
 from pydantic import Field
 from sqlalchemy import select
 
 from app.db.models import Provider
-from app.providers.factory import ModelSpec, get_chat_model
 
 from ..contracts import Contract, Member, Refusal, digest, require
 from .access import validate_actor
@@ -39,6 +37,10 @@ async def ask(s, p, consent: Consent, prompt, context, validate, *, tools=(), st
     row = await s.get(Provider, consent.provider, populate_existing=True)
     require(consent.approved and row and row.enabled and row.kind != "mock" and row.default_model
             and destination(row) == consent.destination, "consent", "需确认资料使用范围和当前真实模型接入。")
+    from agentlab_harness.agent import AgentProfile
+    from agentlab_harness.agent.structured import run_structured
+    from app.providers.factory import ModelSpec, get_chat_model
+
     audit = {"provider": row.id, "destination": destination(row), "model": row.default_model, "steps": []}
     try:
         model, _ = await get_chat_model(s, ModelSpec(provider=row.id, model=row.default_model,

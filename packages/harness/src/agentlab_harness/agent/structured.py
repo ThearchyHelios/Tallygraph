@@ -6,7 +6,6 @@ never recover actions from free text. The host supplies scoped tools and validat
 from __future__ import annotations
 
 import json
-from contextvars import ContextVar
 from typing import Any, Awaitable, Callable
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -14,20 +13,9 @@ from langchain_core.tools import BaseTool
 from pydantic import ValidationError
 
 from . import AgentProfile, _extract_msg_text
-
-# An optional, request-local host reservation. No model or tool can install it.
-invocation_meter: ContextVar[Callable | None] = ContextVar("structured_invocation_meter", default=None)
-# Optional host receipt for the disposition of a returned step. No arguments,
-# diagnostic text or user data are copied into the operating meter.
-invocation_decision: ContextVar[Callable | None] = ContextVar("structured_invocation_decision", default=None)
-# The caller may retain the action trace even when the public error carries
-# only the last two diagnostic entries. This does not expose model responses.
-invocation_trace: ContextVar[list | None] = ContextVar("structured_invocation_trace", default=None)
-accept_named_calls: ContextVar[bool] = ContextVar("structured_accept_named_calls", default=False)
-
-
-class Repair(ValueError):
-    """A safe diagnostic to return to the model."""
+from ..dispatch import (
+    Repair, accept_named_calls, invocation_decision, invocation_meter, invocation_trace,
+)
 
 
 def encode(value: Any) -> str:

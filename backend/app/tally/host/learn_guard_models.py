@@ -13,7 +13,6 @@ from urllib.parse import urlsplit
 
 import httpx2
 
-from app.providers import factory
 
 from ..contracts import Refusal, digest, require
 
@@ -97,6 +96,8 @@ class Binding:
         self.model = self.client = self.item = self.blocked = None
 
     async def resolve(self, session, spec):
+        from app.providers import factory
+
         turn = self.turn
         row = await turn.check()
         require(session is turn.s and row and spec.provider == row.id and spec.model == row.default_model
@@ -117,6 +118,8 @@ class Binding:
         return self.model, self.name
 
     def verify(self, model):
+        from app.providers import factory
+
         require(model is self.model and self.model is not None and factory.model_resolver.get() == self.resolve,
                 "consent", _CONSENT)
         root = self.root
@@ -137,6 +140,8 @@ class Binding:
 
     async def dispatch(self, request):
         """HTTP client hook, after SDK URL joining and serialization, before transport."""
+        from app.providers import factory
+
         try:
             item = self.item
             require(item is not None and item["dispatched"] is False and factory.single_dispatch.get(),

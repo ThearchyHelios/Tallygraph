@@ -20,7 +20,6 @@ from sqlalchemy.orm import defer
 
 from app.db.base import new_id, utcnow
 from app.db.models import DataSource, Provider, SourceSnapshot
-from app.providers.factory import MeteredInputs, model_resolver, single_dispatch
 from app.db.models_tally import TallyLearningAction as Action, TallyStudy
 
 from ..contracts import Refusal, digest, require
@@ -236,7 +235,8 @@ class Turn:
 
     @contextmanager
     def model_scope(self):
-        from agentlab_harness.agent.structured import invocation_decision
+        from app.providers.factory import model_resolver
+        from agentlab_harness.dispatch import invocation_decision
         from langsmith import tracing_context
 
         require(self.consent and self.binding is None, "consent", "无法建立模型授权。")
@@ -407,6 +407,8 @@ class Turn:
 
     @_exclusive
     async def invoke(self, model, messages):
+        from app.providers.factory import MeteredInputs, single_dispatch
+
         self.settled()
         await self.check()
         remaining = self.resources["remaining"]
@@ -427,7 +429,7 @@ class Turn:
                 else:
                     # Preserve direct, data-free meter exercises. Never pass a
                     # prompt or a Harness invocation to an unbound instance.
-                    from agentlab_harness.agent.structured import invocation_meter
+                    from agentlab_harness.dispatch import invocation_meter
                     from langchain_core.language_models.chat_models import BaseChatModel
                     require(type(messages) is list and not messages and invocation_meter.get() is None
                             and (not isinstance(model, BaseChatModel) or isinstance(model, MeteredInputs)),

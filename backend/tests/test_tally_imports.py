@@ -22,6 +22,7 @@ def check(event, args):
         accessed.append(event)
         raise PermissionError("unexpected credential access")
     if event in ("socket.connect", "socket.bind", "socket.getaddrinfo", "socket.sendto"):
+        accessed.append(event)
         raise PermissionError("offline check")
 sys.addaudithook(check)
 from app.tally.host import learning, trials, learn_eligibility, learn_signing
@@ -32,7 +33,9 @@ for module in (learning, trials, learn_eligibility, learn_signing, tally):
 source = SimpleNamespace(kind="postgresql", username="u", host="example.invalid",
                          database="test", port=None, options={})
 assert "***" in build_url(source)
-assert not accessed and "app.core.crypto" not in sys.modules
+assert not accessed, accessed
+assert "app.core.crypto" not in sys.modules
+assert "agentlab_harness.agent.structured" not in sys.modules
 assert "app.tally.host.example" not in sys.modules
 assert any(route.path.endswith("/examples/factory") for route in tally.router.routes)
 """
@@ -41,6 +44,16 @@ assert any(route.path.endswith("/examples/factory") for route in tally.router.ro
                             AGENTLAB_DATA_DIR=str(tmp_path), HOME=str(tmp_path)),
                    timeout=60)
     assert not (tmp_path / ".secret_key").exists()
+
+
+def test_host_and_runtime_share_dispatch_state():
+    from app.tally.host import agent
+    from agentlab_harness import dispatch
+    from agentlab_harness.agent import structured
+
+    assert agent.Repair is structured.Repair is dispatch.Repair
+    for name in ("invocation_meter", "invocation_trace", "invocation_decision", "accept_named_calls"):
+        assert getattr(structured, name) is getattr(dispatch, name)
 
 
 def test_missing_credential_store_still_blocks_real_resolution(monkeypatch):

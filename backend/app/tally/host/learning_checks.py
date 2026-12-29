@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from collections import Counter
+from typing import TYPE_CHECKING
 
-from langchain_core.tools import BaseTool, tool
 from pydantic import Field
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -18,12 +18,15 @@ from ..tsm.knowledge import Test
 from . import agent, learning
 from .learn_guard_reads import current_read
 
+if TYPE_CHECKING:
+    from langchain_core.tools import BaseTool
+
 _LIMIT = "只描述本次可见数据。反例仅针对所查断言，未见反例不能证明完整性、独立性或业务含义。"
 
 
 async def read_projection(s, p, links):
     """Use inside turn.evidence. Keep driver text and file paths out of the study and tool output."""
-    from agentlab_harness.agent.structured import invocation_meter
+    from agentlab_harness.dispatch import invocation_meter
 
     try:
         if meter := current_read.get():
@@ -185,6 +188,7 @@ def _distribution(items, columns, domains, first, second):
 
 def make_tools(s, p, state, turn) -> list[BaseTool]:
     """The actor, snapshot and destination consent never come from tool arguments."""
+    from langchain_core.tools import tool
     catalog = state["tables"]
     probes = state.setdefault("probes", [])
 

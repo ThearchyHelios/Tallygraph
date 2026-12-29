@@ -8,7 +8,6 @@ from app.api.deps import Principal, can_read_run, current_principal
 from app.db.base import utcnow
 from app.db.models import Run
 from app.db.models_tally import TallyAction, TallyDelivery, TallyEvent, TallyMaterial, TallyRecord
-from app.engine.evidence_reader import read_sealed
 
 from .. import editions
 from ..contracts import Json, digest, require
@@ -68,6 +67,8 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
                 run = await s.get(Run, row.run_id, populate_existing=True)
                 require(run and run.status == "succeeded" and await can_read_run(p, run),
                         "run_not_final", "本次运行尚未成功封存，或当前主体无权读取。", status=403)
+                from app.engine.evidence_reader import read_sealed
+
                 seals[row.run_id] = await read_sealed(row.run_id)
             sealed = seals[row.run_id]
             require(sealed.trusted and any(

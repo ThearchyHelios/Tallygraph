@@ -365,7 +365,7 @@ async def save(s, p, row, state, *, turn=None, reuse_id=None):
 
 
 async def _advance(s, p, row, state, request, *, evaluate=None):
-    from agentlab_harness.agent.structured import invocation_meter
+    from agentlab_harness.dispatch import invocation_meter
     learn_signing.event_store()
     # A saved request from an older revision must still reach idempotent replay.
     # Refuse fresh work on a broken head before allocating a revision slot.

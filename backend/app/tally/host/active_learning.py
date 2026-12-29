@@ -6,7 +6,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Literal
 
-from langchain_core.tools import tool
 from pydantic import Field, ValidationError
 
 from ..contracts import Contract, Refusal, digest, require
@@ -253,15 +252,18 @@ def candidate(state, obj):
 
 async def _investigate(state, turn, context, tools, finish, audit):
     """Spend only this turn's remaining allowance and use its verified model and transport."""
-    from agentlab_harness.agent.structured import invocation_meter
+    from agentlab_harness.dispatch import invocation_meter
 
     async def next_step(prompt, data, validate):
         await turn.check()
         require(invocation_meter.get() == turn.invoke and turn.binding and turn.binding.model,
                 "consent", "查证未绑定原派发。")
         turn.binding.verify(turn.binding.model)
-        profile = agent.AgentProfile("semantic", system_prompt=prompt, max_steps=1)
-        return await agent.run_structured(profile, turn.binding.model, data, [], validate, audit["steps"])
+        from agentlab_harness.agent import AgentProfile
+        from agentlab_harness.agent.structured import run_structured
+
+        profile = AgentProfile("semantic", system_prompt=prompt, max_steps=1)
+        return await run_structured(profile, turn.binding.model, data, [], validate, audit["steps"])
 
     report = await learn_inquiry.inspect(state, turn)
     # A read with no budget for its follow-up cannot inform the proposal.
@@ -300,7 +302,8 @@ async def _investigate(state, turn, context, tools, finish, audit):
 
 
 async def run(s, p, state, consent, turn):
-    from agentlab_harness.agent.structured import accept_named_calls, invocation_meter, invocation_trace
+    from langchain_core.tools import tool
+    from agentlab_harness.dispatch import accept_named_calls, invocation_meter, invocation_trace
     from .learning_turn import Turn
 
     # Never ask the provider or attempt a diagnostic read on an unreserved caller's behalf.
