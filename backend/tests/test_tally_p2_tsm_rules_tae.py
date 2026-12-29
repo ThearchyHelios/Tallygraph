@@ -1,14 +1,14 @@
 """Phase 2 seams on frozen V2 graphs, typed predicates and independent aggregate observations."""
 from __future__ import annotations
 
-from datetime import timedelta, timezone
+from datetime import date, timedelta, timezone
 from fractions import Fraction
 from itertools import product
 
 import pytest
 
 from app.tally.contracts import AnalysisOptions, Period, Refusal, digest, number
-from app.tally.tae.analysis import analyze_v2
+from app.tally.tae.analysis import EDITION_V2, EDITION_V2_2, METHODS, analyze_v2, analyze_v2_2
 from app.tally.tae.requirements import execution_parent
 from app.tally.tae.version import DefaultBiTemporalRestater, restate_bitemporal
 from app.tally.tse.request import predicate_v2
@@ -20,7 +20,7 @@ from app.tally.tsm.rules import DefaultRuleCompiler, compile_schedule, detect_co
 from app.tally.v2_contracts import (
     AssuranceReceipt, BiTemporalEvidence, BiTemporalRestater, CompiledRuleSchedule, DefinitionGraph,
     DisplaySpec, ExecutionRequestV2, ExecutionResultV2, FactAssuranceProof, NumericPolicy,
-    PredicateExpr, PredicateLeaf, ReleaseWrapperV2, RuleCompiler, RuleLayer,
+    PredicateExpr, PredicateLeaf, ReleaseWrapperV2, RuleCompiler, RuleLayer, TemporalJoinProof,
 )
 from tests.test_tally_v2_phase2_contracts import JAN, T0, T1, _phase2_multirole_graph
 
@@ -161,6 +161,62 @@ def test_joint_numeric_partition_witness_is_replayable_and_respects_ingest_round
     assert detect_conflicts(graph_for(a, b, numeric=NumericPolicy(mode="bounded_decimal", decimal_scale=2)))
 
 
+@pytest.mark.parametrize("bound_to", ["fact", "edge"])
+def test_aliases_share_one_mdd_variable_and_project_to_the_logical_witness(bound_to):
+    graph = graph_for(rule("a", PAID), rule("b", leaf("region", "eq", "PAID")))
+    cols = graph.binding.facts["orders"].term_columns
+    if bound_to == "edge":
+        del cols["status"], cols["region"]
+        cols = graph.binding.relations["emp_at_order"].exposed_terms
+    cols["region"] = cols["status"] = "status_cd"
+    assert not detect_conflicts(graph)
+    compile_schedule(graph, JAN, fact_id="orders")
+    graph.rule_layers[1].predicate = WEST
+    conflict, = detect_conflicts(graph)
+    assert conflict.proof_status == "counterexample_proved"
+    witness = conflict.typed_witness
+    assert witness["status"] == witness["region"] in ("PAID", "WEST")
+    graph.rule_layers[0].applies_to = WEST
+    graph.rule_layers[1].applies_to = PAID
+    assert not detect_conflicts(graph)  # no single value can satisfy both guards
+
+
+def test_distinct_temporal_lookups_do_not_alias_even_on_the_same_source_table_and_column():
+    graph = graph_for(rule("a", leaf("order_dept", "eq", "A")), rule("b", leaf("current_dept", "eq", "A")))
+    graph.binding.relations["emp_at_as_of"].to_source_id = "erp_pg"
+    conflict, = detect_conflicts(graph)
+    assert conflict.proof_status == "counterexample_proved"
+    assert conflict.typed_witness["order_dept"] != conflict.typed_witness["current_dept"]
+    # Moving a role to the other edge changes the domain even for a valid single-layer plan.
+    graph.rule_layers.pop()
+    schedule = compile_schedule(graph, JAN, fact_id="orders")
+    graph.binding.relations["emp_at_order"].exposed_terms["current_dept"] = "dept_code"
+    del graph.binding.relations["emp_at_as_of"]
+    with pytest.raises(Refusal) as error:
+        verify_schedule(graph, schedule)
+    assert error.value.code == "rule_schedule_mismatch"
+
+
+def test_incompatible_aliases_fail_closed_without_an_impossible_witness():
+    graph = graph_for(rule("a", PAID), rule("b", leaf("amount", "gt", 1)))
+    graph.binding.facts["orders"].term_columns["amount"] = "status_cd"
+    conflict, = detect_conflicts(graph)
+    assert (conflict.proof_status, conflict.relation, conflict.typed_witness) == (
+        "mdd_unknown_fail_closed", "unknown", {})
+    with pytest.raises(Refusal) as error:
+        compile_schedule(graph, JAN, fact_id="orders")
+    assert error.value.code == "rule_conflict"
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_business_day_must_be_date_even_for_an_identity_schedule(active):
+    graph = graph_for(rule("a", PAID)) if active else graph_for()
+    graph.glossary.terms["biz_day"].value_kind = "text"
+    with pytest.raises(Refusal) as error:
+        compile_schedule(graph, JAN, fact_id="orders")
+    assert error.value.code == "rule_scope"
+
+
 def test_real_mdd_partition_budget_exhaustion_never_silently_allows():
     large = PredicateExpr(op="any", children=[
         leaf("region", "in", *(f"code{i}_{j}" for j in range(500))) for i in range(33)])
@@ -265,10 +321,12 @@ def _proof(fid, pin, count):
 
 
 def _bitemporal(mode="symmetric", *, same_release=False, same_instant=False, daily=False, pp=False,
-                unsupported=False, incompatible=False, forbidden=False):
+                unsupported=False, incompatible=False, forbidden=False, unit=None):
     old = graph_for(rule("paid", PAID))
     if daily:
         old.policy.unequal_months = "daily_rate"
+    if unit:
+        old.unit = old.operands["amt"].unit = old.glossary.terms["amount"].unit = unit
     if pp:
         old.policy.compare = "percentage_points"
         old.display_format = "percent"
@@ -335,6 +393,15 @@ def test_exact_units_normalize_once_and_only_scale_percentage_points(daily, pp):
     assert number(result.current_restated) == 140 * scale
     assert number(result.data_revision_delta) == Fraction(35, 2) * scale
     assert number(result.qualification_and_rule_delta) == Fraction(45, 2) * scale
+
+
+@pytest.mark.parametrize("length", [39, 40])
+def test_daily_rate_suffix_refuses_overlength_unit_without_raw_validation_error(length):
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(_bitemporal(daily=True, unit="元" * length))
+    assert error.value.code == "invalid_unit"
+    assert restate_bitemporal(_bitemporal(daily=True, unit="元" * 38)).unit == "元" * 38 + "/天"
+    assert restate_bitemporal(_bitemporal(unit="元" * length)).unit == "元" * length
 
 
 @pytest.mark.parametrize("mode", ["ordered_data_first", "ordered_rule_first", "symmetric"])
@@ -498,13 +565,38 @@ def _aligned(shape="net", *, summary=True, sparse=False):
     return graph, query, target, reference
 
 
+def test_grouped_c07_replays_phase_one_digest_and_registers_the_masked_view_separately():
+    from tests.test_tally_v2_tsm_tae import flagship, pair, request
+
+    graph = flagship()
+    base, target = pair(graph)
+    query = request(groups=["region"], display=DisplaySpec(filters=[dict(dimension="region", members=["EAST"])]))
+    options = AnalysisOptions(operations=["C07"])
+    assert METHODS["tae.graph/2.0.0"] is analyze_v2 and METHODS["tae.graph/2.2.0"] is analyze_v2_2
+    old = METHODS[EDITION_V2](graph, query, target, base, options=options)
+    assert old["edition"] == "tae.graph/2.0.0"
+    original = old["views"]["C07"]
+    assert not {"drilldown", "visible_net", "hidden_net", "hidden_count"} & original.keys()
+    # Captured from the accepted 81dd2e89 code using this exact sealed pair.
+    assert digest(original) == "4bb2b043ca34443414525c82686e953369100335b70257a24c45fdf9fefc4e98"
+    assert digest(old) == "c458340bbd81bcf19d8bb818ec6344d0d06d3edf9b4b59dcdefe1d3c440faabc"
+    new = METHODS[EDITION_V2_2](graph, query, target, base, options=options)
+    assert new["edition"] == "tae.graph/2.2.0"
+    view = new["views"]["C07"]
+    assert view["id"] != original["id"] and view["rows"] == original["rows"]
+    assert view["parents"] == view["drilldown"]["parents"] == original["parents"]
+    assert [row["members"] for row in view["drilldown"]["rows"]] == [["EAST"]]
+    assert (view["visible_net"], view["hidden_net"], view["hidden_count"]) == ("10", "10", 1)
+    assert number(view["visible_net"]) + number(view["hidden_net"]) == number(view["total"]) == 20
+
+
 @pytest.mark.parametrize(("shape", "operation", "delta"), [("net", "C05", "40"), ("share", "C06", "50/3")])
 @pytest.mark.parametrize("summary", [True, False])
 def test_multifact_two_role_pairing_keeps_hidden_exits_and_entries_and_independent_parents(shape, operation, delta, summary):
     graph, query, target, reference = _aligned(shape, summary=summary)
     before = (target.wire(), reference.wire())
-    analysis = analyze_v2(graph, query, target, reference,
-                          options=AnalysisOptions(operations=[operation, "C07"]))
+    analysis = analyze_v2_2(graph, query, target, reference,
+                            options=AnalysisOptions(operations=[operation, "C07"]))
     assert analysis["status"] == "complete" and analysis["comparison"]["value"] == delta
     views = analysis["views"]
     assert views[operation]["parents"] == views["C07"]["parents"]
@@ -527,7 +619,8 @@ def test_three_fact_c07_preserves_shared_input_and_cancelling_group_offsets(play
     graph, query, target, reference = _aligned("product")
     # The execution display and its one-period summary are not evidence for the change.
     target.displayed_rows, target.hidden_net = [], {"value": "99999"}
-    analysis = analyze_v2(graph, query, target, reference, options=AnalysisOptions(operations=["C07"], players=players))
+    options = AnalysisOptions(operations=["C07"], players=players)
+    analysis = analyze_v2_2(graph, query, target, reference, options=options)
     assert analysis["status"] == "complete"
     formula = analysis["views"]["C07"]
     assert formula["method"] == f"formula.{method}/1" and formula["total"] == "40/3"
@@ -543,13 +636,13 @@ def test_three_fact_c07_preserves_shared_input_and_cancelling_group_offsets(play
     target.full_partitions[-1]["operands"]["actual"] = "61"
     target.full_partitions[-1]["value"] = "61/50"
     target.replay_material["partition_digest"] = digest(target.full_partitions)
-    bad = analyze_v2(graph, query, target, reference, options=AnalysisOptions(operations=["C07"], players=players))
+    bad = analyze_v2_2(graph, query, target, reference, options=options)
     assert "C07" in bad["missing"] and "C07" not in bad["views"]
 
 
 def test_sparse_alignment_only_permits_approved_structural_zeros():
     graph, query, target, reference = _aligned(sparse=True)
-    result = analyze_v2(graph, query, target, reference, options=AnalysisOptions(operations=["C05", "C07"]))
+    result = analyze_v2_2(graph, query, target, reference, options=AnalysisOptions(operations=["C05", "C07"]))
     assert result["status"] == "complete"
     assert result["views"]["C05"]["delta"] == "20"  # 160 - 140 minus 120 - 120
     assert result["views"]["C05"]["visible_net"] == "5" and result["views"]["C05"]["hidden_net"] == "15"
@@ -557,7 +650,7 @@ def test_sparse_alignment_only_permits_approved_structural_zeros():
     for cell in (target, reference):
         cell.replay_material.update(release_fingerprint=digest(graph.wire()), graph_fingerprint=digest(graph.wire()))
     with pytest.raises(Refusal) as exc:
-        analyze_v2(graph, query, target, reference, options=AnalysisOptions(operations=["C05", "C07"]))
+        analyze_v2_2(graph, query, target, reference, options=AnalysisOptions(operations=["C05", "C07"]))
     assert exc.value.code == "small_group"
 
 
@@ -625,7 +718,7 @@ def test_entire_proof_map_cannot_be_erased_in_place():
     assert exc.value.code == "membership_gap"
 
 
-def test_crossed_cells_pin_dimension_snapshot_to_the_input_axis():
+def test_crossed_cells_cannot_replace_an_executed_rules_explicit_dimension_snapshot():
     evidence = _bitemporal()
     new = evidence.current_release
     new.definition.binding.relations["emp_at_as_of"].snapshot_id = "dim_snap_2"
@@ -634,12 +727,118 @@ def test_crossed_cells_pin_dimension_snapshot_to_the_input_axis():
         cell.replay_material.update(graph_fingerprint=digest(new.definition.wire()), release_fingerprint=new.fingerprint)
     for cell in (evidence.cell_01, evidence.cell_11):
         cell.replay_material["source_pins"]["dim_pg"] = "dim_snap_2"
-    assert restate_bitemporal(BiTemporalEvidence.model_validate(evidence.wire())).status == "verified"
+    with pytest.raises(Refusal) as exc:
+        restate_bitemporal(BiTemporalEvidence.model_validate(evidence.wire()))
+    assert exc.value.code == "different_scope"
     for cell in (evidence.cell_00, evidence.cell_10):
         cell.replay_material["source_pins"]["dim_pg"] = "dim_snap_2"
     with pytest.raises(Refusal) as exc:
         restate_bitemporal(evidence)
     assert exc.value.code == "different_scope"
+
+
+def _changed_dimension(*, union=True):
+    evidence = _bitemporal()
+    current = evidence.current_release
+    relation = current.definition.binding.relations["emp_at_as_of"]
+    relation.to_source_id, relation.snapshot_id = "new_dim", "dim_snap_2"
+    current.fingerprint = digest(["approved", 2, current.definition.wire()])
+    for cell in (evidence.cell_10, evidence.cell_11):
+        cell.replay_material.update(graph_fingerprint=digest(current.definition.wire()),
+                                    release_fingerprint=current.fingerprint)
+        pins = cell.replay_material["source_pins"]
+        pins["new_dim"] = "dim_snap_2"
+        if not union:
+            del pins["dim_pg"]
+        proof = cell.assurance.fact_proofs["orders"]
+        proof.join_proofs = [TemporalJoinProof(
+            fact_id="orders", edge_id=relation.edge_id, role=relation.role,
+            temporal_mode=relation.temporal_mode, temporal_anchor=relation.temporal_anchor,
+            cardinality=relation.cardinality, to_source_id=relation.to_source_id, to_table=relation.to_table,
+            to_source_pin="dim_snap_2", as_of_applied=cell.replay_material["as_of"],
+            input_fact_rows=5, joined_rows=5, statement_digests=[digest("join")], proof_digest=digest("verified"))]
+    if union:
+        # The frozen wire contract requires equal pin vectors within each UTC instant.
+        for cell in (evidence.cell_00, evidence.cell_01):
+            cell.replay_material["source_pins"]["new_dim"] = "dim_snap_2"
+        return BiTemporalEvidence.model_validate(evidence.wire())
+    return evidence
+
+
+@pytest.mark.parametrize("union", [False, True])
+def test_crossed_cells_allow_verified_union_or_per_rule_sources_and_never_borrow_pins(union):
+    evidence = _changed_dimension(union=union)
+    result = restate_bitemporal(evidence)
+    assert result.status == "verified"
+    assert result.coordinates["00"]["input"] == result.coordinates["10"]["input"]
+    assert result.coordinates["01"]["input"] == result.coordinates["11"]["input"]
+    for cell_key, sid in (("10", "new_dim"), ("01", "dim_pg")):
+        bad = evidence.model_copy(deep=True)
+        cell = getattr(bad, "cell_" + cell_key)
+        del cell.replay_material["source_pins"][sid]
+        with pytest.raises(Refusal) as error:
+            restate_bitemporal(bad)
+        assert error.value.code == "different_scope"
+    # An otherwise valid per-fact proof cannot change the fact pin shared at the same UTC instant.
+    evidence.cell_10.assurance.fact_proofs["orders"].source_pin = "new_batch"
+    evidence.cell_10.replay_material["source_pins"]["erp_pg"] = "new_batch"
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(evidence)
+    assert error.value.code == "different_scope"
+
+
+def test_crossed_execution_parent_validates_both_source_domains_and_rejects_extraneous_pins():
+    evidence = _changed_dimension()
+    current, original = evidence.current_release, evidence.original_release
+    cell = evidence.cell_10
+
+    def parent():
+        return execution_parent(current.definition, cell, release=current, inputs=original.definition)
+
+    assert parent()["value"] == "120"
+    with pytest.raises(Refusal):  # no crossed input to authorize the extra dimension
+        execution_parent(current.definition, cell, release=current)
+    pins = cell.replay_material["source_pins"]
+    for sid, pin in (("other", "extra"), ("new_dim", "wrong"), ("dim_pg", "wrong")):
+        saved = dict(pins)
+        pins[sid] = pin
+        with pytest.raises(Refusal) as error:
+            parent()
+        assert error.value.code == "different_scope"
+        pins.clear()
+        pins.update(saved)
+    del pins["new_dim"]
+    with pytest.raises(Refusal) as error:
+        parent()
+    assert error.value.code == "different_scope"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("to_source_pin", "wrong"), ("to_source_id", "dim_pg"), ("to_snapshot_id", "wrong"),
+    ("edge_id", "emp_at_order"), ("edge_id", "missing"), ("fact_id", "other"),
+    ("as_of_applied", T1), ("role", "other_role"), ("temporal_anchor", "fact_day"),
+])
+def test_nested_temporal_join_proofs_are_bound_to_the_executed_fact_edge_and_pin(field, value):
+    evidence = _changed_dimension()
+    setattr(evidence.cell_10.assurance.fact_proofs["orders"].join_proofs[0], field, value)
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(evidence)
+    assert error.value.code in ("different_scope", "incomplete")
+
+
+@pytest.mark.parametrize("field", ["fact_proofs", "join_proofs"])
+def test_replay_proof_copies_cannot_contradict_receipt_pins(field):
+    evidence = _changed_dimension()
+    cell = evidence.cell_10
+    cell.replay_material["fact_proofs"] = cell.assurance.wire()["fact_proofs"]
+    cell.replay_material["join_proofs"] = {"orders": cell.assurance.wire()["fact_proofs"]["orders"]["join_proofs"]}
+    assert restate_bitemporal(BiTemporalEvidence.model_validate(evidence.wire())).status == "verified"
+    copy = cell.replay_material[field]["orders"]
+    joins = copy["join_proofs"] if field == "fact_proofs" else copy
+    joins[0]["to_source_pin"] = "tampered"
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(evidence)
+    assert error.value.code == "membership_gap"
 
 
 def test_zero_parent_requires_the_same_facts_verified_empty_period():
@@ -651,10 +850,10 @@ def test_zero_parent_requires_the_same_facts_verified_empty_period():
     proof = receipt.fact_proofs["plan"]
     proof.raw_row_count = 0
     days = [JAN.start + timedelta(days=i) for i in range(JAN.days)]
-    receipt.fact_proofs["actual"].verified_empty_days = receipt.verified_empty_days = days
+    receipt.fact_proofs["actual"].verified_empty_days = receipt.verified_empty_days = days[:1]
     with pytest.raises(Refusal) as exc:
         execution_parent(graph, target)
-    assert exc.value.code == "small_population"
+    assert exc.value.code == "membership_gap"
     receipt.fact_proofs["actual"].verified_empty_days = []
     proof.verified_empty_days = days[:1]
     with pytest.raises(Refusal):
@@ -664,3 +863,129 @@ def test_zero_parent_requires_the_same_facts_verified_empty_period():
     receipt.fact_proofs.clear()
     with pytest.raises(Refusal):
         execution_parent(graph, target)
+
+
+JAN_DAYS = [JAN.start + timedelta(days=i) for i in range(JAN.days)]
+
+
+def _legacy_zero_cell():
+    evidence = _bitemporal()
+    cell = evidence.cell_10
+    cell.parent_total = cell.parent_operands["amt"] = "0"
+    cell.replay_material["parent_support"]["orders"] = 0
+    cell.assurance.verified_empty_days = JAN_DAYS.copy()
+    cell.assurance.fact_proofs.clear()
+    loaded = BiTemporalEvidence.model_validate(evidence.wire())
+    assert "fact_proofs" not in loaded.cell_10.assurance.model_fields_set
+    return loaded
+
+
+@pytest.mark.parametrize("bad_days", [
+    [date(1970, 1, 1)], [JAN.start], [JAN.start] * JAN.days, JAN_DAYS[:-1] + [JAN.end],
+    JAN_DAYS + [date(1970, 1, 1)],
+])
+def test_legacy_zero_c10_parent_needs_all_and_only_in_period_days(bad_days):
+    evidence = _legacy_zero_cell()
+    assert restate_bitemporal(evidence).status == "verified"
+    evidence.cell_10.assurance.verified_empty_days = bad_days
+    with pytest.raises(Refusal):
+        restate_bitemporal(BiTemporalEvidence.model_validate(evidence.wire()))
+
+
+def test_legacy_receipt_reconciles_raw_counts_with_empty_and_nonempty_support():
+    evidence = _legacy_zero_cell()
+    cell = evidence.cell_10
+    cell.replay_material["raw_counts"] = {"orders": 0}
+    assert restate_bitemporal(evidence).status == "verified"
+    cell.replay_material["raw_counts"]["orders"] = 1
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(evidence)
+    assert error.value.code == "membership_gap"
+    cell.replay_material["parent_support"]["orders"] = 3
+    cell.assurance.verified_empty_days = []
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(evidence)
+    assert error.value.code == "membership_gap"
+
+
+@pytest.mark.parametrize("problem", [
+    "zero", "claimed_empty", "phase2", "rule_schedules", "fact_proofs_required", "proof_digest", "statement_digests",
+])
+def test_multifact_omitted_proofs_cannot_survive_a_wire_round_trip(problem):
+    graph, _, target, _ = _aligned()
+    target.assurance.fact_proofs.clear()
+    if problem == "zero":
+        target.replay_material["parent_support"]["plan"] = 0
+        target.parent_operands["plan"] = "0"
+        target.parent_total = target.parent_operands["actual"]
+    elif problem == "claimed_empty":
+        target.assurance.verified_empty_days = [JAN.start]
+    else:
+        target.replay_material[problem] = {} if problem == "rule_schedules" else True
+    target = ExecutionResultV2.model_validate_json(target.model_dump_json())
+    assert "fact_proofs" not in target.assurance.model_fields_set
+    with pytest.raises(Refusal) as error:
+        execution_parent(graph, target)
+    assert error.value.code == "membership_gap"
+
+
+@pytest.mark.parametrize("problem", [
+    "receipt_outside", "proof_outside", "unproven_day", "zero_raw_partial_period", "nonzero_raw_full_period",
+    "wrong_raw_counts",
+])
+def test_receipt_and_fact_empty_days_must_agree_with_raw_counts_and_period(problem):
+    graph, _, target, _ = _aligned()
+    receipt = target.assurance
+    proof = receipt.fact_proofs["plan"]
+    if problem == "receipt_outside":
+        receipt.verified_empty_days = [date(1970, 1, 1)]
+    if problem == "proof_outside":
+        proof.verified_empty_days = [JAN.end]
+    if problem == "unproven_day":
+        receipt.verified_empty_days = [JAN.start]
+        proof.verified_empty_days = [JAN_DAYS[2]]
+    if problem == "zero_raw_partial_period":
+        proof.raw_row_count = target.replay_material["parent_support"]["plan"] = 0
+        proof.verified_empty_days = JAN_DAYS[:-1]
+        target.parent_operands["plan"] = "0"
+        target.parent_total = target.parent_operands["actual"]
+    if problem == "nonzero_raw_full_period":
+        proof.verified_empty_days = JAN_DAYS
+    if problem == "wrong_raw_counts":
+        target.replay_material["raw_counts"] = {"plan": proof.raw_row_count + 1}
+    with pytest.raises(Refusal) as error:
+        execution_parent(graph, ExecutionResultV2.model_validate(target.wire()))
+    assert error.value.code in ("incomplete", "membership_gap")
+
+
+@pytest.mark.parametrize("kind", ["all", "population", "operand", "where", "column", "distinct"])
+def test_only_unfiltered_count_star_must_equal_parent_support(kind):
+    graph = graph_for()
+    op = graph.operands["amt"]
+    op.op = "distinct" if kind == "distinct" else "count"
+    op.measure_term = "status" if kind in ("column", "distinct") else None
+    op.unit = graph.unit = "件"
+    if kind in ("population", "operand"):
+        graph.rule_layers = [rule("some", PAID, target_scope="population" if kind == "population" else "amt")]
+    if kind == "where":
+        op.where = PAID
+    graph = DefinitionGraph.model_validate(graph.wire())
+    query = ExecutionRequestV2(release_id="release", period=JAN)
+    cell = ExecutionResultV2(
+        plan_id="count_plan", parent_operands={"amt": "1"}, parent_total="1",
+        assurance=_receipt({"orders": _proof("orders", "batch", 5)}),
+        replay_material={**execution_coordinates(graph, query, "target"), "actor_domain": "ledger",
+                         "release_fingerprint": digest(graph.wire()), "parent_support": {"orders": 3},
+                         "source_pins": {"dim_pg": "dim_snap_1", "erp_pg": "batch"}})
+    if kind in ("all", "population"):
+        with pytest.raises(Refusal) as error:
+            execution_parent(graph, cell)
+        assert error.value.code == "invalid_count"
+    else:
+        assert execution_parent(graph, cell)["value"] == "1"
+    cell.parent_operands["amt"] = cell.parent_total = "3"
+    assert execution_parent(graph, cell)["value"] == "3"
+    cell.parent_operands["amt"] = cell.parent_total = "4"
+    with pytest.raises(Refusal) as error:
+        execution_parent(graph, cell)
+    assert error.value.code == "invalid_count"

@@ -14,7 +14,7 @@ from ..v2_contracts import (
     ExecutionResultV2, ReleaseWrapperV2,
 )
 from ..v2_contracts.tsm_ir import _validate_literal_domain
-from .requirements import execution_parent
+from .requirements import _required_sources, execution_parent
 
 _AXES = {"restate": ("10", "11"), "ordered": ("00", "01", "11"),
          "symmetric": ("00", "01", "10", "11")}
@@ -194,6 +194,7 @@ def restate_bitemporal(evidence: BiTemporalEvidence) -> BiTemporalAttributionRes
     # authorize a cross-domain equality claim. Duplicate cells within each
     # sealed graph must still agree even if attribution is unavailable.
     rules = [executable_identity(g) if comparable else digest(g.wire()) for g in (before, after)]
+    sources = [_required_sources(g) for g in (before, after)]
     values, coordinates, observations, pins_at = {}, {}, {}, {}
     shared = None
     for key in ("00", "01", "10", "11"):
@@ -206,11 +207,23 @@ def restate_bitemporal(evidence: BiTemporalEvidence) -> BiTemporalAttributionRes
         release, instant = releases[rule], instants[side]
         material = cell.replay_material
         request = _cell_request(evidence, release, instant, material)
+        utc = instant.astimezone(UTC).isoformat()
+        pins = material.get("source_pins")
+        require(isinstance(pins, dict) and sources[rule].keys() <= pins.keys()
+                and all(sources[side].get(sid) in (None, pin) for sid, pin in pins.items()),
+                "different_scope", "重述端点未固定执行规则所需的全部来源或输入快照不一致。")
+        # Serialized evidence can carry the common vector for both rules.
+        # A per-rule vector must independently cover its own sources. Never
+        # borrow a missing pin from another cell at the same instant.
+        seen = pins_at.setdefault(utc, {})
+        for sid, pin in pins.items():
+            require(seen.setdefault(sid, pin) == pin,
+                    "different_scope", "同一知识时点的来源快照不一致。")
+        peer = releases[1 - rule].definition if pins.keys() - sources[rule].keys() else None
         # Validate all coordinates before interpreting absence of history. An
         # invalid seal in another cell must still refuse the entire request.
         try:
-            parent = execution_parent(release.definition, cell, release=release, request=request,
-                                      inputs=releases[side].definition)
+            parent = execution_parent(release.definition, cell, release=release, request=request, inputs=peer)
         except Refusal as exc:
             if exc.code in ("no_value", "unsupported_as_of") or (
                     exc.code == "insufficient_assurance" and cell.assurance.achieved_level == "L1"):
@@ -229,26 +242,29 @@ def restate_bitemporal(evidence: BiTemporalEvidence) -> BiTemporalAttributionRes
                 if not all(terms) or len({(t.kind, t.value_kind, t.unit) for t in terms}) != 1:
                     gaps.append("no_common_domain（维度或限定词条含义已变更）")
                     break
-        utc = instant.astimezone(UTC).isoformat()
-        pins = digest(material["source_pins"])
-        require(scope == shared and pins_at.setdefault(utc, pins) == pins,
-                "different_scope", "重述各端点的授权、维度、筛选或同一知识时点的时间快照不一致。")
+        require(scope == shared, "different_scope", "重述各端点的授权、维度或筛选不一致。")
         if parent is None:
             continue
-        source = digest([scope, evidence.period.wire(), utc, pins])
         observed = _observation(cell)
-        require(observations.setdefault((rules[rule], source), observed) == observed,
+        require(observations.setdefault((rules[rule], utc), observed) == observed,
                 "inconsistent_observation", "相同执行口径和知识时点下的基础量或支持度不同。")
         values[key] = number(parent["value"])
         coordinates[key] = {"plan_id": cell.plan_id, "release_id": release.release_id,
                             "release_fingerprint": release.fingerprint, "graph_fingerprint": material["graph_fingerprint"],
-                            "input": source, "observation": observed, "assurance": cell.assurance.achieved_level}
+                            "observation": observed, "assurance": cell.assurance.achieved_level}
+    # Both rules identify the same input axis even when they read different
+    # dimensions. Seal the union only after checking every individual vector.
+    for key, coordinate in coordinates.items():
+        utc = instants[int(key[1])].astimezone(UTC).isoformat()
+        coordinate["input"] = digest([shared, evidence.period.wire(), utc, digest(pins_at[utc])])
     common = dict(method=f"bitemporal.{mode}/1", period=evidence.period, as_of_before=instants[0],
                   as_of_after=instants[1], coordinates=coordinates)
     if gaps:
         return BiTemporalAttributionResult(**common, status="insufficient_evidence", uncertain_items=gaps)
 
     daily = after.policy.unequal_months == "daily_rate"
+    unit = delta_unit(after) + ("/天" if daily else "")
+    require(len(unit) <= 40, "invalid_unit", "重述计量单位（含日均后缀）超过 40 个字符。")
     scale = Fraction(delta_scale(after), evidence.period.days if daily else 1)
     v = {key: value * scale for key, value in values.items()}
     delta = v["11"] - v["00"]
@@ -259,7 +275,7 @@ def restate_bitemporal(evidence: BiTemporalEvidence) -> BiTemporalAttributionRes
     else:
         data = ((v["01"] - v["00"]) + (v["11"] - v["10"])) / 2
     return BiTemporalAttributionResult(
-        **common, unit=delta_unit(after) + ("/天" if daily else ""),
+        **common, unit=unit,
         original_reported=exact(v["00"]), current_restated=exact(v["11"]), total_delta=exact(delta),
         data_revision_delta=exact(data), qualification_and_rule_delta=exact(delta - data))
 

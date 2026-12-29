@@ -142,7 +142,7 @@ def _key(atom):
     return atom["field"], atom["op"], tuple((type(v), v) for v in atom.get("values", ()))
 
 
-def _diagram(expressions, domains, *, omit=(), simplify=False, adjudicate=None):
+def _diagram(expressions, domains, *, omit=(), simplify=False, adjudicate=None, variables=None):
     """Ordered, reduced, multi-terminal diagram. Bounds fail closed."""
     budget = 500_000
 
@@ -160,8 +160,11 @@ def _diagram(expressions, domains, *, omit=(), simplify=False, adjudicate=None):
         if isinstance(groups, p.PredicateTree):
             ids = []
             for term in groups.terms:
-                key = term.field, term.op, tuple((type(v), v) for v in term.values)
-                grouped[term.field][key] = term
+                # Aliases share one partition of all their literals, including
+                # the NULL branch. Keep the original terms for witness replay.
+                field = variables.get(term.field, term.field) if variables else term.field
+                key = field, term.op, tuple((type(v), v) for v in term.values)
+                grouped[field][key] = term
                 ids.append(key)
             trees.append((groups.logic, ids))
             continue
@@ -284,6 +287,8 @@ def _diagram(expressions, domains, *, omit=(), simplify=False, adjudicate=None):
                     path[level], a, b = index, i, j
                     break
         row = {name: _sample(*samples[level], path.get(level, 0)) for level, name in enumerate(names)}
+        if variables:
+            row.update({name: row[field] for name, field in variables.items()})
         # Re-evaluate before calling the path a counterexample. In particular,
         # numeric literals can describe a larger domain than legal input rows.
         x, y, *tests = [tree.truth(row) is True for tree in expressions]
@@ -352,28 +357,38 @@ def _relation(pairs):
     return "unknown"  # TRUE sets agree but FALSE/UNKNOWN differ
 
 
-def _formal(expressions, glossary, *, simplify=False, adjudicate=None, numeric=None):
+def _formal(expressions, glossary, *, simplify=False, adjudicate=None, numeric=None, aliases=()):
     # The glossary defines logical types. A codebook is a set of labels, never
     # an assertion that all other values are impossible.
     kinds = {"number": "DECIMAL", "date": "DATE", "boolean": "BOOLEAN"}
     needed = {k for expr in expressions if expr for k in expr.referenced_terms()}
+    variables = {}
+    for group in aliases:
+        if needed.isdisjoint(group):
+            continue
+        if (any(k not in glossary.terms for k in group)
+                or len({glossary.terms[k].value_kind for k in group}) != 1):
+            return "unknown", {}  # No proved lossless conversion between these aliases.
+        needed.update(group)
+        variables.update(dict.fromkeys(group, group[0]))
     domains = {key: p.domain(kinds.get(term.value_kind, "TEXT"), term.value_kind, numeric=numeric)
                for key, term in glossary.terms.items() if key in needed}
     trees = tuple(p.condition_expr(expr, domains) for expr in expressions)
-    return _diagram(trees, domains, simplify=simplify, adjudicate=adjudicate)
+    return _diagram(trees, domains, simplify=simplify, adjudicate=adjudicate, variables=variables)
 
 
 def rule_relation(left: PredicateExpr, right: PredicateExpr, glossary: BusinessGlossary, *,
                   exclude_left: bool, exclude_right: bool, numeric: NumericPolicy,
                   required: list[PredicateExpr | None],
-                  overrides: list[tuple[PredicateExpr | None, PredicateExpr | None]]) -> tuple[str, Json | None]:
+                  overrides: list[tuple[PredicateExpr | None, PredicateExpr | None]],
+                  aliases: tuple[tuple[str, ...], ...] = ()) -> tuple[str, Json | None]:
     """Compare TRUE-only pass sets subject to applicability and explicit override guards."""
     expressions = (left, right, *required, *(expr for pair in overrides for expr in pair))
     try:
-        return _formal(expressions, glossary, numeric=numeric,
+        return _formal(expressions, glossary, numeric=numeric, aliases=aliases,
                        adjudicate=(exclude_left, exclude_right, len(required)))
     except (Refusal, ValueError, TypeError, KeyError, RecursionError, _Limit):
-        return "unknown", None
+        return "unknown", {} if aliases else None
 
 
 def relation_expr(left: PredicateExpr | None, right: PredicateExpr | None, glossary: BusinessGlossary) -> str:

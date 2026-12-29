@@ -1,7 +1,7 @@
 """Read-only analysis side of the first handshake. No query or run dependencies."""
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 from ..contracts import AnalysisOptions, Json, Period, Refusal, digest, exact, number, require
 from ..tsm.capabilities import dependencies
@@ -94,10 +94,13 @@ def _verified_values(graph: DefinitionGraph, raw: Json, support: dict[str, int],
         require(type(v) in (int, str), "no_state", "缺少精确的操作数原值。")
         values[key] = number(v)
         n = support[op.fact_id]
-        require(n or not values[key], "membership_gap", "零样本事实不能有非零聚合值。")
         if op.op in ("count", "distinct"):
             require(values[key].denominator == 1 and 0 <= values[key] <= n,
                     "invalid_count", "计数须为不超过对应事实样本量的非负整数。")
+            if (op.op == "count" and op.where is None and op.measure_term is None
+                    and not any(layer.target_scope == key for layer in graph.rule_layers)):
+                require(values[key] == n, "invalid_count", "无操作数筛选的总行数必须等于该事实的样本量。")
+        require(n or not values[key], "membership_gap", "零样本事实不能有非零聚合值。")
         states[key] = {"value": exact(values[key]), "operation": op.op}
     for key, node in graph.formulas.items():
         if node.op == "metric_ref":
@@ -111,6 +114,31 @@ def _verified_values(graph: DefinitionGraph, raw: Json, support: dict[str, int],
             raise
         return {"value": None, "states": states, "formula": {}, "undefined": exc.code}
     return {"value": formula[graph.output], "states": states, "formula": formula}
+
+
+def _required_sources(graph: DefinitionGraph) -> dict[str, str | None]:
+    """Collect every source without letting a later reference overwrite an explicit snapshot."""
+    sources = {}
+    bound = [*graph.binding.facts.values(), *graph.assurance.effective_rosters()]
+    refs = [(ref.source_id, ref.snapshot_id) for ref in bound]
+    refs.extend((rel.to_source_id, rel.snapshot_id) for rel in graph.binding.relations.values())
+    refs.extend((control.source_id, None) for control in graph.assurance.batch_controls)
+    for sid, snapshot in refs:
+        previous = sources.get(sid)
+        require(previous is None or snapshot is None or snapshot == previous,
+                "different_scope", "同一来源声明了不同快照。")
+        sources[sid] = previous if previous is not None else snapshot
+    return sources
+
+
+def _same_instant(raw: object, expected: datetime) -> bool:
+    # A driver can spell the same instant as Z, +00:00 or a local offset.
+    try:
+        actual = datetime.fromisoformat(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return False
+    return (isinstance(actual, datetime) and actual.utcoffset() is not None and expected.utcoffset() is not None
+            and actual.astimezone(UTC) == expected.astimezone(UTC))
 
 
 def _verify_coordinates(graph: DefinitionGraph, material: Json, *, request: ExecutionRequestV2 | None,
@@ -127,14 +155,7 @@ def _verify_coordinates(graph: DefinitionGraph, material: Json, *, request: Exec
             raise Refusal("different_scope", "执行回执缺少有效的请求坐标。") from None
     expected = execution_coordinates(graph, request, side)
     if request.as_of is not None:
-        # A driver can spell the same instant as Z, +00:00 or a local offset.
-        raw = material.get("as_of")
-        try:
-            actual = datetime.fromisoformat(raw) if isinstance(raw, str) else raw
-        except ValueError:
-            actual = None
-        require(isinstance(actual, datetime) and actual.utcoffset() is not None and request.as_of.utcoffset() is not None
-                and actual.astimezone(UTC) == request.as_of.astimezone(UTC),
+        require(_same_instant(material.get("as_of"), request.as_of),
                 "different_scope", "执行知识时点与获准请求不符。")
         material = {**material, "as_of": expected["as_of"]}
     require(expected.keys() <= material.keys() and digest({k: material[k] for k in expected}) == digest(expected),
@@ -149,52 +170,92 @@ def _verify_coordinates(graph: DefinitionGraph, material: Json, *, request: Exec
             "not_approved", "本口径未获准用于该用途。")
     actor, pins = material.get("actor_domain"), material.get("source_pins")
     require(isinstance(actor, str) and actor.strip(), "different_scope", "缺少执行授权域。")
-    # Restatement crosses rule and input versions. The input axis owns the snapshots.
-    inputs = inputs or graph
-    bound = [*inputs.binding.facts.values(), *inputs.assurance.effective_rosters()]
-    sources = ({ref.source_id for ref in bound} | {c.source_id for c in inputs.assurance.batch_controls}
-               | {r.to_source_id for r in inputs.binding.relations.values()})
-    require(isinstance(pins, dict) and pins.keys() == sources
+    # The executed rule always requires its own dimensions. A crossed input
+    # may add sources, but cannot displace a source or change a declared pin.
+    rule = _required_sources(graph)
+    extra = _required_sources(inputs) if inputs is not None and inputs is not graph else {}
+    require(isinstance(pins, dict) and rule.keys() <= pins.keys() <= rule.keys() | extra.keys()
             and all(isinstance(pin, str) and pin.strip() for pin in pins.values())
-            and all(not ref.snapshot_id or pins[ref.source_id] == ref.snapshot_id for ref in bound)
-            and all(not rel.snapshot_id or pins[rel.to_source_id] == rel.snapshot_id
-                    for rel in inputs.binding.relations.values()),
+            and all(snapshot is None or pins.get(sid) == snapshot
+                    for axis in (rule, extra) for sid, snapshot in axis.items()),
             "different_scope", "执行来源或快照与口径绑定不一致。")
 
 
-def _verify_support(graph: DefinitionGraph, result: ExecutionResultV2, parents: dict[str, int]) -> None:
+def _verify_fact_proof(graph: DefinitionGraph, result: ExecutionResultV2, fid: str, period: Period) -> FactAssuranceProof:
+    receipt, material = result.assurance, result.replay_material
+    pins = material["source_pins"]
+    proof = receipt.fact_proofs[fid]
+    require(isinstance(proof, FactAssuranceProof) and proof.fact_id == fid
+            and proof.source_pin == pins.get(graph.binding.facts[fid].source_id),
+            "different_scope", "事实证明的身份或来源快照不一致。")
+    try:
+        proof = FactAssuranceProof.model_validate(proof.wire())
+    except ValueError:
+        raise Refusal("incomplete", "事实证明缺少有效的控制或执行依据。") from None
+    for join in proof.join_proofs:
+        rel = graph.binding.relations.get(join.edge_id)
+        require(join.fact_id == fid and rel is not None and rel.from_fact == fid
+                and join.role == rel.role and join.to_table == rel.to_table
+                and join.temporal_mode == rel.temporal_mode and join.temporal_anchor == rel.temporal_anchor
+                and join.to_source_id == rel.to_source_id and join.to_source_pin == pins.get(rel.to_source_id)
+                and (rel.snapshot_id is None or join.to_source_pin == rel.snapshot_id)
+                and (join.to_snapshot_id is None or join.to_snapshot_id == join.to_source_pin)
+                and (join.as_of_applied is None or _same_instant(material["as_of"], join.as_of_applied)),
+                "different_scope", "关联证明的事实、来源或快照与执行坐标不一致。")
+    require(proof.achieved_level >= max(receipt.requested_level, receipt.achieved_level),
+            "insufficient_assurance", "事实级完整性不足或缺少控制证明。")
+    empty = set(proof.verified_empty_days)
+    require(not (proof.missing_days or proof.missing_keys_count or proof.extra_keys_count
+                 or proof.duplicate_keys_count) and (not empty or (
+                     graph.assurance.allow_empty_days and receipt.allow_empty_days
+                     and all(period.start <= d < period.end for d in empty))),
+            "incomplete", "事实证明含未获准的空日、缺日、缺键、多键或重键。")
+    require((proof.raw_row_count == 0) == (len(empty) == period.days),
+            "membership_gap", "事实原始行数与整期空日证明不符。")
+    return proof
+
+
+def _verify_support(graph: DefinitionGraph, result: ExecutionResultV2, parents: dict[str, int], period: Period) -> None:
     receipt, material = result.assurance, result.replay_material
     proofs = receipt.fact_proofs
-    supplied = bool(proofs) or "fact_proofs" in receipt.model_fields_set
-    require(not supplied or isinstance(proofs, dict) and proofs.keys() == graph.facts.keys(),
+    empty = set(receipt.verified_empty_days)
+    # Empty proof maps disappear on serialization. The execution evidence and
+    # population must independently determine when per-fact proofs are mandatory.
+    phase_two = {"fact_proofs", "rule_schedules", "rule_schedule_digests", "join_proofs",
+                 "statement_digests", "proof_digest"}
+    needs_proofs = ("fact_proofs" in receipt.model_fields_set or not phase_two.isdisjoint(material)
+                    or material.get("fact_proofs_required") or material.get("phase2")
+                    or material.get("edition") == "tse.graph/2.2.0"
+                    or len(parents) > 1 and (empty or 0 in parents.values()))
+    require(isinstance(proofs, dict) and (proofs.keys() == graph.facts.keys() or not proofs and not needs_proofs),
             "membership_gap", "每个事实必须有且仅有一份独立完整性证明。")
-    period = Period.model_validate(material["period"])
+    raw_counts = material.get("raw_counts", {})
+    require(isinstance(raw_counts, dict) and raw_counts.keys() <= parents.keys(),
+            "membership_gap", "原始行数与事实范围不符。")
+    covered = set()
     for fid, count in parents.items():
-        # Historical single-fact executions predate fact_proofs. A shared
-        # empty-day list can never identify an empty branch in a multi-fact plan.
-        verified_empty = len(parents) == 1 and bool(receipt.verified_empty_days)
-        if supplied:
-            proof = proofs[fid]
-            require(isinstance(proof, FactAssuranceProof) and proof.fact_id == fid
-                    and proof.source_pin == material["source_pins"].get(graph.binding.facts[fid].source_id),
-                    "different_scope", "事实证明的身份或来源快照不一致。")
-            try:
-                proof = FactAssuranceProof.model_validate(proof.wire())
-            except ValueError:
-                raise Refusal("incomplete", "事实证明缺少有效的控制或执行依据。") from None
-            require(proof.achieved_level >= max(receipt.requested_level, receipt.achieved_level),
-                    "insufficient_assurance", "事实级完整性不足或缺少控制证明。")
-            empty = set(proof.verified_empty_days)
-            require(not (proof.missing_days or proof.missing_keys_count or proof.extra_keys_count
-                         or proof.duplicate_keys_count) and (not empty or (
-                             graph.assurance.allow_empty_days and receipt.allow_empty_days
-                             and all(period.start <= d < period.end for d in empty))),
-                    "incomplete", "事实证明含未获准的空日、缺日、缺键、多键或重键。")
-            require(type(count) is int and count <= proof.raw_row_count,
-                    "membership_gap", "事实父级支持度超过独立核实的输入行数。")
-            verified_empty = proof.raw_row_count == 0 and len(empty) == period.days
-        require(type(count) is int and (count >= graph.policy.min_group_size or count == 0 and verified_empty),
+        require(type(count) is int and count >= 0, "membership_gap", "事实父级样本量无效。")
+        verified_empty = len(parents) == 1 and len(empty) == period.days
+        if proofs:
+            proof = _verify_fact_proof(graph, result, fid, period)
+            covered.update(proof.verified_empty_days)
+            require(count <= proof.raw_row_count and raw_counts.get(fid, proof.raw_row_count) == proof.raw_row_count,
+                    "membership_gap", "事实父级支持度或原始行数与独立证明不符。")
+            verified_empty = proof.raw_row_count == 0
+        if fid in raw_counts:
+            raw = raw_counts[fid]
+            require(type(raw) is int and count <= raw and (raw == 0) == verified_empty,
+                    "membership_gap", "事实支持度或空日证明与原始行数不符。")
+        require(verified_empty if count == 0 else not verified_empty and count >= graph.policy.min_group_size,
                 "small_population", "父级支持度未达到批准的最小样本量或缺少该事实的空日证明。")
+    require(not proofs or empty <= covered, "membership_gap", "回执空日缺少对应事实的证明。")
+    if "fact_proofs" in material:
+        require(material["fact_proofs"] == {fid: proof.wire() for fid, proof in proofs.items()},
+                "membership_gap", "执行材料与回执的事实证明不一致。")
+    if "join_proofs" in material:
+        require(material["join_proofs"] == {fid: [join.wire() for join in proof.join_proofs]
+                                            for fid, proof in proofs.items()},
+                "membership_gap", "执行材料与回执的关联证明不一致。")
 
 
 def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2, *, side: str | None = None,
@@ -215,7 +276,9 @@ def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2, *, side:
     require(receipt.trust_label.startswith(level) and (level == "L1" or
             receipt.control_digest and receipt.control_digest.strip()),
             "insufficient_assurance", "执行回执缺少相应的完整性证明。")
-    require(not (receipt.missing_days or receipt.missing_keys_count or receipt.extra_keys_count
+    period = Period.model_validate(result.replay_material["period"])
+    require(all(type(d) is date and period.start <= d < period.end for d in receipt.verified_empty_days)
+            and not (receipt.missing_days or receipt.missing_keys_count or receipt.extra_keys_count
                  or receipt.duplicate_keys_count) and (not receipt.verified_empty_days or
                  graph.assurance.allow_empty_days and receipt.allow_empty_days),
             "incomplete", "实收回执存在未获准的空日、缺日、缺键、多键或重键。")
@@ -227,7 +290,7 @@ def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2, *, side:
     parents = result.replay_material.get("parent_support")
     require(isinstance(parents, dict) and parents.keys() == graph.facts.keys(),
             "membership_gap", "缺少各事实的独立父级计数。")
-    _verify_support(graph, result, parents)
+    _verify_support(graph, result, parents, period)
     parent = _verified_values(graph, result.parent_operands, parents, parent=True)
     require(number(parent["value"]) == number(result.parent_total), "endpoint_mismatch",
             "独立父级操作数不能还原原值。")

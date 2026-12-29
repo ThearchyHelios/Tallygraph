@@ -15,6 +15,7 @@ from .version import VersionEvidence, allocate_v2
 
 EDITION = "tae/1.0.0"
 EDITION_V2 = "tae.graph/2.0.0"
+EDITION_V2_2 = "tae.graph/2.2.0"
 LABELS = {"actual": "实际变化", "target": "目标差额", "statistical": "相对统计基线",
           "forecast": "预测偏差", "scenario": "情景差额"}
 
@@ -72,7 +73,10 @@ def claim(kind: str, scope: str, basis: list[str], payload: Json, *, limit: str 
 def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | None, *,
             disabled: tuple[str, ...] = (), reference_issue: Json | None = None,
             needs: list[Json], receipts: Json, rollups: Json, version: VersionEvidence | None = None,
-            release: ReleaseWrapperV2 | None = None) -> Json:
+            release: ReleaseWrapperV2 | None = None, grouped_c07: bool = False) -> Json:
+    edition = EDITION
+    if isinstance(m, DefinitionGraph):
+        edition = EDITION_V2_2 if grouped_c07 else EDITION_V2
     checks, views, claims, failures = [], {}, [], {}
     comparison = None
     table = None
@@ -128,7 +132,7 @@ def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | 
                         "scalar_only", "只有精确标量，不能反推基础量。")
                 if op == "C07":
                     result = formula(m, reference, target, options)
-                    if (isinstance(m, DefinitionGraph) and options.groups and "C02" not in failures
+                    if (edition == EDITION_V2_2 and options.groups and "C02" not in failures
                             and all(additive(m, k) for k in m.operands)
                             and all(node.op != "metric_ref" for node in m.formulas.values())):
                         # D selects members, never formula players. Both views
@@ -186,7 +190,6 @@ def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | 
     if "C08" in views and not options.display and not {"C06", "C05"} & views.keys():
         views["C08"]["basis_table"] = table
     required = [n["operation"] for n in needs if n["required"] and n["operation"] in failures]
-    edition = EDITION_V2 if isinstance(m, DefinitionGraph) else EDITION
     return {"edition": edition, "receipts": receipts, "options": options.wire(), "comparison": comparison, "needs": needs,
             "views": views, "claims": claims, "checks": checks, "missing": required,
             "status": "partial" if required else "complete"}
@@ -196,6 +199,23 @@ def analyze_v2(graph: DefinitionGraph | ReleaseWrapperV2, request: ExecutionRequ
                reference: ExecutionResultV2 | None = None, *, options: AnalysisOptions | None = None,
                disabled: tuple[str, ...] = (), version: VersionEvidence | None = None,
                release: ReleaseWrapperV2 | None = None) -> Json:
+    """Replay the original 2.0 view and claim digests, including grouped C07 queries."""
+    return _analyze_graph(graph, request, target, reference, options=options, disabled=disabled,
+                          version=version, release=release, grouped_c07=False)
+
+
+def analyze_v2_2(graph: DefinitionGraph | ReleaseWrapperV2, request: ExecutionRequestV2, target: ExecutionResultV2,
+                 reference: ExecutionResultV2 | None = None, *, options: AnalysisOptions | None = None,
+                 disabled: tuple[str, ...] = (), version: VersionEvidence | None = None,
+                 release: ReleaseWrapperV2 | None = None) -> Json:
+    """Include the independently reconciled member breakdown in the 2.2 view digest."""
+    return _analyze_graph(graph, request, target, reference, options=options, disabled=disabled,
+                          version=version, release=release, grouped_c07=True)
+
+
+def _analyze_graph(graph: DefinitionGraph | ReleaseWrapperV2, request: ExecutionRequestV2, target: ExecutionResultV2,
+                   reference: ExecutionResultV2 | None, *, options: AnalysisOptions | None, disabled: tuple[str, ...],
+                   version: VersionEvidence | None, release: ReleaseWrapperV2 | None, grouped_c07: bool) -> Json:
     """Discharge the analysis requirements against the two sealed V2 outputs."""
     if isinstance(graph, ReleaseWrapperV2):
         require(release is None or graph == release, "release_mismatch", "执行发布身份不一致。")
@@ -246,7 +266,8 @@ def analyze_v2(graph: DefinitionGraph | ReleaseWrapperV2, request: ExecutionRequ
                     issue = exc.wire()
         receipts[need["operation"]] = {"need": digest(need), "observed": observed, "issue": issue}
     result = analyze(graph, options, points["target"], points.get("reference"), disabled=disabled,
-                     needs=needs, receipts=receipts, rollups=rollups, version=version, release=release)
+                     needs=needs, receipts=receipts, rollups=rollups, version=version, release=release,
+                     grouped_c07=grouped_c07)
     for statement in result["claims"]:
         evidence = receipts[statement["kind"]]["observed"]
         statement["payload"] = {**statement["payload"],
@@ -256,4 +277,4 @@ def analyze_v2(graph: DefinitionGraph | ReleaseWrapperV2, request: ExecutionRequ
 
 
 # Replay must select the exact registered edition. Never fall back to the active method.
-METHODS: dict[str, Callable] = {EDITION: analyze, EDITION_V2: analyze_v2}
+METHODS: dict[str, Callable] = {EDITION: analyze, EDITION_V2: analyze_v2, EDITION_V2_2: analyze_v2_2}

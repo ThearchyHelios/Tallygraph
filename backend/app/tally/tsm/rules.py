@@ -97,18 +97,39 @@ def _layers(graph: DefinitionGraph, target_scope: Key, period: Period | None = N
                    and _intersects(r.effective, period)), key=lambda r: r.layer_id)
 
 
+def _binding_aliases(graph: DefinitionGraph, fact: FactSpec) -> tuple[tuple[str, ...], ...]:
+    """Each edge is a separate lookup, even for the same table and column."""
+    bindings = [graph.binding.facts[fact.fact_id].term_columns]
+    bindings.extend(r.exposed_terms for r in graph.binding.relations.values() if r.from_fact == fact.fact_id)
+    aliases = []
+    for binding in bindings:
+        columns = {}
+        for term, column in binding.items():
+            columns.setdefault(column, []).append(term)
+        aliases.extend(tuple(sorted(group)) for group in columns.values() if len(group) > 1)
+    return tuple(sorted(aliases))
+
+
 def _proof_domain(graph: DefinitionGraph, fact: FactSpec, layers: list[RuleLayer]) -> list:
     terms = {fact.day_term, *fact.grain_terms}
     for layer in layers:
         terms.update(layer.predicate.referenced_terms())
         if layer.applies_to:
             terms.update(layer.applies_to.referenced_terms())
-    return [fact.fact_id, fact.day_term, sorted(fact.grain_terms), graph.numeric.wire(),
-            {k: graph.glossary.terms[k].value_kind for k in terms}, [layer_semantics(r) for r in layers]]
+    aliases = [group for group in _binding_aliases(graph, fact) if not terms.isdisjoint(group)]
+    terms.update(k for group in aliases for k in group)
+    domain = [fact.fact_id, fact.day_term, sorted(fact.grain_terms), graph.numeric.wire(),
+              {k: graph.glossary.terms[k].value_kind for k in terms if k in graph.glossary.terms},
+              [layer_semantics(r) for r in layers]]
+    if aliases:
+        domain.append(aliases)
+    return domain
 
 
 def _conflicts(graph: DefinitionGraph, fact: FactSpec, layers: list[RuleLayer], period: Period | None):
     day = fact.day_term
+    require(graph.glossary.terms[day].value_kind == "date", "rule_scope", "规则业务日必须绑定日期类型。")
+    aliases = _binding_aliases(graph, fact)
     grain = [_leaf(k, "present") for k in fact.grain_terms]
     for left, right in combinations(layers, 2):
         if (left.layer_id in right.overrides or right.layer_id in left.overrides
@@ -124,7 +145,7 @@ def _conflicts(graph: DefinitionGraph, fact: FactSpec, layers: list[RuleLayer], 
         relation, witness = logic.rule_relation(
             left.predicate, right.predicate, graph.glossary, numeric=graph.numeric,
             exclude_left=left.effect == "exclude", exclude_right=right.effect == "exclude",
-            required=required, overrides=overrides)
+            required=required, overrides=overrides, aliases=aliases)
         if relation == "equal":
             continue
         proved = relation != "unknown" and bool(witness)
@@ -212,10 +233,12 @@ def _lower(day: Key, slices: list[RuleWindowSlice]) -> PredicateExpr:
 
 def compile_schedule(graph: DefinitionGraph, period: Period, *, fact_id: Key,
                      target_scope: Key = "population") -> CompiledRuleSchedule:
+    fact = graph.facts.get(fact_id)
+    require(fact and fact.day_term in graph.glossary.terms and graph.glossary.terms[fact.day_term].value_kind == "date",
+            "rule_scope", "规则作用域须为具有日期类型业务日的事实。")
     layers = _layers(graph, target_scope, period)
-    require(fact_id in graph.facts and (target_scope == "population" or graph.operands[target_scope].fact_id == fact_id),
+    require(target_scope == "population" or graph.operands[target_scope].fact_id == fact_id,
             "rule_scope", "规则作用域与事实不符。")
-    fact = graph.facts[fact_id]
     bounds = {period.start, period.end}
     for layer in layers:
         if layer.effective:
