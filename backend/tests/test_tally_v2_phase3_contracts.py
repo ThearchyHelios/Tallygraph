@@ -2735,3 +2735,99 @@ async def test_phase3_hybrid_root_closure_and_complex_grouped_reconciliation(tmp
     )
     with pytest.raises(ValidationError, match="保留缺失标记"):
         CompositeExecutionResultV3(dag=dag_dm, parent_result=pr_dm, child_results={rel_dm.release_id: bad_dm_child}, watermark_closure=cl_dm)
+
+    # 9. R1b Phase 3.0.30 regression: matched SQL NULL attribute under unmatched_policy="unknown_member"
+    #    (staff 11 -> 'HQ', staff 12 -> SQL NULL, text/code/identity) yields __unknown__ group with qualified=1, valid=0 -> MUST PASS!
+    con6 = sqlite3.connect(db)
+    con6.execute("CREATE TABLE dim_dept_null (sid TEXT, dept_txt TEXT)")
+    con6.executemany("INSERT INTO dim_dept_null VALUES (?,?)", [("s11", "HQ"), ("s12", None)])
+    con6.commit()
+    con6.close()
+    for tkind in ("text", "code", "identity"):
+        u_gloss = BusinessGlossary(terms={
+            "day": GlossaryTerm(term_id="day", display_name="日期", kind="date", value_kind="date"),
+            "sid": GlossaryTerm(term_id="sid", display_name="员工", kind="identity", value_kind="code"),
+            "dept": GlossaryTerm(term_id="dept", display_name="部门", kind="dimension", value_kind=tkind),
+        })
+        g_un = DefinitionGraph(
+            lifecycle="published", object_id=f"c_un_{tkind}", name=f"空属性{tkind}", owner="o", unit="",
+            glossary=u_gloss,
+            facts={"fc": FactSpec(fact_id="fc", label="员工事实", day_term="day", grain_terms=["sid"])},
+            operands={"oc": OperandSpec(operand_id="oc", label="去重", fact_id="fc", op="distinct", measure_term="dept", missing="zero")},
+            formulas={}, output="oc",
+            assurance=AssurancePolicy(batch_controls=[BatchControlRef(source_id="src1", fact_id="fc", table="f_staff", watermark_column="wm")]),
+            binding=PhysicalBindingV2(
+                calendar=cal,
+                facts={"fc": FactBindingV2(fact_id="fc", source_id="src1", table="f_staff", day_column="d", term_columns={"day": "d", "sid": "sid"})},
+                relations={
+                    "e_dept": EntityRelation(
+                        edge_id="e_dept", from_fact="fc", role="dept", to_source_id="src1", to_table="dim_dept_null",
+                        join_keys=[("sid", "sid")], cardinality="N:1", temporal_mode="static",
+                        unmatched_policy="unknown_member", exposed_terms={"dept": "dept_txt"},
+                    )
+                },
+            ),
+        )
+        rel_un = ReleaseWrapperV2(release_id=f"rel_un_{tkind}", space_id="workspace", version=1, definition=g_un, fingerprint=digest(g_un.wire()))
+        pg_un = DefinitionGraph(
+            lifecycle="published", object_id=f"p_un_{tkind}", name=f"父空属性{tkind}", owner="o", unit="",
+            glossary=u_gloss, facts={}, operands={},
+            formulas={"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_un.release_id, object_id=g_un.object_id, version=1, fingerprint=rel_un.fingerprint))},
+            output="c", binding=PhysicalBindingV2(calendar=cal),
+        )
+        rel_p_un = ReleaseWrapperV2(release_id=f"rel_p_un_{tkind}", space_id="workspace", version=1, definition=pg_un, fingerprint=digest(pg_un.wire()))
+        dag_un = MetricDagBundle(parent_release=rel_p_un, resolved_releases={rel_un.release_id: rel_un}, topological_releases=[rel_un.release_id], dependency_digest=_metric_dag_digest(rel_p_un, {rel_un.release_id: rel_un}, [rel_un.release_id]))
+        for force_ref in (False, True):
+            res_un = await exe.run(
+                g_un,
+                ExecutionRequestV2(release_id=rel_un.release_id, purpose="explore", period=period, groups=["dept"], requested_assurance="L2"),
+                release_fingerprint=rel_un.fingerprint,
+                force_reference_engine=force_ref,
+            )
+            assert res_un.parent_total == "2"
+            # Attach exact reduction_states (HQ: q=1,v=1; __unknown__: q=1,v=0) and verify!
+            g_rs = [
+                {"qualified": 1, "valid": 0 if r["groups"]["dept"] == "__unknown__" else 1}
+                for r in res_un.full_partitions
+            ]
+            mat_un = {
+                **res_un.replay_material,
+                "reduction_states": {"oc": {"parent": {"qualified": 2, "valid": 1}, "groups": g_rs}},
+            }
+            mat_un.pop("proof_digest", None)
+            mat_un["proof_digest"] = digest([res_un.plan_id, mat_un, res_un.assurance.wire()])
+            res_un_rs = res_un.model_copy(update={"replay_material": mat_un})
+            dep_un = MetricDependencyPin(
+                release_id=rel_un.release_id, object_id=g_un.object_id, version=1,
+                release_fingerprint=rel_un.fingerprint, graph_fingerprint=digest(g_un.wire()),
+                referenced_nodes=[f"{rel_p_un.release_id}:c"], unit="", achieved_level="L2",
+                source_pins=res_un.replay_material["source_pins"], latest_closed_watermark=wm_child, parent_total="2",
+            )
+            cl_un = CommonWatermarkClosure(
+                parent_release_id=rel_p_un.release_id, parent_fingerprint=rel_p_un.fingerprint, period=period, calendar=cal,
+                dependencies=[dep_un], common_watermark=wm_child, minimum_achieved_level="L2",
+            )
+            pr_un = ExecutionResultV2(
+                plan_id="p" * 32, parent_total="2",
+                full_partitions=[{"groups": r["groups"], "members": r["members"], "value": r["value"]} for r in res_un.full_partitions],
+                assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+                replay_material={
+                    "release_id": rel_p_un.release_id, "release_fingerprint": rel_p_un.fingerprint,
+                    "graph_fingerprint": digest(pg_un.wire()), "period": period.wire(),
+                    "actor_domain": res_un.replay_material["actor_domain"], "groups": ["dept"],
+                    "side": "target", "purpose": "explore", "scope_filters": None,
+                    "source_pins": res_un.replay_material["source_pins"], "metric_ref_values": {"c": "2"},
+                },
+            )
+            assert CompositeExecutionResultV3(dag=dag_un, parent_result=pr_un, child_results={rel_un.release_id: res_un_rs}, watermark_closure=cl_un).parent_result.parent_total == "2"
+            # Forging valid=1 on __unknown__ when join proof has unmatched_rows==0 MUST FAIL!
+            bad_rs = [{"qualified": 1, "valid": 1} for _ in res_un.full_partitions]
+            bad_mat_un = {**res_un.replay_material, "reduction_states": {"oc": {"parent": {"qualified": 2, "valid": 2}, "groups": bad_rs}}}
+            bad_mat_un.pop("proof_digest", None)
+            bad_mat_un["proof_digest"] = digest([res_un.plan_id, bad_mat_un, res_un.assurance.wire()])
+            with pytest.raises(ValidationError, match="无未匹配关联行"):
+                CompositeExecutionResultV3(
+                    dag=dag_un, parent_result=pr_un,
+                    child_results={rel_un.release_id: res_un.model_copy(update={"replay_material": bad_mat_un})},
+                    watermark_closure=cl_un,
+                )

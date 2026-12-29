@@ -1265,23 +1265,67 @@ class CompositeExecutionResultV3(Contract):
                     if op.measure_term and op.measure_term in p_groups:
                         m_kind = target_g.glossary.terms[op.measure_term].value_kind
                         is_lookup_term = op.measure_term not in target_g.binding.facts[op.fact_id].term_columns
-                        supplied_unknown_literal = (
-                            is_lookup_term
-                            and m_kind in {"text", "identity", "code"}
-                            and any(
-                                e.from_fact == op.fact_id
+                        unknown_member_edges = (
+                            {
+                                e.edge_id
+                                for e in target_g.binding.relations.values()
+                                if e.from_fact == op.fact_id
                                 and op.measure_term in e.exposed_terms
                                 and e.unmatched_policy == "unknown_member"
-                                for e in target_g.binding.relations.values()
-                            )
+                            }
+                            if is_lookup_term and m_kind in {"text", "identity", "code"}
+                            else set()
+                        )
+                        supplied_unknown_literal = bool(unknown_member_edges)
+                        fp_fact = target_res.assurance.fact_proofs.get(op.fact_id)
+                        jp_list = fp_fact.join_proofs if fp_fact is not None else []
+                        has_unmatched_supply = (
+                            True
+                            if not jp_list
+                            else any(jp.edge_id in unknown_member_edges and jp.unmatched_rows > 0 for jp in jp_list)
                         )
                         active_keys: set[tuple[str, Any]] = set()
                         for idx, (row, pv) in enumerate(zip(parts, part_vals, strict=True)):
+                            raw_gval = row["groups"][op.measure_term] if isinstance(row.get("groups"), dict) else None
+                            if supplied_unknown_literal and raw_gval == "__unknown__":
+                                if g_qs is not None and g_vs is not None:
+                                    gq_i, gv_i = g_qs[idx], g_vs[idx]
+                                    if gv_i > 0 and not has_unmatched_supply:
+                                        raise ValueError(
+                                            f"{label} 按度量键 {op.measure_term} 分组的 '__unknown__' 分组[{idx}] 无未匹配关联行却存在非空计数。"
+                                        )
+                                    has_null_rows = gv_i < gq_i
+                                    has_lit_rows = gv_i > 0
+                                    expected_pv = int(has_lit_rows) + (int(has_null_rows) if op.missing == "zero" else 0)
+                                    if int(pv) != expected_pv:
+                                        raise ValueError(
+                                            f"{label} 按度量键 {op.measure_term} 分组的 '__unknown__' 分组[{idx}] 基数（{int(pv)}）与有效行数冲突。"
+                                        )
+                                    if has_lit_rows:
+                                        active_keys.add(("str", "__unknown__"))
+                                    if has_null_rows and op.missing == "zero":
+                                        active_keys.add(("null_zero", 0))
+                                elif not has_unmatched_supply:
+                                    if pv not in (Fraction(0), Fraction(1)):
+                                        raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 distinct 分组[{idx}] 基数只能为 0 或 1。")
+                                    if pv == 1:
+                                        if op.missing == "skip":
+                                            raise ValueError(
+                                                f"{label} 按度量键 {op.measure_term} 分组的 distinct(skip) 空值分组不得计入基数 1。"
+                                            )
+                                        active_keys.add(("null_zero", 0))
+                                else:
+                                    allowed_pvs = (Fraction(0), Fraction(1), Fraction(2)) if op.missing == "zero" else (Fraction(0), Fraction(1))
+                                    if pv not in allowed_pvs:
+                                        raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 '__unknown__' 分组[{idx}] 基数非法。")
+                                    if pv >= 1:
+                                        active_keys.add(("str", "__unknown__"))
+                                    if pv == 2:
+                                        active_keys.add(("null_zero", 0))
+                                continue
                             if pv not in (Fraction(0), Fraction(1)):
                                 raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 distinct 分组[{idx}] 基数只能为 0 或 1。")
-                            gval = row["groups"][op.measure_term] if isinstance(row.get("groups"), dict) else None
-                            if is_lookup_term and not supplied_unknown_literal and gval == "__unknown__":
-                                gval = None
+                            gval = None if (is_lookup_term and raw_gval == "__unknown__") else raw_gval
                             if g_qs is not None and g_vs is not None:
                                 if gval is None and g_vs[idx] != 0:
                                     raise ValueError(
