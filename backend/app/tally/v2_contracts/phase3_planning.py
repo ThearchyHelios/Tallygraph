@@ -1,4 +1,4 @@
-"""Contract 6 (Phase 3 — R1-hardened v2): Cross-Metric DAG, Goal-Driven TAE Planning & Multi-Dim Discovery.
+"""Contract 6 (Phase 3 — R1-hardened v3): Cross-Metric DAG, Goal-Driven TAE Planning & Multi-Dim Discovery.
 
 Strictly acyclic Tier-3 contract module (imports only `contracts`, `tsm.binding`, `tsm_ir`, `tse_plan`).
 Preserves all Phase 1 (`tae.graph/2.0.0`) and Phase 2 (`tae.graph/2.2.0`) wire shapes & replay bytes.
@@ -14,10 +14,10 @@ from zoneinfo import ZoneInfo
 
 from pydantic import Field, StrictBool, StrictInt, field_validator, model_validator
 
-from ..contracts import Contract, Json, Key, Label, Member, Operation, Period, Purpose, Refusal, digest, exact, number
+from ..contracts import Contract, Json, Key, Label, Member, Operation, Period, Refusal, digest, exact, number
 from ..tsm.binding import Calendar
 from .tse_plan import ExecutionResultV2
-from .tsm_ir import _ASSURANCE_RANK, AssuranceLevel, DefinitionGraph, ReleaseWrapperV2
+from .tsm_ir import _ASSURANCE_RANK, AssuranceLevel, DefinitionGraph, LiteralStr, ReleaseWrapperV2
 
 EDITION_V3 = "tae.graph/3.0.0"
 AnalysisGoalKind = Literal["read", "compare", "locate_drivers", "formula_decompose", "multi_dim_discover", "restate"]
@@ -26,19 +26,26 @@ _MAX_METRIC_RELEASES = 32
 _MAX_DAG_EDGES = (_MAX_METRIC_RELEASES + 1) * 64
 _VALID_SIDES = frozenset({"target", "reference", "trial"})
 _VALID_PURPOSES = frozenset({"explore", "workflow", "monitor", "report", "investigation", "restate"})
+_VALID_DIALECTS = frozenset({"sqlite", "postgres", "mysql", "oracle"})
 _ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_STRICT_TZ_ISO_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"
+)
+_NAIVE_ISO_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?$"
+)
 
 
 def _parse_strict_tz_datetime(raw: Any, field_name: str) -> datetime:
-    """Reject numeric/bool epochs, naive datetimes, lossy sub-minute offsets, and UTC overflow."""
+    """Reject numeric/bool epochs, naive datetimes, malformed/lossy offsets, sub-microseconds & UTC overflow."""
     if isinstance(raw, (bool, int, float)):
         raise ValueError(f"{field_name} 不接受数值或布尔时间戳，请使用带时区的 ISO 8601 字符串。")
     if isinstance(raw, datetime):
         dt = raw
     elif isinstance(raw, str) and raw.strip():
         s = raw.strip()
-        if s.endswith("-00:00"):
-            raise ValueError(f"{field_name} 不接受非规范偏移 -00:00。")
+        if s.endswith("-00:00") or not _STRICT_TZ_ISO_RE.fullmatch(s):
+            raise ValueError(f"{field_name} 必须是规范的带整分钟时区偏移的 ISO 8601 时间戳（精确至微秒）。")
         try:
             dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         except ValueError as exc:
@@ -57,28 +64,76 @@ def _parse_strict_tz_datetime(raw: Any, field_name: str) -> datetime:
     return dt
 
 
-def _calendar_cut_utc(day: date, cal: Calendar) -> datetime:
+def _localize_wall_utc(wall: datetime, cal: Calendar, field_name: str) -> datetime:
     zone = ZoneInfo(cal.zone)
-    wall = datetime.combine(day, cal.exceptions.get(day, cal.cutoff))
     local = wall.replace(tzinfo=zone, fold=0)
     try:
         utc = local.astimezone(UTC)
         roundtrip = utc.astimezone(zone).replace(tzinfo=None)
     except (ValueError, OverflowError) as exc:
-        raise ValueError("业务日历切点超出合法 UTC 范围。") from exc
+        raise ValueError(f"{field_name} 超出合法 UTC 范围。") from exc
     if local.utcoffset() != local.replace(fold=1).utcoffset() or roundtrip != wall:
-        raise ValueError("业务日历切点存在跳时或重复本地时刻。")
+        raise ValueError(f"{field_name} 存在跳时或重复本地时刻。")
     return utc
 
 
-def _parse_control_closed_utc(raw: Any, cal: Calendar) -> datetime:
-    """Parse a proven watermark closed_at string (ISO tz-aware timestamp or date-only cut)."""
+def _calendar_cut_utc(day: date, cal: Calendar) -> datetime:
+    wall = datetime.combine(day, cal.exceptions.get(day, cal.cutoff))
+    return _localize_wall_utc(wall, cal, "业务日历切点")
+
+
+def _sql_storage_family(sql_type: str) -> str:
+    t = (sql_type or "").upper()
+    if "TIMESTAMP" in t or "DATETIME" in t:
+        return "timestamp"
+    if "DATE" in t:
+        return "date"
+    return "other"
+
+
+def _is_native_instant(dialect: str, sql_type: str) -> bool:
+    t = (sql_type or "").upper()
+    return (dialect == "mysql" and t.startswith("TIMESTAMP")) or (
+        dialect == "postgres" and ("WITH TIME ZONE" in t or t.startswith("TIMESTAMPTZ"))
+    )
+
+
+def _parse_control_instant_utc(raw: Any, cal: Calendar, dialect: str, sql_type: str, field_name: str) -> datetime:
+    """Match tse/assurance.py:_verify_watermark across SQLite, PG (TZ & naive), MySQL (DATETIME/TIMESTAMP) & DATE."""
     if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("proof_inputs 中的水位闭合时刻必须为非空字符串。")
+        raise ValueError(f"{field_name} 必须为非空字符串。")
     s = raw.strip()
-    if _ISO_DATE_RE.fullmatch(s):
-        return _calendar_cut_utc(date.fromisoformat(s) + timedelta(days=1), cal)
-    return _parse_strict_tz_datetime(s, "proof_inputs.closed_at").astimezone(UTC)
+    family = _sql_storage_family(sql_type)
+    if dialect != "sqlite" and family == "date":
+        if not _ISO_DATE_RE.fullmatch(s):
+            raise ValueError(f"{field_name} 日期水位必须为 ISO 日期。")
+        try:
+            next_day = date.fromisoformat(s) + timedelta(days=1)
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(f"{field_name} 日期水位超出可核对范围。") from exc
+        return _calendar_cut_utc(next_day, cal)
+    if dialect == "sqlite":
+        if _ISO_DATE_RE.fullmatch(s):
+            try:
+                next_day = date.fromisoformat(s) + timedelta(days=1)
+            except (ValueError, OverflowError) as exc:
+                raise ValueError(f"{field_name} 日期水位超出可核对范围。") from exc
+            return _calendar_cut_utc(next_day, cal)
+        return _parse_strict_tz_datetime(s, field_name).astimezone(UTC)
+    # Non-SQLite timestamp/datetime
+    if _STRICT_TZ_ISO_RE.fullmatch(s):
+        return _parse_strict_tz_datetime(s, field_name).astimezone(UTC)
+    if _NAIVE_ISO_RE.fullmatch(s):
+        try:
+            naive = datetime.fromisoformat(s)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} 不是合法的原生时间戳。") from exc
+        if _is_native_instant(dialect, sql_type):
+            # MySQL TIMESTAMP returns UTC naive string from verified UTC session
+            return naive.replace(tzinfo=UTC)
+        # PostgreSQL TIMESTAMP WITHOUT TIME ZONE & MySQL DATETIME are business-calendar wall times
+        return _localize_wall_utc(naive, cal, field_name)
+    raise ValueError(f"{field_name} 不是受支持的水位时间格式。")
 
 
 def _metric_dag_digest(
@@ -115,26 +170,23 @@ def _combine_unit_maps(op: str, maps: list[dict[str, int]]) -> dict[str, int]:
     return dict(maps[0]) if maps else {}
 
 
-def _required_release_sources(rel: ReleaseWrapperV2, achieved_level: AssuranceLevel) -> set[str]:
+def _expected_release_source_map(rel: ReleaseWrapperV2) -> dict[str, str | None]:
+    """Mirror tse/planning.py:v2_source_requirements exactly (facts, relations, rosters, batch controls or workflow)."""
     g = rel.definition
     if g.scalar_only:
-        return {f"workflow:{g.binding.workflow.workflow_id}"} if g.binding.workflow else set()
-    sources: set[str] = set()
-    for fb in g.binding.facts.values():
-        sources.add(fb.source_id)
-    for edge in g.binding.relations.values():
-        sources.add(edge.to_source_id)
-    if achieved_level == "L3":
-        for roster in g.assurance.effective_rosters():
-            sources.add(roster.source_id)
-    elif achieved_level == "L2":
-        roster_facts = {r.fact_id for r in g.assurance.effective_rosters()}
-        for ctrl in g.assurance.batch_controls:
-            sources.add(ctrl.source_id)
-        for roster in g.assurance.effective_rosters():
-            if roster.fact_id in roster_facts and not any(c.fact_id == roster.fact_id for c in g.assurance.batch_controls):
-                sources.add(roster.source_id)
-    return sources
+        if g.binding.workflow is not None:
+            return {f"workflow:{g.binding.workflow.workflow_id}": g.binding.workflow.manifest_digest}
+        return {}
+    pins: dict[str, str | None] = {}
+    bindings = [g.binding.facts[fid] for fid in sorted(g.facts)]
+    sources: list[tuple[str, str | None]] = [(ref.source_id, ref.snapshot_id) for ref in [*bindings, *g.assurance.effective_rosters()]]
+    sources.extend((ctrl.source_id, None) for ctrl in g.assurance.batch_controls)
+    sources.extend((edge.to_source_id, edge.snapshot_id) for _, edge in sorted(g.binding.relations.items()))
+    for sid, fixed in sources:
+        if fixed and pins.get(sid) and pins[sid] != fixed:
+            raise ValueError(f"发布 {rel.release_id} 同一来源 {sid} 混用了不同固定快照。")
+        pins[sid] = fixed or pins.get(sid)
+    return pins
 
 
 def _safe_number(raw: Any, label: str) -> Fraction:
@@ -269,6 +321,36 @@ class MetricDagBundle(Contract):
     linked_player_groups: list[LinkedPlayerGroup] = Field(default_factory=list, max_length=32)
     dependency_digest: str = Field(min_length=16, max_length=128)
 
+    def resolved_units(self) -> dict[str, str]:
+        """Return resolved canonical unit label per release_id."""
+        all_releases: dict[str, ReleaseWrapperV2] = {
+            self.parent_release.release_id: self.parent_release,
+            **self.resolved_releases,
+        }
+        unit_labels: dict[str, str] = {}
+        for rid in [*self.topological_releases, self.parent_release.release_id]:
+            g = all_releases[rid].definition
+            if g.scalar_only:
+                unit_labels[rid] = g.unit
+                continue
+            node_labels: dict[str, str] = {}
+            for nid in g.topological_order():
+                if nid in g.operands:
+                    op = g.operands[nid]
+                    src_u = g.glossary.terms[op.measure_term].unit if op.measure_term and op.op not in ("count", "distinct") else ""
+                    node_labels[nid] = op.unit or src_u
+                else:
+                    fn = g.formulas[nid]
+                    if fn.op == "metric_ref" and fn.metric_ref is not None:
+                        node_labels[nid] = fn.unit or unit_labels[fn.metric_ref.release_id]
+                    elif fn.op in ("add", "subtract"):
+                        in_lbls = {node_labels[c] for c in fn.inputs if node_labels[c]}
+                        node_labels[nid] = fn.unit or next(iter(in_lbls), "")
+                    else:
+                        node_labels[nid] = fn.unit
+            unit_labels[rid] = g.unit or node_labels[g.output]
+        return unit_labels
+
     @model_validator(mode="after")
     def validate_dag(self) -> Self:
         parent_def = self.parent_release.definition
@@ -303,7 +385,6 @@ class MetricDagBundle(Contract):
                 )
             seen_objects[oid] = rid
 
-            # Canonical wire-digest binding (prevents Python `1 == True` manifest bypass!)
             def_wire = rel.definition.wire()
             def_digest = digest(def_wire)
             if rid in self.release_manifests:
@@ -323,7 +404,6 @@ class MetricDagBundle(Contract):
                     f"发布 {rid} 缺少受信任清单证明且 fingerprint 不等于 definition 规范摘要，禁止替换定义图。"
                 )
 
-        # Single O(V + E) topological pass over children, then parent.
         pos = {rid: idx for idx, rid in enumerate(self.topological_releases)}
         depths: dict[str, int] = {}
         unit_maps: dict[str, dict[str, int]] = {}
@@ -349,7 +429,12 @@ class MetricDagBundle(Contract):
             for nid in g.topological_order():
                 if nid in g.operands:
                     op = g.operands[nid]
-                    lbl = op.unit or (g.glossary.terms[op.measure_term].unit if op.measure_term else "")
+                    src_u = g.glossary.terms[op.measure_term].unit if op.measure_term and op.op not in ("count", "distinct") else ""
+                    if op.unit and src_u and op.unit != src_u:
+                        raise ValueError(
+                            f"发布 {rid} 的操作数 {nid} 声明单位 {op.unit} 与计量词条单位 {src_u} 冲突，禁止改写单位。"
+                        )
+                    lbl = op.unit or src_u
                     node_labels[nid] = lbl
                     node_maps[nid] = _unit_map(lbl)
                     continue
@@ -412,7 +497,6 @@ class MetricDagBundle(Contract):
                     node_maps[nid] = dict(first_map) if first_map else _unit_map(fnode.unit)
                 else:
                     combined = _combine_unit_maps(fnode.op, [node_maps[c] for c in fnode.inputs])
-                    # Preserve inferred dimensional algebra through explicit annotations (blocks kg*1 labeled CNY!)
                     if fnode.unit and combined and len(combined) == 1 and next(iter(combined.values())) == 1:
                         only_u = next(iter(combined))
                         if fnode.unit != only_u:
@@ -518,13 +602,13 @@ class CompositeExecutionResultV3(Contract):
         p_scope_digest = digest(pmat.get("scope_filters"))
         if not isinstance(p_actor, str) or not p_actor.strip():
             raise ValueError("复合指标 parent_result.replay_material 缺少有效 actor_domain。")
-        if not isinstance(p_groups, list):
-            raise ValueError("复合指标 parent_result.replay_material 缺少有效 groups。")
+        if not isinstance(p_groups, list) or any(type(g) is not str or not g.strip() for g in p_groups) or len(set(p_groups)) != len(p_groups):
+            raise ValueError("复合指标 parent_result.replay_material 缺少有效的无重复字符串列表 groups。")
         if not isinstance(p_pins, dict) or not p_pins:
             raise ValueError("复合指标 parent_result.replay_material 缺少有效 source_pins。")
-        if p_side not in _VALID_SIDES:
+        if type(p_side) is not str or p_side not in _VALID_SIDES:
             raise ValueError("复合指标 parent_result.replay_material 缺少有效 side。")
-        if p_purpose not in _VALID_PURPOSES:
+        if type(p_purpose) is not str or p_purpose not in _VALID_PURPOSES:
             raise ValueError("复合指标 parent_result.replay_material 缺少有效 purpose。")
         if pmat.get("period") != closure.period.wire():
             raise ValueError("复合指标 parent_result 的期间与 watermark_closure 不一致。")
@@ -538,7 +622,6 @@ class CompositeExecutionResultV3(Contract):
         ):
             raise ValueError("复合指标 parent_result 的 as_of 与 watermark_closure 不一致。")
 
-        # Build exact qualified edge table from DAG to enforce complete canonical reuse accounting.
         edges_by_target: dict[str, set[str]] = {rid: set() for rid in expected_rids}
         direct_children: dict[str, set[str]] = {rid: set() for rid in [parent_rel.release_id, *expected_rids]}
         for owner_rid, owner_rel in [(parent_rel.release_id, parent_rel), *self.dag.resolved_releases.items()]:
@@ -558,7 +641,9 @@ class CompositeExecutionResultV3(Contract):
                 "reused_child_aliases 必须精确等于每个被多次引用子发布除首个规范引用外的全部复用别名集合。"
             )
 
-        # Bottom-up reconciliation of EVERY release in topological order, then parent!
+        resolved_units = self.dag.resolved_units()
+        boundary_utc = _calendar_cut_utc(closure.period.end, closure.calendar)
+        as_of_utc = closure.as_of.astimezone(UTC) if closure.as_of is not None else None
         verified_totals: dict[str, Fraction] = {}
         verified_pins: dict[str, dict[str, str]] = {}
         verified_watermarks: dict[str, datetime | None] = {}
@@ -571,6 +656,10 @@ class CompositeExecutionResultV3(Contract):
             mat = res.replay_material
             g_fp = digest(g.wire())
 
+            if p_purpose not in g.binding.uses:
+                raise ValueError(f"发布 {rid} 未授权用途 {p_purpose}。")
+            if g.lifecycle != "published" and p_purpose != "explore":
+                raise ValueError(f"草稿发布 {rid} 仅允许 explore 用途，禁止用于 {p_purpose}。")
             if res.parent_total is None:
                 raise ValueError(f"发布 {rid} 缺少已证 parent_total。")
             res_total = _safe_number(res.parent_total, f"发布 {rid} 的 parent_total")
@@ -580,7 +669,9 @@ class CompositeExecutionResultV3(Contract):
                 raise ValueError(f"发布 {rid} 的期间与 watermark_closure 不一致。")
             if mat.get("actor_domain") != p_actor or mat.get("groups") != p_groups:
                 raise ValueError(f"发布 {rid} 的 actor_domain 或 groups 与父结果不一致。")
-            if mat.get("side", "target") != p_side or mat.get("purpose") != p_purpose:
+            r_side = mat.get("side", "target")
+            r_purpose = mat.get("purpose")
+            if type(r_side) is not str or r_side != p_side or type(r_purpose) is not str or r_purpose != p_purpose:
                 raise ValueError(f"发布 {rid} 的 side 或 purpose 与父结果不一致。")
             if digest(mat.get("scope_filters")) != p_scope_digest:
                 raise ValueError(f"发布 {rid} 的 scope_filters 与父结果不一致。")
@@ -590,20 +681,51 @@ class CompositeExecutionResultV3(Contract):
             ):
                 raise ValueError(f"发布 {rid} 的 as_of 与 watermark_closure 不一致。")
 
-            # Exact source pin verification (local required sources + all direct child source pins).
+            # Per-fact assurance consistency (forbids L3 without rosters or missing per-fact proofs)
+            if g.facts:
+                rosters_by_fact = {r.fact_id: r for r in g.assurance.effective_rosters()}
+                ctrls_by_fact: dict[str, list[Any]] = {fid: [] for fid in g.facts}
+                for ctrl in g.assurance.batch_controls:
+                    ctrls_by_fact[ctrl.fact_id].append(ctrl)
+                if res.assurance.achieved_level == "L3":
+                    missing_rosters = sorted(set(g.facts) - set(rosters_by_fact))
+                    if missing_rosters:
+                        raise ValueError(f"发布 {rid} 声称 L3 但事实 {missing_rosters} 缺少独立应报清单绑定。")
+                elif res.assurance.achieved_level == "L2":
+                    uncovered = sorted(
+                        fid for fid in g.facts if fid not in rosters_by_fact and not ctrls_by_fact[fid]
+                    )
+                    if uncovered:
+                        raise ValueError(f"发布 {rid} 声称 L2 但事实 {uncovered} 缺少批次控制或清单绑定。")
+                if res.assurance.fact_proofs:
+                    if set(res.assurance.fact_proofs) != set(g.facts):
+                        raise ValueError(f"发布 {rid} 的 fact_proofs 键集必须覆盖全部事实。")
+                    for fid, fp in res.assurance.fact_proofs.items():
+                        if _ASSURANCE_RANK[fp.achieved_level] < _ASSURANCE_RANK[res.assurance.achieved_level]:
+                            raise ValueError(f"发布 {rid} 的事实 {fid} 完整度低于总体完整度。")
+
+            # Exact source pin map matching tse/planning.py:v2_source_requirements + child union!
             pins = mat.get("source_pins")
             if not isinstance(pins, dict) or not pins:
                 raise ValueError(f"发布 {rid} 缺少有效 source_pins。")
-            required_local = _required_release_sources(rel, res.assurance.achieved_level)
-            missing_local = sorted(required_local - set(pins))
-            if missing_local:
-                raise ValueError(f"发布 {rid} 缺少必需来源或 L3 清单快照凭据：{missing_local}。")
+            if any(type(k) is not str or not k.strip() or type(v) is not str or not v.strip() for k, v in pins.items()):
+                raise ValueError(f"发布 {rid} 的 source_pins 包含非法或空字符串键/值。")
+            expected_pins: dict[str, str | None] = _expected_release_source_map(rel)
             for child_rid in sorted(direct_children[rid]):
-                for sid, pin in verified_pins[child_rid].items():
-                    if pins.get(sid) != pin:
-                        raise ValueError(f"发布 {rid} 的 source_pins 缺少或冲突于子发布 {child_rid} 的来源 {sid}。")
+                for sid, cpin in verified_pins[child_rid].items():
+                    if sid in expected_pins and expected_pins[sid] is not None and expected_pins[sid] != cpin:
+                        raise ValueError(f"发布 {rid} 与子发布 {child_rid} 在来源 {sid} 上固定快照冲突。")
+                    expected_pins[sid] = cpin
                 if _ASSURANCE_RANK[res.assurance.achieved_level] > _ASSURANCE_RANK[self.child_results[child_rid].assurance.achieved_level]:
                     raise ValueError(f"发布 {rid} 的实际完整度不得高于直接子发布 {child_rid}。")
+            if set(pins) != set(expected_pins):
+                raise ValueError(
+                    f"发布 {rid} 的 source_pins 来源集合与必需本地及子发布来源集合不完全一致"
+                    f"（期望 {sorted(expected_pins)}，实际 {sorted(pins)}）。"
+                )
+            for sid, fixed_pin in expected_pins.items():
+                if fixed_pin is not None and pins[sid] != fixed_pin:
+                    raise ValueError(f"发布 {rid} 的来源 {sid} 快照凭据与固定快照 {fixed_pin} 不一致。")
             verified_pins[rid] = dict(pins)
 
             # Bottom-up bounded domain-checked arithmetic for EVERY non-scalar release!
@@ -648,7 +770,7 @@ class CompositeExecutionResultV3(Contract):
                     raise ValueError(f"发布 {rid} 的 parent_total 与其操作数及子发布精确公式重算结果不一致。")
             verified_totals[rid] = res_total
 
-            # Verify watermark provenance against actual child proof_inputs & direct children.
+            # Verify watermark provenance matching tse/assurance.py:_verify_watermark exactly!
             if not is_parent:
                 dep = dep_by_rid[rid]
                 if (
@@ -658,6 +780,8 @@ class CompositeExecutionResultV3(Contract):
                     or dep.graph_fingerprint != g_fp
                 ):
                     raise ValueError(f"依赖凭据 {rid} 与 MetricDagBundle 身份或图摘要不匹配。")
+                if dep.unit != resolved_units[rid]:
+                    raise ValueError(f"依赖凭据 {rid} 的单位 {dep.unit!r} 与已解析单位 {resolved_units[rid]!r} 不一致。")
                 if set(dep.referenced_nodes) != edges_by_target[rid]:
                     raise ValueError(f"依赖凭据 {rid} 的 referenced_nodes 与 DAG 实际引用边不一致。")
                 if res.assurance.achieved_level != dep.achieved_level:
@@ -667,40 +791,67 @@ class CompositeExecutionResultV3(Contract):
                 if pins != dep.source_pins:
                     raise ValueError(f"子发布 {rid} 的 source_pins 与 watermark_closure 记录不一致。")
 
-                # Derive exact proven watermark from local watermark controls + direct child watermarks!
                 proven_wms: list[datetime] = []
-                wm_facts = {ctrl.fact_id for ctrl in g.assurance.batch_controls if ctrl.watermark_column}
-                has_missing_child_wm = any(verified_watermarks[c] is None for c in direct_children[rid])
-                if wm_facts:
+                wm_ctrls_by_fact: dict[str, list[Any]] = {}
+                for ctrl in g.assurance.batch_controls:
+                    if ctrl.watermark_column:
+                        wm_ctrls_by_fact.setdefault(ctrl.fact_id, []).append(ctrl)
+                has_missing_wm = any(verified_watermarks[c] is None for c in direct_children[rid])
+                if wm_ctrls_by_fact:
                     proof_inputs = mat.get("proof_inputs")
+                    dialects = mat.get("source_dialects")
                     if not isinstance(proof_inputs, dict):
                         if dep.latest_closed_watermark is not None:
                             raise ValueError(f"子发布 {rid} 声称闭合水位但 replay_material 缺少 proof_inputs 控制证明。")
-                        has_missing_child_wm = True
+                        has_missing_wm = True
                     else:
-                        for fid in sorted(wm_facts):
+                        for fid, expected_ctrls in sorted(wm_ctrls_by_fact.items()):
                             f_in = proof_inputs.get(fid)
-                            ctrls = f_in.get("controls") if isinstance(f_in, dict) else None
-                            fact_wms: list[datetime] = []
-                            if isinstance(ctrls, list):
-                                for entry in ctrls:
-                                    if (
-                                        isinstance(entry, list)
-                                        and len(entry) >= 3
-                                        and isinstance(entry[0], dict)
-                                        and entry[0].get("watermark_column")
-                                    ):
-                                        fact_wms.append(_parse_control_closed_utc(entry[2], closure.calendar))
-                            if not fact_wms:
-                                has_missing_child_wm = True
-                            else:
-                                proven_wms.append(min(fact_wms))
+                            if not isinstance(f_in, dict):
+                                has_missing_wm = True
+                                continue
+                            ctrls_raw = f_in.get("controls")
+                            wm_types_list = f_in.get("watermark_types") or []
+                            kc_raw = f_in.get("knowledge_cutoff")
+                            if not isinstance(ctrls_raw, list):
+                                has_missing_wm = True
+                                continue
+                            cutoff_utc = _parse_strict_tz_datetime(kc_raw, f"{rid}.{fid}.knowledge_cutoff").astimezone(UTC) if kc_raw is not None else None
+                            if cutoff_utc is not None and as_of_utc is not None and cutoff_utc > as_of_utc:
+                                raise ValueError(f"子发布 {rid} 的水位 knowledge_cutoff 晚于 as_of。")
+                            matched_by_digest: dict[str, list[Any]] = {}
+                            for entry in ctrls_raw:
+                                if isinstance(entry, list) and len(entry) == 3 and isinstance(entry[0], dict) and entry[0].get("watermark_column"):
+                                    matched_by_digest[digest(entry[0])] = entry
+                            for idx, ctrl in enumerate(expected_ctrls):
+                                c_digest = digest(ctrl.wire())
+                                entry = matched_by_digest.get(c_digest)
+                                if entry is None:
+                                    has_missing_wm = True
+                                    continue
+                                dialect = dialects.get(ctrl.source_id, "sqlite") if isinstance(dialects, dict) else "sqlite"
+                                if type(dialect) is not str or dialect not in _VALID_DIALECTS:
+                                    raise ValueError(f"子发布 {rid} 的来源方言 {dialect!r} 非法。")
+                                col_types = wm_types_list[idx] if isinstance(wm_types_list, list) and idx < len(wm_types_list) and isinstance(wm_types_list[idx], dict) else {}
+                                mark_type = str(col_types.get(ctrl.watermark_column, ""))
+                                closed_col = ctrl.watermark_closed_at_col or ctrl.watermark_column
+                                closed_type = str(col_types.get(closed_col, mark_type))
+                                mark_utc = _parse_control_instant_utc(entry[1], closure.calendar, dialect, mark_type, f"{rid}.{fid}.mark")
+                                closed_utc = _parse_control_instant_utc(entry[2], closure.calendar, dialect, closed_type, f"{rid}.{fid}.closed")
+                                deadline_utc = boundary_utc + timedelta(minutes=ctrl.max_lateness_minutes)
+                                if not (boundary_utc <= mark_utc <= closed_utc and closed_utc >= deadline_utc):
+                                    raise ValueError(f"子发布 {rid} 事实 {fid} 的水位 mark/closed 未满足期间边界与迟报窗口要求。")
+                                if cutoff_utc is not None and closed_utc > cutoff_utc:
+                                    raise ValueError(f"子发布 {rid} 事实 {fid} 的水位 closed 晚于 knowledge_cutoff。")
+                                if as_of_utc is not None and closed_utc > as_of_utc:
+                                    raise ValueError(f"子发布 {rid} 事实 {fid} 的水位 closed 晚于 as_of。")
+                                proven_wms.append(closed_utc)
                 for child_rid in sorted(direct_children[rid]):
                     c_wm = verified_watermarks[child_rid]
                     if c_wm is not None:
                         proven_wms.append(c_wm)
 
-                if has_missing_child_wm or not proven_wms:
+                if has_missing_wm or not proven_wms:
                     if dep.latest_closed_watermark is not None:
                         raise ValueError(f"子发布 {rid} 缺少完整控制水位证明，不得声称 latest_closed_watermark。")
                     verified_watermarks[rid] = None
@@ -968,9 +1119,9 @@ class AxisDiscoveryResult(Contract):
 
 
 class CertifiedJointCell(Contract):
-    """One certified joint cell grounding multi-dim search totals, bounds, support & coverage."""
+    """One certified joint cell preserving meaningful member whitespace (`LiteralStr`)."""
 
-    members: list[str] = Field(min_length=2, max_length=16)
+    members: list[LiteralStr] = Field(min_length=2, max_length=16)
     support: list[StrictInt] = Field(min_length=2, max_length=2)
     net: str
 
@@ -1008,8 +1159,8 @@ class MultiDimCandidate(Contract):
     """One ranked multi-dimensional slice with exact safe absolute-contribution upper bound."""
 
     candidate_id: str = Field(min_length=16, max_length=128)
-    predicate: dict[Key, str] = Field(min_length=1, max_length=16)
-    labels: list[str] = Field(min_length=1, max_length=16)
+    predicate: dict[Key, LiteralStr] = Field(min_length=1, max_length=16)
+    labels: list[LiteralStr] = Field(min_length=1, max_length=16)
     cells: list[StrictInt] = Field(min_length=1, max_length=50000)
     support: list[StrictInt] = Field(min_length=2, max_length=2)
     global_net: str
@@ -1081,7 +1232,7 @@ class MultiDimSearchResult(Contract):
                 raise ValueError(f"certified_cells 存在重复的完整联合键 {mkey}。")
             seen_members.add(mkey)
             cell_nets.append(_safe_number(cell.net, "cell.net"))
-        total_delta = sum(cell_nets, Fraction())
+        total_delta = _safe_number(sum(cell_nets, Fraction()), "total_delta")
 
         group_set = set(self.groups)
         searched_set: set[tuple[str, ...]] = set()
@@ -1101,13 +1252,16 @@ class MultiDimSearchResult(Contract):
                 raise ValueError(f"unvisited_axes 存在重复或与 searched_axes 重叠的轴组合 {axes}。")
             unvisited_set.add(sig)
 
-        # Compute exact distinct bucket counts across all searched_axes over certified_cells.
         total_searched_buckets = 0
         for axes in self.searched_axes:
             idxs = [group_idx[a] for a in axes]
             buckets = {tuple(cell.members[i] for i in idxs) for cell in self.certified_cells}
             total_searched_buckets += len(buckets)
 
+        if self.visited > total_searched_buckets:
+            raise ValueError(
+                f"visited（{self.visited}）不得大于已搜索轴组合的桶总数（{total_searched_buckets}）。"
+            )
         if self.visited < self.unsupported + self.eligible:
             raise ValueError("visited 必须大于等于 unsupported + eligible。")
         if len(self.candidates) > self.eligible:
@@ -1134,7 +1288,16 @@ class MultiDimSearchResult(Contract):
                 raise ValueError("complete=False 时必须存在未访问轴组合或已访问桶数少于轴组合桶总数。")
 
         all_covered: set[int] = set()
+        seen_cids: set[str] = set()
+        seen_preds: set[tuple[tuple[str, str], ...]] = set()
         for cand in self.candidates:
+            if cand.candidate_id in seen_cids:
+                raise ValueError(f"存在重复 candidate_id {cand.candidate_id}。")
+            seen_cids.add(cand.candidate_id)
+            pred_key = tuple(sorted(cand.predicate.items()))
+            if pred_key in seen_preds:
+                raise ValueError(f"存在重复候选谓词切片 {cand.predicate}。")
+            seen_preds.add(pred_key)
             if cand.rank > self.eligible:
                 raise ValueError(f"候选切片 {cand.candidate_id} 的 rank（{cand.rank}）不得大于 eligible（{self.eligible}）。")
             sig = tuple(sorted(cand.predicate.keys()))
@@ -1146,8 +1309,8 @@ class MultiDimSearchResult(Contract):
             ]
             if sorted(cand.cells) != matching:
                 raise ValueError(f"候选切片 {cand.candidate_id} 的 cells 与 certified_cells 精确匹配集不一致。")
-            exp_net = sum((cell_nets[i] for i in matching), Fraction())
-            exp_bound = sum((abs(cell_nets[i]) for i in matching), Fraction())
+            exp_net = _safe_number(sum((cell_nets[i] for i in matching), Fraction()), "exp_net")
+            exp_bound = _safe_number(sum((abs(cell_nets[i]) for i in matching), Fraction()), "exp_bound")
             exp_sup = [
                 sum(self.certified_cells[i].support[0] for i in matching),
                 sum(self.certified_cells[i].support[1] for i in matching),
@@ -1163,15 +1326,19 @@ class MultiDimSearchResult(Contract):
         if self.candidates:
             if self.coverage is None:
                 raise ValueError("存在候选切片时必须提供 MultiDimCoverage 全局覆盖核算。")
+            if self.coverage.unit != self.unit:
+                raise ValueError(f"coverage.unit（{self.coverage.unit!r}）与搜索单位（{self.unit!r}）不一致。")
             sorted_cov = sorted(all_covered)
             if self.coverage.covered != sorted_cov:
                 raise ValueError("coverage.covered 必须严格等于所有返回候选切片的联合格并集。")
-            exp_union = sum((cell_nets[i] for i in sorted_cov), Fraction())
-            exp_uncovered = total_delta - exp_union
+            exp_union = _safe_number(sum((cell_nets[i] for i in sorted_cov), Fraction()), "exp_union")
+            exp_uncovered = _safe_number(total_delta - exp_union, "exp_uncovered")
             if exact(_safe_number(self.coverage.union, "coverage.union")) != exact(exp_union):
                 raise ValueError("coverage.union 与已覆盖联合格精确求和不一致。")
             if exact(_safe_number(self.coverage.uncovered, "coverage.uncovered")) != exact(exp_uncovered):
                 raise ValueError("coverage.uncovered 与总差减已覆盖并集不一致。")
+        elif self.coverage is not None:
+            raise ValueError("无返回候选切片时不得伪造 coverage 覆盖核算。")
         return self
 
 
