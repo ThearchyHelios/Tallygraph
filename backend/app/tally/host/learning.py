@@ -10,13 +10,14 @@ from sqlalchemy import select, update
 from app.data.engine import masked_columns
 from app.db.base import new_id
 from app.db.models import DataSource
-from app.db.models_tally import TallyEvent, TallyStudy
+from app.db.models_tally import TallyEvent, TallyRelease, TallyStudy
 from app.db.portable import json_eq
 
 from ..contracts import Contract, Json, Member, Refusal, digest, require
 from ..tse import reader
 from ..tsm.binding import FactBinding, Table, TableRef
-from ..tsm.knowledge import Proposal
+from ..tsm.knowledge import MetricTag, Proposal, PublishedMetric, composite, metric_catalog
+from ..v2_contracts import DefinitionGraph
 from ..tsm import graph, predicates
 from . import agent, learn_completeness, learn_eligibility, learn_registration, learn_signing, learning_turn
 from .access import current_sources, identity, manager, validate_actor
@@ -39,7 +40,18 @@ class Begin(Permission):
     observed_only: StrictBool = False
     materials: Annotated[str, StringConstraints(strip_whitespace=False, min_length=5, max_length=24000)]
     zone: str = Field(min_length=1, max_length=80)
-    sources: list[Source] = Field(min_length=1, max_length=12)
+    sources: list[Source] = Field(default_factory=list, max_length=12)
+    # An ordered selection or an exact previously seen snapshot, never a grant.
+    published_metrics: list[Member] | dict[MetricTag, PublishedMetric] = Field(
+        default_factory=list, max_length=32, exclude_if=lambda v: not v)
+
+    @model_validator(mode="after")
+    def inputs(self):
+        if not self.sources and not self.published_metrics:
+            raise ValueError("请选择授权表或已发布指标。")
+        if isinstance(self.published_metrics, dict):
+            metric_catalog(self.published_metrics)
+        return self
 
 
 class ManualStudy(Contract):
@@ -128,6 +140,50 @@ async def tables(s, choices: list[Source], p) -> Json:
     return result
 
 
+async def published_metrics(s, p, choices, *, zone, object_id, previous=None) -> Json:
+    """Reopen current releases under the actor's exploration grant. Copy only reviewed business metadata."""
+    from . import access
+
+    expected = None
+    if isinstance(choices, dict):
+        try:
+            refs = metric_catalog(choices, object_id=object_id, previous=previous)
+            expected = {tag: PublishedMetric.model_validate(entry).wire() for tag, entry in choices.items()}
+        except ValueError:
+            raise Refusal("metric_catalog", "发布指标目录无效。") from None
+        selected = {tag: ref.release_id for tag, ref in refs.items()}
+    else:
+        selected = {f"M{i + 1}": rid for i, rid in enumerate(choices)}
+    require(0 < len(selected) <= 32 and len(set(selected.values())) == len(selected),
+            "metric_catalog", "请选择至多 32 个不同的已发布指标。")
+    result = {}
+    for tag, rid in selected.items():
+        # SQLAlchemy may still hold the release from a previous checkpoint.
+        row = await s.get(TallyRelease, rid, populate_existing=True)
+        try:
+            require(row and row.space_id == "workspace" and row.object_id != object_id and rid != previous
+                    and row.manifest.get("format") == "tallygraph/2"
+                    and row.manifest.get("definition", {}).get("lifecycle") == "published",
+                    "metric_unavailable", "指标必须是当前工作区内其他已发布版本。", status=403)
+            release = await access.authorize(s, p, rid, purpose="explore")
+            definition = DefinitionGraph.model_validate(release.row.manifest["definition"])
+            require(definition.object_id == row.object_id and definition.space_id == row.space_id
+                    and definition.binding.calendar.zone == zone,
+                    "metric_scope", "指标身份、工作区或业务时区与本次授权不一致。", status=403)
+            await access.check_release_labels(s, definition, definition)
+            unit = definition.unit
+            if not unit and not definition.scalar_only:
+                unit = definition.inferred_units()[definition.output]
+            result[tag] = PublishedMetric(
+                release_id=row.id, object_id=row.object_id, version=row.version, fingerprint=row.fingerprint,
+                name=definition.name, unit=unit, assurance_level=definition.assurance.minimum_publish_level,
+                lifecycle=definition.lifecycle).wire()
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise Refusal("metric_unavailable", "无法核对指标的发布凭据。", status=403) from None
+    require(expected is None or expected == result, "scope_changed", "已发布指标目录发生变化。", status=409)
+    return result
+
+
 def projection(asset: Json, names: list[str]) -> FactBinding:
     return FactBinding(**{k: asset[k] for k in TableRef.model_fields}, date_column=names[0],
                        fields={f"c{i}": n for i, n in enumerate(names)})
@@ -190,7 +246,7 @@ def _type_repair(index, item, code):
     return f"{prefix} {rule} 请保留全部业务条件。"
 
 
-def validate_proposal(obj, tables, text):
+def validate_proposal(obj, tables, text, *, metric_refs=None):
     catalog = tables
     obj = deepcopy(obj)
     # Explicit quantifiers on the model wire, normalized DNF on the compiler wire.
@@ -211,7 +267,8 @@ def validate_proposal(obj, tables, text):
             # Day is always in the composite identity. Idempotently factor it out.
             link["keys"] = [col for col in link["keys"] if col != link["day"]]
             normalized.append(kind)
-    return _validate_rules(Proposal.model_validate(obj), catalog, text, normalized)
+    proposal = Proposal.model_validate(obj, context={"metric_refs": metric_refs or {}})
+    return _validate_rules(proposal, catalog, text, normalized)
 
 
 def _validate_rules(prop, catalog, text, normalized, *, calendar=None):
@@ -231,6 +288,8 @@ def _validate_rules(prop, catalog, text, normalized, *, calendar=None):
             if at < 0:
                 raise agent.Repair(f"variants[{i}].quote 候选依据未在原文定位，请逐字引用连续原文。")
             locations.append([at, at + len(item.quote)])
+        if not prop.fact:
+            return dict(proposal=prop.wire(), locations=locations, question=prop.question, factored_day=normalized)
         if prop.extra_facts:
             # The normalized manual wire already has typed DNF. Check every
             # input against its own table instead of widening the base scope.
@@ -277,6 +336,13 @@ async def check_scope(s, p, state):
     if state.get("previous"):
         from .access import authorize
         await authorize(s, p, state["previous"])
+    if snapshot := state.get("published_metrics"):
+        current = await published_metrics(s, p, snapshot, zone=state["zone"], object_id=state["object"],
+                                          previous=state.get("previous"))
+        require(snapshot == current, "scope_changed", "已发布指标目录发生变化。", status=409)
+    if state.get("proposal"):
+        from .learn_inventory import checked_refs
+        checked_refs(state, state["proposal"])
     for asset in state["tables"].values():
         src = await s.get(DataSource, asset["source_id"], populate_existing=True)
         require(src and src.enabled and src.readonly and reader.source_identity(src) == asset["source"]
@@ -363,7 +429,13 @@ def view(row):
         else:
             progress.update(status="material", reason="尚未取得独立登记。", resume="请核对候选和适用范围。")
         enabled = bool(not row.in_flight and row.registration_grant)
-        registration = learn_registration.present(current["current"], current, enabled)
+        # The legacy registration view compiles a local-only graph. Never offer that
+        # projection (or a local observation) as approval of a composite definition.
+        if composite(facts.get("proposal")):
+            check.update(trial_basis=False, probe_basis=bool(facts["tables"]) and check["probe_basis"])
+            registration = None
+        else:
+            registration = learn_registration.present(facts, current, enabled)
         if registration:
             if active := getattr(row, "registration", None):
                 registration.update(lifecycle=active.status, assurance_level=active.assurance_level,
@@ -509,6 +581,9 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
     # Refuse fresh work on a broken head before allocating a revision slot.
     if row is not None and row.revision == request.revision:
         _require_current(row)
+        if evaluate or request.selection:
+            require(not composite(state.get("proposal")),
+                    "composite_proposal", "组合提议不能按本地事实口径试算或登记。")
     if row is not None and not evaluate and not request.selection:
         # The model receives only a transient consent index and the current facts.
         state["learning_events"] = await learn_signing.event_store().extraction_history(s, row)
@@ -639,6 +714,9 @@ async def begin(s, p, request: Begin):
     calendar = learn_preflight.start(request)
     state = {"object": "m_" + new_id(), "tables": await tables(s, request.sources, p),
              "zone": calendar.zone, "materials": request.materials}
+    if request.published_metrics:
+        state["published_metrics"] = await published_metrics(
+            s, p, request.published_metrics, zone=calendar.zone, object_id=state["object"])
     if request.observed_only:
         state["observed_only"] = True
     return await _advance(s, p, None, state, request)

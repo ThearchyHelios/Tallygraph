@@ -44,8 +44,8 @@ def _function(name, description, parameters):
     return dict(type="function", function=dict(name=name, strict=True, description=description, parameters=parameters))
 
 
-def _functions(stage, tools, allow_question, strict, *, table_tags=()):
-    contract = learn_output.schema(stage, tools, strict=strict, table_tags=table_tags)
+def _functions(stage, tools, allow_question, strict, *, table_tags=(), metric_tags=()):
+    contract = learn_output.schema(stage, tools, strict=strict, table_tags=table_tags, metric_tags=metric_tags)
     if stage == "inquiry":
         yield _function("select_evidence", "只选择本轮已给出的查证动作。", contract)
         return
@@ -66,8 +66,8 @@ def _functions(stage, tools, allow_question, strict, *, table_tags=()):
             yield _function(name, learn_tasks.prompt(_TASK[name]) + descriptions[name], params)
 
 
-def _revision(task, strict, *, table_tags=(), original=None):
-    contract = learn_output.schema("independent", (), strict=strict, table_tags=table_tags)
+def _revision(task, strict, *, table_tags=(), metric_tags=(), original=None):
+    contract = learn_output.schema("independent", (), strict=strict, table_tags=table_tags, metric_tags=metric_tags)
     proposal = contract["properties"]["action"]["properties"]["proposal"]
     fields = {key: proposal["properties"][key] for key in learn_tasks.revision_fields(task, original)}
     params = learn_output._object(**fields)
@@ -106,8 +106,9 @@ class Menu:
     def _menu(self):
         turn = self.turn
         tags = tuple(turn.state["tables"])
+        metrics = tuple(turn.state.get("published_metrics", ()))
         if self.task:
-            return [_revision(self.task, self.require_keys, table_tags=tags, original=self.original)]
+            return [_revision(self.task, self.require_keys, table_tags=tags, metric_tags=metrics, original=self.original)]
         left = turn.resources["remaining"]
         # This attempt is already reserved. Only offer reads if another
         # primary step remains after the independent extraction allowance.
@@ -119,7 +120,7 @@ class Menu:
                       or tool.name not in learn_tasks.PHASE2_PROBES)
                  and (tool.name != "check_correspondence" or len(turn.state["tables"]) > 1)]
         allow_question = not follow_up or learn_inquiry.exploratory(turn.state, turn)
-        return list(_functions(self.stage, tools, allow_question, self.require_keys, table_tags=tags))
+        return list(_functions(self.stage, tools, allow_question, self.require_keys, table_tags=tags, metric_tags=metrics))
 
     def prepare(self, item, messages):
         options = self.options()

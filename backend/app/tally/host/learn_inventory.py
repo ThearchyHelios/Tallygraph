@@ -4,7 +4,29 @@ from __future__ import annotations
 from collections import Counter
 
 from ..contracts import Refusal, digest, require
+from ..tsm.knowledge import Proposal, composite, metric_catalog
 from . import learn_coverage
+
+
+def checked_refs(state, proposal):
+    """A proposal can cite a catalog entry, never introduce one or alter a pin."""
+    if not composite(proposal):
+        return {}
+    try:
+        pins = metric_catalog(state.get("published_metrics", {}), object_id=state.get("object"),
+                              previous=state.get("previous"))
+        refs = Proposal.model_validate(proposal).metric_refs()
+        require(all(pins.get(tag) == ref for tag, ref in refs.items()),
+                "metric_mismatch", "组合提议与授权发布目录不一致。")
+        return refs
+    except (ValueError, TypeError):
+        raise Refusal("metric_mismatch", "无法验证组合提议的发布版本。") from None
+
+
+def public_metrics(state):
+    """The same complete projection for primary and independent requests. No private identifiers."""
+    return {tag: {k: row[k] for k in ("name", "unit", "assurance_level")}
+            for tag, row in sorted(state["published_metrics"].items())}
 
 
 def original(text):
@@ -18,6 +40,10 @@ def _sources(state):
         text = answer["response"]
         yield dict(kind="text", source_id="answer-" + answer["action"], version=digest(answer),
                    complete=True, shape=[len(text)], text=text)
+    if snapshot := state.get("published_metrics"):
+        for tag, ref in metric_catalog(snapshot, object_id=state["object"], previous=state.get("previous")).items():
+            yield dict(kind="metric", source_id=tag, version=digest(snapshot[tag]), complete=True,
+                       shape=[1], metric_ref=ref.wire())
     for tag, asset in state["tables"].items():
         # This ordinal belongs to the authorized projection. Masked columns
         # never enter this namespace. Persist the order independently of JSONB.
@@ -28,7 +54,10 @@ def _sources(state):
 
 
 def _inputs(task_id, state):
-    scope = digest([state["object"], state["zone"], state["tables"]])
+    parts = [state["object"], state["zone"], state["tables"]]
+    if state.get("published_metrics"):
+        parts.append(state["published_metrics"])
+    scope = digest(parts)
     return dict(task_id=task_id, scope=scope, sources=list(_sources(state)))
 
 
@@ -43,6 +72,8 @@ def pin(task_id, state):
 def _required(rule):
     """Enumerate the registered execution fields without a proposal, query or quote."""
     base = rule["fact"]
+    if not base:
+        return {}
     columns = {base["day"], *base["keys"], *rule["axes"]}
     expressions = [rule["population"]]
     for side in (rule["left"], rule["right"]):
@@ -84,6 +115,12 @@ def _graph_requirements(state, *, observed=False):
 
 def _references(state, units):
     proposal = state.get("proposal") or {}
+    references = checked_refs(state, proposal)
+    for unit in units:
+        tag = unit["source_id"]
+        if unit["kind"] == "metric" and tag in references:
+            yield dict(item_id="metric/" + tag, unit_id=unit["id"], source_id=tag,
+                       version=unit["version"], position=dict(metric_tag=tag), value=references[tag].wire())
     index = {(u["source_id"], u["position"]["name"]): u for u in units if u["kind"] == "catalog"}
     trial = state.get("trial") or {}
     native = trial.get("feedback", {}).get("graph_trial")
@@ -158,6 +195,9 @@ def audit(task_id, state, verified=None):
             sources["batch"] = (tag, {batch["control_day_column"], batch["control_count_column"]})
         required = [dict(item_id=branch, unit_ids=[index[tag, name] for name in sorted(names)])
                     for branch, (tag, names) in sources.items()]
+        refs = checked_refs(state, state["proposal"])
+        required.extend(dict(item_id="metric/" + u["source_id"], unit_ids=[u["id"]])
+                        for u in units if u["kind"] == "metric" and u["source_id"] in refs)
 
     def lookup(task, scope, version):
         if required is not None:

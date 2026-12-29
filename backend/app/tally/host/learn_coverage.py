@@ -84,6 +84,14 @@ def _positions(source: Json, left: int) -> Iterator[tuple[Json, Any]]:
                 yield {"start": start, "end": start + len(line)}, line
             start += len(physical)
         return
+    if kind == "metric":
+        from ..tsm.knowledge import MetricRefProposal
+
+        _require(_fields(source, _SOURCE | {"metric_ref"}) and shape == [1], "coverage_metric")
+        pin = MetricRefProposal.model_validate(source["metric_ref"])
+        _require(pin.metric_tag == source["source_id"] and pin.wire() == source["metric_ref"], "coverage_metric")
+        yield {"metric_tag": pin.metric_tag}, pin.wire()
+        return
 
     table, columns = source.get("table"), source.get("columns")
     _require(kind in ("catalog", "cells") and _id(table) and type(columns) is list

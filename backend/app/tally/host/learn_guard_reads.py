@@ -23,6 +23,11 @@ _PROFILE_ROWS = 100_000
 
 
 class ReadMeter:
+    @staticmethod
+    def require_sources(state):
+        require(state.get("tables") or not state.get("published_metrics"),
+                "permission", "发布指标目录不提供原表读取权限。", status=403)
+
     def __init__(self, turn, item):
         from .learning import TrialMeter
         self.turn, self.item = turn, item
@@ -34,6 +39,7 @@ class ReadMeter:
 
     async def project(self, s, p, links, *, profile=False):
         turn, item = self.turn, self.item
+        self.require_sources(turn.state)
         require(self.task is asyncio.current_task() and s is turn.s and p is turn.p
                 and "queries" not in item and links,
                 "trial_receipt", "取证操作必须对应本次唯一的授权投影。")

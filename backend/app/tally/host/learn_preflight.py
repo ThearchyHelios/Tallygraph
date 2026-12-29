@@ -66,7 +66,12 @@ def start(request):
     """Before any external read, enforce the same input rules as the public preflight."""
     clock = calendar(request.zone)
     distinct(request.sources)
-    originals(request.materials, [], digest([clock.zone, [s.wire() for s in request.sources]]))
+    metrics = getattr(request, "published_metrics", None)
+    require(request.sources or metrics, "missing_source", "请选择授权表或已发布指标。")
+    scope = [clock.zone, [s.wire() for s in request.sources]]
+    if metrics:
+        scope.append(request.wire()["published_metrics"])
+    originals(request.materials, [], digest(scope))
     return clock
 
 

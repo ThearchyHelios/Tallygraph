@@ -4,12 +4,15 @@ from __future__ import annotations
 from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, StrictBool, StrictInt, StringConstraints, model_validator
-
-from ..contracts import Contract, Key, Label, Member, digest
-from ..v2_contracts import (
-    JoinKeyPair, RelationProbeSpec, RosterBinding, RuleLayer, SemanticProjectionDigest, TableTag,
+from pydantic import (
+    ConfigDict, Field, StrictBool, StrictInt, StringConstraints, ValidationInfo, field_validator, model_validator,
 )
+
+from ..contracts import Contract, Key, Label, Member, Refusal, digest, exact, number
+from ..v2_contracts import (
+    FormulaNode, JoinKeyPair, MetricRef, RelationProbeSpec, RosterBinding, RuleLayer, SemanticProjectionDigest, TableTag,
+)
+from ..v2_contracts.phase3_planning import _combine_unit_maps, _unit_map
 from .binding import Column, DateKind
 from . import predicates
 
@@ -47,6 +50,7 @@ class Input(Contract):
     field: Column | None = None
     where: Expression = Field(default_factory=list)
     fact_id: Key | None = Field(default=None, exclude_if=lambda v: v is None)
+    unit: str | None = Field(default=None, max_length=40, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def typed(self) -> Self:
@@ -54,6 +58,133 @@ class Input(Contract):
             raise ValueError("求和必须指定一个数值字段，计数按事实身份，不指定字段。")
         fields(self.where)
         return self
+
+
+MetricTag = Annotated[str, StringConstraints(pattern=r"^M([1-9]|[12][0-9]|3[0-2])$", strip_whitespace=False)]
+
+
+class MetricRefProposal(MetricRef):
+    """Only the host writes pins. A provider sees the study-local tag."""
+
+    model_config = ConfigDict(frozen=True)
+    metric_tag: MetricTag
+    unit: str = Field(max_length=40)
+
+
+class PublishedMetric(MetricRef):
+    model_config = ConfigDict(frozen=True)
+    name: Label
+    unit: str = Field(max_length=40)
+    assurance_level: Literal["L2", "L3"]
+    lifecycle: Literal["published"] = "published"
+
+    def pin(self, tag: str) -> MetricRefProposal:
+        return MetricRefProposal(metric_tag=tag, unit=self.unit, **self.model_dump(include=set(MetricRef.model_fields)))
+
+
+def metric_catalog(snapshot, *, object_id=None, previous=None) -> dict[str, MetricRefProposal]:
+    """Validate a host snapshot, including its tag namespace, before binding either extraction."""
+    if (not isinstance(snapshot, dict) or len(snapshot) > 32
+            or set(snapshot) != {f"M{i + 1}" for i in range(len(snapshot))}):
+        raise ValueError("发布指标目录编号无效。")
+    refs = {tag: PublishedMetric.model_validate(entry).pin(tag) for tag, entry in snapshot.items()}
+    if (len({ref.release_id for ref in refs.values()}) != len(refs)
+            or any(ref.object_id == object_id or ref.release_id == previous for ref in refs.values())):
+        raise ValueError("发布指标不可重复或指向自身。")
+    return refs
+
+
+def composite(proposal: dict | None) -> bool:
+    return any(v.get("formulas") for v in (proposal or {}).get("variants", ()))
+
+
+class FormulaProposal(FormulaNode):
+    """Share the IR's arity, numeric and denominator rules. Never deserialize model-supplied pins."""
+
+    label: Label = "计算项"
+    metric_ref: MetricRefProposal | None = None
+
+    @field_validator("metric_ref", mode="before")
+    @classmethod
+    def bind(cls, value, info: ValidationInfo):
+        if value is None or info.context is None:
+            return value  # Already pinned storage wire.
+        if not isinstance(value, str) or value not in info.context.get("metric_refs", {}):
+            raise ValueError("metric_ref 只能填写获准目录中的 M 编号。")
+        return info.context["metric_refs"][value]
+
+
+def _formula_projection(nodes, output, operands, unit):
+    """Validate the reachable DAG and identify each subexpression independently of model labels and IDs."""
+    graph = {node.node_id: node for node in nodes}
+    if (len(graph) != len(nodes) or graph.keys() & {"left", "right"} or output not in graph
+            or not any(node.metric_ref for node in nodes)):
+        raise ValueError("组合公式须指定唯一节点、已发布指标和有效输出。")
+    hashes = {name: name for name in operands}
+    labels = {name: term.unit or "" for name, term in operands.items()}
+    units = {name: _unit_map(label) for name, label in labels.items()}
+    depths = dict.fromkeys(operands, 0)
+    used = {output}
+    canonical = {}
+    try:
+        order = tuple(TopologicalSorter({k: n.inputs for k, n in graph.items()}).static_order())
+    except CycleError:
+        raise ValueError("组合公式不得循环引用。") from None
+    for key in order:
+        if key in operands:
+            continue
+        if key not in graph:
+            raise ValueError("组合公式引用未知节点。")
+        node = graph[key]
+        used.update(node.inputs)
+        depths[key] = 1 + max((depths[i] for i in node.inputs), default=0)
+        if depths[key] > 16:
+            raise ValueError("组合公式超过 16 层。")
+        part = {"op": node.op}
+        label = node.unit
+        if node.metric_ref:
+            if node.unit and node.unit != node.metric_ref.unit:
+                raise ValueError("不可改写发布指标单位。")
+            label = node.metric_ref.unit
+            inferred = _unit_map(label)
+            # Tag assignment is catalog presentation. The immutable pin is semantic.
+            part["metric_ref"] = node.metric_ref.model_dump(mode="json", exclude={"metric_tag"})
+        elif node.op == "constant":
+            try:
+                part["constant_value"] = exact(number(node.constant_value))
+            except Refusal as exc:
+                raise ValueError(exc.message) from None
+            inferred = _unit_map(node.unit)
+        else:
+            children = [units[i] for i in node.inputs]
+            if node.op in ("add", "subtract"):
+                names = {labels[i] for i in node.inputs if labels[i]}
+                if (any(c != children[0] for c in children[1:]) or len(names) > 1
+                        or names and label and label not in names):
+                    raise ValueError("组合公式不能直接加减不同单位。")
+                label = label or next(iter(names), "")
+            inferred = _combine_unit_maps(node.op, children)
+            args = [hashes[i] for i in node.inputs]
+            part["inputs"] = sorted(args) if node.op in ("multiply", "add") else args
+            if node.op == "divide":
+                part["denominator"] = node.denominator
+                divisor = graph.get(node.inputs[1])
+                if divisor and divisor.op == "constant":
+                    value = number(divisor.constant_value)
+                    if not value or (node.denominator == "positive" and value < 0):
+                        raise ValueError("分母常量不符合指定的取值范围。")
+        if node.unit and len(inferred) == 1 and 1 in inferred.values() and node.unit not in inferred:
+            raise ValueError("组合公式单位与推导结果不一致。")
+        units[key] = inferred or _unit_map(label)
+        labels[key] = part["unit"] = label
+        hashes[key] = digest(part)
+        canonical[hashes[key]] = part
+    if used != graph.keys() | operands.keys():
+        raise ValueError("组合公式不能包含未参与输出的计算项。")
+    if unit and ((labels[output] and labels[output] != unit)
+                 or len(units[output]) == 1 and 1 in units[output].values() and unit not in units[output]):
+        raise ValueError("提议单位与公式输出不一致。")
+    return dict(formulas=[canonical[k] for k in sorted(canonical)], output=hashes[output])
 
 
 class RelationCandidate(Contract):
@@ -114,10 +245,27 @@ class Interpretation(Contract):
     meaning: Label
     quote: Label
     population: Expression = Field(default_factory=list)
-    left: Input
+    left: Input | None
     right: Input | None = None
     relations: list[RelationCandidate] = Field(default_factory=list, max_length=32, exclude_if=lambda v: not v)
     rule_layers: list[RuleLayer] = Field(default_factory=list, max_length=64, exclude_if=lambda v: not v)
+    formulas: list[FormulaProposal] = Field(default_factory=list, max_length=64, exclude_if=lambda v: not v)
+    output: Key | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def no_local_input(cls, data):
+        if isinstance(data, dict) and data.get("formulas") and "left" not in data:
+            return dict(data, left=None)
+        return data
+
+    @model_validator(mode="after")
+    def computation(self) -> Self:
+        if bool(self.formulas) != bool(self.output):
+            raise ValueError("组合公式须同时指定 formulas 和 output。")
+        if not self.formulas and (not self.left or any(part.unit is not None for part in self.inputs().values())):
+            raise ValueError("未声明组合公式时须提供 left，计算项不另设单位。")
+        return self
 
     def inputs(self):
         return {k: v for k, v in (("left", self.left), ("right", self.right)) if v is not None}
@@ -173,7 +321,7 @@ class Fact(Relation):
 class Proposal(Contract):
     name: Label
     unit: str = Field(max_length=40)
-    fact: Fact
+    fact: Fact | None
     roster: Relation | None = None
     axes: dict[Column, Label]
     types: dict[Column, predicates.Kind] = Field(default_factory=dict)
@@ -184,12 +332,33 @@ class Proposal(Contract):
     relations: list[RelationCandidate] = Field(default_factory=list, max_length=32, exclude_if=lambda v: not v)
     rule_layers: list[RuleLayer] = Field(default_factory=list, max_length=64, exclude_if=lambda v: not v)
 
+    @model_validator(mode="before")
+    @classmethod
+    def no_local_fact(cls, data):
+        if (isinstance(data, dict) and "fact" not in data and isinstance(data.get("variants"), list)
+                and all(isinstance(v, dict) and v.get("formulas") for v in data["variants"])):
+            return dict(data, fact=None)
+        return data
+
+    def metric_refs(self) -> dict[str, MetricRefProposal]:
+        refs = {}
+        for variant in self.variants:
+            for node in variant.formulas:
+                ref = node.metric_ref
+                if ref and refs.setdefault(ref.metric_tag, ref) != ref:
+                    raise ValueError("同一编号必须对应同一发布版本。")
+        if len(refs) > 32 or len({ref.release_id for ref in refs.values()}) != len(refs):
+            raise ValueError("发布指标重复或超出上限。")
+        return refs
+
     def facts(self) -> dict[str, Fact]:
+        if not self.fact:
+            return {}
         return {self.fact.fact_id or "base": self.fact,
                 **{f.fact_id or f.table: f for f in self.extra_facts}}
 
     def extended(self) -> bool:
-        return bool(self.relations or self.rule_layers or self.extra_facts
+        return bool(self.metric_refs() or self.relations or self.rule_layers or self.extra_facts
                     or self.fact.wire().keys() - Relation.model_fields.keys()
                     or any(v.relations or v.rule_layers or any(t.fact_id for t in v.inputs().values())
                            for v in self.variants))
@@ -218,13 +387,17 @@ class Proposal(Contract):
 
     @model_validator(mode="after")
     def typed(self) -> Self:
+        if not self.fact and (self.extra_facts or self.roster or self.axes or self.types
+                              or self.relations or self.rule_layers):
+            raise ValueError("纯组合指标不能声明本地事实、维度或规则。")
+        self.metric_refs()
         if len(set(self.axes.values())) != len(self.axes) or len(self.axes) > 24:
             raise ValueError("业务角色请使用可区分的名称，最多 24 个。")
         if self.roster and (any(self.roster.table == f.table for f in (self.fact, *self.extra_facts))
                             or len(self.roster.keys) != len(self.fact.keys)):
             raise ValueError("应报依据须独立于明细，业务键须逐一对应。")
         facts = self.facts()
-        if len(facts) != 1 + len(self.extra_facts):
+        if len(facts) != int(self.fact is not None) + len(self.extra_facts):
             raise ValueError("事实标识不得重复。")
         for relation in (self.fact, self.roster, *self.extra_facts):
             if relation and relation.day in relation.keys:
@@ -233,6 +406,14 @@ class Proposal(Contract):
                 raise ValueError("业务键不能重复。")
         seen = set()
         for v in self.variants:
+            if v.formulas:
+                if not self.fact and (v.inputs() or v.population or v.relations or v.rule_layers):
+                    raise ValueError("纯组合指标不能引用本地列或条件。")
+                if self.fact and (not v.left or {p.fact_id or self.fact.fact_id or "base"
+                                                for p in v.inputs().values()} != facts.keys()):
+                    raise ValueError("混合指标须使用已声明的每个本地事实。")
+            elif not self.fact:
+                raise ValueError("没有本地事实时须提供组合公式。")
             v.columns()
             if any(part.fact_id and part.fact_id not in facts for part in v.inputs().values()):
                 raise ValueError("计算项引用了未知事实。")
@@ -252,7 +433,7 @@ class Proposal(Contract):
                     raise ValueError("同一事实的关联角色与暴露词条须互相区分。")
                 roles.add((fid, edge.role))
                 exposed.update(terms)
-            key = digest(semantic_variant(v.wire()) if v.relations or v.rule_layers
+            key = digest(semantic_variant(v, unit=self.unit) if v.relations or v.rule_layers or v.formulas
                          else v.model_dump(mode="json", exclude={"quote", "meaning"}))
             if key in seen:
                 raise ValueError("候选计算内容相同。明确区分条件或保留一项。")
@@ -297,8 +478,11 @@ def _relations(edges):
     return sorted(({**e, "join_keys": sorted(e["join_keys"], key=digest)} for e in edges), key=digest)
 
 
-def semantic_variant(variant: dict) -> dict:
+def semantic_variant(variant: dict | Interpretation, *, unit="") -> dict:
     """A comparable candidate without model prose or citation positions."""
+    parsed = variant if isinstance(variant, Interpretation) else None
+    if parsed:
+        variant = parsed.wire()
     result = {"population": _branches(variant["population"])}
     for slot in ("left", "right"):
         term = variant[slot]
@@ -307,6 +491,9 @@ def semantic_variant(variant: dict) -> dict:
         result["relations"] = _relations(variant["relations"])
     if variant.get("rule_layers"):
         result["rule_layers"] = _layers(variant["rule_layers"])
+    if variant.get("formulas"):
+        v = parsed or Interpretation.model_validate(variant)
+        result.update(_formula_projection(v.formulas, v.output, v.inputs(), unit))
     return result
 
 
@@ -318,7 +505,7 @@ def semantic_projection(proposal: Proposal | dict, *,
     with their own edges and layers so swapping rules between alternatives is observable.
     The caller supplies the exact set of fact controls in scope for the operation.
     """
-    raw = Proposal.model_validate(proposal).wire()
+    raw = Proposal.model_validate(proposal.wire() if isinstance(proposal, Proposal) else proposal).wire()
     variants = sorted(map(semantic_variant, raw["variants"]), key=digest)
     controls = {key: value.wire() if isinstance(value, RosterBinding) else value
                 for key, value in (fact_controls or {}).items()}
