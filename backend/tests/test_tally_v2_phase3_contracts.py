@@ -220,9 +220,13 @@ def _sealed_result(
             "dialect": first_dialect,
             "pushed_node_ids": pushed_scans,
             "local_node_ids": local_nodes,
-            "fallback_reason": "fixture",
+            "fallback_reason": "explicit exact reference",
+            "row_limit_mode": "streaming_batched",
+            "sql_three_valued_guard": True,
         }
         mat["source_dialects"] = dialects or {sid: first_dialect for sid in pins}
+        mat["rule_schedules"] = {fid: {} for fid in sorted(g.binding.facts)}
+        mat["rule_schedule_digests"] = {fid: {} for fid in sorted(g.binding.facts)}
         mat["proof_inputs"] = p_inputs
     if dialects is not None:
         mat["source_dialects"] = dialects
@@ -1032,3 +1036,178 @@ async def test_phase3_0_15_schedule_authority_node_order_dialect_and_global_read
     )
     with pytest.raises(ValidationError, match="不得复用同一 statement_digest"):
         CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_reuse}, watermark_closure=closure)
+
+    # 7. Substituted amt>30 schedule attached to amt>0 receipt MUST fail (R1 395d0c9a P0 #1)!
+    from app.tally.tsm.rules import compile_schedule
+    g_30 = g.model_copy(update={
+        "rule_layers": [RuleLayer(
+            layer_id="r_pos", target_scope="oa", provenance_ref="doc_r_pos",
+            predicate=PredicateExpr(op="leaf", leaf=PredicateLeaf(term_id="amt", op="gt", values=["30"])),
+        )]
+    })
+    sched_30_wire = compile_schedule(g_30, period, fact_id="fa", target_scope="oa").wire()
+    dig_30 = digest(sched_30_wire)
+    agg_30 = "aggregate_0." + digest([{"oa": dig_30}, None])
+    bad_sub = _reseal(
+        {
+            "rule_schedules": {"fa": {"oa": sched_30_wire}, "fb": {}},
+            "rule_schedule_digests": {"fa": {"oa": dig_30}, "fb": {}},
+            "decision": {
+                **real_child.replay_material["decision"],
+                "local_node_ids": sorted([agg_30, "aggregate_1", "align", "assurance", "formula"]),
+            },
+        },
+        {"fa": {"rule_schedule_digests": {"oa": dig_30}}},
+    )
+    with pytest.raises(ValidationError, match="权威编译结果不一致"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_sub}, watermark_closure=closure)
+
+    # 8. Extra ghost key / missing fb key in rule_schedules MUST fail!
+    bad_ghost = _reseal({"rule_schedules": {**real_child.replay_material["rule_schedules"], "ghost": {}}})
+    with pytest.raises(ValidationError, match="覆盖全部事实键集"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_ghost}, watermark_closure=closure)
+
+    # 9. Cross-fact scan_1 copying scan_0 or fa assurance digest + 1-char scan digest MUST fail!
+    qs_x = [dict(q) for q in qs]
+    scan0_sd = next(q["statement_digest"] for q in qs_x if q["nodes"] == ["scan_0"])
+    scan1_idx = next(i for i, q in enumerate(qs_x) if q["nodes"] == ["scan_1"])
+    qs_x[scan1_idx]["statement_digest"] = scan0_sd
+    bad_xscan = _reseal({"queries": qs_x, "statement_digests": [q["statement_digest"] for q in qs_x]})
+    with pytest.raises(ValidationError, match="不得与核验、其他事实扫描或关联读取复用"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_xscan}, watermark_closure=closure)
+
+    qs_short = [dict(q) for q in qs]
+    qs_short[scan1_idx]["statement_digest"] = "x"
+    bad_short = _reseal({"queries": qs_short, "statement_digests": [q["statement_digest"] for q in qs_short]})
+    with pytest.raises(ValidationError, match="64 位十六进制摘要"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_short}, watermark_closure=closure)
+
+    # 10. Noncanonical decision (padded node id, exact_bounded, reference relabeled hybrid) MUST fail!
+    bad_pad = _reseal({"decision": {**real_child.replay_material["decision"], "pushed_node_ids": [" scan_0 ", "scan_1"]}})
+    with pytest.raises(ValidationError, match="线格式非规范"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_pad}, watermark_closure=closure)
+    bad_rlm = _reseal({"decision": {**real_child.replay_material["decision"], "row_limit_mode": "exact_bounded"}})
+    with pytest.raises(ValidationError, match="决策元数据"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_rlm}, watermark_closure=closure)
+    bad_hyb = _reseal({"decision": {**real_child.replay_material["decision"], "engine": "hybrid_streaming"}})
+    with pytest.raises(ValidationError, match="禁止将精确参考重标为 hybrid"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_hyb}, watermark_closure=closure)
+
+    # 11. Same-column watermark controls with 0m & 5m lags MUST PASS genuinely, while reusing first digest MUST FAIL!
+    g_2wm = g.model_copy(update={
+        "assurance": AssurancePolicy(batch_controls=[
+            BatchControlRef(source_id="src1", fact_id="fa", table="f_a", watermark_column="wm", max_lateness_minutes=0),
+            BatchControlRef(source_id="src1", fact_id="fa", table="f_a", watermark_column="wm", max_lateness_minutes=5),
+            BatchControlRef(source_id="src1", fact_id="fb", table="f_b", watermark_column="wm", max_lateness_minutes=0),
+        ])
+    })
+    child_2wm = ReleaseWrapperV2(release_id="rel_two_2wm", space_id="workspace", version=1, definition=g_2wm, fingerprint=digest(g_2wm.wire()))
+    pg_2wm = pg.model_copy(update={
+        "formulas": {"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=child_2wm.release_id, object_id="two_fact", version=1, fingerprint=child_2wm.fingerprint))}
+    })
+    parent_2wm = ReleaseWrapperV2(release_id="rel_two_2wm_p", space_id="workspace", version=1, definition=pg_2wm, fingerprint=digest(pg_2wm.wire()))
+    dag_2wm = MetricDagBundle(
+        parent_release=parent_2wm, resolved_releases={child_2wm.release_id: child_2wm},
+        topological_releases=[child_2wm.release_id],
+        dependency_digest=_metric_dag_digest(parent_2wm, {child_2wm.release_id: child_2wm}, [child_2wm.release_id]),
+    )
+    req_2wm = ExecutionRequestV2(release_id=child_2wm.release_id, purpose="explore", period=period, requested_assurance="L2")
+    log_2wm = exe.build_logical_plan(child_2wm.definition, req_2wm, release_fingerprint=child_2wm.fingerprint)
+    for force_ref in (False, True):
+        phys_2wm = exe.compile_physical_plan(
+            child_2wm.definition, log_2wm, dialect="sqlite", source_pins=exe.source_pins,
+            actor_domain=exe.actor_domain, force_reference_engine=force_ref,
+        )
+        res_2wm = await exe.execute(child_2wm.definition, phys_2wm)
+        tse_assurance.verify_replay_proofs(child_2wm.definition, req_2wm, res_2wm, side="target", release_fingerprint=child_2wm.fingerprint)
+        dep_2wm = MetricDependencyPin(
+            release_id=child_2wm.release_id, object_id="two_fact", version=1,
+            release_fingerprint=child_2wm.fingerprint, graph_fingerprint=digest(child_2wm.definition.wire()),
+            referenced_nodes=[f"{parent_2wm.release_id}:c"], unit="CNY", achieved_level="L2",
+            source_pins=res_2wm.replay_material["source_pins"], latest_closed_watermark=wm_utc, parent_total=res_2wm.parent_total,
+        )
+        cl_2wm = CommonWatermarkClosure(
+            parent_release_id=parent_2wm.release_id, parent_fingerprint=parent_2wm.fingerprint, period=period,
+            calendar=Calendar(zone="Asia/Shanghai"), dependencies=[dep_2wm],
+            common_watermark=wm_utc, minimum_achieved_level="L2",
+        )
+        pr_2wm = parent_res.model_copy(update={
+            "replay_material": {
+                **parent_res.replay_material,
+                "release_id": parent_2wm.release_id, "release_fingerprint": parent_2wm.fingerprint,
+                "graph_fingerprint": digest(parent_2wm.definition.wire()),
+            }
+        })
+        assert CompositeExecutionResultV3(dag=dag_2wm, parent_result=pr_2wm, child_results={child_2wm.release_id: res_2wm}, watermark_closure=cl_2wm).parent_result.parent_total == "100"
+        if force_ref:
+            qs_wm = [dict(q) for q in res_2wm.replay_material["queries"]]
+            fa_a = [i for i, q in enumerate(qs_wm) if q["fact_id"] == "fa" and q["nodes"] == ["assurance"]]
+            assert len(fa_a) == 3  # daily + 0m wm + 5m wm
+            qs_wm[fa_a[2]]["statement_digest"] = qs_wm[fa_a[1]]["statement_digest"]
+            fp_fa = res_2wm.assurance.fact_proofs["fa"].model_copy(update={
+                "statement_digests": [qs_wm[i]["statement_digest"] for i in fa_a]
+            })
+            rec_wm = res_2wm.assurance.model_copy(update={"fact_proofs": {**res_2wm.assurance.fact_proofs, "fa": fp_fa}})
+            mat_wm = {**res_2wm.replay_material, "queries": qs_wm, "statement_digests": [q["statement_digest"] for q in qs_wm], "fact_proofs": rec_wm.wire()["fact_proofs"]}
+            mat_wm.pop("proof_digest", None)
+            mat_wm["proof_digest"] = digest([res_2wm.plan_id, mat_wm, rec_wm.wire()])
+            bad_2wm = res_2wm.model_copy(update={"assurance": rec_wm, "replay_material": mat_wm})
+            with pytest.raises(ValidationError, match="不得复用同一 statement_digest"):
+                CompositeExecutionResultV3(dag=dag_2wm, parent_result=pr_2wm, child_results={child_2wm.release_id: bad_2wm}, watermark_closure=cl_2wm)
+
+    # 12. Draft L1 fact-backed child with cleared fact_proofs & dropped proof_digest MUST fail (R1 395d0c9a P1)!
+    g_l1 = g.model_copy(update={"lifecycle": "draft_explore"})
+    child_l1 = ReleaseWrapperV2(release_id="rel_two_l1", space_id="workspace", version=1, definition=g_l1, fingerprint=digest(g_l1.wire()))
+    pg_l1 = pg.model_copy(update={
+        "lifecycle": "draft_explore",
+        "formulas": {"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=child_l1.release_id, object_id="two_fact", version=1, fingerprint=child_l1.fingerprint))},
+    })
+    parent_l1 = ReleaseWrapperV2(release_id="rel_two_l1_p", space_id="workspace", version=1, definition=pg_l1, fingerprint=digest(pg_l1.wire()))
+    dag_l1 = MetricDagBundle(
+        parent_release=parent_l1, resolved_releases={child_l1.release_id: child_l1},
+        topological_releases=[child_l1.release_id],
+        dependency_digest=_metric_dag_digest(parent_l1, {child_l1.release_id: child_l1}, [child_l1.release_id]),
+    )
+    dep_l1 = MetricDependencyPin(
+        release_id=child_l1.release_id, object_id="two_fact", version=1,
+        release_fingerprint=child_l1.fingerprint, graph_fingerprint=digest(child_l1.definition.wire()),
+        referenced_nodes=[f"{parent_l1.release_id}:c"], unit="CNY", achieved_level="L1",
+        source_pins=live_pins, latest_closed_watermark=None, parent_total="100",
+    )
+    cl_l1 = CommonWatermarkClosure(
+        parent_release_id=parent_l1.release_id, parent_fingerprint=parent_l1.fingerprint, period=period,
+        calendar=Calendar(zone="Asia/Shanghai"), dependencies=[dep_l1],
+        common_watermark=None, minimum_achieved_level="L1", incomplete_watermarks=[child_l1.release_id],
+    )
+    stripped_l1 = ExecutionResultV2(
+        plan_id="p" * 32, parent_total="100", parent_operands={"oa": "60", "ob": "40"},
+        assurance=AssuranceReceipt(requested_level="L1", achieved_level="L1", trust_label="L1 ok"),
+        replay_material={
+            "release_id": child_l1.release_id, "release_fingerprint": child_l1.fingerprint,
+            "graph_fingerprint": digest(child_l1.definition.wire()), "period": period.wire(),
+            "actor_domain": real_child.replay_material["actor_domain"], "groups": [],
+            "side": "target", "purpose": "explore", "scope_filters": None, "source_pins": live_pins,
+        },
+    )
+    pr_l1 = ExecutionResultV2(
+        plan_id="p" * 32, parent_total="100",
+        assurance=AssuranceReceipt(requested_level="L1", achieved_level="L1", trust_label="L1 ok"),
+        replay_material={
+            "release_id": parent_l1.release_id, "release_fingerprint": parent_l1.fingerprint,
+            "graph_fingerprint": digest(parent_l1.definition.wire()), "period": period.wire(),
+            "actor_domain": real_child.replay_material["actor_domain"], "groups": [],
+            "side": "target", "purpose": "explore", "scope_filters": None, "source_pins": live_pins,
+        },
+    )
+    with pytest.raises(ValidationError, match="逐事实 fact_proofs"):
+        CompositeExecutionResultV3(dag=dag_l1, parent_result=pr_l1, child_results={child_l1.release_id: stripped_l1}, watermark_closure=cl_l1)
+
+    # Genuine TSE L1 draft_explore execution WITH complete proofs MUST PASS!
+    req_l1 = ExecutionRequestV2(release_id=child_l1.release_id, purpose="explore", period=period, requested_assurance="L1")
+    log_l1 = exe.build_logical_plan(child_l1.definition, req_l1, release_fingerprint=child_l1.fingerprint)
+    phys_l1 = exe.compile_physical_plan(
+        child_l1.definition, log_l1, dialect="sqlite", source_pins=exe.source_pins, actor_domain=exe.actor_domain,
+    )
+    real_l1 = await exe.execute(child_l1.definition, phys_l1)
+    tse_assurance.verify_replay_proofs(child_l1.definition, req_l1, real_l1, side="target", release_fingerprint=child_l1.fingerprint)
+    assert CompositeExecutionResultV3(dag=dag_l1, parent_result=pr_l1, child_results={child_l1.release_id: real_l1}, watermark_closure=cl_l1).parent_result.assurance.achieved_level == "L1"
