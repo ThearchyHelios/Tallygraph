@@ -16,10 +16,10 @@ from .calendar import resolve
 def v2_source_requirements(graph: DefinitionGraph) -> dict[str, str | None]:
     """The host must authorize and pin proof sources as well as the facts they attest."""
     pins = {}
-    bindings = [graph.binding.facts[fid] for fid in graph.facts]
+    bindings = [graph.binding.facts[fid] for fid in sorted(graph.facts)]
     sources = [(ref.source_id, ref.snapshot_id) for ref in [*bindings, *graph.assurance.effective_rosters()]]
     sources.extend((ctrl.source_id, None) for ctrl in graph.assurance.batch_controls)
-    sources.extend((edge.to_source_id, edge.snapshot_id) for edge in graph.binding.relations.values())
+    sources.extend((edge.to_source_id, edge.snapshot_id) for _, edge in sorted(graph.binding.relations.items()))
     for sid, fixed in sources:
         if fixed and pins.get(sid):
             require(pins[sid] == fixed, "version_conflict", "同一来源不能混用不同快照。")

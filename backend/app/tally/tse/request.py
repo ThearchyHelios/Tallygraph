@@ -1,10 +1,13 @@
 """Executable logical scope shared by binding, planning, evaluation and replay."""
 from __future__ import annotations
 
+from datetime import date
+
 from pydantic import Field, JsonValue
 
-from ..contracts import Request as BasicRequest, require
+from ..contracts import Refusal, Request as BasicRequest, require
 from ..tsm.predicates import conjunction, member_filter, validate
+from ..v2_contracts.tsm_ir import _validate_literal_domain
 
 
 class Request(BasicRequest):
@@ -101,6 +104,24 @@ def obligations(d, q):
             "inputs": {k: v.wire() for k, v in d.program.rule.inputs().items()}}
 
 
+def validate_predicate(expr, glossary):
+    """Check the executable literal domain before choosing a database or evaluator."""
+    if not expr:
+        return
+    for atom in expr.leaves():
+        term = glossary.terms.get(atom.term_id)
+        require(term, "unknown_term", "查询条件引用了未登记的字段。")
+        try:
+            _validate_literal_domain(atom, term)
+            if term.value_kind == "date":
+                # fromisoformat also accepts basic and ISO week dates. Only
+                # canonical calendar dates have identical text and DB ordering.
+                require(all(date.fromisoformat(v).isoformat() == v for v in atom.values),
+                        "predicate_type", "日期条件须使用 YYYY-MM-DD 格式。")
+        except (TypeError, ValueError):
+            raise Refusal("predicate_type", "查询条件与业务字段类型不一致。") from None
+
+
 def predicate_v2(expr, glossary):
     """Bind exact literals once, then reuse TSM's three-valued tree interpreter."""
     import operator
@@ -108,6 +129,7 @@ def predicate_v2(expr, glossary):
     from ..contracts import number
     from ..tsm.predicates import evaluate
 
+    validate_predicate(expr, glossary)
     leaves = []
     compare = {"gt": operator.gt, "ge": operator.ge, "lt": operator.lt, "le": operator.le}
 

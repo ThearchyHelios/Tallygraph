@@ -21,7 +21,7 @@ from app.data.guard import QueryLimits, SqlRejected
 from ..contracts import Period, Refusal, digest, number, require
 from ..tsm.binding import FactBinding
 from ..tsm.predicates import reject_float
-from .calendar import locate
+from .calendar import locate, native_instant
 from .projection import Link, Projection, Relation, check_source, columns, compile_bound, policies, storage, verify_schema
 
 
@@ -104,6 +104,16 @@ def validate_knowledge_type(dialect, physical):
             "unsupported_as_of", "知识时点须使用可核验的时间戳。")
 
 
+def validate_revision_type(physical, dialect, *, increments=False):
+    # A VARCHAR declaration provides no ordinal ordering, even if every
+    # current value looks numeric. SQLite also needs a per-value type check.
+    family = storage(physical)
+    if not increments and dialect in {"postgres", "mysql"} and family in {"timestamp", "date"}:
+        return
+    require(family == "number" and physical.upper() != "MONEY",
+            "revision_sequence" if increments else "revision_conflict", "修订列须具备可核验的精确次序。")
+
+
 def validate_fact_types(builder, types):
     """Do not rely on lossy implicit native casts for calendar or arithmetic inputs."""
     binding = builder.binding
@@ -112,8 +122,9 @@ def validate_fact_types(builder, types):
     local = builder.dialect == "sqlite"
     if binding.known_at_column and builder.branch.scan.as_of:
         validate_knowledge_type(builder.dialect, types[binding.known_at_column])
-    if builder.fact.revision_mode == "increments":
-        require(storage(types[binding.revision_column]) == "number", "revision_sequence", "增量修订号须为精确整数。")
+    if builder.fact.revision_mode in {"latest", "increments"}:
+        validate_revision_type(types[binding.revision_column], builder.dialect,
+                               increments=builder.fact.revision_mode == "increments")
     if binding.day_kind == "business_date":
         require(family == "date" or local and family == "text", "native_clock", "请使用业务日列。")
     else:
@@ -121,12 +132,21 @@ def validate_fact_types(builder, types):
                 or builder.dialect == "oracle" and family == "date",
                 "native_clock", "发生时刻的物理类型不符。")
         if not local:
-            physical = day.upper()
-            zoned = (builder.dialect == "mysql" and physical.startswith("TIMESTAMP")
-                     or builder.dialect == "postgres" and
-                     ("WITH TIME ZONE" in physical or physical.startswith("TIMESTAMPTZ")))
+            zoned = native_instant(builder.dialect, day)
             require(zoned == (binding.day_kind == "instant"), "native_clock", "时间戳与已批准的转换方式不符。")
     validate_term_types(builder, types, {t: binding.term_columns[t] for t in builder.branch.scan.projected_terms})
+
+
+def validate_relation_types(builder, edge, types, dialect):
+    for left, right in edge.join_keys:
+        require(storage(builder.control_types[left]) == storage(types[right]),
+                "physical_type", "关联键须具备相同的物理类型，不能隐式转换。")
+    if edge.revision_col:
+        validate_revision_type(types[edge.revision_col], dialect)
+    if edge.known_at_col:
+        validate_knowledge_type(dialect, types[edge.known_at_col])
+    selected = {t: edge.exposed_terms[t] for t in builder.detail_terms() if t in edge.exposed_terms}
+    validate_term_types(builder, types, selected)
 
 
 def validate_term_types(builder, types, columns):
@@ -550,7 +570,7 @@ async def register_v2_functions(batch, graph):
         ("tg_key_bool", 1, lambda raw: str(boolean_value(raw)).lower()),
         ("tg_instant", 1, lambda raw: locate(raw, "instant", cal)[0].isoformat()),
         ("tg_local_time", 1, lambda raw: locate(raw, "local_time", cal)[0].isoformat()),
-        ("tg_known", 1, lambda raw: instant_key(raw, cal, offset=True)),
+        ("tg_known", 1, lambda raw: instant_key(raw, cal)),
         ("tg_closure", 1, closure),
     ):
         await driver.create_function(name, size, nullable(function), deterministic=True)

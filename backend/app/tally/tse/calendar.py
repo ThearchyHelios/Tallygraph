@@ -21,6 +21,31 @@ def localize(t: datetime, cal: Calendar) -> datetime:
     return local
 
 
+def native_instant(dialect: str, physical: str) -> bool:
+    """Whether a native column represents an instant independently of the business zone."""
+    declared = physical.upper()
+    return (dialect == "mysql" and declared.startswith("TIMESTAMP")
+            or dialect == "postgres" and ("WITH TIME ZONE" in declared or declared.startswith("TIMESTAMPTZ")))
+
+
+def native_boundary(at: datetime, cal: Calendar, dialect: str, physical: str) -> datetime:
+    """Bind an absolute cutoff in the native column's comparison domain."""
+    if physical and dialect in {"postgres", "mysql"} and not native_instant(dialect, physical):
+        return localize(at, cal).replace(tzinfo=None)
+    utc = at.astimezone(UTC)
+    return utc if dialect == "postgres" else utc.replace(tzinfo=None)
+
+
+def native_key(value: Any, cal: Calendar, dialect: str, physical: str) -> str:
+    # Only MySQL TIMESTAMP uses the verified UTC session to return a naive
+    # datetime. PostgreSQL TIMESTAMP WITHOUT TIME ZONE and DATETIME are wall
+    # times. SQLite ISO strings carry their own offset when one is present.
+    absolute = native_instant(dialect, physical)
+    if absolute and dialect == "mysql" and isinstance(value, datetime) and value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return instant_key(value, cal, offset=absolute)
+
+
 # Calendar cuts have microsecond resolution. Floor (never round up) the fractional
 # tail so that 23:59:59.999999999 stays on the correct side of a business cut.
 _ISO_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}"

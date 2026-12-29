@@ -39,7 +39,9 @@ async def _prepare(builder, dispatch):
                                         numeric=builder.graph.numeric, allow_views=binding.allow_views or effective,
                                         require_view=effective)
     database.validate_fact_types(builder, types)
-    builder.control_types.update(types)
+    # Retain only types actually read by this plan. Replay never needs a
+    # source's unprojected schema or a connection to its catalogue.
+    builder.control_types = {c: types[c] for c in sorted(required)}
     require(builder.fact.revision_mode != "latest" or "tg_revision_rank" not in {n.lower() for n in types},
             "revision_conflict", "来源字段与修订标记冲突。")
     for join in branch.joins:
@@ -48,11 +50,8 @@ async def _prepare(builder, dispatch):
         dimension = dispatch.batches[edge.to_source_id]
         joined = await database.verify_table(dimension, edge.to_table, columns, declared=edge.physical_types,
                                              numeric=builder.graph.numeric, allow_views=binding.allow_views)
-        builder.lookup_types[edge.edge_id] = joined
-        if edge.known_at_col:
-            database.validate_knowledge_type(ro.dialect(dimension.source), joined[edge.known_at_col])
-        selected = {term: edge.exposed_terms[term] for term in builder.detail_terms() if term in edge.exposed_terms}
-        database.validate_term_types(builder, joined, selected)
+        builder.lookup_types[edge.edge_id] = {c: joined[c] for c in sorted(columns)}
+        database.validate_relation_types(builder, edge, joined, ro.dialect(dimension.source))
 
 
 def _empty(branch):
@@ -65,7 +64,7 @@ def _group_key(graph, fid, terms, raw):
     # SQL NULL remains unknown for predicates. Give an unassigned relation
     # member its own conserved partition only at grouping time.
     direct = graph.binding.facts[fid].term_columns
-    return facts.group_key(["__unknown__" if v is None and term not in direct else v
+    return facts.group_key([facts.UNKNOWN_MEMBER if v is None and term not in direct else v
                             for term, v in zip(terms, raw, strict=True)])
 
 
@@ -74,6 +73,7 @@ def _native_key(graph, fid, terms, raw):
     for term, cell in zip(terms, raw, strict=True):
         kind = graph.glossary.terms[term].value_kind
         value = cell.decode("utf-8") if isinstance(cell, bytes) else cell
+        require(value != facts.UNKNOWN_MEMBER, "reserved_member", "来源成员与缺失成员保留值冲突。")
         if value is not None:
             if kind == "number":
                 value = number(value)
@@ -116,7 +116,7 @@ async def _reference(graph, builder, cursor, lookups):
     terms = [(t, graph.glossary.terms[t].value_kind) for t in builder.scan_terms()]
     needed = set(builder.detail_terms())
     joined = [(lookup, [(t, col, graph.glossary.terms[t].value_kind)
-                        for t, col in lookup.edge.exposed_terms.items() if t in needed])
+                        for t, col in sorted(lookup.edge.exposed_terms.items()) if t in needed])
               for lookup in lookups]
     population = predicate_v2(branch.population.predicate if branch.population else None, graph.glossary)
     operands = [graph.operands[a.operand_id] for a in branch.aggregate.accumulators]
@@ -144,7 +144,7 @@ async def _reference(graph, builder, cursor, lookups):
                     if match is not None:
                         row[term] = facts.normalized_value(match[column], kind, graph.numeric)
                     elif lookup.edge.unmatched_policy == "unknown_member" and kind in {"text", "identity", "code"}:
-                        row[term] = "__unknown__"
+                        row[term] = facts.UNKNOWN_MEMBER
                     else:
                         row[term] = None
         if not population(row):
@@ -261,7 +261,10 @@ class PlanExecutor:
         try:
             async with asyncio.timeout(timeout_s), AsyncExitStack() as stack:
                 batches = {}
-                for sid, source in self.sources.items():
+                # Open facts before their independent controls, including
+                # pinned uploads which may alias a manual SQLite connection.
+                for sid in v2_source_requirements(graph):
+                    source = self.sources[sid]
                     batch = await stack.enter_async_context(ro.batch(source, timeout_s))
                     batches[sid] = batch
                     if ro.dialect(source) == "sqlite":
@@ -269,7 +272,7 @@ class PlanExecutor:
                 dispatch = reader.V2Dispatch(batches, query_budget, failures, meter=self.meter)
                 for builder in builders:
                     await _prepare(builder, dispatch)
-                if any(b.verified_types or b.branch.lookups or b.binding.cancelled_column or b.branch.scan.as_of
+                if any(b.verified_types or b.branch.joins or b.binding.cancelled_column or b.branch.scan.as_of
                        for b in builders):
                     # Metadata can reveal previously undeclared decimal text or
                     # MONEY. Recompile before any business read on this snapshot.
@@ -285,7 +288,8 @@ class PlanExecutor:
                     statement = statements[scan.node_id]
                     lookups = []
                     for node in builder.branch.lookups:
-                        lookup = facts.TemporalLookup(graph, node, scan.period, builder.lookup_types[node.edge_id])
+                        lookup = facts.TemporalLookup(graph, node, scan.period, builder.lookup_types[node.edge_id],
+                                                      statements[node.node_id].dialect)
                         async with dispatch.stream(statements[node.node_id]) as cursor:
                             await lookup.load(cursor)
                         lookups.append(lookup)
@@ -314,6 +318,7 @@ class PlanExecutor:
         replay = {**coordinates, "source_pins": plan.source_pins, "actor_domain": plan.actor_domain,
                   "decision": plan.decision.wire(), "release_fingerprint": plan.logical.release_fingerprint,
                   "parent_support": supports, "raw_counts": dispatch.raw_counts,
+                  "proof_inputs": dispatch.proof_inputs, "source_dialects": self._source_dialects(),
                   "queries": dispatch.reads, "partition_digest": digest(rows),
                   **proof_material(assurance, schedules, dispatch.reads),
                   "aggregate_rows": sum(len(cells) for cells in reduced.values())}

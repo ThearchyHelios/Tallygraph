@@ -12,8 +12,8 @@ from ..v2_contracts import (
     DisplayProjectNode, ExecutionRequestV2, FilterNode, FormulaEvalNode, JoinNode,
     LogicalNode, LogicalPlan, LookupNode, PredicateExpr, RuleCompiler, ScanNode,
 )
-from ..v2_contracts.tsm_ir import _validate_literal_domain
 from .calendar import resolve
+from .request import validate_predicate
 
 Side = Literal["target", "reference", "trial"]
 
@@ -49,7 +49,7 @@ def branches(logical: LogicalPlan) -> list[Branch]:
         joins.reverse()
         lookups = tuple(logical.nodes[j.right_id] for j in joins if j.right_id)
         result.append(Branch(current, tuple(joins), population, node, lookups))
-    return result
+    return sorted(result, key=lambda branch: branch.scan.fact_id)
 
 
 def _conjunction(*conditions):
@@ -65,7 +65,7 @@ def _conjunction(*conditions):
 
 
 def _schedules(graph, period, compiler):
-    schedules: dict[str, dict[str, CompiledRuleSchedule]] = {fid: {} for fid in graph.facts}
+    schedules: dict[str, dict[str, CompiledRuleSchedule]] = {fid: {} for fid in sorted(graph.facts)}
     if not graph.rule_layers:
         return schedules
     if compiler is None:
@@ -77,7 +77,7 @@ def _schedules(graph, period, compiler):
             raise Refusal("rule_compiler_unavailable", "尚未安装规则编译器。") from None
         compiler = DefaultRuleCompiler()
     for scope in sorted({layer.target_scope for layer in graph.rule_layers}):
-        targets = graph.facts if scope == "population" else [graph.operands[scope].fact_id]
+        targets = sorted(graph.facts) if scope == "population" else [graph.operands[scope].fact_id]
         layers = [layer for layer in graph.rule_layers if layer.target_scope == scope]
         for fid in targets:
             result = compiler.compile_schedule(graph, period, fact_id=fid, target_scope=scope)
@@ -101,6 +101,7 @@ def _schedules(graph, period, compiler):
                     active.add(layer.layer_id)
                 require(set(window.active_layer_ids + window.overridden_layer_ids) == active,
                         "invalid_schedule", "规则层标识与切片生效期间不符。")
+            validate_predicate(schedule.lowered_predicate, graph.glossary)
             schedules[fid][scope] = schedule
     return schedules
 
@@ -124,6 +125,15 @@ def lookup_columns(edge, terms):
     return sorted(columns)
 
 
+def validate_grain(fact, binding):
+    require(binding.term_columns.get(fact.day_term) == binding.day_column and
+            set(fact.grain_terms) <= binding.term_columns.keys(),
+            "fact_identity", "日期和粒度键必须直接绑定事实表。")
+    if fact.moved_day_policy == "reject_moved_day":
+        require(all(binding.term_columns[t].casefold() != binding.day_column.casefold() for t in fact.grain_terms),
+                "moved_day_revision", "跨日修订的实体键不得包含业务日列或其别名。")
+
+
 def _validate_request(graph, request):
     require(not graph.scalar_only, "workflow_required", "纯标量发布需由固定工作流执行。")
     require(not any(f.op == "metric_ref" for f in graph.formulas.values()),
@@ -135,13 +145,15 @@ def _validate_request(graph, request):
             set(request.groups) <= graph.glossary.terms.keys(), "unknown_role", "分组字段未登记或重复。")
     require(not request.display or all(f.dimension in request.groups for f in request.display.filters),
             "display_role", "展示条件必须使用已分组的维度。")
-    if request.scope_filters:
-        for leaf in request.scope_filters.leaves():
-            require(leaf.term_id in graph.glossary.terms, "unknown_term", "查询条件引用了未登记的字段。")
-            try:
-                _validate_literal_domain(leaf, graph.glossary.terms[leaf.term_id])
-            except ValueError:
-                raise Refusal("predicate_type", "查询条件与业务字段类型不一致。") from None
+    validate_predicate(request.scope_filters, graph.glossary)
+    validate_predicate(graph.evaluation_scope.population, graph.glossary)
+    for fid in sorted(graph.facts):
+        validate_predicate(graph.facts[fid].population, graph.glossary)
+    for oid in sorted(graph.operands):
+        validate_predicate(graph.operands[oid].where, graph.glossary)
+    for layer in graph.rule_layers:
+        validate_predicate(layer.applies_to, graph.glossary)
+        validate_predicate(layer.predicate, graph.glossary)
     if request.as_of:
         require(request.as_of.utcoffset() is not None and all(b.known_at_column for b in graph.binding.facts.values()),
                 "unsupported_as_of", "知识时点须带偏移且每个事实均有知识时点列。")
@@ -169,7 +181,7 @@ def _lower(graph, request, period, schedules, release_fingerprint, side):
     # The frozen roster contract has one column per business key. An increment
     # has a further revision coordinate that such a roster cannot attest.
     roster_facts = {r.fact_id for r in graph.assurance.effective_rosters()}
-    for fid, fact in graph.facts.items():
+    for fid, fact in sorted(graph.facts.items()):
         if fact.revision_mode == "increments":
             require(target != "L3" and fid not in roster_facts, "roster_grain",
                     "增量事实必须同时核对修订序列，单粒度清单不能证明 L3。")
@@ -181,20 +193,22 @@ def _lower(graph, request, period, schedules, release_fingerprint, side):
         return node.node_id
 
     aggregates = []
-    for index, (fid, fact) in enumerate(graph.facts.items()):
+    # Formula inputs have a semantic order (e.g. numerator before denominator).
+    # Use that traversal for accumulators and stable identifiers for maps.
+    operands = [graph.operands[k] for k in graph.topological_order() if k in graph.operands]
+    for index, (fid, fact) in enumerate(sorted(graph.facts.items())):
         binding = graph.binding.facts[fid]
-        require(binding.term_columns.get(fact.day_term) == binding.day_column and
-                set(fact.grain_terms) <= binding.term_columns.keys(),
-                "fact_identity", "日期和粒度键必须直接绑定事实表。")
+        validate_grain(fact, binding)
         rules = schedules[fid]
         population = _conjunction(*_fixed_population(graph, fact, rules), request.scope_filters)
         terms = {fact.day_term, *fact.grain_terms, *request.groups}
         if population:
             terms.update(population.referenced_terms())
         accumulators = []
-        for oid, op in graph.operands.items():
+        for op in operands:
             if op.fact_id != fid:
                 continue
+            oid = op.operand_id
             if op.measure_term:
                 terms.add(op.measure_term)
             condition = _conjunction(op.where, rules[oid].lowered_predicate if oid in rules else None)
@@ -210,7 +224,7 @@ def _lower(graph, request, period, schedules, release_fingerprint, side):
                                table=binding.table, snapshot_id=binding.snapshot_id, period=period,
                                as_of=request.as_of, projected_terms=sorted(terms & binding.term_columns.keys())))
         bound = set(binding.term_columns)
-        edges = [e for e in graph.binding.relations.values()
+        edges = [e for _, e in sorted(graph.binding.relations.items())
                  if e.from_fact == fid and terms & e.exposed_terms.keys()]
         # Once a lookup is local, the entire join chain uses the same per-row
         # proof path. Preserve the single SQL statement for plain static joins.

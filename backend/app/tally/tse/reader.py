@@ -277,6 +277,7 @@ class V2Dispatch:
         self.query_budget = query_budget
         self.reads = []
         self.raw_counts = {}
+        self.proof_inputs = {}
         self.fact_id = None
         self.meter = meter
         self.open_cursors = 0

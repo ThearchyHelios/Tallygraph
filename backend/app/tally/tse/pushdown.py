@@ -15,8 +15,9 @@ from ..tsm.binding import Table
 from ..v2_contracts import (
     CompiledStatement, DefinitionGraph, LogicalPlan, PhysicalPlan, PushdownDecision, RuleCompiler, TypedParam,
 )
-from .calendar import cut, instant_key
-from .planner_v2 import Branch, branches, verified_dispatch
+from .calendar import cut, instant_key, native_boundary
+from .facts import UNKNOWN_MEMBER
+from .planner_v2 import Branch, branches, validate_grain, verified_dispatch
 from .planning import v2_source_requirements
 from .projection import boolean_encoding, integer_type, storage
 
@@ -114,9 +115,7 @@ class SQL:
         at = as_of.astimezone(UTC)
         if self.dialect == "sqlite":
             return func("TG_KNOWN", known) <= self.bind(instant_key(at, calendar), "timestamp")
-        if self.dialect != "postgres" or physical and not (
-                "WITH TIME ZONE" in physical.upper() or physical.upper().startswith("TIMESTAMPTZ")):
-            at = at.replace(tzinfo=None)
+        at = native_boundary(at, calendar, self.dialect, physical)
         return known <= self.bind(at.isoformat(), "timestamp")
 
     def true_only(self, expression):
@@ -234,8 +233,18 @@ class FactSQL(SQL):
         return boolean_encoding(self.binding.physical_types.get(column))
 
     def revision_keys(self):
+        validate_grain(self.fact, self.binding)
         day = [self.fields[self.fact.day_term]] if self.fact.moved_day_policy == "day_scoped" else []
         return [*day, *self.grain_keys()]
+
+    def invalid_revision(self, revision):
+        if self.dialect == "sqlite":
+            # SQLite integer affinity still permits mixed runtime storage.
+            return func("TYPEOF", revision).neq(self.bind("integer"))
+        if self.dialect == "postgres":
+            specials = [self.bind(v) for v in ("NaN", "Infinity", "-Infinity", "infinity", "-infinity")]
+            return sql.or_(revision.is_(sql.Null()), sql.In(this=sql.cast(revision, "TEXT"), expressions=specials))
+        return revision.is_(sql.Null())
 
     def visibility(self):
         scan = self.branch.scan
@@ -246,6 +255,7 @@ class FactSQL(SQL):
         return [self.visible(known, scan.as_of, self.graph.binding.calendar, self.control_types.get(known, ""))]
 
     def moved_day_query(self):
+        validate_grain(self.fact, self.binding)
         # Group the entire visible history by entity *without* a period
         # restriction. Even a move across either endpoint invalidates the key.
         day = self.fields[self.fact.day_term]
@@ -331,6 +341,13 @@ class FactSQL(SQL):
 
         return violations(numeric), violations(flags)
 
+    def reserved_count(self):
+        """Only the grouping layer can introduce the missing-member token."""
+        terms = set(self.detail_terms()) | set(self.fact.grain_terms)
+        tests = [self.text(self.fields[t]).eq(self.bind(UNKNOWN_MEMBER)) for t in sorted(terms & self.fields.keys())
+                 if self.graph.glossary.terms[t].value_kind in {"identity", "code", "text"}]
+        return sql.Count(this=choose(sql.or_(*tests), self.bind(1))) if tests else self.bind(0)
+
     def predicate(self, expr):
         if expr.op == "not":
             return negate(self.predicate(expr.children[0]))
@@ -403,9 +420,9 @@ class FactSQL(SQL):
             if self.fact.moved_day_policy == "day_scoped":
                 where.append(gate)
             revision = self.col(binding.revision_column)
-            # Keep malformed NULL ordinals visible to the conflict check.
+            # Keep malformed ordinals visible to the conflict check.
             # MySQL's emulated NULLS FIRST would inject unbound 1/0 literals.
-            missing = choose(revision.is_(sql.Null()), self.bind(1), self.bind(0))
+            missing = choose(self.invalid_revision(revision), self.bind(1), self.bind(0))
             rank = sql.Window(this=sql.DenseRank(), partition_by=self.revision_keys(),
                               order=sql.Order(expressions=[missing.desc(), revision.desc()]))
             projected = {binding.term_columns[t] for t in scan.projected_terms}
@@ -430,7 +447,19 @@ class FactSQL(SQL):
         query = sql.select().from_(source)
         if joins:
             for alias, edge in self.edges:
-                condition = sql.and_(*(self.col(a).eq(self.col(b, alias)) for a, b in edge.join_keys))
+                tests = []
+                for a, b in edge.join_keys:
+                    left, right = self.col(a), self.col(b, alias)
+                    # Live metadata verifies both sides have the same family.
+                    # Text equality must not inherit NOCASE or accent folding.
+                    kind = self.control_types.get(a)
+                    if self.dialect == "sqlite":
+                        # SQLite affinity permits text even in numeric columns.
+                        left = sql.Collate(this=left, expression=sql.to_identifier("BINARY", quoted=True))
+                    elif not kind or storage(kind) == "text":
+                        left, right = self.text(left), self.text(right)
+                    tests.append(left.eq(right))
+                condition = sql.and_(*tests)
                 query = query.join(self.table(edge.to_table, alias), on=condition, join_type="LEFT")
         return query.where(*where) if where else query
 
@@ -609,7 +638,7 @@ def lower_verified_plan(graph, logical, builders, source_pins, actor_domain, for
     pushed = [nid for statement in statements for nid in statement.node_ids]
     decision = PushdownDecision(
         engine=("python_exact_ref" if force_reference_engine else "hybrid_streaming") if reason else "sql_pushdown",
-        dialect=dialect, pushed_node_ids=pushed, local_node_ids=[n for n in logical.nodes if n not in pushed],
+        dialect=dialect, pushed_node_ids=pushed, local_node_ids=sorted(logical.nodes.keys() - set(pushed)),
         fallback_reason=reason, row_limit_mode="streaming_batched" if reason else "unbounded_pushdown",
         sql_three_valued_guard=True,
     )

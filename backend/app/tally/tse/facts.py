@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 from fractions import Fraction
 from itertools import pairwise
 from typing import Any, Iterable
@@ -12,7 +12,9 @@ from ..contracts import Constraint, Json, Refusal, digest, number, require
 from ..tsm.binding import Calendar, FactBinding, Predicate, Role
 from ..tsm.model import Fact, ModelRevision
 from ..tsm import predicates as pred
-from .calendar import business_day, cut, instant, instant_key, locate, shift
+from .calendar import business_day, cut, instant, instant_key, locate, native_key, shift
+
+UNKNOWN_MEMBER = "__unknown__"
 
 
 def accepts(value: Any, predicate: Predicate) -> bool:
@@ -148,6 +150,7 @@ def normalized_value(value, kind, numeric):
 
     if value is None:
         return None
+    require(value != UNKNOWN_MEMBER, "reserved_member", "来源成员与缺失成员保留值冲突。")
     if kind == "number":
         return ingest_numeric(value, numeric)
     pred.reject_float(value)
@@ -178,10 +181,10 @@ def _join_key(values):
 class TemporalLookup:
     """Index one pinned role. Only dimension winners are retained, never fact rows."""
 
-    def __init__(self, graph, node, period, types):
+    def __init__(self, graph, node, period, types, dialect):
         self.edge = edge = graph.binding.relations[node.edge_id]
         self.calendar = graph.binding.calendar
-        self.node, self.types = node, types
+        self.node, self.types, self.dialect = node, types, dialect
         self.interval = edge.temporal_mode == "scd2_interval" or (
             edge.temporal_mode == "as_of" and edge.valid_from_col is not None)
         self.anchor = None
@@ -192,13 +195,8 @@ class TemporalLookup:
         self.intervals = defaultdict(list)
         self.rows = self.unmatched = 0
 
-    def _instant(self, value, column, *, knowledge=False):
-        # Native MySQL TIMESTAMP is returned without an offset in the verified
-        # UTC session. Native knowledge timestamps likewise bind UTC.
-        if isinstance(value, datetime) and value.tzinfo is None and (
-                knowledge or self.types[column].upper().startswith("TIMESTAMP")):
-            value = value.replace(tzinfo=UTC)
-        return instant_key(value, self.calendar, offset=knowledge)
+    def _instant(self, value, column):
+        return native_key(value, self.calendar, self.dialect, self.types[column])
 
     def _boundary(self, row, column):
         if self.edge.valid_time_kind == "timestamp":
@@ -218,11 +216,15 @@ class TemporalLookup:
             start = self._boundary(row, edge.valid_from_col) if self.interval else date.min
             rank = 0
             if edge.revision_col:
-                require(row[edge.revision_col] is not None, "revision_conflict", "关联修订号缺失。")
-                pred.reject_float(row[edge.revision_col])
-                rank = number(row[edge.revision_col])
+                revision = row[edge.revision_col]
+                require(revision is not None, "revision_conflict", "关联修订号缺失。")
+                pred.reject_float(revision)
+                if isinstance(revision, datetime):
+                    rank = self._instant(revision, edge.revision_col)
+                else:
+                    rank = revision if type(revision) is date else number(revision)
             elif edge.known_at_col:
-                rank = self._instant(row[edge.known_at_col], edge.known_at_col, knowledge=True)
+                rank = self._instant(row[edge.known_at_col], edge.known_at_col)
             previous = winners.get((key, start))
             if previous is None or rank > previous[0]:
                 winners[key, start] = (rank, row, False)
