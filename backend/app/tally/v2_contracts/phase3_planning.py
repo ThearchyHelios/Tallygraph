@@ -904,11 +904,173 @@ class CompositeExecutionResultV3(Contract):
                 raise ValueError(f"{label} 的 latest 终态时间标记必须为非空 ISO 字符串。")
             s = raw.strip()
             if "T" in s or " " in s:
-                return ("dt", _parse_strict_tz_datetime(s, label).astimezone(UTC))
+                dt_val = _parse_strict_tz_datetime(s, label).astimezone(UTC)
+                p_start_utc = _calendar_cut_utc(closure.period.start, closure.calendar)
+                if not (p_start_utc <= dt_val < boundary_utc):
+                    raise ValueError(f"{label} 的 latest 终态时间 {s} 超出请求期间范围。")
+                return ("dt", dt_val)
             try:
-                return ("date", date.fromisoformat(s))
+                d_val = date.fromisoformat(s)
             except ValueError as exc:
                 raise ValueError(f"{label} 的 latest 终态日期格式非法：{exc}") from None
+            if not (closure.period.start <= d_val < closure.period.end):
+                raise ValueError(f"{label} 的 latest 终态日期 {s} 超出请求期间 [{closure.period.start}, {closure.period.end})。")
+            return ("date", d_val)
+
+        def _distinct_group_key(val: Any, value_kind: str, label: str) -> tuple[str, Any]:
+            if val is None:
+                if value_kind == "number":
+                    return ("number", "0")
+                if value_kind == "boolean":
+                    return ("boolean", False)
+                return ("null_zero", 0)
+            if value_kind == "number":
+                return ("number", exact(_safe_number(val, label)))
+            if value_kind == "boolean":
+                if type(val) is bool:
+                    return ("boolean", val)
+                if isinstance(val, str) and val.strip().casefold() in {"true", "false"}:
+                    return ("boolean", val.strip().casefold() == "true")
+            return (type(val).__name__, val)
+
+        def _operand_filter_sig(target_g: DefinitionGraph, oid: str, rule_scheds: Any) -> tuple[str, str, str]:
+            op = target_g.operands[oid]
+            w_sig = digest(op.where.wire()) if op.where is not None else ""
+            rs_sig = ""
+            if isinstance(rule_scheds, dict):
+                f_sc = rule_scheds.get(op.fact_id)
+                if isinstance(f_sc, dict) and oid in f_sc:
+                    rs_sig = digest(f_sc[oid])
+            return (op.fact_id, w_sig, rs_sig)
+
+        def _operand_is_unfiltered(target_g: DefinitionGraph, oid: str, rule_scheds: Any) -> bool:
+            op = target_g.operands[oid]
+            if op.where is not None:
+                return False
+            if isinstance(rule_scheds, dict):
+                f_sc = rule_scheds.get(op.fact_id)
+                if isinstance(f_sc, dict) and isinstance(f_sc.get(oid), dict):
+                    if any(
+                        isinstance(sl, dict) and sl.get("effective_predicate") is not None
+                        for sl in (f_sc[oid].get("slices") or [])
+                    ):
+                        return False
+            return True
+
+        def _verify_cross_operand_states(
+            target_g: DefinitionGraph,
+            cell_vals: dict[str, Fraction],
+            cell_sup: dict[str, int] | None,
+            cell_q: dict[str, int],
+            cell_v: dict[str, int],
+            rule_scheds: Any,
+            label: str,
+        ) -> None:
+            # 1. Derive implied qualified/valid counts from COUNT operands and unfiltered support.
+            eff_q: dict[tuple[str, str, str], int] = {}
+            eff_v: dict[tuple[str, str, str, str], int] = {}
+            for oid, op in target_g.operands.items():
+                fsig = _operand_filter_sig(target_g, oid, rule_scheds)
+                msig = (*fsig, op.measure_term or "")
+                sup = cell_sup.get(op.fact_id) if isinstance(cell_sup, dict) else None
+                val = cell_vals[oid]
+                q_cands: list[int] = []
+                v_cands: list[int] = []
+                if oid in cell_q:
+                    q_cands.append(cell_q[oid])
+                if oid in cell_v:
+                    v_cands.append(cell_v[oid])
+                if _operand_is_unfiltered(target_g, oid, rule_scheds) and type(sup) is int:
+                    q_cands.append(sup)
+                if op.op == "count":
+                    if val.denominator != 1 or val < 0:
+                        raise ValueError(f"{label} 操作数 {oid}（count）值必须为非负整数。")
+                    ival = int(val)
+                    if not op.measure_term or op.missing in {"zero", "reject"}:
+                        q_cands.append(ival)
+                    if op.measure_term and op.missing in {"skip", "reject"}:
+                        v_cands.append(ival)
+                if op.missing == "reject":
+                    if q_cands and v_cands and q_cands[0] != v_cands[0]:
+                        raise ValueError(f"{label} 操作数 {oid}（missing=reject）的 qualified 与 valid 必须一致。")
+                    merged = q_cands or v_cands
+                    if merged:
+                        q_cands.extend(merged)
+                        v_cands.extend(merged)
+                if q_cands:
+                    if len(set(q_cands)) > 1:
+                        raise ValueError(f"{label} 操作数 {oid} 的 qualified 计数与支持数或 COUNT 冲突。")
+                    q0 = q_cands[0]
+                    if fsig in eff_q and eff_q[fsig] != q0:
+                        raise ValueError(f"{label} 同过滤条件操作数 {oid} 的 qualified 计数与其他操作数冲突。")
+                    eff_q[fsig] = q0
+                if v_cands and op.measure_term:
+                    if len(set(v_cands)) > 1:
+                        raise ValueError(f"{label} 操作数 {oid} 的 valid 计数与 COUNT 或缺失策略冲突。")
+                    v0 = v_cands[0]
+                    if msig in eff_v and eff_v[msig] != v0:
+                        raise ValueError(f"{label} 同过滤同度量操作数 {oid} 的 valid 计数与其他操作数冲突。")
+                    eff_v[msig] = v0
+
+            # 2. Cross-check every operand against derived qualified/valid, SUM/AVG identity, and MIN/MAX bounds.
+            by_measure: dict[tuple[str, str, str, str], list[str]] = {}
+            for oid, op in target_g.operands.items():
+                fsig = _operand_filter_sig(target_g, oid, rule_scheds)
+                msig = (*fsig, op.measure_term or "")
+                if op.measure_term:
+                    by_measure.setdefault(msig, []).append(oid)
+                q_val = eff_q.get(fsig)
+                v_val = eff_v.get(msig) if op.measure_term else q_val
+                if q_val is not None and v_val is not None and v_val > q_val:
+                    raise ValueError(f"{label} 操作数 {oid} 的 valid（{v_val}）超过 qualified（{q_val}）。")
+                if oid in cell_q and q_val is not None and cell_q[oid] != q_val:
+                    raise ValueError(f"{label} 操作数 {oid} 的 reduction_states.qualified 与同条件计数不一致。")
+                if oid in cell_v and v_val is not None and cell_v[oid] != v_val:
+                    raise ValueError(f"{label} 操作数 {oid} 的 reduction_states.valid 与同条件计数不一致。")
+                if op.op == "distinct":
+                    d_lim = v_val if op.missing == "skip" else q_val
+                    if d_lim is not None and cell_vals[oid] > d_lim:
+                        raise ValueError(f"{label} 操作数 {oid}（distinct）基数超过有效计入行数 {d_lim}。")
+
+            for msig, oids in by_measure.items():
+                fsig = msig[:3]
+                q_val = eff_q.get(fsig)
+                v_val = eff_v.get(msig)
+                sums = [oid for oid in oids if target_g.operands[oid].op == "sum"]
+                avgs = [oid for oid in oids if target_g.operands[oid].op == "avg"]
+                mins = [oid for oid in oids if target_g.operands[oid].op == "min"]
+                maxs = [oid for oid in oids if target_g.operands[oid].op == "max"]
+                lats = [oid for oid in oids if target_g.operands[oid].op == "latest"]
+                if len(sums) > 1:
+                    s0 = cell_vals[sums[0]]
+                    if any(exact(cell_vals[s]) != exact(s0) for s in sums[1:]):
+                        raise ValueError(f"{label} 同过滤同度量 SUM 操作数结果冲突。")
+                for a_oid in avgs:
+                    a_op = target_g.operands[a_oid]
+                    a_denom = (
+                        cell_v.get(a_oid, v_val) if a_op.missing == "skip" else cell_q.get(a_oid, q_val)
+                    )
+                    if sums and a_denom is not None:
+                        if a_denom <= 0:
+                            raise ValueError(f"{label} 操作数 {a_oid}（avg）有效分母必须为正。")
+                        if exact(_safe_number(cell_vals[a_oid] * a_denom, f"{label}.{a_oid}.sum")) != exact(cell_vals[sums[0]]):
+                            raise ValueError(f"{label} 操作数 {a_oid}（avg × 有效计数）与同条件 SUM 不一致。")
+                for lo_oid in mins:
+                    lo_op = target_g.operands[lo_oid]
+                    for hi_oid in maxs:
+                        hi_op = target_g.operands[hi_oid]
+                        if lo_op.missing == hi_op.missing and cell_vals[lo_oid] > cell_vals[hi_oid]:
+                            raise ValueError(f"{label} 同条件 MIN（{lo_oid}）大于 MAX（{hi_oid}）。")
+                    for mid_oid in (*avgs, *lats):
+                        mid_op = target_g.operands[mid_oid]
+                        if lo_op.missing == mid_op.missing and cell_vals[mid_oid] < cell_vals[lo_oid]:
+                            raise ValueError(f"{label} 同条件 {mid_oid} 小于 MIN（{lo_oid}）。")
+                for hi_oid in maxs:
+                    hi_op = target_g.operands[hi_oid]
+                    for mid_oid in (*avgs, *lats):
+                        mid_op = target_g.operands[mid_oid]
+                        if hi_op.missing == mid_op.missing and cell_vals[mid_oid] > cell_vals[hi_oid]:
+                            raise ValueError(f"{label} 同条件 {mid_oid} 大于 MAX（{hi_oid}）。")
 
         def _verify_grouped_operand_reconciliation(
             target_g: DefinitionGraph, target_res: ExecutionResultV2, label: str
@@ -924,9 +1086,16 @@ class CompositeExecutionResultV3(Contract):
             if red_states is not None:
                 if not isinstance(red_states, dict) or not set(red_states) <= set(target_g.operands):
                     raise ValueError(f"{label} 的 reduction_states 格式或操作数键集非法。")
+            rule_scheds = tmat.get("rule_schedules") if isinstance(tmat.get("rule_schedules"), dict) else None
+            parent_sup_map = tmat.get("parent_support") if isinstance(tmat.get("parent_support"), dict) else None
+            parent_vals = {
+                oid: _safe_number(target_res.parent_operands[oid], f"{label}.{oid}")
+                for oid in sorted(target_g.operands)
+            }
             if not p_groups:
+                p_q_map: dict[str, int] = {}
+                p_v_map: dict[str, int] = {}
                 if isinstance(red_states, dict):
-                    parent_sup_map = tmat.get("parent_support") if isinstance(tmat.get("parent_support"), dict) else None
                     for oid, st in red_states.items():
                         op = target_g.operands[oid]
                         if not isinstance(st, dict) or not isinstance(st.get("parent"), dict) or st.get("groups", []) != []:
@@ -939,21 +1108,30 @@ class CompositeExecutionResultV3(Contract):
                             raise ValueError(f"{label} 操作数 {oid} 的父级 qualified 大于 parent_support。")
                         if op.op == "latest":
                             _parse_latest_at_key(st["parent"].get("at"), f"{label}.{oid}.parent.at")
+                        p_q_map[oid] = pq
+                        p_v_map[oid] = pv
+                _verify_cross_operand_states(target_g, parent_vals, parent_sup_map, p_q_map, p_v_map, rule_scheds, label)
                 return
             parts = target_res.full_partitions
-            parent_sup_map = tmat.get("parent_support") if isinstance(tmat.get("parent_support"), dict) else None
             if not parts:
                 for oid, op in target_g.operands.items():
-                    pv = _safe_number(target_res.parent_operands[oid], f"{label}.{oid}")
+                    pv = parent_vals[oid]
                     if op.op in {"sum", "count", "distinct"}:
                         if pv != 0:
                             raise ValueError(f"{label} 分区为空但 {oid} 父操作数非零（{pv}）。")
                     else:
                         raise ValueError(f"{label} 分区为空，聚合操作数 {oid}（{op.op}）不可能存在已证父值。")
                 return
+            parent_q_map: dict[str, int] = {}
+            parent_v_map: dict[str, int] = {}
+            group_q_maps: list[dict[str, int]] = [{} for _ in parts]
+            group_v_maps: list[dict[str, int]] = [{} for _ in parts]
+            group_val_maps: list[dict[str, Fraction]] = [{} for _ in parts]
             for oid, op in target_g.operands.items():
-                parent_val = _safe_number(target_res.parent_operands[oid], f"{label}.{oid}")
+                parent_val = parent_vals[oid]
                 part_vals = [_safe_number(row["operands"][oid], f"{label}.part.{oid}") for row in parts]
+                for idx, pv in enumerate(part_vals):
+                    group_val_maps[idx][oid] = pv
                 part_sups = [
                     row["support"].get(op.fact_id) if isinstance(row.get("support"), dict) else None
                     for row in parts
@@ -988,8 +1166,12 @@ class CompositeExecutionResultV3(Contract):
                             raise ValueError(f"{label} 操作数 {oid} 的分组 qualified 大于分区 support。")
                         g_qs.append(gq)
                         g_vs.append(gv)
+                        group_q_maps[idx][oid] = gq
+                        group_v_maps[idx][oid] = gv
                     if sum(g_qs) != p_q or sum(g_vs) != p_v:
                         raise ValueError(f"{label} 操作数 {oid} 的分组 reduction_states 计入数与父级不守恒。")
+                    parent_q_map[oid] = p_q
+                    parent_v_map[oid] = p_v
                 if op.op in {"sum", "count"}:
                     p_sum = sum(part_vals, Fraction())
                     if exact(_safe_number(p_sum, f"{label}.part_sum.{oid}")) != exact(parent_val):
@@ -1016,11 +1198,35 @@ class CompositeExecutionResultV3(Contract):
                 elif op.op == "latest":
                     if not any(exact(pv) == exact(parent_val) for pv in part_vals):
                         raise ValueError(f"{label} 的分组 {oid}（latest）父操作数不属于任何分组成员值。")
+                    day_t = target_g.facts[op.fact_id].day_term
+                    day_grouped = day_t in p_groups
+                    g_group_days: list[date] = []
+                    if day_grouped:
+                        for idx, row in enumerate(parts):
+                            raw_d = row["groups"][day_t] if isinstance(row.get("groups"), dict) else None
+                            if type(raw_d) is not str:
+                                raise ValueError(f"{label} 分区行[{idx}] 业务日键 {day_t} 必须为 ISO 日期字符串。")
+                            try:
+                                d_parsed = date.fromisoformat(raw_d)
+                            except ValueError as exc:
+                                raise ValueError(f"{label} 分区行[{idx}] 业务日键 {day_t} 格式非法：{exc}") from None
+                            g_group_days.append(d_parsed)
+                        max_g_day = max(g_group_days)
+                        if any(
+                            exact(pv) != exact(parent_val)
+                            for pv, gd in zip(part_vals, g_group_days, strict=True)
+                            if gd == max_g_day
+                        ):
+                            raise ValueError(f"{label} 按业务日分组的 {oid}（latest）最新业务日存在与父级不一致的值。")
                     if p_st is not None and g_sts is not None:
                         p_at = _parse_latest_at_key(p_st.get("at"), f"{label}.{oid}.parent.at")
                         g_ats = [_parse_latest_at_key(gs.get("at"), f"{label}.{oid}.group[{i}].at") for i, gs in enumerate(g_sts)]
                         if any(ga[0] != p_at[0] for ga in g_ats):
                             raise ValueError(f"{label} 的分组 {oid}（latest）终态时间类型与父级不一致。")
+                        if day_grouped:
+                            for idx, (ga, gd) in enumerate(zip(g_ats, g_group_days, strict=True)):
+                                if ga[0] != "date" or ga[1] != gd:
+                                    raise ValueError(f"{label} 按业务日分组的 {oid}（latest）分组[{idx}] 终态日期与分组键不一致。")
                         max_at = max(ga[1] for ga in g_ats)
                         if p_at[1] != max_at:
                             raise ValueError(f"{label} 的分组 {oid}（latest）父级终态时间与分组最大时间不一致。")
@@ -1041,6 +1247,32 @@ class CompositeExecutionResultV3(Contract):
                         g_denoms = [gv if op.missing == "skip" else gq for gq, gv in zip(g_qs, g_vs, strict=True)]
                         if parent_val > p_denom or any(pv > gd for pv, gd in zip(part_vals, g_denoms, strict=True)):
                             raise ValueError(f"{label} 的分组 {oid}（distinct）基数超过有效计入行数。")
+                    if op.measure_term and op.measure_term in p_groups:
+                        m_kind = target_g.glossary.terms[op.measure_term].value_kind
+                        active_keys: set[tuple[str, Any]] = set()
+                        for idx, (row, pv) in enumerate(zip(parts, part_vals, strict=True)):
+                            if pv not in (Fraction(0), Fraction(1)):
+                                raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 distinct 分组[{idx}] 基数只能为 0 或 1。")
+                            gval = row["groups"][op.measure_term] if isinstance(row.get("groups"), dict) else None
+                            if g_qs is not None and g_vs is not None:
+                                g_denom = g_vs[idx] if op.missing == "skip" else g_qs[idx]
+                                if (g_denom > 0 and pv != 1) or (g_denom == 0 and pv != 0):
+                                    raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 distinct 分组[{idx}] 基数与有效行数冲突。")
+                            if pv == 1:
+                                if gval is None and op.missing == "skip":
+                                    raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 distinct(skip) 空值分组不得计入基数 1。")
+                                active_keys.add(_distinct_group_key(gval, m_kind, f"{label}.part[{idx}].{op.measure_term}"))
+                        if int(parent_val) != len(active_keys):
+                            raise ValueError(
+                                f"{label} 按度量键 {op.measure_term} 分组的 distinct 父基数（{int(parent_val)}）"
+                                f"与可见有效分组成员去重数（{len(active_keys)}）不一致。"
+                            )
+            _verify_cross_operand_states(target_g, parent_vals, parent_sup_map, parent_q_map, parent_v_map, rule_scheds, label)
+            for idx, row in enumerate(parts):
+                row_sup = row.get("support") if isinstance(row.get("support"), dict) else None
+                _verify_cross_operand_states(
+                    target_g, group_val_maps[idx], row_sup, group_q_maps[idx], group_v_maps[idx], rule_scheds, f"{label}.part[{idx}]"
+                )
 
         def _verify_fact_backed_tse(
             target_rid: str,
