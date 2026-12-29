@@ -1399,6 +1399,113 @@ async def test_phase3_0_17_authoritative_tse_parity_conflicts_budget_sametable_a
             watermark_closure=cl_ht, hybrid_local_results={hyb_tot.release_id: loc_ht_res},
         )
 
+    # 14. R1 9075c113: filtered positive-domain sum with 0 qualifying rows gives 0+20=20 (not null!),
+    #     and zero-denominator ratio rows require explicit "value": None (rejecting omitted "value" key)!
+    g_pos0 = g_same.model_copy(update={
+        "object_id": "pos_zero_sum",
+        "operands": {
+            "oa": g_same.operands["oa"].model_copy(update={
+                "domain": "positive",
+                "where": PredicateExpr(op="leaf", leaf=PredicateLeaf(term_id="amt", op="gt", values=["30"])),
+            }),
+            "ob": g_same.operands["ob"].model_copy(update={"domain": "positive"}),
+        },
+    })
+    rel_pos0 = ReleaseWrapperV2(release_id="rel_pos0", space_id="workspace", version=1, definition=g_pos0, fingerprint=digest(g_pos0.wire()))
+    pg_pos0 = pg_grp.model_copy(update={
+        "object_id": "pos0_p",
+        "formulas": {"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_pos0.release_id, object_id="pos_zero_sum", version=1, fingerprint=rel_pos0.fingerprint))},
+    })
+    p_pos0 = ReleaseWrapperV2(release_id="rel_pos0_p", space_id="workspace", version=1, definition=pg_pos0, fingerprint=digest(pg_pos0.wire()))
+    dag_pos0 = MetricDagBundle(parent_release=p_pos0, resolved_releases={rel_pos0.release_id: rel_pos0}, topological_releases=[rel_pos0.release_id], dependency_digest=_metric_dag_digest(p_pos0, {rel_pos0.release_id: rel_pos0}, [rel_pos0.release_id]))
+    for force_ref in (False, True):
+        res_pos0 = await exe.run(
+            g_pos0,
+            ExecutionRequestV2(release_id=rel_pos0.release_id, purpose="explore", period=period, groups=["eid"], requested_assurance="L2"),
+            release_fingerprint=rel_pos0.fingerprint, force_reference_engine=force_ref,
+        )
+        # a1 has oa=0 (filtered positive sum, 0 rows > 30) + ob=20 -> value="20"; a2 has oa=40 + ob=40 -> value="80"
+        dep_pos0 = dep_same.model_copy(update={
+            "release_id": rel_pos0.release_id, "object_id": "pos_zero_sum",
+            "release_fingerprint": rel_pos0.fingerprint, "graph_fingerprint": digest(g_pos0.wire()),
+            "referenced_nodes": [f"{p_pos0.release_id}:c"], "parent_total": res_pos0.parent_total,
+        })
+        cl_pos0 = cl_same.model_copy(update={"parent_release_id": p_pos0.release_id, "parent_fingerprint": p_pos0.fingerprint, "dependencies": [dep_pos0]})
+        pr_pos0 = ExecutionResultV2(
+            plan_id="p" * 32, parent_total="100", parent_operands={},
+            full_partitions=[
+                {"eid": "a1", "groups": {"eid": "a1"}, "members": ["a1"], "value": "20"},
+                {"eid": "a2", "groups": {"eid": "a2"}, "members": ["a2"], "value": "80"},
+            ],
+            assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+            replay_material={
+                "release_id": p_pos0.release_id, "release_fingerprint": p_pos0.fingerprint,
+                "graph_fingerprint": digest(pg_pos0.wire()), "period": period.wire(),
+                "actor_domain": res_pos0.replay_material["actor_domain"], "groups": ["eid"],
+                "side": "target", "purpose": "explore", "scope_filters": None,
+                "source_pins": res_pos0.replay_material["source_pins"],
+                "metric_ref_values": {"c": "100"},
+            },
+        )
+        assert CompositeExecutionResultV3(dag=dag_pos0, parent_result=pr_pos0, child_results={rel_pos0.release_id: res_pos0}, watermark_closure=cl_pos0).parent_result.parent_total == "100"
+
+    # Zero-denominator ratio (ob / oa where a1 has oa=0 -> value=None): explicit "value": None passes, omitted "value" key MUST FAIL!
+    g_ratio0 = g_pos0.model_copy(update={
+        "object_id": "pos_zero_ratio", "unit": "",
+        "formulas": {"r": FormulaNode(node_id="r", label="比", op="divide", inputs=["ob", "oa"], unit="")},
+        "output": "r",
+    })
+    rel_r0 = ReleaseWrapperV2(release_id="rel_r0", space_id="workspace", version=1, definition=g_ratio0, fingerprint=digest(g_ratio0.wire()))
+    pg_r0 = pg_grp.model_copy(update={
+        "object_id": "r0_p", "unit": "",
+        "formulas": {"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_r0.release_id, object_id="pos_zero_ratio", version=1, fingerprint=rel_r0.fingerprint))},
+    })
+    p_r0 = ReleaseWrapperV2(release_id="rel_r0_p", space_id="workspace", version=1, definition=pg_r0, fingerprint=digest(pg_r0.wire()))
+    dag_r0 = MetricDagBundle(parent_release=p_r0, resolved_releases={rel_r0.release_id: rel_r0}, topological_releases=[rel_r0.release_id], dependency_digest=_metric_dag_digest(p_r0, {rel_r0.release_id: rel_r0}, [rel_r0.release_id]))
+    res_r0 = await exe.run(
+        g_ratio0,
+        ExecutionRequestV2(release_id=rel_r0.release_id, purpose="explore", period=period, groups=["eid"], requested_assurance="L2"),
+        release_fingerprint=rel_r0.fingerprint,
+    )
+    dep_r0 = dep_same.model_copy(update={
+        "release_id": rel_r0.release_id, "object_id": "pos_zero_ratio", "unit": "",
+        "release_fingerprint": rel_r0.fingerprint, "graph_fingerprint": digest(g_ratio0.wire()),
+        "referenced_nodes": [f"{p_r0.release_id}:c"], "parent_total": res_r0.parent_total,
+    })
+    cl_r0 = cl_same.model_copy(update={"parent_release_id": p_r0.release_id, "parent_fingerprint": p_r0.fingerprint, "dependencies": [dep_r0]})
+    pr_r0 = ExecutionResultV2(
+        plan_id="p" * 32, parent_total=res_r0.parent_total, parent_operands={},
+        full_partitions=[
+            {"eid": "a1", "groups": {"eid": "a1"}, "members": ["a1"], "value": None},
+            {"eid": "a2", "groups": {"eid": "a2"}, "members": ["a2"], "value": "1"},
+        ],
+        assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+        replay_material={
+            "release_id": p_r0.release_id, "release_fingerprint": p_r0.fingerprint,
+            "graph_fingerprint": digest(pg_r0.wire()), "period": period.wire(),
+            "actor_domain": res_r0.replay_material["actor_domain"], "groups": ["eid"],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": res_r0.replay_material["source_pins"],
+            "metric_ref_values": {"c": res_r0.parent_total},
+        },
+    )
+    assert CompositeExecutionResultV3(dag=dag_r0, parent_result=pr_r0, child_results={rel_r0.release_id: res_r0}, watermark_closure=cl_r0).parent_result.full_partitions[0]["value"] is None
+    # Omitting "value" key on composite row MUST FAIL!
+    bad_no_val = pr_r0.model_copy(update={"full_partitions": [
+        {"eid": "a1", "groups": {"eid": "a1"}, "members": ["a1"]},
+        {"eid": "a2", "groups": {"eid": "a2"}, "members": ["a2"], "value": "1"},
+    ]})
+    with pytest.raises(ValidationError, match="显式 value 键"):
+        CompositeExecutionResultV3(dag=dag_r0, parent_result=bad_no_val, child_results={rel_r0.release_id: res_r0}, watermark_closure=cl_r0)
+    # Omitting "value" key on leaf row (even resealed) MUST FAIL!
+    leaf_no_val_parts = [{k: v for k, v in res_r0.full_partitions[0].items() if k != "value"}, *res_r0.full_partitions[1:]]
+    leaf_no_val_mat = {**res_r0.replay_material, "partition_digest": digest(leaf_no_val_parts)}
+    leaf_no_val_mat.pop("proof_digest", None)
+    leaf_no_val_mat["proof_digest"] = digest([res_r0.plan_id, leaf_no_val_mat, res_r0.assurance.wire()])
+    bad_leaf_no_val = res_r0.model_copy(update={"full_partitions": leaf_no_val_parts, "replay_material": leaf_no_val_mat})
+    with pytest.raises(ValidationError, match="显式 value 键"):
+        CompositeExecutionResultV3(dag=dag_r0, parent_result=pr_r0, child_results={rel_r0.release_id: bad_leaf_no_val}, watermark_closure=cl_r0)
+
 
 def test_multidim_whitespace_truncation_duplicates_and_coverage():
     cells = [

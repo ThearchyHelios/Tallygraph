@@ -792,19 +792,36 @@ class CompositeExecutionResultV3(Contract):
                 ):
                     raise ValueError(f"{label} 的分区行 members 与 groups 类型或值不一致。")
 
+        def _op_allows_zero_aggregate(target_g: DefinitionGraph, oid: str, support: int | None) -> bool:
+            op = target_g.operands[oid]
+            if op.op not in {"sum", "count", "distinct"}:
+                return False
+            if support == 0 or op.where is not None:
+                return True
+            return any(layer.target_scope == oid for layer in target_g.rule_layers)
+
+        def _validate_operand_val(
+            target_g: DefinitionGraph, oid: str, val: Fraction, support: int | None, label: str
+        ) -> Fraction:
+            op = target_g.operands[oid]
+            if op.domain == "nonnegative" and val < 0:
+                raise ValueError(f"{label} 的非负操作数 {oid} 违反适用域（{val}）。")
+            if op.domain == "positive":
+                if val < 0 or (val == 0 and not _op_allows_zero_aggregate(target_g, oid, support)):
+                    raise ValueError(f"{label} 的正值操作数 {oid} 违反适用域（{val}）。")
+            return val
+
         def _eval_group_formula(
             target_g: DefinitionGraph,
             local_ops: dict[str, Fraction],
+            local_supports: dict[str, int] | None,
             gsig: tuple[tuple[str, Any], ...],
             label: str,
         ) -> Fraction | None:
             row_vals: dict[str, Fraction | None] = {}
             for oid, op in target_g.operands.items():
-                ov = local_ops[oid]
-                if (op.domain == "nonnegative" and ov < 0) or (op.domain == "positive" and ov <= 0):
-                    row_vals[oid] = None
-                else:
-                    row_vals[oid] = ov
+                sup = None if local_supports is None else local_supports.get(op.fact_id)
+                row_vals[oid] = _validate_operand_val(target_g, oid, local_ops[oid], sup, label)
             for nid in target_g.topological_order():
                 if nid in row_vals:
                     continue
@@ -1074,16 +1091,14 @@ class CompositeExecutionResultV3(Contract):
 
             # Bottom-up bounded domain-checked arithmetic for EVERY non-scalar release!
             if not g.scalar_only:
+                parent_sup = proof_mat.get("parent_support") if isinstance(proof_mat.get("parent_support"), dict) else None
                 vals: dict[str, Fraction] = {}
                 for oid, op in g.operands.items():
                     if oid not in res.parent_operands:
                         raise ValueError(f"发布 {rid} 缺少局部操作数 {oid} 的父值。")
                     val = _safe_number(res.parent_operands[oid], f"{rid}.{oid}")
-                    if op.domain == "nonnegative" and val < 0:
-                        raise ValueError(f"发布 {rid} 的非负操作数 {oid} 违反适用域（{val}）。")
-                    if op.domain == "positive" and val <= 0:
-                        raise ValueError(f"发布 {rid} 的正值操作数 {oid} 违反适用域（{val}）。")
-                    vals[oid] = val
+                    sup = parent_sup.get(op.fact_id) if parent_sup is not None else None
+                    vals[oid] = _validate_operand_val(g, oid, val, sup, f"发布 {rid}")
                 for nid in g.topological_order():
                     if nid in vals:
                         continue
@@ -1144,8 +1159,11 @@ class CompositeExecutionResultV3(Contract):
                         if not isinstance(pops, dict) or set(pops) != set(g.operands):
                             raise ValueError(f"发布 {rid} 的分区行操作数键集与定义图不一致。")
                         leaf_ops = {oid: _safe_number(pops[oid], f"{rid}.part.{oid}") for oid in sorted(g.operands)}
-                        exp_leaf_val = _eval_group_formula(g, leaf_ops, gsig, f"{rid}.part")
-                        got_leaf_val = prow.get("value")
+                        leaf_sup = prow.get("support") if isinstance(prow.get("support"), dict) else None
+                        exp_leaf_val = _eval_group_formula(g, leaf_ops, leaf_sup, gsig, f"{rid}.part")
+                        if "value" not in prow:
+                            raise ValueError(f"发布 {rid} 的分区行缺少显式 value 键（零分母亦须显式置为 null）。")
+                        got_leaf_val = prow["value"]
                         if exp_leaf_val is None:
                             if got_leaf_val is not None:
                                 raise ValueError(f"发布 {rid} 分区行无合法求值结果但给出了非空 value。")
@@ -1155,6 +1173,7 @@ class CompositeExecutionResultV3(Contract):
                         rel_group_vals[gsig] = exp_leaf_val
                 else:
                     local_part_ops: dict[tuple[tuple[str, Any], ...], dict[str, Fraction]] = {}
+                    local_part_sups: dict[tuple[tuple[str, Any], ...], dict[str, int] | None] = {}
                     if g.facts:
                         for lrow in self.hybrid_local_results[rid].full_partitions:
                             if not isinstance(lrow, dict) or not isinstance(lrow.get("groups"), dict) or set(lrow["groups"]) != expected_gkeys:
@@ -1167,6 +1186,7 @@ class CompositeExecutionResultV3(Contract):
                                 oid: _safe_number(lrow["operands"][oid], f"{rid}.local.part.{oid}")
                                 for oid in sorted(g.operands)
                             }
+                            local_part_sups[lsig] = lrow.get("support") if isinstance(lrow.get("support"), dict) else None
                     child_gkey_sets = [set(verified_group_values[c_rid]) for c_rid in sorted(direct_children[rid])]
                     if g.facts:
                         child_gkey_sets.append(set(local_part_ops))
@@ -1190,8 +1210,16 @@ class CompositeExecutionResultV3(Contract):
                                         raise ValueError(f"混合复合发布 {rid} 的分区行 operands.{oid} 与局部回执分区证明不一致。")
                             elif hops != {}:
                                 raise ValueError(f"纯复合发布 {rid} 的分区行不得携带非空 operands。")
-                        exp_row_val = _eval_group_formula(g, local_part_ops[gsig] if g.facts else {}, gsig, f"{rid}.part")
-                        got_raw_val = prow.get("value")
+                        exp_row_val = _eval_group_formula(
+                            g,
+                            local_part_ops[gsig] if g.facts else {},
+                            local_part_sups[gsig] if g.facts else None,
+                            gsig,
+                            f"{rid}.part",
+                        )
+                        if "value" not in prow:
+                            raise ValueError(f"复合发布 {rid} 的分区行缺少显式 value 键（零分母亦须显式置为 null）。")
+                        got_raw_val = prow["value"]
                         if exp_row_val is None:
                             if got_raw_val is not None:
                                 raise ValueError(f"复合发布 {rid} 分区行无合法求值结果但给出了非空 value。")
