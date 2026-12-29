@@ -518,23 +518,27 @@ def test_unquoted_role_is_not_a_code_and_value_labels_are_not_literals():
 
 
 @pytest.mark.parametrize("eligible", [True, False])
-def test_manual_window_never_clears_an_unrelated_block(eligible):
-    progress = {"can_submit": False, "needs_window": eligible, "open": [] if eligible else ["restriction"]}
-    result = dict(value="0", proof={"complete": True})
-    state = dict(progress=progress, proposal={"unresolved": []},
-                 trial=dict(feedback={"period": {"start": "2022-05-31", "end": "2022-06-01"}, "results": [result]},
-                            vector={"X": dict(snapshot="v", sha="hash")}))
-    learning._manual_progress(state)
-    assert progress["can_submit"] is eligible
-    result["proof"]["complete"] = False
-    learning._manual_progress(state)
-    assert progress["can_submit"] is False
-    result["proof"]["complete"] = True
-    learning._manual_progress(state)
-    assert progress["can_submit"] is eligible
-    state["question"] = "尚需决定"
-    learning._manual_progress(state)
-    assert progress["can_submit"] is False
+async def test_manual_window_never_clears_an_unrelated_block(task, trial_reads, eligible):
+    # Period completion used to write a flag. It now supplies evidence only.
+    proposal = await unsigned_proposal(task.s, task.p, task.body, question="" if eligible else "尚需决定")
+    opened = await learning.save(task.s, task.p, None, proposal)
+    period = {"start": "2025-01-01", "end": "2025-01-03"}
+    gap = {"start": "2025-01-01", "end": "2025-01-04"}
+    for revision, window in enumerate((period, gap, period), 1):
+        current = await trials.trial(task.s, task.p, opened["id"], Trial(revision=revision, period=window))
+        report = current["trial"]["feedback"]
+        assert report["period"] == window
+        if window == gap:
+            assert report["results"][0]["issue"]["code"] == "population_gap"
+        else:
+            assert report["results"][0]["proof"]["complete"] is True
+        assert current["progress"]["can_submit"] is False
+        assert current["progress"]["verification"]["submit"] is False
+        assert current["proposal"]["question"] == proposal["question"]
+        assert not current["interview_open"] and not current["question"]
+        row = await learning.study(task.s, task.p, opened["id"], revision=revision + 1)
+        assert learn_signing.projection(row)["current"]["question"] == proposal["question"]
+    assert len(trial_reads) == 2 and current["resources"]["used"]["cache_hits"] == 1
 
 
 async def test_multi_candidate_reuse_keeps_the_complete_comparison_and_its_open_issue(task, trial_reads):
@@ -574,31 +578,47 @@ async def test_multi_candidate_reuse_keeps_the_complete_comparison_and_its_open_
 @pytest.mark.parametrize(("override", "expected"), [
     ({}, 1), ({"projection": "other"}, 2), ({"period": {"start": "2025-01-03", "end": "2025-01-04"}}, 2),
     ({"rule": "unproven"}, 2), ({"method": "changed"}, 2)])
-async def test_selected_option_can_cite_a_prior_read_without_transferring_other_alternatives(task, override, expected):
+async def test_selected_option_can_cite_a_prior_read_without_transferring_other_alternatives(
+        task, trial_reads, override, expected):
+    # Exercise the original manual action with an actual projection. Selecting a
+    # display slice does not sign a decision or attach it to a later study.
     days = {"start": "2025-01-01", "end": "2025-01-03"}
-    calls = []
-    key = dict(period=None, rule="both", projection="p", method="m", choices={"0": "unproven", "1": "allowed"})
+    body = task.body.model_copy(update={"materials": "编号 9 或所有记录"})
+    proposal = await unsigned_proposal(task.s, task.p, body, question="是否仅计编号 9？", variants=[
+        dict(meaning="部分", quote="编号 9", left=dict(op="count"), population=dict(field="seq", op="eq", values=[9])),
+        dict(meaning="全部", quote="所有记录", left=dict(op="count"))])
+    opened = await learning.save(task.s, task.p, None, proposal)
+    uid = opened["id"]
+    original = await trials.trial(task.s, task.p, uid, Trial(revision=1))
+    assert not original["progress"]["can_submit"]
+    assert original["trial"]["feedback"]["results"][0]["issue"]["code"] == "empty_population"
+    with pytest.raises(Refusal):
+        trials.single_result(original["trial"], 0)
+    row = await learning.study(task.s, task.p, uid, revision=2)
+    state = deepcopy(row.state)
+    op = learning_turn.Turn(task.s, task.p, state, row, Trial(revision=2, period=override.get("period", days)), "trial")
+    await op.reserve()
+    try:
+        _, links, _ = await trials._plan(task.s, task.p, row)
+        key = trials._trial_key(state, days, original["trial"]["method"], links)
 
-    async def read():
-        calls.append(1)
-        if len(calls) == 1:
-            return {"feedback": {"period": days, "results": [
-                {"issue": {"code": "no_control"}}, {"value": "3", "proof": {"complete": True}}],
-                "examples": [{"key": ["x"]}], "comparisons": [{"status": "missing_evidence"}]}}
-        return {"feedback": {"results": []}}
+        async def read():
+            raw, receipts, vector = await trials.read_projection(task.s, task.p, links)
+            # New scope read only. Do not reuse any result as proof of the old rule.
+            return dict(receipts=receipts, vector=vector, rows=len(raw["base"]))
 
-    async def evaluate(s, p, state, op, period):
-        return await op.evidence("trial", key, read)
-
-    await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=1), evaluate)
-    key = {**dict(period=days, rule="allowed", projection="p", method="m"), **override}
-    selected = await learning.manual_trial(task.s, task.p, task.uid, Trial(revision=2), evaluate)
-    assert len(calls) == expected
-    if expected == 1:
-        assert selected["resources"]["used"]["cache_hits"] == 1
-        chosen = selected["trial"]["feedback"]
-        assert not chosen["examples"] and not chosen["comparisons"]
-        assert len(chosen["results"]) == 1 and chosen["results"][0]["value"] == "3"
+        evidence = await op.evidence("trial", {**key, **override}, read)
+        assert len(trial_reads) == expected
+        if expected == 1:
+            assert op.resources["used"]["cache_hits"] == 1
+            assert evidence["receipts"] == original["trial"]["receipts"]
+            chosen = trials.single_result(evidence, 1)["feedback"]
+            assert not chosen["examples"] and not chosen["comparisons"] and "effects" not in chosen
+            assert len(chosen["results"]) == 1 and chosen["results"][0]["value"] == "3"
+        else:
+            assert "feedback" not in evidence and evidence["receipts"] != original["trial"]["receipts"]
+    finally:
+        await op.abort(Refusal("diagnostic", "只核对原始读取，不生成决定。"))
 
 
 async def test_unresolved_receipt_cannot_be_pushed_out_of_the_recovery_window(task):

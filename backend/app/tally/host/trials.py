@@ -243,11 +243,16 @@ def _trial_key(state, period, method, links):
 
 def single_result(value, index):
     feedback = value["feedback"]
+    require(type(index) is int and 0 <= index < len(feedback["results"]),
+            "invalid_evidence", "没有该项试算记录。")
     result = feedback["results"][index]
     require(not feedback.get("prior") and result.get("proof", {}).get("complete") is True
             and result.get("value") is not None, "invalid_evidence", "未能核实所选解释的完整试算。")
-    return {**value, "feedback": {**feedback, "results": [result], "comparisons": [],
-                                  "examples": [], "different": None}}
+    # A projected diagnostic has no witnesses for another candidate. Never
+    # transfer its effect summary, changed fields or earlier comparison.
+    return {**value, "feedback": {"period": feedback["period"], "results": [result],
+                                  "comparisons": [], "examples": [], "different": None,
+                                  "prior": None, "previous_fields": {}, "changed_batch_or_mapping": False}}
 
 
 async def evaluate(s, p, state, turn, period=None):
