@@ -460,6 +460,77 @@ async def test_automatic_trial_refusal_and_no_stale_trial(app, monkeypatch):
         with pytest.raises(Refusal) as exhausted:
             await trials.trial(session, app.flow.actor, current.view["id"], trials.Trial(revision=2, request_id=new_id()))
         assert exhausted.value.code == "read_budget"
+        attempt, = [a for a in await learning_turn.actions(session, app.flow.actor)
+                    if a["action"] == exhausted.value.details["action"]]
+        assert attempt["status"] == "failed" and attempt["usage"]["failure"] == "read_budget"
+        assert not attempt["usage"]["reads"] and not attempt["usage"]["models"]
+        assert attempt["counts"]["read_dispatches"] == attempt["counts"]["queries"] == 0
+
+    # The first physical query returns. Fail at the boundary of the second
+    # source while its automatic trial still has a read allowance.
+    flow = app.flow
+    monkeypatch.setenv("AGENTLAB_TALLY_LEARNING_READS", "2")
+    baseline = await app.start(plan(), separate=True)
+    assert baseline.view["resources"]["remaining"]["reads"] == 1
+    assert len(baseline.state["trial"]["receipts"]) == 2
+    updated = plan()
+    updated["variants"][0]["right"]["where"]["values"] = [7]
+    original = learning.TrialMeter.begin
+    failures = []
+
+    async def fail_second(meter, coordinate, **kwargs):
+        if meter.receipts:
+            returned, = meter.receipts
+            assert returned["rows"] == 6 and returned["query_id"] != coordinate
+            failures.append(OSError("private-error"))
+            raise failures[-1]
+        return await original(meter, coordinate, **kwargs)
+
+    before = len(flow.transport.requests)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(learning.TrialMeter, "begin", fail_second)
+        with pytest.raises(Refusal) as refusal:
+            await app.answer(baseline, "分母改为 score>=7", kind="correction", actions=[updated])
+    assert len(failures) == 1 and refusal.value.__context__ is failures[0]
+    assert str(failures[0]) == "private-error" and refusal.value.code == "trial_read_failed"
+    assert "private-error" not in str(refusal.value.wire())
+    assert len(flow.transport.requests) == before+1
+    uid = baseline.view["id"]
+    async with flow.sessions() as session:
+        record, = [a for a in await learning_turn.actions(session, flow.actor)
+                   if a["action"] == refusal.value.details["action"]]
+        assert record["study"] == uid and record["status"] == "failed"
+        read, = record["usage"]["reads"]
+        assert read["planned"] == 2 and read["kind"] == "trial" and read["status"] == "refused"
+        assert read["code"] == "trial_read_failed" and not read["adopted"] and not read["complete"]
+        counts = record["counts"]
+        assert counts["read_refused"] == counts["read_dispatches"] == counts["queries"] == counts["receipts"] == 1
+        assert counts["rows"] == 6 and counts["adopted_rows"] == counts["read_unknown"] == 0
+        row = await learning.study(session, flow.actor, uid, baseline.view["revision"])
+        assert row.state["learning_events"] == baseline.events and not learning.view(row)["progress"]["can_submit"]
+        assert "private-error" not in str(record)
+
+    # The failed read spent the last allowance. A new proposal has no
+    # matching trial and must not inherit the former calculation.
+    body = flow.request(baseline, "分母改为 score>=7", kind="correction").model_copy(update={"request_id": new_id()})
+    flow.script(updated)
+    async with flow.sessions() as session:
+        with active.without_hints():
+            revised = await learning.respond(session, flow.actor, uid, body)
+        assert not revised["progress"]["can_submit"] and not revised.get("trial")
+        assert revised["resources"]["remaining"]["reads"] == 0
+        assert revised["resources"]["used"]["read_refused"] == 1
+        assert revised["resources"]["used"]["queries"] == 3
+        assert revised["resources"]["used"]["retries"] == 1
+        assert revised["proposal"]["variants"][0]["right"]["where"] == [[atom("score", "ge", 7)]]
+        saved = await learning.study(session, flow.actor, uid, revised["revision"])
+        assert not saved.live_signature and "trial" not in saved.state
+        assert saved.state["learning_events"][:-1] == baseline.events
+        assert any(g["reason"] == "trial_missing" for g in saved.state["inquiry"]["gaps"])
+        assert "private-error" not in str(revised) and not flow.transport.responses
+    assert len(flow.transport.requests) > before+1
+    for request in flow.transport.requests:
+        assert "private-error" not in str(json.loads(request.content)["messages"])
 
 
 @pytest.mark.asyncio
@@ -500,14 +571,31 @@ async def test_positive_counterexample_specific_to_key_and_authorized_repair(app
 
 
 @pytest.mark.asyncio
-async def test_failed_trial_cannot_be_repaired_by_subtraction(app):
+async def test_failed_trial_cannot_be_repaired_by_subtraction(app, monkeypatch):
     data = rows()
     data[0]["work_day"] = "bad-day"
-    with pytest.raises(Refusal) as malformed:
-        await app.start(actions=[plan()], data=data, trial=True)
+    locate = trials.reader.locate
+    actual_dates = []
+
+    def observed(raw, kind, calendar):
+        actual_dates.append(raw)
+        return locate(raw, kind, calendar)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(trials.reader, "locate", observed)
+        with pytest.raises(Refusal) as malformed:
+            await app.start(actions=[plan()], data=data, trial=True)
+    assert actual_dates[-1] == "bad-day"
     assert len(app.flow.transport.requests) == 1
     assert malformed.value.code == "bad_business_date"
     assert "bad-day" not in str(app.flow.transport.requests)
+    async with app.flow.sessions() as session:
+        failure, = await learning_turn.actions(session, app.flow.actor)
+        assert failure["action"] == malformed.value.details["action"] and failure["status"] == "failed"
+        assert not failure["saved_study"] and failure["usage"]["failure"] == "bad_business_date"
+        assert failure["counts"]["queries"] == failure["counts"]["receipts"] == 1
+        assert failure["counts"]["rows"] == 12 and not failure["counts"]["adopted_rows"]
+        assert "bad-day" not in str(failure)
     # Even if a revised source is readable, removing the required exclusion
     # cannot repair a plan with that exact grounding.
     first = await app.start(plan(), trial=True)
@@ -517,6 +605,9 @@ async def test_failed_trial_cannot_be_repaired_by_subtraction(app):
     invalid(first, bound(shorter, original))
     assert first.state["proposal"]["variants"][0]["left"]["where"] and len(app.reads) == 1
     results(first, left=[3], right=[3])
+    assert first.state["tables"]["T1"]["source_id"] != failure["usage"]["reads"][0]["queries"][0]["source_id"]
+    for request in app.flow.transport.requests:
+        assert "bad-day" not in str(json.loads(request.content)["messages"])
 
 
 @pytest.mark.asyncio
@@ -643,6 +734,46 @@ async def test_conflict_discovery_is_independent_of_model_list_and_not_waivable(
     results(first, left=[3], right=[3])
     results(second, left=[2], right=[1])
     assert not first.view["question"] and not second.view["question"]
+
+    # Same task, one clause omitted in the first proposal and an independent
+    # reply grounded on the other clause. Neither script resolves the conflict.
+    from app.tally.host import learn_reextract
+
+    dissent = bound(plan(), required)
+    dissent["variants"][0]["population"] = atom("pool", "eq", "B")
+    dissent["issues"] = [dict(slot="scope", kind="material", quote=other)]
+    paired = await app.start(text=text, actions=[ignore, dissent])
+    results(paired, left=[3], right=[3])
+    assert [m["stage"] for m in app.trace] == ["proposal", "independent"]
+    original, blind = app.requests[-1]
+    assert len(blind) == 2 and blind != original
+    inputs = json.loads(blind[-1]["content"])
+    assert inputs == dict(materials=text, answers=[], catalog=[
+        dict(tag=tag, table=table["table"], name=table["name"],
+             columns=[[k, table["columns"][k]] for k in table["column_order"]])
+        for tag, table in sorted(paired.state["tables"].items())])
+    assert "不想使用" not in str(blind)
+    record = paired.state["independent_extraction"]
+    assert record["task_id"] == paired.view["id"] and record["action_id"] == paired.event["action_id"]
+    assert record["status"] == "compared" and record["step"] == 2
+    assert paired.state["suggestions"]["aside"] == ignore["aside"]
+    async with app.flow.sessions() as session:
+        row = await learning.study(session, app.flow.actor, paired.view["id"], paired.view["revision"])
+        await learn_signing._independent_receipt(session, row, learn_signing.projection(row)["current"])
+    comparison = learn_reextract.review(paired.state)
+    assert comparison["status"] == "compared" and len(comparison["pending"]) == 3
+    differences = {d["path"]: d for d in comparison["pending"]}
+    assert set(differences) == {"grounding.claims", "variants[0].population", "notices"}
+    clause, = differences["grounding.claims"]["second"]
+    start, end = clause["position"]
+    assert text[start:end] == "pool=B" and start == text.index("pool=B")
+    population = differences["variants[0].population"]
+    assert population["kind"] == "different"
+    assert population["first"] == [[atom("pool", "eq", "R")]]
+    assert population["second"] == [[atom("pool", "eq", "B")]]
+    unresolved = differences["notices"]
+    assert unresolved["kind"] == "unresolved" and not unresolved["first"]
+    assert unresolved["second"][0]["quote"] == other and not paired.offer["actions"]
 
 
 @pytest.mark.asyncio
@@ -813,7 +944,19 @@ async def test_only_positive_counterexample_is_scoped_to_the_fixed_source(app):
 
 @pytest.mark.asyncio
 async def test_previous_approved_baseline_kept_for_local_change(app):
-    first = await app.start(plan())
+    marker = "permitted-memo-sample"
+    data = rows()
+    data[3]["memo"] = marker
+    data[1]["node_id"] = "local investigation"
+    first = await app.start(plan(), data=data, share=True, actions=[profile("memo")])
+    assert [marker, 1] in probe(first)["memo"]["common"]
+    keys = sorted((r["work_day"], r["node_id"], str(r["seq"])) for r in data)
+    assert (DAY, "local investigation", "2") in keys
+    assert first.results[0]["proof"]["keys"] == digest(keys)
+    initial = app.requests[-1]
+    assert marker not in str(initial[0]) and marker in str(initial[1])
+    assert len(initial) == 3 and app.trace[2]["stage"] == "independent"
+    assert marker not in str(initial[2])
     update = plan()
     update["variants"][0]["right"]["where"]["values"] = [7]
     later = await app.answer(first, "分母改为 score>=7", update, kind="correction", scope="right.score")
@@ -825,6 +968,11 @@ async def test_previous_approved_baseline_kept_for_local_change(app):
     assert first.results[0]["inputs"]["right"]["support"] == 3
     results(later, left=[3], right=[1])
     assert "已批准版本" not in app.context and "local investigation" not in str(app.requests)
+    assert later.results[0]["proof"]["keys"] == digest(keys)
+    assert [step["stage"] for step in app.trace] == ["proposal", "independent"]
+    assert not app.context["允许模型读取探查值"] and not later.view["probes"]
+    assert all(marker not in str(messages) for messages in app.requests[-1])
+    assert len(app.flow.transport.requests) == len(initial) + len(app.requests[-1])
     damaged(later, lambda state: state["proposal"].update(name="renamed"))
 
 
@@ -2044,7 +2192,9 @@ async def test_relative_source_day_needs_a_single_complete_window_and_checked_tr
         change = change.replace("移除", "并未移除")
     old = [days[position], "西岸", "D7"]
     new = [days[position], "西岸", "A9"]
-    data = ledger_data("西岸", ["A9"]*3, work_day=list(reversed(days)),
+    sequence = {"first": ["A9", "R2", "R3"], "last": ["R1", "R2", "A9"]}.get(kind, ["R1", "A9", "R3"])
+    per_day = [[d, "西岸", code] for d, code in zip(days, sequence, strict=True)]
+    data = ledger_data("西岸", sequence[::-1], work_day=list(reversed(days)),
                        memo=["Y", None if kind == "incomplete" else "Y", "Y"])
     condition = atom("memo", "eq", "Y") if kind == "incomplete" else None
     draft = plan(unresolved=["本批记录是否已按签发说明同步？"])
@@ -2059,17 +2209,29 @@ async def test_relative_source_day_needs_a_single_complete_window_and_checked_tr
     assert snapshot["excluded"] == 0 and snapshot["matched"] == snapshot["distinct"] == 3-snapshot["unknown"]
     observed = [key for key, count in snapshot["common"] if count == 1]
     assert old not in observed and (new in observed) == (kind != "incomplete")
+    assert sorted(observed) == [key for key in per_day if kind != "incomplete" or key != new]
+    receipt, = current.state["trial"]["receipts"]
+    query, = app.reads[-1]["queries"]
+    assert receipt["query_id"] == query["query_id"] and query["rows"] == receipt["row_count"] == 6
+    assert receipt["execution_id"] == current.event["action_id"]
+    assert receipt["snapshot"] == current.state["tables"]["T1"]["snapshot_id"]
     feedback = current.state["trial"]["feedback"]
     period = feedback["period"]
-    coordinates(current, change)
+    offset = coordinates(current, change)[1]["position"]
+    assert offset["start"] == len(ALL+declaration)
+    assert current.state["materials"][offset["start"]:offset["end"]] == change
     pending(current)
     assert not current.state.get("answers")
     if kind == "calendar_gap":
         assert feedback["effects"]["complete"] == [False] and gap(current, "incomplete_observation")
         assert period == {"start": days[0], "end": "2032-02-04"}
+        issue = current.results[0]["issue"]
+        assert issue["code"] == "population_gap" and issue["examples"] == {"uncovered_days": ["2032-02-02"]}
+        assert issue["proof"]["keys"] == digest(per_day)
         return
     assert period == {"start": days[0], "end": "2032-02-03"} and feedback["effects"]["complete"] == [True]
     assert current.state["inquiry"]["checks"][0]["period"] == period
+    assert current.results[0]["proof"]["keys"] == digest(per_day)
     results(current, left=[3], right=[3])
     if valid:
         assert sorted(observed)[position] == new and len(observed) == 3
@@ -2078,14 +2240,31 @@ async def test_relative_source_day_needs_a_single_complete_window_and_checked_tr
                                 if position < 2 else period["end"]})
         assert selected.state["trial"]["feedback"]["period"]["start"] == new[0]
         results(selected, left=[1], right=[1])
+        assert selected.results[0]["proof"]["keys"] == digest([new])
+        bound_read, = selected.state["trial"]["receipts"]
+        assert bound_read["execution_id"] == selected.event["action_id"]
+        assert bound_read["query_id"] != receipt["query_id"] and bound_read["snapshot"] == receipt["snapshot"]
+        # Keep the facts fixed. With the earlier roster only the target day's
+        # membership should differ, even when the physical row order is reversed.
+        before = [old if key == new else key for key in per_day]
+        earlier = await app.start(draft, text=ALL+declaration+change, data=data,
+                                  expected=[dict(zip(IDS, key, strict=True)) for key in before])
+        issue = earlier.results[0]["issue"]
+        assert issue["code"] == "population_gap" and issue["proof"]["keys"] == digest(before)
+        assert issue["examples"] == {"missing": [old], "extra": [new]}
+        assert earlier.state["trial"]["feedback"]["period"] == period
     elif kind == "wrong_receipt":
         wrong = dict(period, start="2032-01-30")
         damaged(current, lambda state: state["trial"]["feedback"].update(period=wrong))
         extra = await manual(app.flow, current, period=wrong)
         assert extra.state["trial"]["feedback"]["period"] == wrong
         assert extra.state["trial"]["feedback"]["effects"]["complete"] == [False]
+        assert extra.results[0]["issue"]["examples"] == {"uncovered_days": ["2032-01-30"]}
     elif kind == "wrong_index":
         assert new != sorted(observed)[2] and word == "第三天"
+        third = await manual(app.flow, current, period={"start": "2032-02-02", "end": "2032-02-03"})
+        assert third.results[0]["proof"]["keys"] == digest([["2032-02-02", "西岸", "R3"]])
+        assert third.results[0]["proof"]["keys"] != digest([new])
     elif kind == "no_anchor":
         assert current.state["materials"] == ALL+change
     elif kind == "negative":
