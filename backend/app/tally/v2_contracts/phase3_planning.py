@@ -16,6 +16,7 @@ from pydantic import Field, StrictBool, StrictInt, field_validator, model_valida
 
 from ..contracts import Contract, Json, Key, Label, Member, Operation, Period, Refusal, digest, exact, number
 from ..tsm.binding import Calendar
+from .proofs import CompiledRuleSchedule
 from .tse_plan import ExecutionResultV2, PushdownDecision
 from .tsm_ir import _ASSURANCE_RANK, AssuranceLevel, DefinitionGraph, LiteralStr, PredicateExpr, ReleaseWrapperV2
 
@@ -941,18 +942,37 @@ class CompositeExecutionResultV3(Contract):
                         raise ValueError(f"发布 {rid} 的 replay_material 缺少有效的 PushdownDecision decision。")
                     decision_obj = PushdownDecision.model_validate(decision_raw)
                     eng_name = decision_obj.engine
+                    dialects_map = mat.get("source_dialects")
+                    if (
+                        not isinstance(dialects_map, dict)
+                        or set(dialects_map) != set(pins)
+                        or any(type(v) is not str or v not in _VALID_DIALECTS for v in dialects_map.values())
+                    ):
+                        raise ValueError(f"发布 {rid} 缺少与 source_pins 完全一致的有效 source_dialects。")
                     sorted_fids = sorted(g.facts)
+                    scope_filters_raw = mat.get("scope_filters")
+                    scope_wire: Any = None
+                    if scope_filters_raw is not None:
+                        scope_expr = PredicateExpr.model_validate(scope_filters_raw)
+                        scope_wire = scope_expr.wire()
+                        if digest(scope_filters_raw) != digest(scope_wire):
+                            raise ValueError(f"发布 {rid} 的 scope_filters 线格式与规范表示不一致。")
 
                     # Reconstruct exact per-branch logical node sequences mirroring tse/planner_v2.py:222-282!
                     branch_plan: dict[str, tuple[list[Any], bool, bool, str, list[str], list[str], str | None, str]] = {}
                     node_cursor = 0
-                    expected_pushed_all: set[str] = set()
+                    expected_pushed_ordered: list[str] = []
+                    all_logical_nodes: set[str] = {"formula", "assurance"}
+                    if len(sorted_fids) > 1:
+                        all_logical_nodes.add("align")
                     rule_sched_map = mat.get("rule_schedules")
                     rule_dig_map = mat.get("rule_schedule_digests")
                     for fact_idx, fid in enumerate(sorted_fids):
                         fb = g.binding.facts[fid]
+                        if dialects_map[fb.source_id] != decision_obj.dialect:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的来源方言与 decision.dialect 不一致。")
                         fp_cur = res.assurance.fact_proofs[fid]
-                        active_edges, has_pop = _active_fact_edges_and_pop(g, fid, closure.period, p_groups, mat.get("scope_filters"))
+                        active_edges, has_pop = _active_fact_edges_and_pop(g, fid, closure.period, p_groups, scope_filters_raw)
                         is_local = any(
                             e.to_source_id != fb.source_id
                             or e.temporal_mode != "static"
@@ -996,27 +1016,83 @@ class CompositeExecutionResultV3(Contract):
                             recv_scheds = rule_sched_map[fid]
                             if sorted(recv_scheds) != expected_scopes:
                                 raise ValueError(f"发布 {rid} 事实 {fid} 的 rule_schedules 作用域集合与定义图不一致。")
-                            computed_digs = {sc: digest(recv_scheds[sc]) for sc in expected_scopes}
+                            computed_digs: dict[str, str] = {}
+                            for sc in expected_scopes:
+                                raw_sched = recv_scheds[sc]
+                                if not isinstance(raw_sched, dict):
+                                    raise ValueError(f"发布 {rid} 事实 {fid} 作用域 {sc} 的规则计划必须为有效 CompiledRuleSchedule 对象。")
+                                sched = CompiledRuleSchedule.model_validate(raw_sched)
+                                sched_wire = sched.wire()
+                                if digest(raw_sched) != digest(sched_wire):
+                                    raise ValueError(f"发布 {rid} 事实 {fid} 作用域 {sc} 的规则计划线格式与规范类型化结构不一致。")
+                                if (
+                                    sched.fact_id != fid
+                                    or sched.day_term != g.facts[fid].day_term
+                                    or sched.period != closure.period
+                                    or sched.target_scope != sc
+                                ):
+                                    raise ValueError(f"发布 {rid} 事实 {fid} 作用域 {sc} 的规则计划坐标与请求或定义不一致。")
+                                scope_layers = sorted(
+                                    [layer for layer in g.rule_layers if layer.target_scope == sc],
+                                    key=lambda r: r.layer_id,
+                                )
+                                for window in sched.slices:
+                                    w_start, w_end = window.period.start, window.period.end
+                                    w_layers = []
+                                    for layer in scope_layers:
+                                        eff = layer.effective
+                                        if eff is not None and (eff.end <= w_start or w_end <= eff.start):
+                                            continue
+                                        if eff is not None and not (eff.start <= w_start and w_end <= eff.end):
+                                            raise ValueError(f"发布 {rid} 事实 {fid} 规则切片跨越规则生效边界。")
+                                        w_layers.append(layer)
+                                    exp_overridden = {
+                                        layer.layer_id for layer in w_layers
+                                        if any(c.applies_to is None for c in w_layers if layer.layer_id in c.overrides)
+                                    }
+                                    exp_active = {layer.layer_id for layer in w_layers} - exp_overridden
+                                    if set(window.active_layer_ids) != exp_active or set(window.overridden_layer_ids) != exp_overridden:
+                                        raise ValueError(f"发布 {rid} 事实 {fid} 规则切片的生效或覆盖层集合与图定义不一致。")
+                                    if window.effective_predicate is not None:
+                                        if not (window.effective_predicate.referenced_terms() <= set(g.glossary.terms)):
+                                            raise ValueError(f"发布 {rid} 事实 {fid} 规则切片引用了未登记词汇。")
+                                    elif exp_active:
+                                        raise ValueError(f"发布 {rid} 事实 {fid} 存在生效规则层但缺少 effective_predicate。")
+                                if sched.lowered_predicate is not None and not (
+                                    sched.lowered_predicate.referenced_terms() <= set(g.glossary.terms)
+                                ):
+                                    raise ValueError(f"发布 {rid} 事实 {fid} 规则降阶谓词引用了未登记词汇。")
+                                computed_digs[sc] = digest(sched_wire)
                             if fp_cur.rule_schedule_digests != computed_digs or rule_dig_map[fid] != computed_digs:
                                 raise ValueError(f"发布 {rid} 事实 {fid} 的 rule_schedule_digests 与规则计划摘要不一致。")
-                            agg_id += "." + digest([computed_digs, mat.get("scope_filters")])
-                        elif fp_cur.rule_schedule_digests:
-                            raise ValueError(f"发布 {rid} 事实 {fid} 无生效规则层但携带了非空 rule_schedule_digests。")
+                            agg_id += "." + digest([computed_digs, scope_wire])
+                        else:
+                            if fp_cur.rule_schedule_digests:
+                                raise ValueError(f"发布 {rid} 事实 {fid} 无生效规则层但携带了非空 rule_schedule_digests。")
+                            if isinstance(rule_sched_map, dict) and rule_sched_map.get(fid):
+                                raise ValueError(f"发布 {rid} 事实 {fid} 无生效规则层但携带了非空 rule_schedules。")
+                            if isinstance(rule_dig_map, dict) and rule_dig_map.get(fid):
+                                raise ValueError(f"发布 {rid} 事实 {fid} 无生效规则层但携带了非空 rule_schedule_digests 镜像。")
                         node_cursor += 1
                         branch_plan[fid] = (active_edges, is_local, has_pop, scan_id, l_ids, j_ids, pop_id, agg_id)
+                        all_logical_nodes.update([scan_id, *l_ids, *j_ids, *([pop_id] if pop_id else []), agg_id])
                         if eng_name == "sql_pushdown":
                             if l_ids:
                                 raise ValueError(f"发布 {rid} 事实 {fid} 存在本地关联查找时不得声称 sql_pushdown。")
-                            expected_pushed_all.update([scan_id, *j_ids, *([pop_id] if pop_id else []), agg_id])
+                            expected_pushed_ordered.extend([scan_id, *j_ids, *([pop_id] if pop_id else []), agg_id])
                         else:
-                            expected_pushed_all.update([scan_id, *l_ids, *([] if is_local else j_ids)])
-                    if (
-                        len(set(decision_obj.pushed_node_ids)) != len(decision_obj.pushed_node_ids)
-                        or set(decision_obj.pushed_node_ids) != expected_pushed_all
-                    ):
-                        raise ValueError(f"发布 {rid} 的 decision.pushed_node_ids 与规范分支节点集合不一致。")
+                            expected_pushed_ordered.extend([scan_id, *([] if is_local else j_ids), *l_ids])
+                    if decision_obj.pushed_node_ids != expected_pushed_ordered:
+                        raise ValueError(f"发布 {rid} 的 decision.pushed_node_ids 与规范有序下推节点列表不一致。")
+                    base_local_nodes = sorted(all_logical_nodes - set(expected_pushed_ordered))
+                    display_local_nodes = sorted((all_logical_nodes | {"display"}) - set(expected_pushed_ordered))
+                    if decision_obj.local_node_ids not in (base_local_nodes, display_local_nodes):
+                        raise ValueError(f"发布 {rid} 的 decision.local_node_ids 与规范互斥本地节点补集不一致。")
 
-                    for fid, fp in res.assurance.fact_proofs.items():
+                    global_assurance_qs: list[dict[str, Any]] = []
+                    global_data_qs: list[dict[str, Any]] = []
+                    for fid in sorted_fids:
+                        fp = res.assurance.fact_proofs[fid]
                         fb = g.binding.facts[fid]
                         active_edges, is_local_join, has_pop_filter, expected_scan_id, expected_lookup_ids, expected_join_ids, expected_pop_id, expected_agg_id = branch_plan[fid]
                         if fp.source_pin != pins[fb.source_id]:
@@ -1130,48 +1206,76 @@ class CompositeExecutionResultV3(Contract):
 
                         # Reconstruct exact ordered assurance read sequence mirroring tse/assurance.py:254-262,658-696!
                         fact_spec = g.facts[fid]
-                        dialects_map = mat.get("source_dialects") if isinstance(mat.get("source_dialects"), dict) else {}
-                        f_dialect = dialects_map.get(fb.source_id, "sqlite")
+                        f_dialect = dialects_map[fb.source_id]
                         f_types = f_in.get("fact_types") if isinstance(f_in.get("fact_types"), dict) else {}
                         stream_keys = _needs_key_stream(g, fid, f_dialect, f_types)
-                        expected_assurance: list[tuple[str, int]] = []
+                        expected_assurance: list[tuple[str, int, tuple[Any, ...]]] = []
                         if fact_spec.moved_day_policy == "reject_moved_day":
-                            expected_assurance.append((fb.source_id, 1))
+                            expected_assurance.append((fb.source_id, 1, ("moved_day", fb.source_id)))
                         if fact_spec.revision_mode in {"latest", "increments"} or fb.cancelled_column:
-                            expected_assurance.append((fb.source_id, 1))
+                            expected_assurance.append((fb.source_id, 1, ("revision", fb.source_id)))
                         if roster is not None:
                             assert roster_rows_val is not None and roster_file_digest is not None
                             grain_kinds = {g.glossary.terms[t].value_kind for t in fact_spec.grain_terms}
                             if {"number", "boolean"} & grain_kinds and roster.content_digest != roster_file_digest:
-                                expected_assurance.append((roster.source_id, roster_rows_val))
-                            expected_assurance.append((fb.source_id, fp.raw_row_count))
-                            expected_assurance.append((roster.source_id, roster_rows_val))
+                                expected_assurance.append((roster.source_id, roster_rows_val, ("roster_orig", roster.source_id)))
+                            expected_assurance.append((fb.source_id, fp.raw_row_count, ("observed_keys", fb.source_id)))
+                            expected_assurance.append((roster.source_id, roster_rows_val, ("roster_norm", roster.source_id)))
                         elif stream_keys:
-                            expected_assurance.append((fb.source_id, fp.raw_row_count))
+                            expected_assurance.append((fb.source_id, fp.raw_row_count, ("observed_keys", fb.source_id)))
                         else:
-                            expected_assurance.append((fb.source_id, sum(1 for n in daily.values() if n > 0)))
+                            expected_assurance.append(
+                                (fb.source_id, sum(1 for n in daily.values() if n > 0), ("daily", fb.source_id))
+                            )
                         has_static_join = bool(active_edges) and not is_local_join
                         validation_idx: int | None = None
                         if roster is not None or stream_keys or has_static_join:
                             validation_idx = len(expected_assurance)
-                            expected_assurance.append((fb.source_id, 1))
+                            expected_assurance.append((fb.source_id, 1, ("validation", fb.source_id)))
                         for ctrl in fact_ctrls:
                             if ctrl.control_table:
-                                expected_assurance.append((ctrl.source_id, closure.period.days))
+                                expected_assurance.append((
+                                    ctrl.source_id,
+                                    closure.period.days,
+                                    ("dated_ctrl", ctrl.source_id, ctrl.control_table, ctrl.control_day_column, ctrl.control_count_column),
+                                ))
                             if ctrl.watermark_column:
-                                expected_assurance.append((ctrl.source_id, 1))
+                                expected_assurance.append((
+                                    ctrl.source_id,
+                                    1,
+                                    ("wm_ctrl", ctrl.source_id, ctrl.table or fb.table, ctrl.watermark_column, ctrl.watermark_closed_at_col or ctrl.watermark_column),
+                                ))
 
                         if len(assurance_qs) != len(expected_assurance):
                             raise ValueError(
                                 f"发布 {rid} 事实 {fid} 的 assurance 读取次数（{len(assurance_qs)}）"
                                 f"与所需核验序列长度（{len(expected_assurance)}）不一致。"
                             )
-                        for q_item, (exp_sid, exp_rows) in zip(assurance_qs, expected_assurance, strict=True):
+                        sig_to_sd: dict[tuple[Any, ...], str] = {}
+                        sd_to_sig: dict[str, tuple[Any, ...]] = {}
+                        for q_item, (exp_sid, exp_rows, exp_sig) in zip(assurance_qs, expected_assurance, strict=True):
                             if q_item["source_id"] != exp_sid or q_item["rows"] != exp_rows:
                                 raise ValueError(
                                     f"发布 {rid} 事实 {fid} 的有序核验读取来源或行数不符"
                                     f"（期望 {(exp_sid, exp_rows)}，实际 {(q_item['source_id'], q_item['rows'])}）。"
                                 )
+                            sd = q_item["statement_digest"]
+                            if exp_sig in sig_to_sd and sig_to_sd[exp_sig] != sd:
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的相同核验步骤产生了矛盾的语句摘要。")
+                            if sd in sd_to_sig and sd_to_sig[sd] != exp_sig:
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的不同核验步骤不得复用同一 statement_digest。")
+                            sig_to_sd[exp_sig] = sd
+                            sd_to_sig[sd] = exp_sig
+                        for lq, lid in zip(lookup_qs, expected_lookup_ids, strict=True):
+                            sd = lq["statement_digest"]
+                            l_sig = ("lookup", lid)
+                            if sd in sd_to_sig:
+                                raise ValueError(f"发布 {rid} 事实 {fid} 的关联查找语句摘要不得与核验或其他读取复用。")
+                            sd_to_sig[sd] = l_sig
+                        if scan_qs[0]["statement_digest"] in sd_to_sig:
+                            raise ValueError(f"发布 {rid} 事实 {fid} 的主扫描语句摘要不得与核验或关联读取复用。")
+                        global_assurance_qs.extend(assurance_qs)
+                        global_data_qs.extend([*lookup_qs, scan_qs[0]])
                         # Reconcile parent_support, raw_counts, full_partitions & canonical scan rows (tse/assurance.py:711-797)!
                         n_sup = parent_sup_map[fid]
                         rc_val = raw_cnt_map[fid]
@@ -1305,6 +1409,11 @@ class CompositeExecutionResultV3(Contract):
                             ])
                             if fp.control_digest != expected_fp_digest:
                                 raise ValueError(f"发布 {rid} 事实 {fid} 的 control_digest 封缄与 assurance 读取证明不一致。")
+
+                    if queries_raw != [*global_assurance_qs, *global_data_qs]:
+                        raise ValueError(
+                            f"发布 {rid} 的全局 queries 序列必须遵循先全量有序核验（assurance）、后按事实排序的数据读取顺序。"
+                        )
 
             # Bottom-up bounded domain-checked arithmetic for EVERY non-scalar release!
             if not g.scalar_only:

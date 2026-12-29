@@ -146,7 +146,10 @@ def _sealed_result(
     daily_full = {(period.start + timedelta(days=i)).isoformat(): 1 for i in range(period.days)}
     p_inputs = {}
     if g.facts:
-        for fid, fb in g.binding.facts.items():
+        assurance_qs_all: list[dict] = []
+        scan_qs_all: list[dict] = []
+        for idx, fid in enumerate(sorted(g.binding.facts)):
+            fb = g.binding.facts[fid]
             raw_fin = (proof_inputs or {}).get(fid, {})
             f_in = {**raw_fin, "daily_counts": raw_fin.get("daily_counts", daily_full), "controls": raw_fin.get("controls", [])}
             p_inputs[fid] = f_in
@@ -176,15 +179,17 @@ def _sealed_result(
             for s_idx, (sid, r_cnt) in enumerate(assurance_reads):
                 sd = digest([rel.release_id, fid, sid, s_idx])
                 stmt_digests.append(sd)
-                queries.append({"fact_id": fid, "statement_digest": sd, "source_id": sid, "nodes": ["assurance"], "rows": r_cnt})
+                assurance_qs_all.append({"fact_id": fid, "statement_digest": sd, "source_id": sid, "nodes": ["assurance"], "rows": r_cnt})
             f_sources = sorted({sid for sid, _ in assurance_reads})
             scan_sd = digest([rel.release_id, fid, "scan"])
-            queries.append({"fact_id": fid, "statement_digest": scan_sd, "source_id": fb.source_id, "nodes": ["scan_0"], "rows": raw_rows})
+            scan_id = f"scan_{idx}" if purpose == "explore" else f"scan_{idx}.{purpose}"
+            scan_qs_all.append({"fact_id": fid, "statement_digest": scan_sd, "source_id": fb.source_id, "nodes": [scan_id], "rows": raw_rows})
             c_digest = digest([fid, {sid: pins[sid] for sid in f_sources}, f_in["controls"], f_in["daily_counts"]]) if level != "L1" else None
             fact_proofs[fid] = FactAssuranceProof(
                 fact_id=fid, achieved_level=level, raw_row_count=raw_rows,
                 control_digest=c_digest, source_pin=pins[fb.source_id], statement_digests=stmt_digests,
             )
+        queries = [*assurance_qs_all, *scan_qs_all]
     outer_digest = digest({fid: p.control_digest for fid, p in fact_proofs.items()}) if fact_proofs and level != "L1" else ("f" * 32 if level != "L1" else None)
     receipt = AssuranceReceipt(
         requested_level=requested or level, achieved_level=level,
@@ -205,7 +210,19 @@ def _sealed_result(
         mat["raw_counts"] = {fid: fp.raw_row_count for fid, fp in fact_proofs.items()}
         mat["parent_support"] = {fid: fp.raw_row_count for fid, fp in fact_proofs.items()}
         first_dialect = next(iter((dialects or {}).values()), "sqlite")
-        mat["decision"] = {"engine": "python_exact_ref", "dialect": first_dialect, "pushed_node_ids": ["scan_0"], "fallback_reason": "fixture"}
+        n_facts = len(g.binding.facts)
+        pushed_scans = [f"scan_{i}" if purpose == "explore" else f"scan_{i}.{purpose}" for i in range(n_facts)]
+        local_nodes = sorted(
+            [*(f"aggregate_{i}" for i in range(n_facts)), *(["align"] if n_facts > 1 else []), "assurance", "formula"]
+        )
+        mat["decision"] = {
+            "engine": "python_exact_ref",
+            "dialect": first_dialect,
+            "pushed_node_ids": pushed_scans,
+            "local_node_ids": local_nodes,
+            "fallback_reason": "fixture",
+        }
+        mat["source_dialects"] = dialects or {sid: first_dialect for sid in pins}
         mat["proof_inputs"] = p_inputs
     if dialects is not None:
         mat["source_dialects"] = dialects
@@ -850,3 +867,168 @@ def test_multidim_whitespace_truncation_duplicates_and_coverage():
             complete=True, scope_disclosure="全量已检",
             coverage=cov.model_copy(update={"unit": "kg"}),
         )
+
+
+async def test_phase3_0_15_schedule_authority_node_order_dialect_and_global_read_order(tmp_path):
+    """Regressions for R1 49be057d: null schedule, reordered pushed/local nodes, dialects, reversed reads & reused assurance digest."""
+    from types import SimpleNamespace
+    from app.tally.tse import assurance as tse_assurance
+    from app.tally.tse.executor_v2 import PlanExecutor
+    from app.tally.v2_contracts import RuleLayer
+
+    db = tmp_path / "two_fact_rules.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE f_a (d DATE, eid TEXT, amt INTEGER, wm TEXT)")
+    con.execute("CREATE TABLE f_b (d DATE, eid TEXT, amt INTEGER, wm TEXT)")
+    con.execute("INSERT INTO f_a VALUES ('2026-01-01', 'a1', 60, '2026-02-01T00:00:00Z')")
+    con.execute("INSERT INTO f_b VALUES ('2026-01-01', 'b1', 40, '2026-02-01T00:00:00Z')")
+    con.commit()
+    con.close()
+
+    g = DefinitionGraph(
+        lifecycle="published", object_id="two_fact", name="双事实", owner="owner", unit="CNY",
+        glossary=BusinessGlossary(terms={
+            "day": GlossaryTerm(term_id="day", display_name="日期", kind="date", value_kind="date"),
+            "eid": GlossaryTerm(term_id="eid", display_name="编号", kind="identity", value_kind="identity"),
+            "amt": GlossaryTerm(term_id="amt", display_name="金额", kind="measure", value_kind="number", unit="CNY"),
+        }),
+        facts={
+            "fa": FactSpec(fact_id="fa", label="事实A", grain_terms=["eid"], day_term="day"),
+            "fb": FactSpec(fact_id="fb", label="事实B", grain_terms=["eid"], day_term="day"),
+        },
+        operands={
+            "oa": OperandSpec(operand_id="oa", label="A金额", fact_id="fa", op="sum", measure_term="amt", unit="CNY"),
+            "ob": OperandSpec(operand_id="ob", label="B金额", fact_id="fb", op="sum", measure_term="amt", unit="CNY"),
+        },
+        formulas={"tot": FormulaNode(node_id="tot", label="合计", op="add", inputs=["oa", "ob"], unit="CNY")},
+        output="tot",
+        rule_layers=[RuleLayer(
+            layer_id="r_pos", target_scope="oa", provenance_ref="doc_r_pos",
+            predicate=PredicateExpr(op="leaf", leaf=PredicateLeaf(term_id="amt", op="gt", values=["0"])),
+        )],
+        assurance=AssurancePolicy(batch_controls=[
+            BatchControlRef(source_id="src1", fact_id="fa", table="f_a", watermark_column="wm"),
+            BatchControlRef(source_id="src1", fact_id="fb", table="f_b", watermark_column="wm"),
+        ]),
+        binding=PhysicalBindingV2(facts={
+            "fa": FactBindingV2(fact_id="fa", source_id="src1", table="f_a", day_column="d", term_columns={"day": "d", "eid": "eid", "amt": "amt"}),
+            "fb": FactBindingV2(fact_id="fb", source_id="src1", table="f_b", day_column="d", term_columns={"day": "d", "eid": "eid", "amt": "amt"}),
+        }),
+    )
+    child = ReleaseWrapperV2(release_id="rel_two", space_id="workspace", version=1, definition=g, fingerprint=digest(g.wire()))
+    pg = DefinitionGraph(
+        lifecycle="published", object_id="two_p", name="双事实组合", owner="owner", unit="CNY",
+        glossary=BusinessGlossary(terms={}), facts={}, operands={},
+        formulas={"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=child.release_id, object_id="two_fact", version=1, fingerprint=child.fingerprint))},
+        output="c", binding=PhysicalBindingV2(),
+    )
+    parent = ReleaseWrapperV2(release_id="rel_two_p", space_id="workspace", version=1, definition=pg, fingerprint=digest(pg.wire()))
+    dag = MetricDagBundle(
+        parent_release=parent, resolved_releases={child.release_id: child},
+        topological_releases=[child.release_id],
+        dependency_digest=_metric_dag_digest(parent, {child.release_id: child}, [child.release_id]),
+    )
+    period = Period(start="2026-01-01", end="2026-01-02")
+    req = ExecutionRequestV2(release_id=child.release_id, purpose="explore", period=period, requested_assurance="L2")
+    src = SimpleNamespace(
+        id="src1", name="s1", kind="sqlite", enabled=True, readonly=True, origin="manual",
+        options={}, host=None, port=None, username=None, password=None, database=str(db), schema_cache=None,
+    )
+    principal = SimpleNamespace(username="tester", user_id="u1", key_id="k1", mode="user", role="admin", groups=())
+    exe = PlanExecutor({"src1": src}, principal=principal)
+    logical = exe.build_logical_plan(child.definition, req, release_fingerprint=child.fingerprint)
+    physical = exe.compile_physical_plan(
+        child.definition, logical, dialect="sqlite", source_pins=exe.source_pins,
+        actor_domain=exe.actor_domain, force_reference_engine=True,
+    )
+    real_child = await exe.execute(child.definition, physical)
+    tse_assurance.verify_replay_proofs(child.definition, req, real_child, side="target", release_fingerprint=child.fingerprint)
+
+    wm_utc = datetime(2026, 2, 1, 0, 0, tzinfo=UTC)
+    live_pins = real_child.replay_material["source_pins"]
+    dep = MetricDependencyPin(
+        release_id=child.release_id, object_id="two_fact", version=1,
+        release_fingerprint=child.fingerprint, graph_fingerprint=digest(child.definition.wire()),
+        referenced_nodes=[f"{parent.release_id}:c"], unit="CNY", achieved_level="L2",
+        source_pins=live_pins, latest_closed_watermark=wm_utc, parent_total=real_child.parent_total,
+    )
+    closure = CommonWatermarkClosure(
+        parent_release_id=parent.release_id, parent_fingerprint=parent.fingerprint, period=period,
+        calendar=Calendar(zone="Asia/Shanghai"), dependencies=[dep],
+        common_watermark=wm_utc, minimum_achieved_level="L2",
+    )
+    parent_res = ExecutionResultV2(
+        plan_id="p" * 32, parent_total="100",
+        assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+        replay_material={
+            "release_id": parent.release_id, "release_fingerprint": parent.fingerprint,
+            "graph_fingerprint": digest(parent.definition.wire()), "period": period.wire(),
+            "actor_domain": real_child.replay_material["actor_domain"], "groups": [],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": live_pins,
+        },
+    )
+    # 0. Genuine two-fact rule-scheduled TSE receipt MUST pass!
+    ok = CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: real_child}, watermark_closure=closure)
+    assert ok.parent_result.parent_total == "100"
+
+    def _reseal(mat_updates: dict, fp_updates: dict | None = None) -> ExecutionResultV2:
+        rec = real_child.assurance
+        if fp_updates:
+            fps = {k: (v.model_copy(update=fp_updates[k]) if k in fp_updates else v) for k, v in rec.fact_proofs.items()}
+            rec = rec.model_copy(update={"fact_proofs": fps})
+        mat = {**real_child.replay_material, **mat_updates, "fact_proofs": rec.wire()["fact_proofs"]}
+        mat.pop("proof_digest", None)
+        mat["proof_digest"] = digest([real_child.plan_id, mat, rec.wire()])
+        return real_child.model_copy(update={"assurance": rec, "replay_material": mat})
+
+    # 1. Null schedule with recomputed digest MUST fail!
+    null_dig = digest(None)
+    bad_agg_id = "aggregate_0." + digest([{"oa": null_dig}, None])
+    bad_null_sched = _reseal(
+        {
+            "rule_schedules": {"fa": {"oa": None}, "fb": {}},
+            "rule_schedule_digests": {"fa": {"oa": null_dig}, "fb": {}},
+            "decision": {
+                **real_child.replay_material["decision"],
+                "local_node_ids": sorted([bad_agg_id, "aggregate_1", "align", "assurance", "formula"]),
+            },
+        },
+        {"fa": {"rule_schedule_digests": {"oa": null_dig}}},
+    )
+    with pytest.raises(ValidationError, match="CompiledRuleSchedule"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_null_sched}, watermark_closure=closure)
+
+    # 2. Reordered pushed_node_ids MUST fail!
+    bad_pushed = _reseal({"decision": {**real_child.replay_material["decision"], "pushed_node_ids": ["scan_1", "scan_0"]}})
+    with pytest.raises(ValidationError, match="pushed_node_ids"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_pushed}, watermark_closure=closure)
+
+    # 3. Mutated local_node_ids MUST fail!
+    bad_local = _reseal({"decision": {**real_child.replay_material["decision"], "local_node_ids": ["aggregate_99", "align", "assurance", "formula"]}})
+    with pytest.raises(ValidationError, match="local_node_ids"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_local}, watermark_closure=closure)
+
+    # 4. Mismatched source_dialects vs decision.dialect MUST fail!
+    bad_dial = _reseal({"decision": {**real_child.replay_material["decision"], "dialect": "postgres"}})
+    with pytest.raises(ValidationError, match="来源方言"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_dial}, watermark_closure=closure)
+
+    # 5. Reversed global fact read order (fb before fa) MUST fail!
+    qs = list(real_child.replay_material["queries"])
+    qs_rev = [q for q in qs if q["fact_id"] == "fb"] + [q for q in qs if q["fact_id"] == "fa"]
+    bad_order = _reseal({"queries": qs_rev, "statement_digests": [q["statement_digest"] for q in qs_rev]})
+    with pytest.raises(ValidationError, match="全局 queries 序列"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_order}, watermark_closure=closure)
+
+    # 6. Reused assurance statement_digest within one fact MUST fail!
+    qs_dup = [dict(q) for q in qs]
+    fa_assure_idxs = [i for i, q in enumerate(qs_dup) if q["fact_id"] == "fa" and q["nodes"] == ["assurance"]]
+    assert len(fa_assure_idxs) == 2
+    qs_dup[fa_assure_idxs[1]]["statement_digest"] = qs_dup[fa_assure_idxs[0]]["statement_digest"]
+    bad_reuse = _reseal(
+        {"queries": qs_dup, "statement_digests": [q["statement_digest"] for q in qs_dup]},
+        {"fa": {"statement_digests": [qs_dup[fa_assure_idxs[0]]["statement_digest"]] * 2}},
+    )
+    with pytest.raises(ValidationError, match="不得复用同一 statement_digest"):
+        CompositeExecutionResultV3(dag=dag, parent_result=parent_res, child_results={child.release_id: bad_reuse}, watermark_closure=closure)
