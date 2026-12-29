@@ -222,7 +222,7 @@ class PredicateExpr(Contract):
 
 
 class EntityRelation(Contract):
-    """G2-ready entity/role edge enabling multi-role joins & temporal SCD-2 lookups."""
+    """G2-ready entity/role edge enabling multi-role joins & temporal SCD-2 / as_of lookups."""
 
     edge_id: Key
     from_fact: Key
@@ -232,27 +232,51 @@ class EntityRelation(Contract):
     join_keys: list[tuple[Column, Column]] = Field(min_length=1, max_length=8)
     cardinality: Literal["1:1", "N:1", "1:N", "N:M"] = "N:1"
     temporal_mode: Literal["static", "scd2_interval", "as_of"] = "static"
+    temporal_anchor: Literal["fact_day", "period_end", "as_of_date"] = Field(
+        default="fact_day", exclude_if=lambda v: v == "fact_day"
+    )
     valid_from_col: Column | None = None
     valid_to_col: Column | None = None
     known_at_col: Column | None = None
+    revision_col: Column | None = Field(default=None, exclude_if=lambda v: v is None)
+    cancelled_col: Column | None = Field(default=None, exclude_if=lambda v: v is None)
+    snapshot_id: Member | None = Field(default=None, exclude_if=lambda v: v is None)
+    physical_types: dict[Column, str] = Field(default_factory=dict, max_length=128, exclude_if=lambda v: not v)
     exposed_terms: dict[Key, Column] = Field(default_factory=dict, max_length=64)
 
     @model_validator(mode="after")
     def temporal_columns(self) -> Self:
-        if self.temporal_mode == "scd2_interval" and not (self.valid_from_col and self.valid_to_col):
-            raise ValueError("scd2_interval 时态关系必须声明 valid_from_col 与 valid_to_col。")
-        if self.temporal_mode == "as_of" and not self.known_at_col:
-            raise ValueError("as_of 时态关系必须声明 known_at_col。")
+        left_cols = [a for a, _ in self.join_keys]
+        right_cols = [b for _, b in self.join_keys]
+        if len(set(left_cols)) != len(left_cols) or len(set(right_cols)) != len(right_cols):
+            raise ValueError("关联键列在来源侧或目标侧均不得重复。")
+        if self.temporal_mode == "scd2_interval":
+            if not (self.valid_from_col and self.valid_to_col):
+                raise ValueError("scd2_interval 时态关系必须声明 valid_from_col 与 valid_to_col。")
+            if self.valid_from_col == self.valid_to_col:
+                raise ValueError("scd2_interval 的 valid_from_col 与 valid_to_col 不得相同。")
+        elif self.temporal_anchor != "fact_day":
+            raise ValueError("仅 scd2_interval 时态关系支持自定义 temporal_anchor（period_end / as_of_date）。")
+        if self.temporal_mode == "as_of":
+            if not self.known_at_col:
+                raise ValueError("as_of 时态关系必须声明 known_at_col。")
+            if self.revision_col and self.revision_col == self.known_at_col:
+                raise ValueError("as_of 时态关系的 revision_col 不得与 known_at_col 相同。")
         return self
 
 
 class RuleLayer(Contract):
-    """G2/G3-ready rule inheritance & override layer with explicit provenance."""
+    """G2/G3-ready rule inheritance & override layer with explicit provenance and subdomain scope."""
 
     layer_id: Key
     priority: int = Field(default=0, ge=-1000, le=1000)
     overrides: list[Key] = Field(default_factory=list, max_length=32)
     effective: Period | None = None
+    target_scope: Key = Field(default="population", exclude_if=lambda v: v == "population")
+    applies_to: PredicateExpr | None = Field(default=None, exclude_if=lambda v: v is None)
+    effect: Literal["require", "include", "exclude"] = Field(
+        default="require", exclude_if=lambda v: v == "require"
+    )
     predicate: PredicateExpr
     provenance_ref: str = Field(min_length=1, max_length=256)
 
@@ -260,6 +284,8 @@ class RuleLayer(Contract):
     def no_self_override(self) -> Self:
         if self.layer_id in self.overrides:
             raise ValueError("规则层不能覆盖自身。")
+        if len(set(self.overrides)) != len(self.overrides):
+            raise ValueError("规则层 overrides 不得包含重复目标。")
         return self
 
 
@@ -646,7 +672,11 @@ class DefinitionGraph(Contract):
         for layer in self.rule_layers:
             if layer.layer_id in layer_map:
                 raise ValueError(f"重复规则层标识 {layer.layer_id}。")
+            if layer.target_scope != "population" and layer.target_scope not in self.operands:
+                raise ValueError(f"规则层 {layer.layer_id} 的 target_scope {layer.target_scope} 不存在。")
             layer_map[layer.layer_id] = layer
+            if layer.applies_to is not None:
+                all_exprs.append(layer.applies_to)
             all_exprs.append(layer.predicate)
         visiting_layers: set[str] = set()
         visited_layers: set[str] = set()
@@ -660,6 +690,11 @@ class DefinitionGraph(Contract):
             for target in layer_map[lid].overrides:
                 if target not in layer_map:
                     raise ValueError(f"规则层 {lid} 覆盖了不存在的层 {target}。")
+                if layer_map[target].target_scope != layer_map[lid].target_scope:
+                    raise ValueError(
+                        f"规则层 {lid}（{layer_map[lid].target_scope}）不得跨作用域覆盖 "
+                        f"{target}（{layer_map[target].target_scope}）。"
+                    )
                 visit_layer(target)
             visiting_layers.remove(lid)
             visited_layers.add(lid)
@@ -704,6 +739,13 @@ class DefinitionGraph(Contract):
                         needed_terms.add(op.measure_term)
                     if op.where:
                         needed_terms.update(op.where.referenced_terms())
+            for layer in self.rule_layers:
+                if layer.target_scope == "population" or (
+                    layer.target_scope in self.operands and self.operands[layer.target_scope].fact_id == fid
+                ):
+                    needed_terms.update(layer.predicate.referenced_terms())
+                    if layer.applies_to is not None:
+                        needed_terms.update(layer.applies_to.referenced_terms())
             bound_terms = set(fb.term_columns.keys()) | relation_terms_by_fact[fid]
             missing_terms = sorted(needed_terms - bound_terms)
             if missing_terms:

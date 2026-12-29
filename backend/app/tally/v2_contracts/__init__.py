@@ -30,6 +30,19 @@ from .llm_protocol import (
     ProtocolPolicy,
     RepairScope,
 )
+from .phase2_temporal import (
+    BiTemporalAttributionResult,
+    BiTemporalEvidence,
+    BiTemporalMode,
+    BiTemporalRestater,
+    CompiledRuleSchedule,
+    RelationProbeSpec,
+    RuleCompiler,
+    RuleConflictWitness,
+    RuleWindowSlice,
+    TemporalJoinProof,
+    TemporalProbeSpec,
+)
 from .tse_plan import (
     AggregateAccumulator,
     AggregateNode,
@@ -150,4 +163,15 @@ __all__ = [
     "ProtocolMode",
     "ProtocolPolicy",
     "RepairScope",
+    "BiTemporalAttributionResult",
+    "BiTemporalEvidence",
+    "BiTemporalMode",
+    "BiTemporalRestater",
+    "CompiledRuleSchedule",
+    "RelationProbeSpec",
+    "RuleCompiler",
+    "RuleConflictWitness",
+    "RuleWindowSlice",
+    "TemporalJoinProof",
+    "TemporalProbeSpec",
 ]
