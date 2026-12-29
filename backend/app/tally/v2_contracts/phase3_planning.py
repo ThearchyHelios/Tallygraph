@@ -1129,7 +1129,36 @@ class CompositeExecutionResultV3(Contract):
             parent_v_map: dict[str, int] = {}
             group_q_maps: list[dict[str, int]] = [{} for _ in parts]
             group_v_maps: list[dict[str, int]] = [{} for _ in parts]
-            group_val_maps: list[dict[str, Fraction]] = [{} for _ in parts]
+            group_val_maps: list[dict[str, Fraction]] = [
+                {
+                    oid_k: _safe_number(row["operands"][oid_k], f"{label}.part.{oid_k}")
+                    for oid_k in sorted(target_g.operands)
+                }
+                for row in parts
+            ]
+            # Precompute exact per-filter-signature qualified counts from sibling COUNT operands or reduction_states.
+            exact_q_by_fsig: dict[tuple[str, str, str], tuple[int, list[int]]] = {}
+            for oid_k, op_k in target_g.operands.items():
+                fsig_k = _operand_filter_sig(target_g, oid_k, rule_scheds)
+                if fsig_k in exact_q_by_fsig:
+                    continue
+                if op_k.op == "count" and (not op_k.measure_term or op_k.missing in {"zero", "reject"}):
+                    pv_k = parent_vals[oid_k]
+                    gvs_k = [group_val_maps[i][oid_k] for i in range(len(parts))]
+                    if pv_k.denominator == 1 and pv_k >= 0 and all(gv.denominator == 1 and gv >= 0 for gv in gvs_k):
+                        exact_q_by_fsig[fsig_k] = (int(pv_k), [int(gv) for gv in gvs_k])
+                        continue
+                if isinstance(red_states, dict) and isinstance(red_states.get(oid_k), dict):
+                    st_k = red_states[oid_k]
+                    pst_k, gsts_k = st_k.get("parent"), st_k.get("groups")
+                    if (
+                        isinstance(pst_k, dict)
+                        and type(pst_k.get("qualified")) is int
+                        and isinstance(gsts_k, list)
+                        and len(gsts_k) == len(parts)
+                        and all(isinstance(gs, dict) and type(gs.get("qualified")) is int for gs in gsts_k)
+                    ):
+                        exact_q_by_fsig[fsig_k] = (pst_k["qualified"], [gs["qualified"] for gs in gsts_k])
             # Reserved "__unknown__" cannot appear on any group term directly bound on a positive-support fact.
             for idx, row in enumerate(parts):
                 row_groups = row.get("groups") if isinstance(row.get("groups"), dict) else {}
@@ -1144,9 +1173,7 @@ class CompositeExecutionResultV3(Contract):
                                 )
             for oid, op in target_g.operands.items():
                 parent_val = parent_vals[oid]
-                part_vals = [_safe_number(row["operands"][oid], f"{label}.part.{oid}") for row in parts]
-                for idx, pv in enumerate(part_vals):
-                    group_val_maps[idx][oid] = pv
+                part_vals = [group_val_maps[idx][oid] for idx in range(len(parts))]
                 part_sups = [
                     row["support"].get(op.fact_id) if isinstance(row.get("support"), dict) else None
                     for row in parts
@@ -1364,25 +1391,37 @@ class CompositeExecutionResultV3(Contract):
                                 n_two = sum(1 for idx in unknown_indices if part_vals[idx] == 2)
                                 unfilt = _operand_is_unfiltered(target_g, oid, rule_scheds)
                                 has_all_sups = type(parent_sup) is int and all(type(s) is int for s in part_sups)
-                                u_sup_all = sum(part_sups[idx] for idx in unknown_indices if type(part_sups[idx]) is int)
-                                u_sup_active = sum(
-                                    part_sups[idx]
-                                    for idx in unknown_indices
-                                    if part_vals[idx] >= 1 and type(part_sups[idx]) is int
+                                fsig_cur = _operand_filter_sig(target_g, oid, rule_scheds)
+                                exact_q_pair = exact_q_by_fsig.get(fsig_cur)
+                                if exact_q_pair is not None:
+                                    ex_p_q, ex_g_qs = exact_q_pair
+                                    has_exact_q = True
+                                elif unfilt and has_all_sups:
+                                    assert type(parent_sup) is int
+                                    ex_p_q, ex_g_qs = parent_sup, [int(s) for s in part_sups]
+                                    has_exact_q = True
+                                else:
+                                    ex_p_q, ex_g_qs = 0, []
+                                    has_exact_q = False
+                                u_sup_active = (
+                                    sum(ex_g_qs[idx] for idx in unknown_indices if part_vals[idx] >= 1)
+                                    if has_exact_q
+                                    else sum(
+                                        part_sups[idx]
+                                        for idx in unknown_indices
+                                        if part_vals[idx] >= 1 and type(part_sups[idx]) is int
+                                    )
                                 )
-                                q_lower = (
-                                    parent_sup
-                                    if (unfilt and has_all_sups)
-                                    else sum(int(pv_j) for pv_j in part_vals)
-                                )
+                                has_u_upper = has_exact_q or has_all_sups
+                                q_lower = ex_p_q if has_exact_q else sum(int(pv_j) for pv_j in part_vals)
                                 u_q_lower = (
-                                    u_sup_all
-                                    if (unfilt and has_all_sups)
+                                    sum(ex_g_qs[idx] for idx in unknown_indices)
+                                    if has_exact_q
                                     else sum(int(part_vals[idx]) for idx in unknown_indices)
                                 )
                                 non_u_q_lower = (
-                                    (parent_sup - u_sup_all)
-                                    if (unfilt and has_all_sups)
+                                    ex_p_q - u_q_lower
+                                    if has_exact_q
                                     else sum(int(part_vals[j]) for j in range(len(parts)) if j not in set(unknown_indices))
                                 )
                                 feasible = False
@@ -1402,7 +1441,7 @@ class CompositeExecutionResultV3(Contract):
                                         for jp in edge_jps:
                                             n_in, u_unm = jp.input_fact_rows, jp.unmatched_rows
                                             lo_l = max(0, q_lower - (n_in - u_unm))
-                                            hi_l = min(u_unm, u_sup_active if has_all_sups else u_unm)
+                                            hi_l = min(u_unm, u_sup_active if has_u_upper else u_unm)
                                             if not has_lit and lo_l > 0:
                                                 ok_jp = False
                                                 break
@@ -1417,7 +1456,7 @@ class CompositeExecutionResultV3(Contract):
                                                     if (n_in - u_unm) - non_u_q_lower < max(1, n_two):
                                                         ok_jp = False
                                                         break
-                                                    if has_all_sups and lo_l > u_sup_active - max(1, n_two):
+                                                    if has_u_upper and lo_l > u_sup_active - max(1, n_two):
                                                         ok_jp = False
                                                         break
                                         if ok_jp:
