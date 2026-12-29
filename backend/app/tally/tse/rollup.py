@@ -239,27 +239,70 @@ def _distinct_key(kind, raw):
     return ("null_zero", 0) if raw is None else (type(raw).__name__, raw)
 
 
-def _unknown_distinct_keys(value, missing, cell, has_unmatched_supply):
-    """A matched NULL and an unmatched literal share one display group."""
-    if cell is not None:
+def _unknown_distinct_keys(parts, unknown, missing, state, joins):
+    """Only unmatched rows can contribute non-null values under this display label."""
+    literal_rows = 0
+    keys = set()
+    for i in unknown:
+        cell = state["groups"][i]
+        literal_rows += cell["valid"]
         literal = cell["valid"] > 0
-        require(not literal or has_unmatched_supply, "partition_gap", "未知分组无未匹配关联行却存在非空计数。")
         null_zero = cell["valid"] < cell["qualified"] and missing == "zero"
-    elif has_unmatched_supply:
-        # Pre-state receipts can prove both keys only with cardinality two.
-        literal = value >= 1
-        null_zero = value == 2 and missing == "zero"
-    else:
-        literal = False
-        null_zero = value == 1 and missing != "skip"
-    require(value == int(literal) + int(null_zero), "partition_gap", "未知分组的去重基数与有效行数冲突。")
-    if literal:
-        yield "str", UNKNOWN_MEMBER
-    if null_zero:
-        yield "null_zero", 0
+        require(parts[i] == int(literal) + int(null_zero), "partition_gap", "未知分组的去重基数与有效行数冲突。")
+        if literal:
+            keys.add(("str", UNKNOWN_MEMBER))
+        if null_zero:
+            keys.add(("null_zero", 0))
+    qualified = state["parent"]["qualified"]
+    for join in joins:
+        matched = join.input_fact_rows - join.unmatched_rows
+        lo, hi = max(0, qualified - matched), min(qualified, join.unmatched_rows)
+        require(lo <= literal_rows <= hi, "partition_gap", f"未知分组非空计数超出关联证明可行区间 [{lo}, {hi}]。")
+    return keys
 
 
-def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *, join_proofs=None):
+def _legacy_unknown_union(delta, parts, unknown, supports, missing, unfiltered, joins):
+    """Check the union without assigning a literal or a matched NULL to each singleton."""
+    zero = missing == "zero"
+    active = [i for i in unknown if parts[i]]
+    if any(parts[i] > (2 if zero else 1) or parts[i] > supports[i + 1] for i in active):
+        return False
+    pairs = sum(parts[i] == 2 for i in active)
+    if bool(active) != bool(delta) or (pairs and delta != 2):
+        return False
+    if delta == 2 and not pairs and len(active) < 2:
+        return False
+
+    # Supports include the parent first. With a filter, only the observed
+    # cardinalities give a lower bound on the number of qualifying rows.
+    active_support = sum(supports[i + 1] for i in active)
+    qualified_min = supports[0] if unfiltered else sum(map(int, parts))
+    unknown_min = sum(supports[i + 1] if unfiltered else int(parts[i]) for i in unknown)
+    known_min = qualified_min - unknown_min
+    # Each two-key group needs its own matched NULL and its own unmatched
+    # row. Any other key present in the union needs at least one witness.
+    required = max(1, pairs)
+
+    def feasible(literal, null_zero):
+        if int(literal) + int(null_zero) != delta:
+            return False
+        for join in joins:
+            matched = join.input_fact_rows - join.unmatched_rows
+            lo = max(0, qualified_min - matched)
+            hi = min(join.unmatched_rows, active_support)
+            if (not literal and lo > 0) or (literal and hi < required):
+                return False
+            if zero and not null_zero and unknown_min > hi:
+                return False
+            if null_zero and (matched - known_min < required or active_support - lo < required):
+                return False
+        return True
+
+    return any(feasible(literal, null_zero) for literal in (False, True)
+               for null_zero in ((False, True) if zero else (False,)))
+
+
+def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *, unfiltered, join_proofs=None):
     total, *parts = column
     limits = weights if weights is not None else supports
     require(all(v.denominator == 1 and 0 <= v <= n and (weights is None or bool(v) == bool(n))
@@ -277,21 +320,19 @@ def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *
             if edge.from_fact == op.fact_id and op.measure_term in edge.exposed_terms
             and edge.unmatched_policy == "unknown_member"
         } if is_lookup_term and kind in {"text", "identity", "code"} else set()
-        has_unmatched_supply = not join_proofs or any(
-            jp.edge_id in unknown_member_edges and jp.unmatched_rows > 0 for jp in join_proofs
-        )
+        unknown = []
         keys = set()
         for idx, (row, value) in enumerate(zip(rows, parts, strict=True)):
             raw = row["groups"][op.measure_term]
-            cell = state["groups"][idx] if state is not None else None
             if unknown_member_edges and raw == UNKNOWN_MEMBER:
-                keys.update(_unknown_distinct_keys(value, op.missing, cell, has_unmatched_supply))
+                unknown.append(idx)
                 continue
             # Undo the display label only for the lookup's missing operand.
             # Its zero can coincide with a real 0 or False in another group.
             if is_lookup_term and raw == UNKNOWN_MEMBER:
                 raw = None
-            if cell is not None:
+            if state is not None:
+                cell = state["groups"][idx]
                 if raw is None:
                     require(cell["valid"] == 0, "partition_gap", "缺失分组的 valid 计数必须为 0。")
                 else:
@@ -302,7 +343,17 @@ def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *
             key = _distinct_key(kind, raw) if value or row["support"][op.fact_id] > 0 else None
             if value:
                 keys.add(key)
-        require(total == len(keys), "partition_gap", "父去重基数与可见有效分组成员去重数不一致。")
+        if unknown_member_edges:
+            joins = [jp for jp in join_proofs or () if jp.edge_id in unknown_member_edges]
+            if state is None:
+                feasible = _legacy_unknown_union(total - len(keys), parts, unknown, supports, op.missing,
+                                                 unfiltered, joins)
+            else:
+                keys.update(_unknown_distinct_keys(parts, unknown, op.missing, state, joins))
+                feasible = total == len(keys)
+            require(feasible, "partition_gap", "父去重基数与可见分组及关联证明可行范围不一致。")
+        else:
+            require(total == len(keys), "partition_gap", "父去重基数与可见有效分组成员去重数不一致。")
 
 
 def verify_reductions(graph, groups, parent, supports, rows, states, *, period=None, rule_schedules=None,
@@ -332,7 +383,8 @@ def verify_reductions(graph, groups, parent, supports, rows, states, *, period=N
         require(all(type(n) is int and n >= 0 for n in sizes), "partition_gap", "支持量必须为非负整数。")
         values = {op.operand_id: (number(parent[op.operand_id]),
                                   *(number(row["operands"][op.operand_id]) for row in rows)) for op in ops}
-        qualified, valid = _shared_counts(ops, values, sizes, not where and not windows, states, groups, period)
+        unfiltered = not where and not windows
+        qualified, valid = _shared_counts(ops, values, sizes, unfiltered, states, groups, period)
         _check_measure_values(ops, values, sizes, qualified, valid)
         for op in ops:
             oid = op.operand_id
@@ -343,7 +395,8 @@ def verify_reductions(graph, groups, parent, supports, rows, states, *, period=N
                 # is unavailable, qualified still bounds the cardinality.
                 proof = fact_proofs.get(fid) if fact_proofs else None
                 _check_distinct(graph, op, groups, rows, column, sizes, weights or qualified,
-                                states[oid] if states else None, join_proofs=proof.join_proofs if proof else None)
+                                states[oid] if states else None, unfiltered=unfiltered,
+                                join_proofs=proof.join_proofs if proof else None)
                 continue
             if op.op in {"min", "max", "avg", "latest"} and weights is not None:
                 require(all(n > 0 for n in weights), "partition_gap", f"{oid} 缺少有效计入行。")

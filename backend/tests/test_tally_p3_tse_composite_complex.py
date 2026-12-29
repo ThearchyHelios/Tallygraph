@@ -662,19 +662,104 @@ async def test_unknown_member_matched_sql_null_binds_join_proof(db, cross, kind,
     state["groups"][index]["valid"] = 1
     state["parent"]["valid"] += 1
     _reseal(result)
-    with pytest.raises(Refusal, match="无未匹配关联行"):
+    with pytest.raises(Refusal, match="关联证明可行区间"):
         verify_replay_proofs(child.definition, child_q, result, release_fingerprint=child.fingerprint)
     with pytest.raises(Refusal):
         verify_composite_replay(composite, q)
 
 
-@pytest.mark.parametrize("missing, cardinality", [("zero", "2"), ("skip", "1")])
-async def test_unknown_member_matched_null_and_unmatched_literal_share_a_group(db, missing, cardinality):
-    definition = await _static_distinct_lookup(db, False, "code", "unknown_member", missing=missing)
+async def _mixed_lookup(db, cross, kind, *, missing="zero"):
+    definition = await _static_distinct_lookup(db, cross, kind, "unknown_member", missing=missing)
     await db.execute(
+        "UPDATE {departments} SET dept='HQ'",
         "INSERT INTO {departments} (emp, dept) VALUES (12, NULL)",
         "UPDATE {orders} SET staff=13 WHERE k=3",
     )
+    return definition
+
+
+@pytest.mark.parametrize("groups", [["day", "dept"], ["dept"]], ids=["split", "merged"])
+@pytest.mark.parametrize("cross", [False, True], ids=["same-source", "cross-source"])
+@pytest.mark.parametrize("kind", ["text", "code", "identity"])
+@pytest.mark.parametrize("reference", [False, True], ids=["native", "reference"])
+async def test_mixed_lookup_union_replays_current_and_legacy(db, groups, cross, kind, reference, monkeypatch):
+    child = _release("staff", await _mixed_lookup(db, cross, kind))
+    dag = _bundle(_parent("root", {"level": child}), child)
+    q = request(release_id="root", groups=groups)
+    child_q = q.model_copy(update={"release_id": "staff"})
+    ex = await db.executor(cross=cross)
+    composite = await execute_composite(dag, q, executor=ex, force_reference_engine=reference)
+    result = composite.child_results["staff"]
+    proof = result.assurance.fact_proofs["orders"].join_proofs[0]
+    assert (proof.input_fact_rows, proof.unmatched_rows) == (3, 1)
+    assert result.parent_total == composite.parent_result.parent_total == "3"
+    state = result.replay_material["reduction_states"]["distinct"]
+    assert state["parent"] == {"qualified": 3, "valid": 2}
+    unknown = [i for i, row in enumerate(result.full_partitions) if row["dept"] == "__unknown__"]
+    assert [result.full_partitions[i]["value"] for i in unknown] == (["1", "1"] if "day" in groups else ["2"])
+    assert sum(state["groups"][i]["valid"] for i in unknown) == 1
+
+    _offline(monkeypatch)
+
+    def verify(receipt):
+        verify_replay_proofs(child.definition, child_q, receipt, release_fingerprint=child.fingerprint)
+
+    verify_composite_replay(CompositeExecutionResultV3.model_validate(composite.wire()), q)
+    verify(result)
+    legacy = _without_reductions(result, legacy=True)
+    verify(legacy)
+    legacy.parent_total = legacy.parent_operands["distinct"] = "2"
+    with pytest.raises(Refusal, match="关联证明可行范围"):
+        verify(legacy)
+
+    # Each cell is individually plausible. Across all three qualified rows exactly one must be unmatched.
+    for literal_count in (0, 2):
+        bad = result.model_copy(deep=True)
+        counts = bad.replay_material["reduction_states"]["distinct"]
+        counts["parent"]["valid"] = 1 + literal_count
+        for i in unknown:
+            cell = counts["groups"][i]
+            cell["valid"] = cell["qualified"] if literal_count else 0
+            for row in (bad.full_partitions[i], bad.displayed_rows[i]):
+                row["operands"]["distinct"] = row["distinct"] = row["value"] = "1"
+        bad.parent_total = bad.parent_operands["distinct"] = "2"
+        bad.replay_material.update(parent_digest=_parent_digest(bad), partition_digest=digest(bad.full_partitions))
+        _reseal(bad)
+        with pytest.raises(Refusal, match="关联证明可行区间"):
+            verify(bad)
+        with pytest.raises(ValidationError, match="关联证明可行区间"):
+            _assemble(dag, q, "target", {"staff": bad}, ex.actor_domain)
+        if len(unknown) == 1 and literal_count == 0:
+            # Even shrinking the merged group to a singleton cannot explain the legacy total.
+            with pytest.raises(Refusal, match="关联证明可行范围"):
+                verify(_without_reductions(bad, legacy=True))
+
+
+@pytest.mark.parametrize(
+    "predicate, qualified, valid",
+    [(leaf("id", "ne", "3"), 1, 0), (leaf("id", "ne", "2"), 1, 1), (leaf("id", "eq", "1"), 0, 0)],
+    ids=["only-null", "only-literal", "neither"],
+)
+async def test_mixed_lookup_filter_can_exclude_unmatched_rows(db, predicate, qualified, valid):
+    data = (await _mixed_lookup(db, False, "text")).wire()
+    data["operands"]["distinct"]["where"] = predicate
+    definition = DefinitionGraph.model_validate(data)
+    q = request(groups=["dept"])
+    result = await _parity(db, definition, q, decision="hybrid_streaming")
+    assert result.assurance.fact_proofs["orders"].join_proofs[0].unmatched_rows == 1
+    index = next(i for i, row in enumerate(result.full_partitions) if row["dept"] == "__unknown__")
+    assert result.full_partitions[index]["support"]["orders"] == 2
+    assert result.replay_material["reduction_states"]["distinct"]["groups"][index] == {
+        "qualified": qualified,
+        "valid": valid,
+    }
+    assert result.parent_total == str(1 + qualified)
+    verify_replay_proofs(definition, q, _without_reductions(result, legacy=True))
+
+
+@pytest.mark.parametrize("missing, cardinality", [("zero", "2"), ("skip", "1")])
+async def test_unknown_member_matched_null_and_unmatched_literal_share_a_group(db, missing, cardinality):
+    definition = await _mixed_lookup(db, False, "code", missing=missing)
     q = request(groups=["dept"])
     result = await _parity(db, definition, q, decision="hybrid_streaming")
     assert result.assurance.fact_proofs["orders"].join_proofs[0].unmatched_rows == 1
@@ -714,7 +799,7 @@ async def test_legacy_unknown_member_without_unmatched_rows_can_only_be_null(db,
         row["operands"]["distinct"] = row["distinct"] = row["value"] = claimed
     result.parent_total = result.parent_operands["distinct"] = str(1 + int(claimed))
     _relabel_group(result, q.groups, index, "dept", "__unknown__")
-    with pytest.raises(Refusal, match="基数与有效行数冲突"):
+    with pytest.raises(Refusal, match="关联证明可行范围"):
         verify_replay_proofs(definition, q, _without_reductions(result, legacy=True))
 
 
