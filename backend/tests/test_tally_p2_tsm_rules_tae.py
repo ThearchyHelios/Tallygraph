@@ -9,7 +9,7 @@ import pytest
 
 from app.tally.contracts import AnalysisOptions, Period, Refusal, digest, number
 from app.tally.tae.analysis import EDITION_V2, EDITION_V2_2, METHODS, analyze_v2, analyze_v2_2
-from app.tally.tae.requirements import execution_parent
+from app.tally.tae.requirements import execution_endpoint, execution_parent
 from app.tally.tae.version import DefaultBiTemporalRestater, restate_bitemporal
 from app.tally.tse.request import predicate_v2
 from app.tally.tse.rollup import align_v2, display_v2
@@ -929,6 +929,51 @@ def test_multifact_omitted_proofs_cannot_survive_a_wire_round_trip(problem):
     assert error.value.code == "membership_gap"
 
 
+@pytest.mark.parametrize("side", ["target", "reference"])
+def test_deleting_only_positive_multifact_proofs_cannot_hide_a_wrong_pin(side):
+    graph, query, target, reference = _aligned("share")
+    options = AnalysisOptions(operations=["C06", "C07"])
+    assert analyze_v2_2(graph, query, target, reference, options=options)["status"] == "complete"
+    cells = {"target": target, "reference": reference}
+    cell = cells[side]
+    assert cell.replay_material["parent_support"] == {"actual": 6, "plan": 6}
+    assert not cell.assurance.verified_empty_days
+    cell.assurance.fact_proofs["plan"].source_pin = "wrong"
+    with pytest.raises(Refusal) as error:
+        analyze_v2_2(graph, query, **cells, options=options)
+    assert error.value.code == "different_scope"
+    wire = cell.wire()
+    del wire["assurance"]["fact_proofs"]
+    cells[side] = ExecutionResultV2.model_validate(wire)
+    with pytest.raises(Refusal) as error:
+        analyze_v2_2(graph, query, **cells, options=options)
+    assert error.value.code == "membership_gap"
+
+
+def _restatement_for(graph, target):
+    release = _release(graph, 1)
+
+    def cell(instant):
+        result = target.model_copy(deep=True)
+        result.replay_material.update(release_id=release.release_id, release_fingerprint=release.fingerprint,
+                                      purpose="restate", as_of=instant.isoformat())
+        return result
+
+    return BiTemporalEvidence(original_release=release, current_release=release, period=JAN,
+                              as_of_before=T0, as_of_after=T1, cell_00=cell(T0), cell_01=cell(T1), cell_11=cell(T1))
+
+
+def test_positive_multifact_crossed_cell_cannot_omit_proofs_on_reload():
+    graph, _, target, _ = _aligned("share")
+    evidence = _restatement_for(graph, target)
+    assert restate_bitemporal(evidence).status == "verified"
+    wire = evidence.wire()
+    del wire["cell_01"]["assurance"]["fact_proofs"]
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(BiTemporalEvidence.model_validate(wire))
+    assert error.value.code == "membership_gap"
+
+
 @pytest.mark.parametrize("problem", [
     "receipt_outside", "proof_outside", "unproven_day", "zero_raw_partial_period", "nonzero_raw_full_period",
     "wrong_raw_counts",
@@ -958,25 +1003,31 @@ def test_receipt_and_fact_empty_days_must_agree_with_raw_counts_and_period(probl
     assert error.value.code in ("incomplete", "membership_gap")
 
 
-@pytest.mark.parametrize("kind", ["all", "population", "operand", "where", "column", "distinct"])
-def test_only_unfiltered_count_star_must_equal_parent_support(kind):
+def _count_cell(kind, *, effective=None, groups=()):
     graph = graph_for()
     op = graph.operands["amt"]
     op.op = "distinct" if kind == "distinct" else "count"
     op.measure_term = "status" if kind in ("column", "distinct") else None
     op.unit = graph.unit = "件"
     if kind in ("population", "operand"):
-        graph.rule_layers = [rule("some", PAID, target_scope="population" if kind == "population" else "amt")]
+        graph.rule_layers = [rule("some", PAID, effective=effective,
+                                  target_scope="population" if kind == "population" else "amt")]
     if kind == "where":
         op.where = PAID
     graph = DefinitionGraph.model_validate(graph.wire())
-    query = ExecutionRequestV2(release_id="release", period=JAN)
+    query = ExecutionRequestV2(release_id="release", period=JAN, groups=list(groups))
     cell = ExecutionResultV2(
         plan_id="count_plan", parent_operands={"amt": "1"}, parent_total="1",
         assurance=_receipt({"orders": _proof("orders", "batch", 5)}),
         replay_material={**execution_coordinates(graph, query, "target"), "actor_domain": "ledger",
                          "release_fingerprint": digest(graph.wire()), "parent_support": {"orders": 3},
                          "source_pins": {"dim_pg": "dim_snap_1", "erp_pg": "batch"}})
+    return graph, cell
+
+
+@pytest.mark.parametrize("kind", ["all", "population", "operand", "where", "column", "distinct"])
+def test_only_unfiltered_count_star_must_equal_parent_support(kind):
+    graph, cell = _count_cell(kind)
     if kind in ("all", "population"):
         with pytest.raises(Refusal) as error:
             execution_parent(graph, cell)
@@ -989,3 +1040,33 @@ def test_only_unfiltered_count_star_must_equal_parent_support(kind):
     with pytest.raises(Refusal) as error:
         execution_parent(graph, cell)
     assert error.value.code == "invalid_count"
+
+
+@pytest.mark.parametrize("window", [JAN.previous(), Period(start=JAN.end, end="2026-03-01")])
+def test_inactive_operand_rule_cannot_relax_count_star_in_c10_or_a_partition(window):
+    graph, cell = _count_cell("operand", effective=window, groups=["region"])
+    schedule = compile_schedule(graph, JAN, fact_id="orders", target_scope="amt")
+    assert schedule.lowered_predicate is None
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(_restatement_for(graph, cell))
+    assert error.value.code == "invalid_count"
+    # Correct the parent only. The independently verified group must also count all three rows.
+    cell.parent_operands["amt"] = cell.parent_total = "3"
+    cell.full_partitions = [dict(region="WEST", support={"orders": 3}, amt="1")]
+    cell.replay_material["partition_digest"] = digest(cell.full_partitions)
+    with pytest.raises(Refusal) as error:
+        execution_endpoint(graph, cell, ["region"])
+    assert error.value.code == "invalid_count"
+    cell.full_partitions[0]["amt"] = "3"
+    cell.replay_material["partition_digest"] = digest(cell.full_partitions)
+    assert execution_endpoint(graph, cell, ["region"])["cells"][0]["value"] == "3"
+
+
+@pytest.mark.parametrize("window", [Period(start="2025-12-31", end="2026-01-02"),
+                                    Period(start="2026-01-31", end="2026-02-02")])
+def test_one_day_operand_overlap_still_allows_a_filtered_parent_and_partition(window):
+    graph, cell = _count_cell("operand", effective=window, groups=["region"])
+    cell.full_partitions = [dict(region="WEST", support={"orders": 3}, amt="1")]
+    cell.replay_material["partition_digest"] = digest(cell.full_partitions)
+    result = execution_endpoint(graph, cell, ["region"])
+    assert result["parent"]["value"] == result["cells"][0]["value"] == "1"

@@ -83,7 +83,8 @@ def requirements(model: Model, options: AnalysisOptions, comparing: bool, *,
     return needs
 
 
-def _verified_values(graph: DefinitionGraph, raw: Json, support: dict[str, int], *, parent=False) -> Json:
+def _verified_values(graph: DefinitionGraph, raw: Json, support: dict[str, int], *,
+                     period: Period, parent=False) -> Json:
     """Aggregates are exact wire values. Never round them a second time in TAE."""
     states, values = {}, {}
     for key, op in graph.operands.items():
@@ -97,9 +98,11 @@ def _verified_values(graph: DefinitionGraph, raw: Json, support: dict[str, int],
         if op.op in ("count", "distinct"):
             require(values[key].denominator == 1 and 0 <= values[key] <= n,
                     "invalid_count", "计数须为不超过对应事实样本量的非负整数。")
-            if (op.op == "count" and op.where is None and op.measure_term is None
-                    and not any(layer.target_scope == key for layer in graph.rule_layers)):
-                require(values[key] == n, "invalid_count", "无操作数筛选的总行数必须等于该事实的样本量。")
+            if op.op == "count" and op.where is None and op.measure_term is None:
+                filtered = any(layer.effective is None
+                               or (layer.effective.start < period.end and period.start < layer.effective.end)
+                               for layer in graph.rule_layers if layer.target_scope == key)
+                require(filtered or values[key] == n, "invalid_count", "无操作数筛选的总行数必须等于该事实的样本量。")
         require(n or not values[key], "membership_gap", "零样本事实不能有非零聚合值。")
         states[key] = {"value": exact(values[key]), "operation": op.op}
     for key, node in graph.formulas.items():
@@ -219,14 +222,13 @@ def _verify_support(graph: DefinitionGraph, result: ExecutionResultV2, parents: 
     receipt, material = result.assurance, result.replay_material
     proofs = receipt.fact_proofs
     empty = set(receipt.verified_empty_days)
-    # Empty proof maps disappear on serialization. The execution evidence and
-    # population must independently determine when per-fact proofs are mandatory.
+    # Empty proof maps disappear on serialization. Only a legacy single-fact
+    # receipt can establish support without its own fact proof.
     phase_two = {"fact_proofs", "rule_schedules", "rule_schedule_digests", "join_proofs",
                  "statement_digests", "proof_digest"}
-    needs_proofs = ("fact_proofs" in receipt.model_fields_set or not phase_two.isdisjoint(material)
-                    or material.get("fact_proofs_required") or material.get("phase2")
-                    or material.get("edition") == "tse.graph/2.2.0"
-                    or len(parents) > 1 and (empty or 0 in parents.values()))
+    needs_proofs = (len(graph.facts) > 1 or "fact_proofs" in receipt.model_fields_set
+                    or not phase_two.isdisjoint(material) or material.get("fact_proofs_required")
+                    or material.get("phase2") or material.get("edition") == "tse.graph/2.2.0")
     require(isinstance(proofs, dict) and (proofs.keys() == graph.facts.keys() or not proofs and not needs_proofs),
             "membership_gap", "每个事实必须有且仅有一份独立完整性证明。")
     raw_counts = material.get("raw_counts", {})
@@ -291,7 +293,7 @@ def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2, *, side:
     require(isinstance(parents, dict) and parents.keys() == graph.facts.keys(),
             "membership_gap", "缺少各事实的独立父级计数。")
     _verify_support(graph, result, parents, period)
-    parent = _verified_values(graph, result.parent_operands, parents, parent=True)
+    parent = _verified_values(graph, result.parent_operands, parents, period=period, parent=True)
     require(number(parent["value"]) == number(result.parent_total), "endpoint_mismatch",
             "独立父级操作数不能还原原值。")
     return parent
@@ -323,6 +325,7 @@ def execution_endpoint(graph: DefinitionGraph, result: ExecutionResultV2, groups
             "different_grain", "执行维度须为不重复的已核准角色。")
     require(len(result.full_partitions) <= graph.policy.max_groups, "too_many_groups", "实收分区超过批准上限。")
     replay = result.replay_material
+    period = Period.model_validate(replay["period"])
     require(replay["groups"] == groups and (groups or not result.full_partitions),
             "different_grain", "实收分区与请求维度不同。")
     partition_digest = digest(result.full_partitions)
@@ -354,7 +357,7 @@ def execution_endpoint(graph: DefinitionGraph, result: ExecutionResultV2, groups
             for fid, n in support.items()), "small_group", "事实分区样本量不足或缺少样本量证明。")
         for fid, n in support.items():
             counts[fid] += n
-        cell = _verified_values(graph, values, support)
+        cell = _verified_values(graph, values, support, period=period)
         if "value" in row and ("value" not in graph.operands or values is not row):
             supplied = row["value"]
             require((supplied is None and cell["value"] is None) or
