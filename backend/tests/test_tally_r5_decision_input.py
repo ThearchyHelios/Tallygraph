@@ -1,47 +1,42 @@
-"""Unqualified source conditions and the actual position of a displayed choice."""
+"""A condition uses a typed input position, independent of a prose ordinal."""
 from copy import deepcopy
 
 import pytest
 
-from app.tally.host.learn_knowledge import offered_choices
-from app.tally.host.learn_review import differing, effects
-from tests.test_tally_r5_decision import draft, predicate, resume, start, store
+from app.tally.host import active_learning, agent
+from tests.m6_interviews import draft, interview, issue, predicate, single, variant, wire  # noqa: F401
 
 
 DOMAINS = [("涂装件数", "finish", "matte", "gloss", "count"),
            ("潮汐流量", "reach", "inner", "outer", "sum")]
 
 
-def present(domain, *, reverse=False, sibling=False):
+async def present(flow, domain, *, reverse=False, sibling=False):
     name, field, first, second, op = domain
-    data = start(name)
-    for table in data["tables"].values():
-        table["columns"] = {field: "TEXT", "volume": "INTEGER", "lot": "TEXT",
-                            "date": "DATE", "unit_id": "TEXT"}
     source = f"条件采用 {field}={first} 还是 {field}={second} 待定"
     other = "条件采用 lot=full 还是 lot=split 待定"
-    data["materials"] = ("记录计数。" if op == "count" else "对 volume 求和。") + source + "。"
+    materials = ("记录计数。" if op == "count" else "对 volume 求和。") + source + "。"
+    notices = []
     if sibling:
-        data["materials"] += other + "。"
-    data, mem, review = resume(data, discover=True)
-    question = f"条件 {field} 采用哪种解释？"
+        materials += other + "。"
+        notices.append(issue("left.lot", other, "lot 的条件如何选择？"))
     variants = []
     for value in ((second, first) if reverse else (first, second)):
-        atom = predicate(field, "eq", value)
-        variants.append(dict(meaning=value+"类", quote=source, population=[], right=None, left=dict(
-            op=op, field="volume" if op == "sum" else None, where=[[atom]])))
-    proposal = dict(draft(*variants), unit="", name=name, question=question)
-    plans = effects(proposal)
-    item = mem.issue("left."+field, "decision", question, refs=[mem.book.cite(source)],
-                     paths=differing(plans), options=plans)
-    assert item["slot"] == "condition."+field, mem.issues
-    assert item["paths"] == ["left."+field]
-    assert len(mem.pending()) == (2 if sibling else 1), mem.issues
-    mem.asked(item, question)
-    state = store(data, mem, review, proposal)
-    offer = offered_choices(state, item["id"])
-    assert offer == {"question": question, "revision": 1, "variants": variants}
-    return state, item["id"], proposal
+        item = variant(value+"类", source, left=predicate(field, "eq", value))
+        if op == "sum":
+            item["left"].update(op="sum", field="volume")
+        variants.append(item)
+    plan = draft(name, f"条件 {field} 采用哪种解释？", variants, issues=notices)
+    before = await flow.begin(materials, plan, {
+        field: [first, first, second, second], "volume": [3, 7, 6, 4], "lot": ["full", "split"] * 2})
+    before.charge(1)
+    assert before.view["progress"]["status"] == "interview"
+    contrast, = before.contrast("left.any[0].all[0]")["comparisons"]
+    assert contrast["changes"]["eligibility"] == 4 and not contrast["value"]
+    assert [r["value"] for r in before.results] == (["2", "2"] if op == "count" else ["10", "10"])
+    assert before.results[0]["inputs"]["left"]["members"] != before.results[1]["inputs"]["left"]["members"]
+    assert len(before.state["notices"]) == int(sibling)
+    return before
 
 
 @pytest.mark.parametrize("domain", DOMAINS)
@@ -58,26 +53,21 @@ def present(domain, *, reverse=False, sibling=False):
     ("输入选第二项。", 1),
     ("第一输入采用第一项。", 0),
 ])
-def test_one_input_choice_survives_retrieval(domain, reply, index):
+async def test_one_input_choice_survives_retrieval(interview, domain, reply, index):
     field = domain[1]
-    state, key, proposal = present(domain)
-    events = deepcopy(state["knowledge"]["events"])
-    data, mem, review = resume(state, reply.format(f=field), issue=key, discover=True)
-    assert mem.new.get("interview") == events[0]["id"]
-    assert mem.new["state"] == "decision", mem.new
-    assert mem.new["choice"] == index and mem.new["applies"] == ["left."+field]
-    assert mem.book.read(mem.new["selector"]) and not mem.pending()
-    selected = dict(proposal, variants=[proposal["variants"][index]], question="")
-    assert not mem.protect(selected)
-    assert mem.protect(dict(selected, variants=[proposal["variants"][1-index]]))
-    path = mem.book.cite(selected["variants"][0]["quote"])
-    assert not review.check({"proposal": selected, "locations": [path[:2]]}, {})
-    saved = store(data, mem, review, selected)
-    _, again, _ = resume(saved, discover=True)
-    assert again.new is None and not again.pending()
-    assert again.answers == mem.answers
-    assert again.ledger["events"][:len(events)] == events
-    assert sum(e["kind"] == "asked" for e in again.ledger["events"]) == 1
+    before = await present(interview, domain)
+    proposed = single(interview.plan, index)
+    expected = domain[2+index]
+    claim = dict(kind="condition", slot="left."+field, op="eq", values=[expected],
+                 quote=proposed["variants"][0]["quote"], branch=1)
+    proposed["grounding"] = dict(version=1, claims=[claim])
+    after = await interview.answer(before, reply.format(f=field), plan=proposed)
+    after.offered_only(before, index)
+    assert after.state["grounding"]["claims"][0]["slot"] == "left."+field
+    assert after.state["answers"][0]["issue_id"] == before.offer["issue_id"]
+    assert after.results[0]["inputs"]["left"]["members"] != before.results[1-index]["inputs"]["left"]["members"]
+    after.charge(1)
+    assert (await interview.reload(after.view)).events == after.events
 
 
 @pytest.mark.parametrize("domain", DOMAINS)
@@ -90,35 +80,39 @@ def test_one_input_choice_survives_retrieval(domain, reply, index):
     ("先讨论第一输入，第二项", ""), ("我选择第一输入的第二项吗？", ""),
     ("第一输入的 lot 选第二项", ""), ("第一输入", ""), ("第一输入暂缓，选择第二项", ""),
 ])
-def test_an_ordinal_needs_consent_and_an_unchanged_position(domain, reply, scope):
-    state, key, _ = present(domain)
-    data, mem, rev = resume(state, reply.format(f=domain[1], first=domain[2]), issue=key,
-                            scope=scope.format(f=domain[1]), discover=True)
-    stored = store(data, mem, rev)
-    _, later, _ = resume(stored, discover=True)
-    assert later.answers[-1]["state"] != "decision" and not later.answers[-1]["applies"]
-    assert [r["id"] for r in later.pending()] == [key]
-    assert not later.ledger["excluded"]
+async def test_an_ordinal_needs_consent_and_an_unchanged_position(interview, domain, reply, scope):
+    field = domain[1]
+    before = await present(interview, domain)
+    after = await interview.answer(before, reply.format(f=field, first=domain[2]), scope=scope.format(f=field))
+    assert after.state["proposal"] == before.state["proposal"]
+    assert after.contrast("left.any[0].all[0]")["question_id"] == before.decisions[0]["question_id"]
+    assert after.state["inquiry"]["stop"] == "already_asked"
+    after.charge(1)
+    # A valid literal about this column cannot act as evidence for another input.
+    wrong = dict(interview.plan, grounding=dict(version=1, claims=[dict(
+        kind="condition", slot="right."+field, quote=interview.plan["variants"][0]["quote"],
+        op="eq", values=[domain[2]], variant=1)]))
+    with pytest.raises(agent.Repair, match="引文声明"):
+        active_learning.candidate(after.state, wrong)
 
 
 @pytest.mark.parametrize("domain", DOMAINS)
 @pytest.mark.parametrize("reverse", [True, False])
 @pytest.mark.parametrize("defer_first", [True, False])
-def test_one_question_one_contrast_with_another_item_deferred(domain, reverse, defer_first):
-    state, key, prop = present(domain, reverse=reverse, sibling=True)
+async def test_one_question_one_contrast_with_another_item_deferred(interview, domain, reverse, defer_first):
+    before = await present(interview, domain, reverse=reverse, sibling=True)
     first = f"第一输入 {domain[1]} 选第二项"
     held = "lot 的条件暂缓"
-    reply = "；".join([held, first] if defer_first else [first, held])
-    state["proposal"]["variants"].reverse()
-    data, mem, rev = resume(state, reply, issue=key, discover=True)
-    assert mem.new["state"] == "decision" and mem.new["partial"], mem.new
-    assert mem.new["choice"] == 1 and mem.new["applies"] == ["left."+domain[1]]
-    assert mem.book.read(mem.new["selector"]) == "第二项"
-    assert mem.book.read(mem.new["basis"]) == first
-    assert mem.unusable(mem.book.cite(held))
-    open_item, = mem.pending()
-    assert open_item["slot"] == "condition.lot"
-    assert not mem.protect(dict(prop, variants=[prop["variants"][1]]))
-    assert mem.protect(dict(prop, variants=[prop["variants"][0]]))
-    _, later, _ = resume(store(data, mem, rev), discover=True)
-    assert later.answers == mem.answers and later.pending() == [open_item]
+    text = "；".join([held, first] if defer_first else [first, held])
+    changed = deepcopy(interview.plan)
+    changed["variants"].reverse()
+    after = await interview.answer(before, text, plan=changed)
+    assert after.options[0]["items"] == before.options[1]["items"]
+    assert after.options[1]["items"] == before.options[0]["items"]
+    assert after.results[0]["inputs"]["left"]["members"] == before.results[1]["inputs"]["left"]["members"]
+    assert [n["slot"] for n in after.state["notices"]] == ["left.lot"]
+    assert [g["position"] for g in after.state["inquiry"]["gaps"]] == ["registration", "notices[0]"]
+    assert after.state["answers"][0]["response"].split("；")[int(defer_first)] == first
+    assert held not in after.state["materials"]
+    after.charge(1)
+    await interview.stale(after, before)

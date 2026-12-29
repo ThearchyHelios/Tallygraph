@@ -1,84 +1,40 @@
-"""Policy statements are grounded in a question, a source occurrence and an actor."""
-from __future__ import annotations
-
+"""R5 interview scope, provenance and typed alternative ordering (F290–F299)."""
 from copy import deepcopy
-import json
-from types import SimpleNamespace
 
 import pytest
 
+from app.auth import current_mode
+from app.auth.sessions import principal_of
+from app.db.base import utcnow
+from app.db.models import SourceSnapshot, User
 from app.tally.contracts import Refusal
-from app.tally.host.learn_knowledge import Knowledge, offered_choices
-from app.tally.host.learn_review import Review, differing, effects
-from app.tally.host.learn_sources import Sources
+from app.tally.host import active_learning, agent, learning
+from tests.m6_interviews import draft, interview, predicate, single, variant, wire  # noqa: F401
 
 
 DOMAINS = [("机房温控", "heat", 27), ("图书流转", "days", 12)]
 
 
-def start(name="机器利用率"):
-    columns = {"heat": "INTEGER", "days": "INTEGER", "band": "TEXT", "mark": "TEXT",
-               "date": "DATE", "unit_id": "TEXT"}
-    return dict(object=name, materials="", zone="UTC", tables={
-        k: dict(table=k, snapshot_id="one", columns=columns.copy()) for k in ("items", "register")})
-
-
-def resume(data, text="", *, issue="", kind="decision", scope="", actor="editor", discover=False):
-    data = deepcopy(data)
-    incoming = {}
-    if text:
-        data["materials"] += "\n业务方补充或纠正（最新）：" + text
-        incoming = dict(response=text, issue_id=issue, answer_kind=kind, scope=scope)
-    turn = SimpleNamespace(uid="task", actor=actor, incoming=incoming,
-                           revision=data.get("knowledge", {}).get("revision", 0)+1)
-    source = Sources(data)
-    memory = Knowledge(data, turn, source)
-    review = Review(source, memory)
-    if discover:
-        review.discover([])
-    return data, memory, review
-
-
-def store(data, memory, review, proposal=None):
-    data.pop("proposal", None)
-    if proposal:
-        data["proposal"] = proposal
-    question = next((i for i in memory.issues if i["asked"] and i["asked"][-1]["revision"] == memory.rev), None)
-    data["progress"] = {"issue_id": question["id"] if question else ""}
-    data["question"] = question["question"] if question else ""
-    memory.save(data, review)
-    return json.loads(json.dumps(data, ensure_ascii=False))
-
-
-def predicate(field, op, value):
-    return dict(field=field, op=op, values=[value])
-
-
-
-
-def draft(*variants):
-    link = dict(day="date", keys=["unit_id"])
-    return dict(name="占比", fact=dict(table="items", **link), roster=dict(table="register", **link),
-                unit="%", types={}, axes={}, variants=list(variants), question="", unresolved=[])
-
-
-def rule(where, meaning, quote):
-    return dict(left=dict(op="count", field=None, where=[]), right=dict(op="count", field=None, where=[where]),
-                population=[], meaning=meaning, quote=quote)
-
-
-def ask(name="机房温控", field="heat", value=27):
-    data = start(name)
+async def ask(flow, name="机房温控", field="heat", value=27):
     line = f"分母按 {field}>={value} 还是 {field}>{value} 待定"
-    data["materials"] = "单位 %。" + line + "。"
-    data, mem, review = resume(data, discover=True)
-    prop = draft(*(rule([predicate(field, op, value)], meaning, line)
-                   for op, meaning in (("ge", "含起点"), ("gt", "严格超出"))))
-    plans = effects(prop)
-    row = mem.issue("right."+field, "decision", f"分母 {field} 的下界如何处理？", refs=[mem.book.cite(line)],
-                    paths=differing(plans), options=plans)
-    mem.asked(row, row["question"])
-    return store(data, mem, review, prop), row["id"], prop
+    variants = [variant(meaning, line, right=predicate(field, op, value))
+                for op, meaning in (("ge", "含起点"), ("gt", "严格超出"))]
+    plan = draft(name, f"分母 {field} 的下界如何处理？", variants)
+    original = await flow.begin("单位 %。" + line + "。", plan, {field: [value-1, value, value+1, value+2]})
+    original.charge(1)
+    assert original.view["progress"]["status"] == "interview"
+    change, = original.contrast("right.any[0].all[0]")["comparisons"]
+    assert change["inputs"]["right"]["removed"] == 1 and change["inputs"]["left"]["removed"] == 0
+    assert [r["inputs"]["right"]["support"] for r in original.results] == [3, 2]
+    return original
+
+
+def unchanged(before, after):
+    after.charge(1)
+    assert after.state["inquiry"]["stop"] == "already_asked"
+    assert after.contrast("right.any[0].all[0]")["question_id"] == before.decisions[0]["question_id"]
+    assert [o["items"] for o in after.options] == [o["items"] for o in before.options]
+    assert after.results == before.results
 
 
 @pytest.mark.parametrize("domain", DOMAINS)
@@ -89,13 +45,10 @@ def ask(name="机房温控", field="heat", value=27):
     "我没有选择第二项，分母 {f}>{v}", "严格超出，我不赞成", "本轮暂缓，分母 {f}>{v}",
     "请解释第二项，分母 {f}>{v}", "我不反对分母 {f}>{v}", "两种方案都不接受，分母 {f}>{v}",
 ])
-def test_no_choice_from_a_referenced_proposition(domain, reply):
-    data, key, _ = ask(*domain)
-    _, mem, _ = resume(data, reply.format(f=domain[1], v=domain[2]), issue=key, discover=True)
-    assert mem.new["state"] != "decision"
-    assert [r["id"] for r in mem.pending()] == [key]
-    assert not mem.new["applies"] and not mem.ledger["excluded"]
-    assert not mem.summary()
+async def test_no_choice_from_a_referenced_proposition(interview, domain, reply):
+    before = await ask(interview, *domain)
+    after = await interview.answer(before, reply.format(f=domain[1], v=domain[2]))
+    unchanged(before, after)
 
 
 @pytest.mark.parametrize("domain", DOMAINS)
@@ -105,61 +58,84 @@ def test_no_choice_from_a_referenced_proposition(domain, reply):
     "正式采用分母 {f}>{v}。", "分母按 {f}>{v} 执行。", "选择第二项，也就是分母 {f}>{v}。",
     "严格超出", "我的决定是第二项。",
 ])
-def test_explicit_answers_apply_only_to_the_original_order(domain, reply):
-    data, key, prop = ask(*domain)
-    events = deepcopy(data["knowledge"]["events"])
-    data["proposal"]["variants"].reverse()
-    data, mem, rev = resume(data, reply.format(f=domain[1], v=domain[2]), issue=key, discover=True)
-    assert mem.new["state"] == "decision", mem.new
-    assert mem.new["choice"] == 1 and mem.new["actor"] == "editor"
-    assert not mem.pending()
-    assert not mem.protect(draft(prop["variants"][1]))
-    assert mem.protect(draft(prop["variants"][0]))
-    result = store(data, mem, rev, draft(prop["variants"][1]))
-    assert result["knowledge"]["events"][:len(events)] == events
-    assert sum(e["kind"] == "asked" for e in result["knowledge"]["events"]) == 1
-    _, restored, _ = resume(result, discover=True)
-    assert not restored.pending() and restored.protect(draft(prop["variants"][0]))
+async def test_explicit_answers_apply_only_to_the_original_order(interview, domain, reply):
+    before = await ask(interview, *domain)
+    changed = deepcopy(interview.plan)
+    changed["variants"].reverse()
+    after = await interview.answer(before, reply.format(f=domain[1], v=domain[2]), plan=changed)
+    after.charge(1)
+    assert after.contrast("right.any[0].all[0]")["id"] == before.decisions[0]["id"]
+    assert after.state["answers"][0]["issue_id"] == before.offer["issue_id"]
+    assert [o["execution"] for o in after.options] == [o["execution"] for o in reversed(before.options)]
+    assert after.options[1]["id"] != before.options[1]["id"]
+    assert [r["inputs"]["right"]["support"] for r in after.results] == [2, 3]
+    await interview.stale(after, before)
 
 
 @pytest.mark.parametrize("reply", ["没有撤回原决定", "我否认撤回原决定", "别人说我撤回原决定", "“撤回原决定”只是引文",
                                     "即使撤回原决定，也得先说明原因", "我没有撤销上次的选择，仍按原决定执行。"])
-def test_only_an_actual_retraction_can_remove_an_existing_decision(reply):
-    data, key, prop = ask()
-    data, mem, rev = resume(data, "第一项", issue=key)
-    accepted = store(data, mem, rev, draft(prop["variants"][0]))
-    _, later, _ = resume(accepted, reply, issue=key, kind="correction", discover=True)
-    assert later.answers[0]["state"] == "decision"
-    assert later.issues[0]["state"] == "decided"
-    assert later.ledger["excluded"][0]["current"] and not later.pending()
-    assert later.protect(draft(prop["variants"][1]))
+async def test_only_an_actual_retraction_can_remove_an_existing_decision(interview, reply):
+    before = await ask(interview)
+    prior = await interview.answer(before, "第一项", plan=single(interview.plan, 0))
+    prior.offered_only(before, 0)
+    later = await interview.answer(prior, reply, kind="correction", plan=single(interview.plan, 0))
+    later.offered_only(before, 0)
+    assert later.state["answers"][0] == prior.state["answers"][0]
+    later.charge(1)
 
 
 @pytest.mark.parametrize("kind", ["decision", "correction"])
 @pytest.mark.parametrize("reply", ["我改选第二项。", "我撤回上次的选择，改选第二项。"])
-def test_revision_replaces_only_the_selected_effect_and_keeps_its_origin(kind, reply):
-    data, key, prop = ask()
-    data, mem, rev = resume(data, "第一项", issue=key)
-    accepted = store(data, mem, rev, draft(prop["variants"][0]))
-    data, later, rev = resume(accepted, reply, issue=key, kind=kind, discover=True)
-    assert later.new["state"] == "decision" and later.new["choice"] == 1
-    assert later.answers[0]["state"] == "superseded"
-    assert later.new["interview"] == later.answers[0]["interview"]
-    assert [p["current"] for p in later.ledger["excluded"]] == [False, True]
-    assert not later.pending() and not later.protect(draft(prop["variants"][1]))
-    assert later.protect(draft(prop["variants"][0]))
-    saved = store(data, later, rev, draft(prop["variants"][1]))
-    assert sum(e["kind"] == "asked" for e in saved["knowledge"]["events"]) == 1
+async def test_revision_replaces_only_the_selected_effect_and_keeps_its_origin(interview, kind, reply):
+    before = await ask(interview)
+    first = await interview.answer(before, "第一项", plan=single(interview.plan, 0))
+    next_offer = await interview.answer(first, reply, kind=kind, plan=single(interview.plan, 1))
+    first.offered_only(before, 0)
+    next_offer.offered_only(before, 1)
+    assert first.options[0]["execution"]["left"] == next_offer.options[0]["execution"]["left"]
+    assert next_offer.results[0]["inputs"]["right"]["support"] == 2
+    assert next_offer.state["answers"][1]["issue_id"] == first.offer["issue_id"]
+    next_offer.charge(1)
+    await interview.stale(next_offer, first)
 
 
-def test_source_change_must_not_enable_a_choice_hidden_from_the_respondent():
-    data, key, _ = ask()
-    data["tables"]["items"]["snapshot_id"] = "two"
-    with pytest.raises(Refusal):
-        resume(data, "第二项", issue=key, actor="another")
-    _, mem, _ = resume(data, "第二项", issue=key)
-    assert mem.new["state"] != "decision"
-    assert mem.pending() and not mem.ledger["excluded"]
+async def test_source_change_must_not_enable_a_choice_hidden_from_the_respondent(interview):
+    before = await ask(interview)
+    body = interview.request(before, "第二项")
+    async with interview.sessions() as session:
+        other = User(username="another", kind="person", role="builder")
+        session.add(other)
+        await session.commit()
+        principal = await principal_of(session, other, current_mode())
+        snapshot = await session.get(SourceSnapshot, before.state["tables"]["T1"]["snapshot_id"])
+        snapshot.retired_at = utcnow()
+        await session.commit()
+        for who, reason in [(principal, "study_missing"), (interview.actor, "snapshot_expired")]:
+            with pytest.raises(Refusal) as failure:
+                await learning.respond(session, who, before.view["id"], body)
+            assert failure.value.code == reason
+    assert len(interview.transport.requests) == 2
+
+
+async def explanation(flow, domain, text, choice):
+    _, field, value = domain
+    before = await ask(flow, *domain)
+    if choice is None:
+        unchanged(before, await flow.answer(before, text))
+        return
+    proposed = single(flow.plan, choice)
+    op = ("ge", "gt")[choice]
+    claim = dict(kind="condition", slot="right." + field, op=op, values=[value],
+                 quote=proposed["variants"][0]["quote"])
+    proposed["grounding"] = dict(version=1, claims=[claim])
+    alternative = dict(proposed, variants=single(flow.plan, 1-choice)["variants"])
+    with pytest.raises(agent.Repair, match="引文声明"):
+        active_learning.candidate(before.state, alternative)
+    later = await flow.answer(before, text, plan=proposed)
+    later.offered_only(before, choice)
+    later.charge(1)
+    assert later.state["grounding"]["claims"][0]["op"] == op
+    assert later.state["answers"][0]["revision"] == 2
 
 
 @pytest.mark.parametrize("domain", DOMAINS)
@@ -173,23 +149,8 @@ def test_source_change_must_not_enable_a_choice_hidden_from_the_respondent():
     ("我选择第一项，不含边界。", None),
     ("我选择第一项，分母按 {f}>{v}。", None),
 ])
-def test_explanation_must_agree_with_the_source_and_display_at_review(domain, template, choice):
-    data, key, prop = ask(*domain)
-    response = template.format(f=domain[1], v=domain[2])
-    data, mem, review = resume(data, response, issue=key, discover=True)
-    assert sum(e["kind"] == "asked" for e in mem.ledger["events"]) == 1
-    if choice is None:
-        assert mem.new["state"] != "decision"
-        assert mem.pending() and not mem.ledger["excluded"]
-        return
-    assert mem.new["choice"] == choice
-    proposal = draft(prop["variants"][choice])
-    loc = mem.book.cite(proposal["variants"][0]["quote"])
-    assert not review.check({"proposal": proposal, "locations": [loc[:2]]}, {})
-    assert not mem.pending()
-    saved = store(data, mem, review, proposal)
-    _, later, _ = resume(saved, discover=True)
-    assert later.issues[0]["answer"] == 2 and not later.pending()
+async def test_explanation_must_agree_with_the_source_and_display_at_review(interview, domain, template, choice):
+    await explanation(interview, domain, template.format(f=domain[1], v=domain[2]), choice)
 
 
 @pytest.mark.parametrize("domain", DOMAINS)
@@ -208,53 +169,52 @@ def test_explanation_must_agree_with_the_source_and_display_at_review(domain, te
     ("我采用第二项，理由是边界不计入。", 1),
     ("我采用第二项，理由是边界计入。", None),
 ])
-def test_explanation_is_neither_an_independent_choice_nor_an_override(domain, template, choice):
-    data, key, prop = ask(*domain)
-    text = template.format(f=domain[1], v=domain[2])
-    _, mem, review = resume(data, text, issue=key, discover=True)
-    if choice is None:
-        assert mem.new["state"] != "decision"
-        assert mem.pending() and not mem.ledger["excluded"]
-    else:
-        assert mem.new.get("choice") == choice
-        assert not mem.protect(draft(prop["variants"][choice]))
-        assert mem.protect(draft(prop["variants"][1-choice]))
-        rule = prop["variants"][choice]
-        loc = mem.book.cite(rule["quote"])
-        assert not review.check({"proposal": draft(rule), "locations": [loc[:2]]}, {})
+async def test_explanation_is_neither_an_independent_choice_nor_an_override(interview, domain, template, choice):
+    await explanation(interview, domain, template.format(f=domain[1], v=domain[2]), choice)
 
 
 @pytest.mark.parametrize("reply", ["撤回第二项", "撤回他人上次的决定", "撤回外部组先前的意见"])
-def test_retraction_object_must_match_the_previous_decision(reply):
-    data, key, prop = ask()
-    data, mem, rev = resume(data, "第一项", issue=key)
-    accepted = store(data, mem, rev, draft(prop["variants"][0]))
-    _, later, _ = resume(accepted, reply, issue=key, kind="correction", discover=True)
-    assert later.answers[0]["state"] == "decision"
-    assert later.ledger["excluded"][0]["current"]
+async def test_retraction_object_must_match_the_previous_decision(interview, reply):
+    before = await ask(interview)
+    prior = await interview.answer(before, "第一项", plan=single(interview.plan, 0))
+    later = await interview.answer(prior, reply, kind="correction", plan=single(interview.plan, 0))
+    later.offered_only(before, 0)
+    assert later.offer["receipt"]["kind"] == "propose"
+    assert later.view["progress"]["effort"]["withdrawn"] == 0
+    await interview.stale(later, before)
 
 
-def test_interview_and_original_choice_survive_an_unrelated_relogin_and_implicit_reselection():
-    data, key, prop = ask()
-    data, mem, rev = resume(data, "第一项", issue=key)
-    accepted = store(data, mem, rev, draft(prop["variants"][0]))
-    restored = store(*resume(accepted))
-    _, later, _ = resume(restored, "我改选第二项。", kind="correction", discover=True)
-    assert later.new.get("choice") == 1
-    assert later.new["interview"] == later.answers[0]["interview"]
-    assert not later.protect(draft(prop["variants"][1]))
-    assert later.protect(draft(prop["variants"][0]))
+async def test_interview_and_original_choice_survive_an_unrelated_relogin_and_implicit_reselection(interview):
+    before = await ask(interview)
+    prior = await interview.answer(before, "第一项", plan=single(interview.plan, 0))
+    restored = await interview.reload(prior.view)
+    later = await interview.answer(restored, "我改选第二项。", kind="correction",
+                                   issue_id="", plan=single(interview.plan, 1))
+    prior.offered_only(before, 0)
+    later.offered_only(before, 1)
+    assert later.state["answers"][-1]["issue_id"] == ""
+    assert later.events[0]["payload"]["mandate"] == before.state["mandate"]
+    later.charge(1)
 
 
 @pytest.mark.parametrize("domain", DOMAINS)
 @pytest.mark.parametrize("reply,choice", [("分子计数", 0), ("我同意分子按 {field} 求和", 1),
                                             ("分子不同意计数", None), ("分子反对按 {field} 求和", None)])
-def test_an_aggregation_mention_is_not_an_instruction(domain, reply, choice):
-    from app.tally.host.learn_knowledge import choose
-
-    name, field, _ = domain
-    data = start(name)
-    one = rule([], "按记录", "分子计数")
-    two = deepcopy(one)
-    two.update(meaning="按总量", left=dict(op="sum", field=field, where=[]))
-    assert choose(reply.format(field=field), draft(one, two), ["left"], Sources(data)) == choice
+async def test_an_aggregation_mention_is_not_an_instruction(interview, domain, reply, choice):
+    name, field, value = domain
+    one = variant("按记录", "分子计数")
+    two = variant("按总量", f"分子按 {field} 求和")
+    two["left"] = dict(op="sum", field=field)
+    plan = draft(name, "分子如何汇总？", [one, two])
+    before = await interview.begin(f"分子计数还是分子按 {field} 求和", plan, {field: [value, value + 1]})
+    assert [r["value"] for r in before.results] == ["2", str(2 * value + 1)]
+    changed, = before.contrast("left.input")["comparisons"]
+    assert changed["changes"]["eligibility"] == 0 and changed["changes"]["values"] == 2
+    text = reply.format(field=field)
+    after = await interview.answer(before, text, plan=plan if choice is None else single(plan, choice))
+    if choice is None:
+        assert after.state["proposal"] == before.state["proposal"]
+    else:
+        after.offered_only(before, choice)
+        assert after.options[0]["execution"]["left"]["op"] == ("count", "sum")[choice]
+    after.charge(1)
