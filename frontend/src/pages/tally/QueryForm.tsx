@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { ArrowRight, CalendarDays, Filter, ListChecks, Plus, X } from 'lucide-react'
 import { actionKey, dayIn, offset, operations, pathLabel, refKinds, send, useJob,
   type Cap, type Logic, type Filter as FilterSpec, type Options, type Plan, type Query, type Release, type Result } from './api'
+import { TemporalQuery } from './Temporal'
 import { Definition, ErrorLine, Field, PlanView } from './common'
 
 export const settings = (): Options => ({
@@ -78,17 +79,21 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
       onDone(result)
     }
   })
-  return <div className="tg-columns">
-    <form className="tg-panel tg-stack tg-form" method="post" action="/api/tally/plan" aria-label="选择查询条件"
-          onSubmit={e => { e.preventDefault(); void submit() }}>
-      <fieldset disabled={job.busy} className="tg-stack">
-        <legend>查询条件</legend>
-        <Field label="已发布指标">
+  const selector = <Field label="已发布指标">
           <select name="release" className="field" value={release.release_id} onChange={e => {
             const r = releases.find(item => item.release_id === e.target.value)
             if (r) { set(initial(r)); setPlan(undefined); job.clear(); allow(false); setReviewed(false) }
           }}>{releases.map(r => <option key={r.release_id} value={r.release_id}>{r.name} · {r.binding_key} v{r.version}</option>)}</select>
         </Field>
+  if (release.supports_as_of != null) return <TemporalQuery key={release.release_id} release={release} initial={query.period}>
+    {selector}
+  </TemporalQuery>
+  return <div className="tg-columns">
+    <form className="tg-panel tg-stack tg-form" method="post" action="/api/tally/plan" aria-label="选择查询条件"
+          onSubmit={e => { e.preventDefault(); void submit() }}>
+      <fieldset disabled={job.busy} className="tg-stack">
+        <legend>查询条件</legend>
+        {selector}
         <div className="tg-dates">
           <Field label="本期开始"><input type="date" className="field" required name="from" value={query.period.start}
             onChange={e => setQuery({ period: { start: e.target.value, end: offset(e.target.value, 1) } })} /></Field>

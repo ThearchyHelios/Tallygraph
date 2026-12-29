@@ -1,4 +1,5 @@
 import { Probe } from './Probe'
+import { TemporalRecord, TrustBadge } from './Temporal'
 import { SemanticQuestion } from './Ask'
 import { Fragment, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
@@ -171,6 +172,8 @@ export function ResultView({ result, builder, onDone, onRefresh, askRefresh }: {
 }) {
   const verify = useJob()
   const [checked, setChecked] = useState<Verification>()
+  if (result.kind === 'analysis_v2' || result.version_analysis?.method?.startsWith('bitemporal.'))
+    return <TemporalRecord result={result} />
   const r = result.release
   const points = Object.values(result.observations)
   const enabled = r.active && !r.paused && !result.notices.some(n => n.kind !== 'reviewed')
@@ -193,7 +196,7 @@ export function ResultView({ result, builder, onDone, onRefresh, askRefresh }: {
           </button>
         </div>
       </div>
-      {result.trust_label && <p className="tg-note">{result.trust_label}</p>}
+      {result.trust_label && <p className="tg-note"><TrustBadge label={result.trust_label} /> {result.trust_label}</p>}
       {result.replay?.available === false && <p className="tg-note">当前环境缺少原版方法或依赖，仍可查看封存的原件。</p>}
       {result.excluded_corrections?.map(entry => <p className="tg-warn" key={entry.id}>
         <strong>已排除的历史更正</strong>　{entry.reason}　事件编号 <code>{entry.id}</code>

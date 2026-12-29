@@ -10,6 +10,7 @@ from app.data.rls import has_rls_policies
 from app.db.models import DataSource, SourceSnapshot, TableImport
 from app.db.models_tally import TallyEvent, TallyLearningAction as Action, TallyLearningEvent
 from ..v2_contracts.host_storage import ScopedAuthorityDigest
+from ..tsm.knowledge import Proposal, semantic_projection
 
 from ..contracts import Refusal, digest, require
 from . import learn_registration as registry, learning_turn
@@ -74,7 +75,22 @@ async def scoped_authority(session, p, state, control=None):
     prop = state.get("proposal") or {}
     control = control or state.get("control")
     tags = []
-    if prop:
+    extended = bool(control and control.get("by_fact") or prop and Proposal.model_validate(prop).extended())
+    if extended:
+        bindings = (control or {}).get("fact_controls", {})
+        try:
+            projection = semantic_projection(prop, fact_controls=bindings)
+            if control and control.get("by_fact"):
+                expected, _ = registry.selected(state["mandate"], {"index": control["variant"]}, control)
+                if projection != semantic_projection(expected, fact_controls=bindings):
+                    return None
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+        policy.extend([projection.wire(), control])
+        tags = sorted(registry.bound_tags(prop, control if control and control.get("by_fact") else None))
+        if control and not control.get("by_fact"):
+            tags.append(control["tag"])
+    elif prop:
         tags.append(prop["fact"]["table"])
         batch = ((state.get("observation") or {}).get("decision") or {}).get("batch")
         if control:
@@ -83,7 +99,7 @@ async def scoped_authority(session, p, state, control=None):
                 tags.append(extra)
         elif batch or prop.get("roster"):
             tags.append((batch or prop["roster"])["table"])
-    bound, objects = {}, []
+    bound, objects = {}, {}
     for tag in dict.fromkeys(tags):
         asset = state["tables"].get(tag)
         if not asset:
@@ -109,14 +125,20 @@ async def scoped_authority(session, p, state, control=None):
             if len(parts) != len(snap.imports) or any(not raw or not build for _, raw, build in parts):
                 return None
             if not control or tag != control.get("batch_tag"):
-                objects.append({r[1] for r in parts})
+                objects[tag] = {r[1] for r in parts}
         elif source.origin != "manual" or key:
             return None
         table = (schema or {}).get("tables", {}).get(asset["table"])
         if not table:
             return None
         bound[tag] = digest([source.id, asset["table"], key, sha, asset["domain"], table, sorted(parts)])
-    if len(objects) == 2 and objects[0] & objects[1]:
+    if extended:
+        by_fact = (control or {}).get("by_fact", {})
+        for fid, fact in Proposal.model_validate(prop).facts().items():
+            ctl = by_fact.get(fid)
+            if ctl and objects.get(fact.table, set()) & objects.get(ctl["tag"], set()):
+                return None
+    elif len(objects) == 2 and set.intersection(*objects.values()):
         return None
     fields = dict(actor_id=uid, role=p.role, grant_generation=generation, bound_sources=bound)
     return ScopedAuthorityDigest(**fields, digest=digest([fields, policy]))

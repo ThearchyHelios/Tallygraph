@@ -24,7 +24,7 @@ function Welcome({ catalog, onDone }: { catalog: Catalog; onDone: (value: Result
   })
   return <section className="tg-hero tg-panel">
     <div className="tg-stack">
-      <div className="tg-meta">TALLYGRAPH　/　1.0</div>
+      <div className="tg-meta">TALLYGRAPH　/　2.0</div>
       <h2>看清指标变化的来源</h2>
       <p>按批准口径对照两期原值，区分组内表现与业务结构的变化，再从真实业务记录调查可能原因。</p>
       {catalog.builder ? <div><Link className="btn btn-primary" to="/tally/models"><GitBranch size={15} aria-hidden /> 从已有数据建模</Link></div>
@@ -69,10 +69,10 @@ export default function TallyPage() {
   const releases = data?.releases.filter(r => r.uses.includes('explore')) ?? []
   const chosen = params.get('release')
   if (chosen) releases.sort((a, b) => Number(b.release_id === chosen) - Number(a.release_id === chosen))
-  const seed = from && record.data?.analysis && releases.some(r => r.release_id === record.data?.release.release_id)
+  const seed = from && record.data?.analysis && releases.some(r => r.release_id === record.data?.release?.release_id)
     ? record.data.request : undefined
   return <div className="tg-root" data-tally="">
-    <PageHeader title="语义与归因" subtitle="TallyGraph 1.0" icon={<ChartNoAxesCombined size={15} />}
+    <PageHeader title="语义与归因" subtitle="TallyGraph 2.0" icon={<ChartNoAxesCombined size={15} />}
       actions={<button className="btn btn-xs btn-ghost" type="button" onClick={reload}><RefreshCw size={13} aria-hidden />刷新</button>} />
     <nav className="tg-nav" aria-label="语义与归因">
       {tabs.map(x => <Link key={x.to} to={x.to ? '/tally/' + x.to : '/tally'} aria-current={active === x.to ? 'page' : undefined}>

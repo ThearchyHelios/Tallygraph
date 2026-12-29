@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { actionKey, submitDraft, periodText, send, type Data } from './api'
 import { Field, Raw, Table } from './common'
+import { Instant, TrustBadge } from './Temporal'
 import { registrationView, type Option } from './LearnSelection'
 
 export function Types({ domains }: { domains?: Data }) {
@@ -71,6 +72,13 @@ function Result({ result: r, name }: { result: Data; name: string }) {
           (v: string | string[]) => Array.isArray(v) ? v.join(' · ') : v).join('，')}</span>}</p>)}
     <Raw title="核对失败原因与待补材料" data={r.issue} />
   </div>
+  if (r.proof.assurance?.fact_proofs && r.proof.qualified == null) return <div className="tg-note tg-stack">
+    <div className="tg-line"><b>{name}　{r.display}</b><TrustBadge label={r.proof.assurance.achieved_level} /></div>
+    {Object.values<Data>(r.proof.assurance.fact_proofs).map(p => <div key={p.fact_id}>
+      <p>事实 {p.fact_id} · 实收 {p.raw_row_count} 条 · 已核实空日 {p.verified_empty_days.length} 天</p>
+      {p.join_proofs.map((j: Data) => <p key={j.edge_id}>角色 {j.role} · 匹配 {j.joined_rows - j.unmatched_rows} 条 · 未匹配 {j.unmatched_rows} 条</p>)}
+    </div>)}
+  </div>
   return <div className="tg-note">
     <div className="tg-line"><b>{name}　{r.display}</b>
       <span>{r.inputs.left.value}{r.inputs.right && ' ÷ ' + r.inputs.right.value}</span></div>
@@ -101,6 +109,7 @@ function Explore({ item, option, version, blocked, submit }: {
   item: Data; option: Option; version: string; blocked: boolean; submit: (v: Data) => void
 }) {
   const [start, from] = useState(''), [end, until] = useState('')
+  const [at, setAt] = useState('')
   const [table, select] = useState(''), [day, date] = useState(''), [count, total] = useState('')
   const [signed, sign] = useState(false)
   const pending: Data[] = item.progress.retained || []
@@ -117,6 +126,8 @@ function Explore({ item, option, version, blocked, submit }: {
       <Field label="起日"><input type="date" className="field" value={start} onChange={e => { from(e.target.value); sign(false) }} /></Field>
       <Field label="截止日（不含）"><input type="date" className="field" value={end} onChange={e => { until(e.target.value); sign(false) }} /></Field>
     </div>
+    {option.execution.fact.known_at_col && <Instant label="知识时点（选填）" value={at}
+      onChange={value => { setAt(value); sign(false) }} />}
     {pending.map(u => <label key={u.id} className="tg-pick">
       <input type="checkbox" checked={retained.includes(u.id)} onChange={e => {
         keep(e.target.checked ? [...retained, u.id] : retained.filter(id => id !== u.id))
@@ -124,7 +135,7 @@ function Explore({ item, option, version, blocked, submit }: {
       }} />
       保留以下未决项，仅核算当前假设下的可见记录。{u.text}
     </label>)}
-    {!pending.length && <Field label="另选批次控制表（可选）"><select className="field" value={table}
+    {!pending.length && !option.execution.semantic_projection && <Field label="另选批次控制表（可选）"><select className="field" value={table}
       onChange={e => { select(e.target.value); date(''); total(''); sign(false) }}>
       <option value="">只看实收</option>
       {choices.map(k => <option key={k} value={k}>{k} · {item.tables[k].table}</option>)}
@@ -141,7 +152,7 @@ function Explore({ item, option, version, blocked, submit }: {
     <label className="tg-pick"><input type="checkbox" checked={signed} disabled={!ready}
       onChange={e => sign(e.target.checked)} />我已核对执行定义、期间和来源用途，仅用于本次探索。</label>
     <div><button type="button" className="btn" disabled={!signed || !ready} onClick={() =>
-      submit({ revision: item.revision, period: { start, end }, observation: {
+      submit({ revision: item.revision, period: { start, end }, ...(at && { as_of: new Date(at).toISOString() }), observation: {
         option_id: option.id, version, item_ids: option.items.map(x => x.id),
         batch: table ? { table, day, count } : null, retained: pending.map(u => u.id),
       } })}>确认范围并试算</button></div>
@@ -154,6 +165,8 @@ export function LearnTrial({ item, run, manual, review, blocked, uncertain }: Pr
 
 function ScopedTrial({ item, run, manual, review, blocked, uncertain }: Props) {
   const [start, from] = useState(''), [end, until] = useState('')
+  const [at, setAt] = useState('')
+  const extended = !!registrationView(item)?.options.some(o => o.execution.semantic_projection)
   const [extra, mark] = useState<string[]>(item.additional_status ?? [])
   const [report, edit] = useState({ source: '', version: '', position: '', value: '' })
   const compare = Object.values(report).some(v => v.length > 0)
@@ -161,7 +174,7 @@ function ScopedTrial({ item, run, manual, review, blocked, uncertain }: Props) {
   const fact = item.tables?.[item.proposal?.fact?.table]
   const fields = Object.keys(fact?.columns ?? {}).filter(c => !fact.status_fields?.includes(c))
   const alarm = item.reconciliation
-  const invalid = !!start !== !!end || (!!start && start >= end)
+  const invalid = (extended && !start) || !!start !== !!end || (!!start && start >= end)
   const path = '/learning/' + item.id
   const f = item.trial?.feedback
   const view = registrationView(item)
@@ -198,6 +211,7 @@ function ScopedTrial({ item, run, manual, review, blocked, uncertain }: Props) {
         </>}
     </div>}
     {f && <>
+      {f.as_of && <p>试算知识时点　{f.as_of}</p>}
       {item.observation?.decision?.retained?.length > 0 &&
         <p className="tg-warn">仅为当前假设下的条件试算。下列事项仍未解决，不能据此做正式判断。{item.proposal.unresolved.join(' · ')}</p>}
       {f.results.map((r: Data, i: number) => <div className="tg-stack" key={i}>
@@ -233,19 +247,20 @@ function ScopedTrial({ item, run, manual, review, blocked, uncertain }: Props) {
       {trial && !confirmed && <details className="tg-details" open={!f}>
         <summary>手动诊断试算</summary>
         <div className="tg-stack">
-          <p>仅供核对候选。留空取实收和应报的完整日期范围，超过 3660 天须指定期间。试算会更新本版记录，不能替代登记。</p>
+          <p>仅供核对候选。{extended ? '请指定试算期间。' : '留空取实收和应报的完整日期范围，超过 3660 天须指定期间。'}试算会更新本版记录，不能替代登记。</p>
+          {extended && item.proposal?.fact?.known_at_col && <Instant label="知识时点（选填）" value={at} onChange={setAt} />}
           <div className="tg-dates">
             <Field label="试算起日"><input className="field" type="date" value={start} onChange={e => from(e.target.value)} /></Field>
             <Field label="截止日（不含）"><input className="field" type="date" value={end} onChange={e => until(e.target.value)} /></Field>
           </div>
           {invalid && <p className="tg-warn">请同时填入两端日期，截止日晚于起日。</p>}
-          <details>
+          {!extended && <details>
             <summary>补充事实表中的状态列（已选 {extra.length} 列）</summary>
             <p>系统会核对执行条件、分组及目录中已声明的状态列。请补选目录未标出的状态列。</p>
             {fields.map(c => <label className="tg-pick" key={c}>
               <input type="checkbox" checked={extra.includes(c)} onChange={e =>
                 mark(e.target.checked ? [...extra, c] : extra.filter(name => name !== c))} />{c}</label>)}
-          </details>
+          </details>}
           <details>
             <summary>添加同期间报表对照</summary>
             <p>按本次试算期间和单位填写原值。比率请填未转成百分数的数值。报表只用于提示差异。</p>
@@ -256,7 +271,7 @@ function ScopedTrial({ item, run, manual, review, blocked, uncertain }: Props) {
           </details>
           <div><button className="btn" disabled={blocked || invalid || missing} onClick={() => run(() =>
             manual(path + '/trial', { revision: item.revision, period: start ? { start, end } : null,
-              additional_status: extra,
+              ...(extended ? (at && { as_of: new Date(at).toISOString() }) : { additional_status: extra }),
               ...(compare ? { reported: { ...report, unit: item.proposal.unit, period: { start, end } } } : {}) }))}>
             同批数据诊断试算</button></div>
         </div>
@@ -285,7 +300,7 @@ function Decision({ item, run, review }: Pick<Props, 'item' | 'run' | 'review'>)
     continuity, readers: readers.split(/[,，]/).map(v => v.trim()).filter(Boolean), index: 0 }
   return <section className="tg-path tg-stack" aria-label="选择解释并送审" onChange={() => preview(undefined)}>
     <h2>核对执行稿与送审</h2>
-    <strong>{item.trust_label}</strong>
+    <strong><TrustBadge label={item.trust_label} /> {item.trust_label}</strong>
     <p>本次送审对应第 {item.revision} 版、{periodText(f.period)} 的试算。提交后，业务定义与本地绑定仍需分别审核。</p>
     <p>{registrationView(item)?.options.find(o => o.id === item.progress.registration.confirmed_option)?.label}</p>
     <label className="tg-pick"><input name="learn_choice" type="checkbox" checked={selected}

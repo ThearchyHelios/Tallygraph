@@ -61,6 +61,44 @@ export interface TallyRequestV2 {
   timeout_s?: number
 }
 
+export type TallyBiTemporalMode = 'ordered_data_first' | 'ordered_rule_first' | 'symmetric'
+export interface TallyBiTemporalRequest {
+  original_release_id: string
+  current_release_id: string
+  period: TallyPeriod
+  as_of_before: string
+  as_of_after: string
+  mode?: TallyBiTemporalMode
+  groups?: string[]
+  scope_filters?: TallyPredicateV2 | null
+  key?: string
+}
+
+/** Exact decimals or fractions, in the unit returned by the attribution method. */
+export type TallyBiTemporalAttributionResult = {
+  method: `bitemporal.${TallyBiTemporalMode}/1`
+  period: TallyPeriod
+  as_of_before: string
+  as_of_after: string
+  unit: string
+  coordinates: Json
+  uncertain_items: string[]
+} & ({
+  status: 'verified'
+  original_reported: string
+  current_restated: string
+  total_delta: string
+  data_revision_delta: string
+  qualification_and_rule_delta: string
+} | {
+  status: 'insufficient_evidence'
+  original_reported: string | null
+  current_restated: string | null
+  total_delta: null
+  data_revision_delta: null
+  qualification_and_rule_delta: null
+})
+
 export interface TallyPlanV2 {
   plan_id: string
   trust_label: string
@@ -85,6 +123,23 @@ export interface TallyAssuranceReceipt {
   control_digest: string | null
   numeric_mode: 'strict_exact' | 'bounded_decimal'
   claim_limits: string[]
+  fact_proofs?: Record<string, {
+    fact_id: string
+    achieved_level: TallyAssuranceLevel
+    raw_row_count: number
+    verified_empty_days: string[]
+    missing_days: string[]
+    control_digest: string | null
+    join_proofs: {
+      edge_id: string
+      role: string
+      temporal_mode: 'static' | 'scd2_interval' | 'as_of'
+      temporal_anchor: 'fact_day' | 'period_end' | 'as_of_date'
+      joined_rows: number
+      unmatched_rows: number
+      overlap_violations: number
+    }[]
+  }>
 }
 
 export interface TallyClaimV2 {
@@ -111,7 +166,15 @@ export interface TallyResultV2 {
   aggregate_rows: number
   parent_total: string
   parent_operands: Record<string, string>
-  analysis: Omit<NonNullable<TallyResult['analysis']>, 'claims'> & {
+  analysis: Omit<NonNullable<TallyResult['analysis']>, 'claims' | 'checks'> & {
+    checks: {
+      operation: TallyOperation
+      state: 'satisfied' | 'unknown' | 'violated'
+      code: string
+      message: string
+      claim_limit?: string
+      limit?: string
+    }[]
     edition: string
     status: 'complete' | 'partial'
     claims: TallyClaimV2[]
@@ -125,7 +188,7 @@ export interface TallyResultV2 {
   notices: Json[]
 }
 
-export interface TallyVerificationV2 {
+export interface TallyExecutionVerificationV2 {
   id: string
   verified: boolean
   scope: 'sealed_execution_results'
@@ -134,6 +197,16 @@ export interface TallyVerificationV2 {
   checks: string[]
   notices: Json[]
 }
+
+export interface TallyBiTemporalVerificationV2 {
+  id: string
+  verified: boolean
+  scope: 'bitemporal'
+  edition: TallyBiTemporalAttributionResult['method']
+  checks: ('identity' | 'source_pins' | 'fact_proofs' | 'as_of' | 'attribution' | 'original_record')[]
+}
+
+export type TallyVerificationV2 = TallyExecutionVerificationV2 | TallyBiTemporalVerificationV2
 
 export interface TallyPlan extends Json {
   plan_id: string
@@ -165,12 +238,17 @@ export type TallyRosterBinding = {
   independent_attested: boolean
   allow_empty_days: boolean
 }
+export type TallyRosterSelection = { table: string; day: string; keys: string[]; date_kind?: 'business_date' | 'local_time' | 'instant' }
+export type TallyBatchSelection = { table: string; day: string; count: string }
 export type TallyPacketRequest = {
   revision: number
   variant_index: number
   period: TallyPeriod
-  roster?: { table: string; day: string; keys: string[]; date_kind?: 'business_date' | 'local_time' | 'instant' }
-  batch?: { table: string; day: string; count: string }
+  as_of?: string | null
+  roster?: TallyRosterSelection
+  batch?: TallyBatchSelection
+  fact_controls?: Record<string, TallyRosterSelection | TallyBatchSelection>
+  effective_view_proofs?: Record<string, string>
   allow_empty_days?: boolean
   glossary_overrides?: Record<string, string>
 }
@@ -193,6 +271,20 @@ export interface TallyReviewPacket {
   rendered_population: string
   achieved_assurance: 'L1' | 'L2' | 'L3'
   recommended_roster: TallyRosterBinding | null
+  as_of?: string | null
+  fact_controls?: Record<string, TallyRosterBinding>
+  semantic_projection?: Record<'proposal_digest' | 'facts_digest' | 'relations_digest' | 'rule_layers_digest' | 'controls_digest' | 'combined_digest', string>
+  rule_conflicts?: {
+    left_layer_id: string
+    right_layer_id: string
+    target_scope: string
+    proof_status: 'counterexample_proved' | 'mdd_unknown_fail_closed'
+    relation: 'different' | 'wider' | 'narrower' | 'unknown'
+    overlap_window: TallyPeriod | null
+    typed_witness: Json | null
+    witness_description: string
+    overlapping_domain_digest: string
+  }[]
   contrasts: {
     contrast_id: string
     summary: string
@@ -216,6 +308,7 @@ export interface TallyRegistrationCommandV2 {
   variant_index: number
   period: TallyPeriod
   roster_binding: TallyRosterBinding
+  fact_controls?: Record<string, TallyRosterBinding>
   assurance_level: 'L2' | 'L3'
   exception_dispositions: TallyExceptionDisposition[]
   glossary_overrides?: Record<string, string>
@@ -255,8 +348,8 @@ export function createTallyClient(requestJson: <T>(path: string, init?: RequestI
       post<TallyReviewPacket>('/learning/' + segment(study) + '/review-packet', body),
     registerV2: (body: TallyRegistrationCommandV2) =>
       post<Json>('/learning/' + segment(body.study_id) + '/register-v2', body),
-    trial: (study: string, revision: number, requestId: string) =>
-      post<Json>('/learning/' + segment(study) + '/trial', { revision, request_id: requestId }),
+    trial: (study: string, revision: number, requestId: string, options: { period?: TallyPeriod; as_of?: string | null } = {}) =>
+      post<Json>('/learning/' + segment(study) + '/trial', { ...options, revision, request_id: requestId }),
     catalog: (history = false) => requestJson<{ releases: (Json & { release_id: string; name: string })[] }>(
       root + '/catalog?history=' + history),
     release: (id: string) => requestJson<Json>(root + '/releases/' + segment(id)),
@@ -266,6 +359,11 @@ export function createTallyClient(requestJson: <T>(path: string, init?: RequestI
     planV2: (request: TallyRequestV2) => post<TallyPlanV2>('/v2/plan', request),
     executeV2: (request: TallyRequestV2, planId: string | null, key: string) =>
       post<TallyResultV2>('/v2/execute', { request, plan_id: planId, key }),
+    restateBitemporal: (request: TallyBiTemporalRequest) =>
+      post<TallyBiTemporalAttributionResult>('/v2/restate', request),
+    restateRecordBitemporal: (id: string, request: {
+      release_id: string; as_of_before?: string; as_of_after: string; mode?: TallyBiTemporalMode; key?: string
+    }) => post<TallyBiTemporalAttributionResult>(record(id) + '/restate', request),
     verifyV2: (id: string) => post<TallyVerificationV2>('/v2' + record(id) + '/verify', {}),
     execute: (request: TallyRequest, planId: string, key: string, allowPartial = false) =>
       post<TallyResult>('/execute', { request, plan_id: planId, key, allow_partial: allowPartial }),

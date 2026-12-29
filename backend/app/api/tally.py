@@ -19,14 +19,15 @@ from app.tally.contracts import (
     AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, require,
 )
 from app.tally.host import learn_completeness, learn_library, learn_preflight, learn_registration
-from app.tally.v2_contracts.host_storage import RegistrationCommandV2, ReviewPacket
+from app.tally.v2_contracts import BiTemporalAttributionResult
+from app.tally.v2_contracts.host_storage import RegistrationCommandV2
 from app.tally.host import (
     actions, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
 )
 from app.tally.host import agent, intent, learning, probing, revision, trials
 from app.tally.v2_contracts.tsm_ir import DefinitionGraph
 from app.tally.v2_contracts.tse_plan import ExecutionRequestV2
-from app.tally.host.access import authorize, describe, descriptor, event, identity, manager
+from app.tally.host.access import KnowledgeInstant, authorize, describe, descriptor, event, identity, manager
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
 from app.tally.tse.request import Request
@@ -73,8 +74,28 @@ class Reanalyze(Contract):
     key: Member
 
 
+class QueryV2(ExecutionRequestV2):
+    as_of: KnowledgeInstant | None = None
+
+
+class QueryInput(Request):
+    as_of: KnowledgeInstant | None = None
+
+
+class QueryExecution(gateway.Execute):
+    request: QueryInput
+
+
+class WatchRule(monitor.Rule):
+    request: QueryInput
+
+
+class WatchRegistration(monitor.Registration):
+    rule: WatchRule
+
+
 class ExecuteV2(Contract):
-    request: ExecutionRequestV2
+    request: QueryV2
     key: Member
     plan_id: Member | None = None
 
@@ -159,6 +180,8 @@ async def model_schema(p: Actor) -> Json:
 async def model_template(uid: str, s: Session, p: Actor) -> Json:
     manager(p)
     rel = await authorize(s, p, uid, historical=True)
+    if isinstance(rel.d, DefinitionGraph):
+        return {"format": rel.d.format, "model": rel.d.wire()}
     if hasattr(rel.d, "program"):
         pg = rel.d.program
         return {"format": rel.row.manifest["format"], "model": rel.d.model.wire(),
@@ -248,7 +271,7 @@ async def resolve_question(body: questions.Question, s: Session, p: Actor) -> Js
 
 
 @router.post("/v2/plan", tags=["TallyGraph 2.0"])
-async def plan_v2(body: ExecutionRequestV2, s: Session, p: Actor) -> Json:
+async def plan_v2(body: QueryV2, s: Session, p: Actor) -> Json:
     return await service.plan_v2(s, p, body)
 
 
@@ -257,19 +280,25 @@ async def execute_v2(body: ExecuteV2, s: Session, p: Actor) -> Json:
     return await service.execute_v2(s, p, body.request, key=body.key, plan_id=body.plan_id)
 
 
+@router.post("/v2/restate", tags=["TallyGraph 2.2"])
+async def restate_bitemporal(body: versions.BiTemporalRequest, s: Session, p: Actor,
+                            key: OperationKey = None) -> BiTemporalAttributionResult:
+    return await versions.restate_bitemporal(s, p, body, key=key)
+
+
 @router.post("/v2/records/{uid}/verify", tags=["TallyGraph 2.0"])
 async def verify_v2(uid: str, s: Session, p: Actor) -> Json:
     return await service.verify_v2(s, p, uid)
 
 
 @router.post("/plan")
-async def plan(body: Request, s: Session, p: Actor) -> Json:
+async def plan(body: QueryInput, s: Session, p: Actor) -> Json:
     planned = await service.prepare(s, p, body)
     return records.public_plan(planned.plan, builder=p.at_least("builder"), definition=planned.release.d)
 
 
 @router.post("/execute")
-async def execute(body: gateway.Execute, s: Session, p: Actor) -> Json:
+async def execute(body: QueryExecution, s: Session, p: Actor) -> Json:
     return await gateway.execute(s, p, body)
 
 
@@ -300,7 +329,7 @@ async def history(s: Session, p: Actor, limit: int = Query(80, ge=1, le=300), re
             data = row.body
             changes = await records.notices(s, graph)
             result.append({"id": row.id, "kind": row.kind, "created_at": row.created_at.isoformat(),
-                           "release_id": row.release_id, "name": rel.d.model.name, "version": rel.row.version,
+                           "release_id": row.release_id, "name": rel.d.name if isinstance(rel.d, DefinitionGraph) else rel.d.model.name, "version": rel.row.version,
                            "period": data.get("endpoint", {}).get("window") or data.get("request", {}).get("period"),
                            "comparison": data.get("analysis", {}).get("comparison"), "purpose": row.purpose,
                            "owned": row.actor_id == actor_id, "updated": any(c["kind"] != "reviewed" for c in changes)})
@@ -428,12 +457,12 @@ async def settle(uid: str, body: Annotation, s: Session, p: Actor) -> Json:
 
 
 @router.post("/watches/preview")
-async def monitor_preview(body: monitor.Rule, s: Session, p: Actor) -> Json:
+async def monitor_preview(body: WatchRule, s: Session, p: Actor) -> Json:
     return await monitor.preview(s, p, body)
 
 
 @router.post("/watches")
-async def register_watch(body: monitor.Registration, s: Session, p: Actor) -> Json:
+async def register_watch(body: WatchRegistration, s: Session, p: Actor) -> Json:
     return await monitor.register(s, p, body)
 
 
@@ -522,7 +551,7 @@ async def respond_learning(uid: str, s: Session, p: Actor, body: learning.Contin
 
 
 @router.post("/learning/{uid}/review-packet")
-async def build_review_packet(uid: str, body: learn_registration.PacketRequest, s: Session, p: Actor) -> ReviewPacket:
+async def build_review_packet(uid: str, body: learn_registration.PacketRequest, s: Session, p: Actor) -> learn_registration.ReviewPacketV2:
     return await learn_registration.build_review_packet(s, p, uid, body)
 
 

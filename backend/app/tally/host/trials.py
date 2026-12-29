@@ -1,19 +1,22 @@
 """Compare proposed interpretations on a single managed read. A trial cannot publish."""
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from itertools import combinations
 from types import SimpleNamespace
 
 from pydantic import Field, StrictBool
 
+from app.db.base import new_id, utcnow
 from ..contracts import Contract, Label, Member, Period, Refusal, digest, display, number, require
 from ..editions import active
-from ..tse import calendar, qualified, reader
+from ..tse import assurance, calendar, executor_v2, qualified, reader
+from ..tsm.knowledge import Proposal, semantic_projection
+from ..v2_contracts import ConsequenceContrast, ExecutionRequestV2, ExecutionResultV2
 from ..tsm.binding import Calendar
 from ..tsm.graph import compile_rule
-from . import governance, learn_completeness, learn_eligibility, learn_omissions, learn_registration, learning
-from .access import authorize, validate_actor
+from . import access, governance, learn_completeness, learn_eligibility, learn_omissions, learn_registration, learning
+from .access import KnowledgeInstant, authorize, validate_actor
 from .learning_checks import read_projection
 from .learn_completeness import Observation
 
@@ -24,6 +27,7 @@ class Trial(Contract):
     reported: learn_omissions.Reference | None = None
     observation: Observation | None = None
     period: Period | None = None
+    as_of: KnowledgeInstant | None = Field(default=None, exclude_if=lambda v: v is None)
     request_id: str = Field(default="", max_length=128)
     acknowledge_action: str = Field(default="", max_length=32)
 
@@ -79,10 +83,18 @@ async def _plan(s, p, task):
     return defs, links, old
 
 
-def _key(state, period, method):
+def _key(state, period, method, *, as_of=None):
     # A clarification or reworded quote can reuse a computation. Bind the full
     # proposal and its exact evidence separately when attaching it to the study.
     prop = state["proposal"]
+    ctl = state.get("control") or {}
+    if Proposal.model_validate(prop).extended() or ctl.get("by_fact"):
+        projection = semantic_projection(prop, fact_controls=ctl.get("fact_controls"))
+        return dict(version=2, method=method, zone=state["zone"], period=period, as_of=as_of or ctl.get("as_of"),
+                    previous=state.get("previous"), tables=digest(state["tables"]), control=digest(ctl),
+                    semantic_projection=projection.wire(), coverage=learn_registration.coverage(state),
+                    variants=[semantic_projection(dict(prop, variants=[v])).combined_digest for v in prop["variants"]],
+                    observation=digest(state.get("observation")))
     rules = [{k: v[k] for k in ("population", "left", "right")} for v in prop["variants"]]
     basis = learn_registration.coverage(state)
     return {**({"coverage": digest(basis)} if basis else {}),
@@ -96,8 +108,8 @@ def _key(state, period, method):
 def _binding(task, trial):
     state = task.state
     return digest([task.id, task.revision, state["object"], state["materials"], state["locations"],
-                   _key(state, trial["feedback"]["period"], trial["method"]), trial["vector"], trial["rule"],
-                   trial["feedback"], trial["receipts"]])
+                   _key(state, trial["feedback"]["period"], trial["method"], as_of=trial["feedback"].get("as_of")),
+                   trial["vector"], trial["rule"], trial["feedback"], trial["receipts"]])
 
 
 def _period(definition, links, raw):
@@ -248,6 +260,9 @@ def _trial_key(state, period, method, links):
 async def evaluate(s, p, state, turn, period=None):
     """Evaluate even an unsettled proposal. Only the host persists a study revision."""
     task = SimpleNamespace(id=turn.uid, revision=turn.revision, state=state)
+    if Proposal.model_validate(state["proposal"]).extended() or (state.get("control") or {}).get("by_fact"):
+        return await _graph_trial(s, p, task, turn, period)
+    require(not getattr(getattr(turn, "body", None), "as_of", None), "unsupported_as_of", "指定知识时点需要事实知识时点列。")
     defs, links, old = await _plan(s, p, task)
     method = active("observation", True)["fingerprint"]
     basis = learn_registration.coverage(state)
@@ -360,8 +375,14 @@ async def decide(s, p, uid, body, *, preview=False):
     require(vector and (level == "L2" or body.independent), "no_control", "请确认独立应报依据与同批次快照。")
     # Re-resolve exactly the union projection used in the trial, including the
     # prior if compared. Never run another customer query at decision time.
-    _, links, old = await _plan(s, p, task)
-    current = await reader.describe_sources(s, links, p, windowed=True)
+    native = bool(signed["agreement"].get("fact_controls"))
+    if native:
+        graph = learn_completeness.graph_for(state, overrides=signed["control"]["overrides"])
+        current = await access.graph_metadata(s, p, graph)
+        old = (await authorize(s, p, state["previous"])).d if state.get("previous") else None
+    else:
+        _, links, old = await _plan(s, p, task)
+        current = await reader.describe_sources(s, links, p, windowed=True)
     await validate_actor(s, p)
     require(current["vector"] == vector, "trial_changed", "来源、快照或可见范围已变化，请重新核对。", status=409)
     task = await learning.study(s, p, uid, body.revision)
@@ -376,6 +397,14 @@ async def decide(s, p, uid, body, *, preview=False):
                 "receipts": digest(trial["receipts"]), "actor": p.username or "工作区"}
     inherited = {}
     owner = p.username or "工作区"
+    if native:
+        evidence.update(study=task.id, revision=task.revision, previous=state.get("previous"))
+        owner = getattr(old, "owner", None) or getattr(getattr(old, "model", None), "owner", owner)
+        d = learn_completeness.graph_for(state, owner=owner, review=evidence, readers=body.readers,
+                                         overrides=signed["control"]["overrides"])
+        if preview:
+            return await governance.impact(s, d, p)
+        return await governance.submit(s, d, p, expected=state.get("previous"), operation=operation)
     if old:
         from ..tsm.identity import inherit
         inherited = inherit(old.program, results[body.index]["types"], body.continuity)
@@ -390,3 +419,140 @@ async def decide(s, p, uid, body, *, preview=False):
     if preview:
         return await governance.impact(s, d, p)
     return await governance.submit(s, d, p, expected=state.get("previous"), operation=operation)
+
+
+def _trial_request(state, graph, period, as_of):
+    from ..tsm.evaluation import dimensions
+    # Exercise all common dimensions in the accounting proof. Role terms
+    # available to only one branch are projected by graph_for(trial=True).
+    common = sorted(k for k in dimensions(graph) if all(
+        k in graph.binding.facts[f].term_columns or any(e.from_fact == f and k in e.exposed_terms
+                                                       for e in graph.binding.relations.values()) for f in graph.facts))
+    return ExecutionRequestV2(release_id=state["object"], period=period, as_of=as_of, groups=common[:8],
+                              requested_assurance=(state.get("control") or {}).get("level", "L1"), query_budget=64)
+
+
+def _graph_result(graph, result, request):
+    proof = result.assurance
+    require(result.parent_total is not None, "no_value", "试算没有可核对的母体总值。")
+    amount = number(result.parent_total)
+    inputs = {k: dict(value=v) for k, v in result.parent_operands.items()}
+    rows = sum(p.raw_row_count for p in proof.fact_proofs.values())
+    # Aggregation proves totals, not a census of categories excluded by a rule.
+    census = dict(complete=False, period=request.period.wire(), rows=rows, fields=[], groups=[])
+    return dict(value=result.parent_total, display=display(amount * (100 if graph.display_format == "percent" else 1), 4)
+                + graph.unit, inputs=inputs, types={}, census=census, execution=result.wire(),
+                proof=dict(complete=proof.achieved_level != "L1", observed=rows, expected=rows if proof.control_digest else None,
+                           membership=result.replay_material["partition_digest"], assurance=proof.wire()))
+
+
+async def run_graph(s, p, state, period, as_of, *, turn=None, index=0, overrides=None):
+    control = state.get("control") or {}
+    graph = learn_completeness.graph_for(state, index, trial=True,
+                                         overrides=control.get("overrides") if overrides is None else overrides)
+    request = _trial_request(state, graph, period, as_of)
+    vector = (await access.graph_metadata(s, p, graph))["vector"]
+    pins = {sid: v["snapshot"] or v["source"] for sid, v in vector.items()}
+    meter = learning.TrialMeter(s, p, turn)
+    result = await executor_v2.execute_request(s, p, graph, request, side="trial", source_pins=pins, meter=meter)
+    assurance.verify_replay_proofs(graph, request, result, side="trial")
+    statements = [q for event in meter.receipts for q in event["evidence"]["statements"]]
+    require(statements and statements == result.replay_material["queries"], "trial_receipt", "试算读取顺序与回执不符。")
+    action = turn.action_id if turn else new_id()
+    receipts = []
+    for entry in meter.receipts:
+        for i, stmt in enumerate(entry["evidence"]["statements"]):
+            sid = stmt["source_id"]
+            receipts.append(dict(execution_id=action, source_id=sid, snapshot=vector[sid]["snapshot"],
+                                 domain=vector[sid]["domain"], query_id=entry["query_id"] + "/" + str(i),
+                                 row_count=stmt["rows"], statement_hash=stmt["statement_digest"],
+                                 truncated=False, content=digest(stmt), statement=stmt))
+    return _graph_result(graph, result, request), vector, receipts
+
+
+async def _graph_trial(s, p, task, turn, period):
+    state = task.state
+    control = state.get("control") or {}
+    require(period, "period_required", "请指定试算期间。")
+    requested = getattr(getattr(turn, "body", None), "as_of", None)
+    if (state.get("observation") or {}).get("decision", {}).get("batch"):
+        raise Refusal("control_scope", "请在登记审核包中逐个指定事实的核对依据。")
+    if control:
+        require(not requested or (control.get("as_of") and requested == datetime.fromisoformat(control["as_of"])),
+                "as_of_changed", "知识时点变更需要重新登记。")
+    require(not requested or requested <= utcnow(), "future_cutoff", "不能使用未来的知识时点。")
+    as_of = control.get("as_of") or (turn.body.wire()["as_of"] if requested else None)
+    method = active("observation", True)["fingerprint"]
+    key = _key(state, period.wire(), method, as_of=as_of)
+    if key["coverage"]:
+        key["post_registration_action"] = turn.action_id
+
+    async def read():
+        results, receipts, vector = [], [], {}
+        for index in range(len(state["proposal"]["variants"])):
+            result, sources, events = await run_graph(s, p, state, period, as_of, turn=turn, index=index)
+            results.append(result)
+            vector.update(sources)
+            receipts.extend(events)
+        feedback = dict(period=period.wire(), graph_trial=True, as_of=as_of, results=results, comparisons=[],
+                        examples=[], prior=None, different=None, previous_fields={}, changed_batch_or_mapping=False)
+        return dict(feedback=feedback, receipts=receipts, vector=vector)
+
+    evidence = await turn.evidence("trial", key, read)
+    result = dict(**evidence, method=method, rule=digest(state["proposal"]))
+    return dict(**result, binding=_binding(task, result))
+
+
+def verify_trial_graph(state, signed):
+    """Only independently replayed TSE statements can satisfy per-fact obligations."""
+    trial, control = state["trial"], signed["control"]
+    feedback = trial["feedback"]
+    vector = trial["vector"]
+    assets = [state["tables"][t] for t in learn_registration.bound_tags(state["proposal"], control)]
+    pins = {a["source_id"] for a in assets} == vector.keys() and all(
+        (v := vector[a["source_id"]])["snapshot"] == a["snapshot_id"] and (not v["snapshot"] or v["sha"])
+        and (v["source"], v["domain"]) == (a["source"], a["domain"]) for a in assets)
+    if not pins or not feedback.get("graph_trial") or len(feedback["results"]) != 1:
+        return pins, False
+    entry, = feedback["results"]
+    result = ExecutionResultV2.model_validate(entry["execution"])
+    graph = learn_completeness.graph_for(state, trial=True, overrides=control["overrides"])
+    request = _trial_request(state, graph, signed["agreement"]["period"], control["as_of"])
+    proof = assurance.verify_replay_proofs(graph, request, result, side="trial")
+    queries = result.replay_material["queries"]
+    require(feedback["period"] == request.period.wire() and feedback["as_of"] == control["as_of"]
+            and _graph_result(graph, result, request) == entry and learn_eligibility.receipts_match(trial)
+            and result.replay_material["source_pins"] == {sid: v["snapshot"] or v["source"] for sid, v in vector.items()}
+            and len(trial["receipts"]) == len(queries) and all(
+                (r["statement"], r["source_id"], r["row_count"], r["content"], r["statement_hash"]) ==
+                (q, q["source_id"], q["rows"], digest(q), q["statement_digest"])
+                for r, q in zip(trial["receipts"], queries)), "trial_receipt", "试算与原始读取凭据不一致。")
+    bindings = signed["agreement"]["fact_controls"]
+    return pins, (proof.achieved_level == signed["agreement"]["assurance_level"]
+                  and bindings.keys() == graph.facts.keys() and all(
+                      b["row_count"] == fp.raw_row_count and b["mode"].startswith(fp.achieved_level)
+                      and b["content_digest"] == (vector[b["source_id"]]["sha"] if fp.achieved_level == "L3"
+                                                  else fp.control_digest)
+                      for fid, fp in proof.fact_proofs.items() for b in [bindings[fid]]))
+
+
+def graph_contrasts(graph, result):
+    anchors = {"fact_day": "发生日", "period_end": "期末", "as_of_date": "知识时点业务日"}
+    modes = {"static": "静态", "scd2_interval": "有效期间", "as_of": "知识时点"}
+    lifecycles = {"rows": "原始行", "latest": "最新修订", "increments": "连续增量",
+                  "unique": "唯一业务键", "effective_view": "上游生效视图"}
+    rows = []
+    for fid, proof in result["proof"]["assurance"]["fact_proofs"].items():
+        for join in proof["join_proofs"]:
+            rows.append(ConsequenceContrast(
+                contrast_id=join["proof_digest"],
+                summary=f"角色 {join['role']} · {modes[join['temporal_mode']]} · {anchors[join['temporal_anchor']]}",
+                variant_values={"关联成功": str(join["joined_rows"] - join["unmatched_rows"]),
+                                "未匹配": str(join["unmatched_rows"])}, affected_row_count=join["unmatched_rows"]))
+        rows.append(ConsequenceContrast(contrast_id=digest([fid, proof]),
+                    summary=f"事实 {fid} · {lifecycles[graph.facts[fid].revision_mode]}",
+                    variant_values={"闭合后记录": str(proof["raw_row_count"]),
+                                    "核实空日": str(len(proof["verified_empty_days"])),
+                                    "规则作用域": str(len(proof["rule_schedule_digests"]))},
+                    affected_row_count=proof["raw_row_count"]))
+    return rows

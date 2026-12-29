@@ -72,22 +72,40 @@ async def reserve(s: AsyncSession, p: Principal, rel: Release, *, kind: str, pur
                     and version.get("sha", snap.db_sha256) == snap.db_sha256,
                     "snapshot_lost", "预览中的快照已失效，请重新规划。", status=409)
             await s.merge(TallyPin(action_id=row.id, snapshot_id=snap.id,
-                                   expires_at=now + timedelta(days=rel.d.binding.retention_days)))
+                                   expires_at=now + timedelta(days=getattr(rel.d.binding, "retention_days", 365))))
         s.add(event(p, row.id, "reserved", budget=budget, attempt=row.attempt))
         await s.commit()
         return row
+
+
+def method_manifest(kind, body, scoped=False, unified=False):
+    """Use the frozen Phase 1 registry for its original editions only."""
+    from ..tae.analysis import EDITION_V2_2
+    manifest = editions.active(kind, scoped, unified=unified)
+    if unified and kind == "analysis_v2" and body.get("analysis", {}).get("edition") == EDITION_V2_2:
+        manifest.update(edition=EDITION_V2_2, fingerprint=EDITION_V2_2)
+    if unified and kind == "version" and body.get("bitemporal"):
+        manifest.update(edition="tae.bitemporal/2.2.0", fingerprint="tae.bitemporal/2.2.0")
+    return manifest
+
+
+def check_graph_method(data):
+    sealed = data.get("method_manifest", {})
+    expected = method_manifest(data["kind"], {**data, "analysis": {"edition": sealed.get("edition")}}, unified=True)
+    require(data.get("unified") is True and not data.get("scoped") and sealed == expected,
+            "method_unavailable", "原始计算方法或依赖版本未安装。", status=409)
 
 
 def seal(s: AsyncSession, p: Principal, rel: Release, action: TallyAction, *, kind: str, body: Json,
          parents: list[str], uid: str | None = None, material: Json | None = None, run_id: str | None = None,
          ) -> TallyRecord:
     record_id = uid or new_id()
-    until = utcnow() + timedelta(days=rel.d.binding.retention_days)
-    unified = kind == "analysis_v2"
+    until = utcnow() + timedelta(days=getattr(rel.d.binding, "retention_days", 365))
+    unified = kind == "analysis_v2" or (kind == "version" and action.kind == "bitemporal")
     scoped = not unified and hasattr(rel.d, "program")
     data = {**body, "id": record_id, "release": rel.row.id, "manifest": rel.row.fingerprint,
             **({"unified": True} if unified else {"scoped": True} if scoped else {}),
-            "method_manifest": editions.active(kind, scoped, unified=unified),
+            "method_manifest": method_manifest(kind, body, scoped, unified),
             "actor_id": identity(p), "action": action.id, "attempt": action.attempt, "kind": kind,
             "purpose": action.purpose, "parents": parents, "run_id": run_id, "expires_at": until.isoformat()}
     if material is not None:
@@ -119,7 +137,7 @@ async def execution_seal(s, action, results):
                 and data["queries"] == len(group) and data["rows"] == sum(q["rows"] for q in group),
                 "receipt_gap", "读取回执与动作或实收消耗不一致。")
         statements.extend(group)
-    actual = [q for side in ("target", "reference") if side in results
+    actual = [q for side in ("target", "reference", "00", "01", "10", "11") if side in results
               for q in results[side]["replay_material"]["queries"]]
     require(statements and digest(statements) == digest(actual), "receipt_gap", "读取顺序或执行语句与回执不符。")
     return {"sides": {side: digest(value) for side, value in results.items()},
@@ -150,11 +168,12 @@ class Dispatch:
 
     async def guard(self) -> None:
         await validate_actor(self.session, self.principal)
-        if self.row.kind == "query_v2":
+        if self.row.kind in ("query_v2", "bitemporal"):
             require(await grant_generation(self.session, self.principal) == self.budget["grant_generation"],
                     "stale_plan", "执行授权已变化，请重新预览。", status=409)
             for uid in self.budget["registrations"]:
-                await require_active_registration(self.session, uid)
+                controls = self.budget.get("control_digests", {}).get(uid)
+                await require_active_registration(self.session, uid, controls_digest=controls)
         head = await self.session.get(TallyHead, self.budget["family"], populate_existing=True)
         require(head and not head.paused and head.generation == self.budget["generation"],
                 "approval_changed", "执行期间生效版本或允许操作已变更。", status=409)
@@ -175,7 +194,7 @@ class Dispatch:
 
     async def begin(self, coordinate: str, *, queries: int, request_hash: str) -> None:
         require(not self.pending and 0 < queries <= self.budget["queries"] - self.cost["queries"]
-                and (self.row.kind == "query_v2" or self.cost["rows"] < self.budget["rows"]),
+                and (self.row.kind in ("query_v2", "bitemporal") or self.cost["rows"] < self.budget["rows"]),
                 "budget_exhausted", "没有剩余查询或行数额度。")
         self.pending = {"coordinate": coordinate, "queries": queries, "request_hash": request_hash}
         await self._checkpoint("read_dispatched", self.pending)
@@ -190,7 +209,7 @@ class Dispatch:
         await self._checkpoint("read_received", {"coordinate": coordinate, "queries": queries,
                                                   "rows": rows, "evidence": evidence, "sequence": self.sequence})
         self.sequence += 1
-        require(queries <= ceiling and (self.row.kind == "query_v2" or self.cost["rows"] <= self.budget["rows"]),
+        require(queries <= ceiling and (self.row.kind in ("query_v2", "bitemporal") or self.cost["rows"] <= self.budget["rows"]),
                 "budget_exceeded", "实际读取超过批准额度。")
 
     def finish(self, result: TallyRecord, **cost: int) -> None:
@@ -228,7 +247,7 @@ async def dispatch(s: AsyncSession, p: Principal, action: TallyAction) -> AsyncI
             await s.flush()
             result = await s.get(TallyRecord, work.result)
             require(result and result.action_id == uid, "bad_result", "动作和结果的坐标不符。")
-            if current.kind == "query_v2":
+            if current.kind in ("query_v2", "bitemporal"):
                 work.cost["execution"] = await execution_seal(s, current, result.body["results"])
             await s.execute(update(TallyPin).where(TallyPin.action_id == uid).values(expires_at=result.expires_at))
             current.result_id, current.state, current.consumed = work.result, "committed", work.cost
