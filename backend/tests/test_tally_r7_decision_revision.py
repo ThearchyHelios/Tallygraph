@@ -1,129 +1,120 @@
-"""Identity, addressed effects and changes on an existing, proven choice."""
+"""Typed boundaries, independent source addresses and live offer versions."""
 from copy import deepcopy
 
 import pytest
 
-from app.tally.host.learn_knowledge import offered_choices
-from app.tally.host.learn_review import effects
-from tests.test_tally_r6_decision import asked, atom, commit_vote, offer, reply, save, turn
-from tests.test_tally_r7_decision import check
+from app.tally.host import active_learning, agent
+from tests.m6_interviews import draft, interview, issue, single, variant, wire  # noqa: F401
+from tests.test_tally_r6_decision import LEFT, atom, first_proposal, grounded, offer, proposal
 
 
-def test_display_projects_the_asked_effect_only_and_keeps_the_full_calculation():
-    prop = offer()
-    for variant, code in zip(prop["variants"], ("A", "B")):
-        variant["right"] = dict(op="count", field=None, where=[[atom("编号", "eq", code)]])
-    state = asked(prop)
-    uid = state["progress"]["issue_id"]
-    shown = offered_choices(state, uid, include_execution=True)
-    memory, _ = reply(state, "我选择第二项")
-    assert memory.new["state"] == "decision"
-    assert memory.new["applies"] == ["left.温度"]
-    assert all(x["paths"] == memory.new["applies"] for x in shown["execution"])
-    assert '分母 计数（条件 "编号" = "B"）' in shown["execution"][1]["summary"]
-    other, = memory.pending()
-    assert other["slot"] == "right.编号"
+async def test_display_projects_the_asked_effect_only_and_keeps_the_full_calculation(interview):
+    # The original pair differs at two positions. Cross both cells before
+    # asking about just the first input, keeping the other issue explicit.
+    variants = [variant("两项核对", "温度限值", left=atom("温度", op, 6), right=atom("编号", "eq", key))
+                for op, key in (("ge", "A"), ("gt", "B"), ("ge", "B"), ("gt", "A"))]
+    plan = draft("冷藏箱占比", "第一输入的温度按哪个条件计入？", variants,
+                 issues=[issue("right.编号", "分母编号", "分母编号如何处理？")])
+    first = await interview.begin("温度限值、分母编号待确认。", plan, {"温度": [5, 6, 7, 8], "编号": ["A", "B", "A", "B"]})
+    assert LEFT in first.state["question"] and "right.any" not in first.state["question"]
+    assert first.options[1]["execution"]["right"]["where"] == [[atom("编号", "eq", "B")]]
+    assert len(first.contrast(LEFT)["comparisons"]) == len(first.contrast("right.any[0].all[0]")["comparisons"]) == 2
+    after = await interview.answer(first, "我选择第二项", scope="left.温度", plan=single(plan, 1))
+    after.offered_only(first, 1)
+    assert [n["slot"] for n in after.state["notices"]] == ["right.编号"]
+    assert any(g["position"] == "notices[0]" for g in after.state["inquiry"]["gaps"])
+    after.charge(1)
 
 
-def test_reordered_offer_cannot_join_two_distinct_business_questions_at_one_position():
-    prop = offer()
-    state = dict(materials="入库温度待确认。配货温度待确认。", object="local",
-                 tables={"T1": {"columns": {"温度": "INT"}}})
-    memory = turn(state, 1)
-    inbound, dispatch = [memory.book.reference(p) for p in memory.book.parts]
-    plans = effects(prop)
-    first = memory.issue("left.温度", "decision", "入库温度如何计入？", refs=[inbound], options=plans)
-    memory.asked(first, first["question"])
-    assert memory.issue("left.温度", "decision", "入库温度按哪项？",
-                        refs=[inbound], options=plans[::-1]) is first
-    other = memory.issue("left.温度", "decision", "配货温度按哪项？", refs=[dispatch], options=plans)
-    assert other["id"] != first["id"] and first["refs"] == [inbound]
-    assert len(memory.pending()) == 2 and not other["asked"]
+async def test_reordered_offer_cannot_join_two_distinct_business_questions_at_one_position(interview):
+    lines = ["入库温度待确认", "配货温度待确认"]
+    plan = offer()
+    plan["issues"] = [issue("left.温度", line, line[:2]+"温度如何计入？") for line in lines]
+    for v in plan["variants"]:
+        v["quote"] = lines[0]
+    plan["question"] = "入库温度如何计入？"
+    first = await interview.begin("。".join(lines)+"。", plan, {"温度": [5, 6, 7, 8]})
+    changed = dict(plan, variants=plan["variants"][::-1], question="入库温度按哪项？")
+    after = await interview.answer(first, "改写入库问题", plan=changed)
+    assert after.contrast(LEFT)["question_id"] == first.decisions[0]["question_id"]
+    assert [n["quote"] for n in after.state["notices"]] == lines
+    assert [n["slot"] for n in after.state["notices"]] == ["left.温度"]*2
+    assert len({g["id"] for g in after.state["inquiry"]["gaps"] if g["reason"] == "unverified_notice"}) == 2
+    assert after.state["locations"] == first.state["locations"]
+    after.charge(1)
 
 
-def test_a_false_numbered_explanation_in_the_actual_interview_has_no_authority():
-    prop = offer()
-    state = dict(materials="温度限值待确认。", object="local", tables={"T1": {"columns": {"温度": "INT"}}})
-    memory = turn(state, 1)
+async def test_a_false_numbered_explanation_in_the_actual_interview_has_no_authority(interview):
+    plan = offer()
     question = "第一项：温度 > 6，第二项：温度 >= 6。"
-    row = memory.issue("left.温度", "decision", question, options=effects(prop))
-    memory.asked(row, question)
-    saved = save(memory, dict(state, proposal=prop, question=question, progress={"issue_id": row["id"]}))
-    assert not offered_choices(saved, row["id"])
-    unresolved, _ = reply(saved, "第一项")
-    assert unresolved.pending() and unresolved.new["state"] != "decision"
-    assert not unresolved.ledger["excluded"]
-    amended = turn(saved, 2)
-    target = amended.issue("left.温度", "decision", prop["question"], options=effects(prop))
-    assert target["id"] == row["id"]
-    amended.asked(target, prop["question"])
-    recovered = save(amended, dict(saved, question=prop["question"]))
-    assert offered_choices(recovered, target["id"])["revision"] == 2
-    check(commit_vote(recovered))
+    first = await interview.begin("温度限值待确认。", dict(plan, question=question), {"温度": [5, 6, 7, 8]})
+    assert first.state["proposal"]["question"] == question
+    assert first.view["question"] != question and LEFT in first.view["question"]
+    assert [v["execution"]["left"]["where"][0][0]["op"] for v in first.options] == ["ge", "gt"]
+    amended = await interview.answer(first, "第一项", plan=plan)
+    assert amended.state["proposal"]["question"] == plan["question"]
+    assert amended.contrast(LEFT)["id"] == first.decisions[0]["id"]
+    assert amended.offer["receipt"]["revision"] == 2
+    result = await interview.answer(amended, "选择第一项", plan=grounded(plan, 0))
+    result.offered_only(first, 0)
+    result.charge(1)
 
 
-def test_direct_answer_without_a_menu_still_binds_the_executed_condition():
-    state = dict(materials="温度限值待确认。", object="local", tables={"T1": {"columns": {"温度": "INT"}}})
-    memory = turn(state, 1)
+async def test_direct_answer_without_a_menu_still_binds_the_executed_condition(interview):
+    plan = offer()
     question = "第一输入温度 >= 6 是否采用？"
-    row = memory.issue("left.温度", "decision", question)
-    memory.asked(row, question)
-    saved = save(memory, dict(state, question=question, progress={"issue_id": row["id"]}))
-    current, work = reply(saved, "第一输入温度 >= 6")
-    assert current.new["state"] == "decision"
-    prop = offer()
-    chosen = dict(prop, variants=prop["variants"][:1], question="")
-    other = dict(prop, variants=prop["variants"][1:], question="")
-    assert not current.protect(chosen)
-    assert current.protect(other)
-    accepted = save(current, dict(work, proposal=chosen))
-    check(accepted)
-    check(dict(accepted, proposal=other), "left.温度")
+    without_menu = dict(single(plan, 0), issues=[issue("left.温度", "温度限值", question)])
+    first = await interview.begin("温度限值待确认。", without_menu, {"温度": [5, 6, 7, 8]})
+    assert not first.decisions and not first.state["interview_open"]
+    assert [n["question"] for n in first.state["notices"]] == [question]
+    chosen = grounded(plan, 0)
+    other = dict(chosen, variants=[plan["variants"][1]])
+    with pytest.raises(agent.Repair, match="引文声明"):
+        active_learning.candidate(first.state, other)
+    after = await interview.answer(first, "第一输入温度 >= 6", plan=chosen)
+    after.offered_only(first, 0)
+    after.charge(0)
 
 
 @pytest.mark.parametrize("op,index", [(">=", 0), (">", 1)])
-def test_an_explicit_correction_matching_the_display_keeps_its_identity(op, index):
-    state = commit_vote(asked(offer()))
-    uid = state["knowledge"]["issues"][0]["id"]
-    memory, work = reply(state, f"第一输入温度 {op} 6", kind="correction", issue_id=uid)
-    old, new = memory.answers
-    assert new["state"] == ("decision" if index else "confirmation")
-    assert old["display"] == new["display"] and old["interview"] == new["interview"]
-    assert new["change"] == ("changed" if index else "unchanged")
-    assert len(memory.issues) == 1 and not memory.pending()
-    if index:
-        assert old["state"] == "superseded" and new["replaces"] == 2 and new["choice"] == index
-        work["proposal"]["variants"] = [deepcopy(memory.display(memory.issues[0])["variants"][index])]
-    else:
-        assert new["confirms"] == 2 and memory.issues[0]["answer"] == 2
-    assert not memory.protect(work["proposal"])
-    check(save(memory, work))
+async def test_an_explicit_correction_matching_the_display_keeps_its_identity(interview, op, index):
+    original, first = await first_proposal(interview)
+    after = await proposal(interview, original, first, f"第一输入温度 {op} 6", index, kind="correction")
+    assert (after.options[0]["items"] == first.options[0]["items"]) == (index == 0)
+    assert after.events[0]["payload"]["mandate"]["version"] == original.offer["version"]
+    assert after.state["answers"][0]["revision"] == 2
+    assert after.state["answers"][1]["prior_head"] == first.event["head"]
 
 
-def test_an_upper_endpoint_cannot_silently_retire_the_confirmed_lower_endpoint():
-    state = commit_vote(asked(offer()))
-    uid = state["knowledge"]["issues"][0]["id"]
-    memory, _ = reply(state, "第一输入温度 <= 8", kind="correction", issue_id=uid)
-    assert memory.answers[0]["state"] == "decision" and "replaces" not in memory.new
-    assert memory.issues[0]["answer"] == 2 and memory.ledger["excluded"][0]["current"]
+async def test_an_upper_endpoint_cannot_silently_retire_the_confirmed_lower_endpoint(interview):
+    plan = offer()
+    first = await interview.begin("温度限值待确认。上限 8。", plan, {"温度": [5, 6, 7, 8, 9]})
+    prior = await proposal(interview, first, first, "选择第一项", 0)
+    revised = deepcopy(grounded(plan, 0))
+    terms = revised["variants"][0]["left"]
+    terms["where"] = {"all": [terms["where"], atom("温度", "le", 8)]}
+    after = await interview.answer(prior, "第一输入温度 <= 8", kind="correction", plan=revised)
+    assert after.results[0]["value"] == "3" and prior.results[0]["value"] == "4"
+    lower = next(item for item in prior.options[0]["items"] if item["label"] == LEFT)
+    assert lower in after.options[0]["items"]
+    del terms["where"]["all"][0]
+    with pytest.raises(agent.Repair, match="引文声明"):
+        active_learning.candidate(prior.state, revised)
+    after.charge(1)
 
 
-def test_an_applied_correction_is_checked_against_the_new_predicate():
-    state = commit_vote(asked(offer()))
-    uid = state["knowledge"]["issues"][0]["id"]
-    memory, work = reply(state, "第一输入温度 >= 8", kind="correction", issue_id=uid)
-    assert memory.new["state"] == "correction" and memory.new["replaces"] == 2
-    prop = offer(threshold=8)
-    work["proposal"] = dict(prop, question="", variants=prop["variants"][:1])
-    assert not memory.protect(work["proposal"])
-    memory.check_reports(work["proposal"])
-    assert not memory.pending()
-    saved = save(memory, work)
-    check(saved)
-    gap, = check(dict(saved, proposal=state["proposal"]), "left.温度")
-    assert gap["issue_id"] == uid and gap["ref"] == memory.new["ref"]
-    check(state)
-    retired, data = reply(saved, "我撤回原决定", kind="correction", issue_id=uid)
-    assert retired.new["state"] == "withdrawal" and retired.new["withdraws"] == 3
-    assert retired.answers[0]["state"] == "superseded" and retired.pending()
-    check(save(retired, data))
+async def test_an_applied_correction_is_checked_against_the_new_predicate(interview):
+    original, prior = await first_proposal(interview)
+    corrected = grounded(dict(interview.plan, variants=offer(threshold=8)["variants"]), 0)
+    wrong = dict(corrected, variants=single(interview.plan, 0)["variants"])
+    with pytest.raises(agent.Repair, match="引文声明"):
+        active_learning.candidate(prior.state, wrong)
+    current = await interview.answer(prior, "第一输入温度 >= 8", kind="correction", plan=corrected)
+    assert current.results[0]["value"] == "1" and prior.results[0]["value"] == "3"
+    assert current.options[0]["execution"]["left"]["where"] == [[atom("温度", "ge", 8)]]
+    assert current.state["answers"][-1]["issue_id"] == prior.offer["issue_id"]
+    later = await interview.answer(current, "我撤回原决定", kind="correction")
+    assert later.state["proposal"] == original.state["proposal"]
+    assert later.events[2] == current.event and later.events[1] == prior.event
+    assert later.view["progress"]["effort"]["withdrawn"] == 0
+    later.charge(1)

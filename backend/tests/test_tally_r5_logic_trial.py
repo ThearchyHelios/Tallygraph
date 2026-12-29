@@ -12,7 +12,7 @@ from app.db.base import SessionLocal, new_id
 from app.db.models import DataSource, Provider, SourceSnapshot
 from app.providers import factory
 from app.tally.contracts import Period, Refusal
-from app.tally.host import agent, learning, trials
+from app.tally.host import active_learning, agent, learn_eligibility, learn_reextract, learn_signing, learning, trials
 from app.tally.tsm.graph import compile_rule
 from tests.test_tally_r4_guard_models import reply, wire  # noqa: F401
 
@@ -70,28 +70,43 @@ def scripted(study, *plans):
         study.wire.responses.append(reply(json.dumps(plan, ensure_ascii=False)))
 
 
+def grounded(t):
+    rule = deepcopy(t.plan)
+    rule["grounding"] = dict(version=1, claims=[
+        dict(kind="condition", slot="left." + name, table="T1", quote=operand, branch=1, op="ne",
+             values=[t.rows[0][i + 2]], start=t.body.materials.index(operand))
+        for i, (name, operand) in enumerate(zip(t.names, t.operands, strict=True))])
+    return rule
+
+
 async def test_scope_is_checked_before_trial_and_preserved_after_reload(study):
     t = study
-    scripted(t, t.plan)
+    plan = grounded(t)
+    scripted(t, plan, plan)
     response = await learning.begin(t.s, t.p, t.body)
-    assert response["progress"]["can_submit"], response["progress"]
-    assert len(t.wire.requests) == 1
+    assert not response["progress"]["can_submit"]
+    assert len(t.wire.requests) == 2 and not t.wire.responses
     async with SessionLocal() as other:
         task = await learning.study(other, t.p, response["id"], response["revision"])
         view = learning.view(task)
-        assert view["progress"]["can_submit"]
-        for key in ("id", "revision", "proposal", "locations", "knowledge", "trial", "review_basis"):
-            assert response[key] == view[key]
-        claim, = task.state["knowledge"]["claims"]
-        refs = claim["conditions"]
-        assert [task.state["materials"][r["ref"][0]:r["ref"][1]] for r in refs] == t.operands
-        assert all(r["branch"] == [0] and r["negated"] for r in refs)
-        assert [r["path"] for r in refs] == [["not", "any", 0], ["not", "any", 1]]
+        assert view == response
+        state = learn_signing.projection(task)["current"]
+        await learn_signing._independent_receipt(other, task, state)
+        comparison = learn_reextract.review(state)
+        assert comparison["status"] == "compared" and not comparison["pending"]
+        refs = state["grounding"]["claims"]
+        for claim, name, operand in zip(refs, t.names, t.operands, strict=True):
+            start = claim["start"]
+            assert state["materials"][start:start+len(operand)] == claim["quote"] == operand
+            assert claim["slot"] == "left." + name and claim["branch"] == 1 and claim["op"] == "ne"
         saved, = view["trial"]["feedback"]["results"]
         assert saved["value"] == "1" and saved["proof"]["complete"]
         assert saved["proof"]["expected"] == saved["proof"]["observed"] == 4
-        body = trials.Decision(revision=task.revision, index=0, basis="核对作用范围", independent=True)
-        assert (await trials.decide(other, t.p, task.id, body, preview=True))["risk"] == "new"
+        assert not learn_eligibility.current(task)
+        body = trials.Decision(revision=task.revision, index=0, basis="范围未经本人登记", independent=False)
+        with pytest.raises(Refusal) as pending:
+            await trials.decide(other, t.p, task.id, body, preview=True)
+        assert pending.value.code == "pending_knowledge"
 
 
 async def test_same_total_is_not_support_for_a_different_population(study):
@@ -109,12 +124,23 @@ async def test_same_total_is_not_support_for_a_different_population(study):
         assert result["value"] == "1"
         eligible.append({k[1] for k, s in members.items() if s["left"]})
     assert eligible == [{"3"}, {"1"}]
-    scripted(t, *([t.mutant] * 6))
+    # The typed anchor catches a conflict before trial. If the proposal
+    # omits it altogether, the second extraction still identifies the delta.
+    consistent = grounded(t)
+    inputs = dict(materials=t.body.materials, tables=tables)
+    with pytest.raises(agent.Repair, match="引文声明"):
+        active_learning.candidate(inputs, dict(t.mutant, grounding=consistent["grounding"]))
+    scripted(t, t.mutant, consistent)
     rejected = await learning.begin(t.s, t.p, t.body)
     assert not rejected["progress"]["can_submit"]
-    assert any(g["kind"] == "logic" and "多计又漏计" in g["problem"] for g in rejected["knowledge"]["gaps"])
-    assert not rejected.get("trial")
-    bad = trials.Decision(revision=rejected["revision"], index=0, basis="检查条件", independent=True)
+    row = await learning.study(t.s, t.p, rejected["id"], rejected["revision"])
+    state = learn_signing.projection(row)["current"]
+    review = learn_reextract.review(state)
+    assert review["status"] == "compared"
+    assert {d["path"] for d in review["pending"]} == {"variants[0].left", "grounding.claims"}
+    assert not learn_eligibility.current(row)
+    assert rejected["trial"]["feedback"]["results"][0]["value"] == "1"
+    bad = trials.Decision(revision=rejected["revision"], index=0, basis="检查条件", independent=False)
     with pytest.raises(Refusal) as err:
         await trials.decide(t.s, t.p, rejected["id"], bad, preview=True)
-    assert err.value.code in ("pending_knowledge", "trial_missing")
+    assert err.value.code == "pending_knowledge"
