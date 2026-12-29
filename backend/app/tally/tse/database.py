@@ -520,7 +520,25 @@ def _normalized(t):
     return aliases.get(name, name) + paren + suffix
 
 
-async def register_v2_functions(batch, graph):
+@dataclass
+class SQLiteNumericRange:
+    """Conservative bound from the pre-filter validation scan. Never retain input values."""
+
+    bits: int | None = 0  # None means an exact rational lies off the scaled integer grid.
+
+    def observe(self, scaled):
+        if self.bits is not None:
+            self.bits = (max(self.bits, scaled.numerator.bit_length()) if scaled.denominator == 1 else None)
+
+    def needs_stream(self, rows):
+        require(self.bits is None or type(self.bits) is int and 0 <= self.bits <= 2048,
+                "replay_proof", "SQLite 精确数值范围凭据无效。")
+        # Each independent SUM (including an AVG numerator) sees at most rows
+        # inputs. Bound every intermediate sum, even when signs cancel.
+        return self.bits is None or ((1 << self.bits) - 1) * rows >= 1 << 63
+
+
+async def register_v2_functions(batch, graph, *, bounds=None):
     """Connection-local deterministic SQLite functions. No database state is changed."""
     from functools import lru_cache
     from .aggregate import ingest_numeric
@@ -546,8 +564,9 @@ async def register_v2_functions(batch, graph):
         return int(value > right) - int(value < right)
 
     def validate_number(raw):
-        if type(raw) is not int:
-            ingest_numeric(raw, graph.numeric)
+        value = raw if type(raw) is int else ingest_numeric(raw, graph.numeric)
+        if bounds is not None:
+            bounds.observe(value * scale)
         return 1
 
     def closure(raw):

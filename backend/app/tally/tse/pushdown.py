@@ -158,6 +158,7 @@ class FactSQL(SQL):
         self.binding = graph.binding.facts[branch.scan.fact_id]
         self.fact = graph.facts[branch.scan.fact_id]
         self.verified_types: dict[str, str] = {}
+        self.sqlite_range_guard = False
         self.control_types = dict(self.binding.physical_types)
         self.lookup_types = {}
         self.fields = {t: self.col(c) for t, c in self.binding.term_columns.items()}
@@ -197,6 +198,12 @@ class FactSQL(SQL):
             day = day.when(clock < boundary(current + timedelta(days=1)),
                            self.bind(current.isoformat(), "date"), copy=False)
         return day, sql.and_(clock >= boundary(period.start), clock < boundary(period.end))
+
+    def fork(self):
+        """Keep proof-statement parameters separate from the aggregate compiler."""
+        builder = copy(self)
+        builder._params = self._params.copy()
+        return builder
 
     def term(self, term):
         value = self.source_value(term)
@@ -497,6 +504,9 @@ class FactSQL(SQL):
                             case.else_(self.bind(False), copy=False))
         return sql.and_(gate, selected) if gate is not None else selected
 
+    def _typed_zero(self, op):
+        return op.missing == "zero" and self.dialect != "sqlite"
+
     def accumulator(self, spec):
         """Return value, qualified support, non-null support and invalid-domain count."""
         op = self.graph.operands[spec.operand_id]
@@ -506,9 +516,22 @@ class FactSQL(SQL):
         if spec.op == "count" and not spec.measure_term:
             return [qualified, qualified, qualified, zero]
         raw = self.term(spec.measure_term)
-        value = sql.Coalesce(this=raw, expressions=[zero]) if op.missing == "zero" else raw
         # Keep the original column for NULL checks. No conversion is needed here.
         valid = sql.Count(this=choose(gate, self.fields[spec.measure_term]))
+        missing_value = zero
+        if self._typed_zero(op):
+            kind = self.graph.glossary.terms[spec.measure_term].value_kind
+            if kind == "boolean":
+                missing_value = self.boolean_param(self.binding.term_columns.get(spec.measure_term), False)
+            elif kind != "number":
+                # The reference zero is numeric, distinct from every text key
+                # (including "0"). COALESCE(text, 0) either coerces or fails.
+                if spec.op == "distinct":
+                    keys = sql.Count(this=sql.Distinct(expressions=[choose(gate, raw)]))
+                    return [keys + choose(qualified > valid, one, zero), qualified, valid, zero]
+                if spec.op == "count":
+                    return [qualified, qualified, valid, zero]
+        value = sql.Coalesce(this=raw, expressions=[missing_value]) if op.missing == "zero" else raw
         bad = zero
         if op.domain != "signed":
             invalid = value < zero if op.domain == "nonnegative" else value <= zero
@@ -621,6 +644,8 @@ def _streaming_reason(graph, dialect, builders):
         return "local pinned lookups with exact temporal and multiplicity checks"
     if dialect == "sqlite" and (graph.numeric.decimal_scale or 0) >= 14:
         return "SQLite decimal scale >= 14 risks scaled integer overflow"
+    if any(b.sqlite_range_guard for b in builders):
+        return "SQLite exact inputs or sums may exceed scaled integer range"
     if any(op.op == "latest" for op in graph.operands.values()):
         return "latest requires an exact tie check"
     if dialect != "sqlite" and graph.numeric.mode == "bounded_decimal":
@@ -682,9 +707,7 @@ def lower_verified_plan(graph, logical, builders, source_pins, actor_domain, for
         statements = []
         for builder in builders:
             # Keep assurance parameter allocation independent of the selected engine.
-            compiler = copy(builder)
-            compiler._params = builder._params.copy()
-            statements.append(compiler.compile(reference=reference))
+            statements.append(builder.fork().compile(reference=reference))
             for lookup in builder.branch.lookups:
                 provider = (source_dialects or {}).get(lookup.source_id, dialect)
                 statements.append(builder.lookup_statement(lookup, provider))

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 from bisect import bisect_right
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from fractions import Fraction
 from typing import Any, Mapping
 
@@ -84,7 +86,7 @@ def _native_key(graph, fid, terms, raw):
     return _group_key(graph, fid, terms, values)
 
 
-async def _pushed(graph, branch, cursor, dialect):
+async def _pushed(graph, branch, cursor, dialect, reductions):
     node, cells = branch.aggregate, {}
     groups = node.group_terms
     width = 1 + len(groups) if groups else 0
@@ -103,10 +105,15 @@ async def _pushed(graph, branch, cursor, dialect):
                 value = number(value) / scale
             op = graph.operands[spec.operand_id]
             values[spec.operand_id] = aggregate.finish_operand(op, value, int(qualified), int(valid), int(invalid))
+            if spec.operand_id in reductions:
+                reductions[spec.operand_id][key] = {"qualified": int(qualified), "valid": int(valid)}
         cells[key] = int(row[width]), values
         require(len(cells) <= graph.policy.max_groups + 1, "too_many_groups", "超过分组上限。")
     if not cells:
         cells[None] = _empty(branch)
+        for oid in cells[None][1]:
+            if oid in reductions:
+                reductions[oid][None] = {"qualified": 0, "valid": 0}
     require(None in cells, "partition_gap", "缺少独立父量。")
     return cells
 
@@ -129,7 +136,7 @@ def _filter(predicate, schedule, glossary):
     return matches
 
 
-async def _reference(graph, builder, cursor, lookups):
+async def _reference(graph, builder, cursor, lookups, reductions):
     branch = builder.branch
     groups = branch.aggregate.group_terms
     terms = [(t, graph.glossary.terms[t].value_kind) for t in builder.scan_terms()]
@@ -182,8 +189,26 @@ async def _reference(graph, builder, cursor, lookups):
                 states[None][op.operand_id].add(value, day)
                 if groups:
                     states[key][op.operand_id].add(value, day)
-    return {key: (counts[key], {oid: state.finish() for oid, state in part.items()})
-            for key, part in states.items()}
+    cells = {}
+    for key, part in states.items():
+        values = {}
+        for oid, state in part.items():
+            values[oid] = state.finish()
+            if oid in reductions:
+                detail = {"qualified": state.qualified, "valid": state.valid}
+                if state.last is not None:
+                    # The scan normalizes the business day to a canonical ISO date.
+                    detail["at"] = state.last
+                reductions[oid][key] = detail
+        cells[key] = counts[key], values
+    return cells
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    batches: dict[str, ro.ReadBatch]
+    knowledge_cutoff: datetime
+    budget: reader.RowBudget
 
 
 class PlanExecutor:
@@ -194,10 +219,12 @@ class PlanExecutor:
 
     def __init__(self, sources: Mapping[str, Any], *, principal, actor_domain=None,
                  timeout_s: int = 60, query_budget: int = 16, meter: reader.Meter | None = None,
-                 rule_compiler: RuleCompiler | None = None):
+                 rule_compiler: RuleCompiler | None = None, row_budget: int | None = None):
         self.sources = dict(sources)
         self.principal = principal
         self.meter = meter
+        self.row_budget = row_budget
+        self._shared: _Snapshot | None = None
         self.rule_compiler = rule_compiler
         self.timeout_s, self.query_budget = timeout_s, query_budget
         self.source_pins, self._identity = self._resolve()
@@ -241,6 +268,41 @@ class PlanExecutor:
         require(source_pins is None or result.source_pins == source_pins, "source_changed", "来源向量已发生变化。")
         return result
 
+    def for_graph(self, graph, *, query_budget=None, snapshot=None):
+        """Restrict a composite executor to one local plan without changing the actor domain."""
+        require(self._resolve() == (self.source_pins, self._identity), "source_changed", "读取主体或数据源已变化。")
+        subset = {sid: self.sources[sid] for sid in v2_source_requirements(graph)}
+        scoped = PlanExecutor(subset, principal=self.principal, actor_domain=self.actor_domain,
+                              timeout_s=self.timeout_s,
+                              query_budget=self.query_budget if query_budget is None else query_budget,
+                              meter=self.meter, rule_compiler=self.rule_compiler, row_budget=self.row_budget)
+        require(all(pin == self.source_pins[sid] for sid, pin in scoped.source_pins.items()),
+                "source_changed", "复合指标的共享来源已变化。")
+        scoped._shared = snapshot
+        return scoped
+
+    @asynccontextmanager
+    async def snapshot(self, requirements, timeout_s):
+        """All plans sharing a live source read the very same transaction and knowledge cut."""
+        require(self._resolve() == (self.source_pins, self._identity), "source_changed", "读取主体或数据源已变化。")
+        if self._shared is not None:
+            require(all(self._shared.batches[sid].source is self.sources[sid] for sid in requirements),
+                    "source_changed", "复合指标的读取事务与授权来源不一致。")
+            yield self._shared
+            return
+        try:
+            async with asyncio.timeout(timeout_s), AsyncExitStack() as stack:
+                batches = {}
+                for sid in requirements:
+                    batches[sid] = await stack.enter_async_context(ro.batch(self.sources[sid], timeout_s))
+                yield _Snapshot(batches, datetime.now(UTC), reader.RowBudget(self.row_budget))
+        except TimeoutError:
+            raise Refusal("read_timeout", "只读查询超时，未使用部分结果。") from None
+        except engine.SnapshotTampered:
+            raise Refusal("snapshot_changed", "快照完整性核验失败。") from None
+        except (SQLAlchemyError, ro.ReadUnavailable, SqlRejected, OSError, ValueError, OverflowError):
+            raise Refusal("read_unavailable", "未能完成只读事务或精确计算。") from None
+
     def _dialect(self, graph):
         require(self.sources.keys() == v2_source_requirements(graph).keys(), "source_changed", "计划来源与授权不一致。")
         dialects = {ro.dialect(self.sources[graph.binding.facts[f].source_id]) for f in graph.facts}
@@ -270,69 +332,75 @@ class PlanExecutor:
         return await self._execute(graph, physical, self.timeout_s, self.query_budget)
 
     async def _execute(self, graph, physical, timeout_s, query_budget):
-        require(self._resolve() == (self.source_pins, self._identity), "source_changed", "读取主体或数据源已变化。")
         # Never run a statement supplied by a caller, even with a self-consistent digest.
         plan, request, schedules, builders = verified_physical_plan(
             graph, physical.logical, self._dialect(graph), self.source_pins, self.actor_domain,
             physical.decision.engine == "python_exact_ref", self.rule_compiler, self._source_dialects())
         require(plan == physical, "projection_changed", "派发计划或参数已发生变化。")
         coordinates = execution_coordinates(graph, request, plan.logical.side)
-        failures = {}
-        try:
-            async with asyncio.timeout(timeout_s), AsyncExitStack() as stack:
-                batches = {}
-                # Open facts before their independent controls, including
-                # pinned uploads which may alias a manual SQLite connection.
-                for sid in v2_source_requirements(graph):
-                    source = self.sources[sid]
-                    batch = await stack.enter_async_context(ro.batch(source, timeout_s))
-                    batches[sid] = batch
-                    if ro.dialect(source) == "sqlite":
-                        failures[sid] = await database.register_v2_functions(batch, graph)
-                dispatch = reader.V2Dispatch(batches, query_budget, failures, meter=self.meter)
+        failures, bounds = {}, {}
+        requirements = v2_source_requirements(graph)
+        async with self.snapshot(requirements, timeout_s) as snapshot:
+            batches = {sid: snapshot.batches[sid] for sid in requirements}
+            for sid, batch in batches.items():
+                if ro.dialect(batch.source) == "sqlite":
+                    bounds[sid] = database.SQLiteNumericRange()
+                    failures[sid] = await database.register_v2_functions(batch, graph, bounds=bounds[sid])
+            dispatch = reader.V2Dispatch(batches, query_budget, failures, meter=self.meter,
+                                         row_budget=snapshot.budget, knowledge_cutoff=snapshot.knowledge_cutoff)
+            for builder in builders:
+                await _prepare(builder, dispatch)
+            if any(b.verified_types or b.branch.joins or b.binding.cancelled_column or b.branch.scan.as_of
+                   for b in builders):
+                # Metadata can reveal previously undeclared decimal text or
+                # MONEY. Recompile before any business read on this snapshot.
+                plan = lower_verified_plan(graph, plan.logical, builders, self.source_pins, self.actor_domain,
+                                           plan.decision.engine == "python_exact_ref",
+                                           source_dialects=self._source_dialects())
+            assurance = await check_assurance(graph, plan, dispatch, builders=[b.fork() for b in builders],
+                                               schedules=schedules)
+            if plan.decision.dialect == "sqlite" and plan.decision.engine == "sql_pushdown":
                 for builder in builders:
-                    await _prepare(builder, dispatch)
-                if any(b.verified_types or b.branch.joins or b.binding.cancelled_column or b.branch.scan.as_of
-                       for b in builders):
-                    # Metadata can reveal previously undeclared decimal text or
-                    # MONEY. Recompile before any business read on this snapshot.
+                    fid = builder.fact.fact_id
+                    bound = bounds[builder.binding.source_id]
+                    if bound.needs_stream(dispatch.raw_counts[fid]):
+                        builder.sqlite_range_guard = True
+                        dispatch.proof_inputs[fid]["sqlite_scaled_bits"] = bound.bits
+                if any(b.sqlite_range_guard for b in builders):
                     plan = lower_verified_plan(graph, plan.logical, builders, self.source_pins, self.actor_domain,
-                                               plan.decision.engine == "python_exact_ref",
-                                               source_dialects=self._source_dialects())
-                assurance = await check_assurance(graph, plan, dispatch, builders=builders, schedules=schedules)
-                reduced, local = {}, {}
-                statements = {nid: stmt for stmt in plan.statements for nid in stmt.node_ids}
-                for builder in builders:
-                    scan, fid = builder.branch.scan, builder.fact.fact_id
-                    dispatch.fact_id = fid
-                    statement = statements[scan.node_id]
-                    lookups = []
-                    for node in builder.branch.lookups:
-                        lookup = facts.TemporalLookup(graph, node, scan.period, builder.lookup_types[node.edge_id],
-                                                      statements[node.node_id].dialect)
-                        async with dispatch.stream(statements[node.node_id]) as cursor:
-                            await lookup.load(cursor)
-                        lookups.append(lookup)
-                    async with dispatch.stream(statement) as cursor:
-                        if plan.decision.engine == "sql_pushdown":
-                            result = await _pushed(graph, builder.branch, cursor, plan.decision.dialect)
-                        else:
-                            result = await _reference(graph, builder, cursor, lookups)
-                    reduced[fid] = result
-                    if lookups:
-                        local[fid] = [join_proof(
-                            lookup.edge, scan, plan.source_pins,
-                            [statement.statement_digest, statements[lookup.node.node_id].statement_digest],
-                            dispatch.raw_counts[fid], lookup.rows, lookup.unmatched) for lookup in lookups]
-                assurance = with_lookup_proofs(assurance, local)
-        except TimeoutError:
-            raise Refusal("read_timeout", "只读查询超时，未使用部分结果。") from None
-        except engine.SnapshotTampered:
-            raise Refusal("snapshot_changed", "快照完整性核验失败。") from None
-        except (SQLAlchemyError, ro.ReadUnavailable, SqlRejected, OSError, ValueError, OverflowError):
-            raise Refusal("read_unavailable", "未能完成只读事务或精确计算。") from None
+                                               False, source_dialects=self._source_dialects())
+            reduced, local = {}, {}
+            reductions = {oid: {} for oid, op in graph.operands.items() if op.op not in {"sum", "count"}}
+            statements = {nid: stmt for stmt in plan.statements for nid in stmt.node_ids}
+            for builder in builders:
+                scan, fid = builder.branch.scan, builder.fact.fact_id
+                dispatch.fact_id = fid
+                statement = statements[scan.node_id]
+                lookups = []
+                for node in builder.branch.lookups:
+                    lookup = facts.TemporalLookup(graph, node, scan.period, builder.lookup_types[node.edge_id],
+                                                  statements[node.node_id].dialect)
+                    async with dispatch.stream(statements[node.node_id]) as cursor:
+                        await lookup.load(cursor)
+                    lookups.append(lookup)
+                async with dispatch.stream(statement) as cursor:
+                    if plan.decision.engine == "sql_pushdown":
+                        result = await _pushed(graph, builder.branch, cursor, plan.decision.dialect, reductions)
+                    else:
+                        result = await _reference(graph, builder, cursor, lookups, reductions)
+                reduced[fid] = result
+                if lookups:
+                    local[fid] = [join_proof(
+                        lookup.edge, scan, plan.source_pins,
+                        [statement.statement_digest, statements[lookup.node.node_id].statement_digest],
+                        dispatch.raw_counts[fid], lookup.rows, lookup.unmatched) for lookup in lookups]
+            assurance = with_lookup_proofs(assurance, local)
         groups = builders[0].branch.aggregate.group_terms
-        total, operands, rows, supports = rollup.align_v2(graph, reduced, groups, dispatch.raw_counts)
+        states = rollup.reduction_states(graph, reduced, reductions)
+        proofs = proof_material(assurance, schedules, dispatch.reads)
+        total, operands, rows, supports = rollup.align_v2(graph, reduced, groups, dispatch.raw_counts,
+                                                         reduction_states=states, period=builders[0].branch.scan.period,
+                                                         rule_schedules=proofs["rule_schedules"])
         root = plan.logical.nodes[plan.logical.root_id]
         shown, hidden = rollup.display_v2(graph, rows, root.display if isinstance(root, DisplayProjectNode) else None)
         replay = {**coordinates, "source_pins": plan.source_pins, "actor_domain": plan.actor_domain,
@@ -340,8 +408,11 @@ class PlanExecutor:
                   "parent_support": supports, "raw_counts": dispatch.raw_counts,
                   "proof_inputs": dispatch.proof_inputs, "source_dialects": self._source_dialects(),
                   "queries": dispatch.reads, "partition_digest": digest(rows),
-                  **proof_material(assurance, schedules, dispatch.reads),
+                  "reduction_version": rollup.REDUCTION_VERSION,
+                  "parent_digest": digest([total, operands, shown, hidden]), **proofs,
                   "aggregate_rows": sum(len(cells) for cells in reduced.values())}
+        if states:
+            replay["reduction_states"] = states
         replay["proof_digest"] = digest([plan.plan_id, replay, assurance.wire()])
         return ExecutionResultV2(plan_id=plan.plan_id, parent_total=total, parent_operands=operands,
                                  full_partitions=rows, displayed_rows=shown, hidden_net=hidden,

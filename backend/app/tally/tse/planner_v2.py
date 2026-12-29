@@ -173,7 +173,11 @@ def _validate_request(graph, request):
     for fid in sorted(graph.facts):
         validate_predicate(graph.facts[fid].population, graph.glossary)
     for oid in sorted(graph.operands):
-        validate_predicate(graph.operands[oid].where, graph.glossary)
+        op = graph.operands[oid]
+        validate_predicate(op.where, graph.glossary)
+        if op.measure_term and graph.glossary.terms[op.measure_term].value_kind != "number":
+            require(op.domain == "signed" and op.op in {"count", "distinct"},
+                    "value_domain", "数值比较及适用域检查必须绑定数值字段。")
     for layer in graph.rule_layers:
         validate_predicate(layer.applies_to, graph.glossary)
         validate_predicate(layer.predicate, graph.glossary)

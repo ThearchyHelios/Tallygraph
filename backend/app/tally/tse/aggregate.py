@@ -177,7 +177,7 @@ class ReferenceState:
         self.qualified = self.valid = self.invalid = 0
         self.total = self.last = None
         self.conflict = False
-        self.seen = set()
+        self.seen = set() if operand.op == "distinct" else None
 
     def add(self, value, day):
         self.qualified += 1

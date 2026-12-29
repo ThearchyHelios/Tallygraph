@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Iterable, Protocol
 
@@ -251,28 +252,45 @@ async def _consume(session, groups, vector, principal, periods, row_budget, time
     return rows, receipts
 
 
+@dataclass
+class RowBudget:
+    """Optional ceiling shared by all business reads, including simultaneous roster cursors."""
+
+    remaining: int | None = None
+
+    def take(self):
+        if self.remaining is not None:
+            require(self.remaining > 0, "row_budget", "核验与计算超过行数预算。")
+            self.remaining -= 1
+
+
 class _CountedCursor:
     """Count the rows actually streamed, without materializing a second copy."""
-    def __init__(self, cursor, receipt):
-        self.cursor, self.receipt = cursor, receipt
+    def __init__(self, cursor, receipt, budget):
+        self.cursor, self.receipt, self.budget = cursor, receipt, budget
 
     async def one(self):
         row = await self.cursor.one()
         self.receipt["rows"] += 1
+        self.budget.take()
         return row
 
     async def __aiter__(self):
-        async for row in self.cursor:
+        # Use a fixed fetch size for server cursors and SQLite alike.
+        async for row in self.cursor.yield_per(512):
             self.receipt["rows"] += 1
+            self.budget.take()
             yield row
 
 
 class V2Dispatch:
     """Meter business statements, including proof inputs, without buffering detail results."""
 
-    def __init__(self, batches, query_budget, function_failures=None, *, meter: Meter | None = None):
+    def __init__(self, batches, query_budget, function_failures=None, *, meter: Meter | None = None,
+                 row_budget: RowBudget | None = None, knowledge_cutoff=None):
         self.batches = batches
-        self.knowledge_cutoff = datetime.now(UTC)
+        self.knowledge_cutoff = knowledge_cutoff or datetime.now(UTC)
+        self.row_budget = row_budget or RowBudget()
         self.function_failures = function_failures or {}
         self.query_budget = query_budget
         self.reads = []
@@ -302,7 +320,7 @@ class V2Dispatch:
         try:
             async with engine.stream_tally_query(self.batches[statement.source_id], statement) as cursor:
                 try:
-                    yield _CountedCursor(cursor, receipt)
+                    yield _CountedCursor(cursor, receipt, self.row_budget)
                 except Refusal:
                     # A proof can fail after receiving rows. Charge this read
                     # even though there will be no publishable result.

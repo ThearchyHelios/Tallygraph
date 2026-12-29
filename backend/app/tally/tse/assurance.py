@@ -15,11 +15,11 @@ from app.data import tally_readonly as ro
 from ..contracts import Refusal, digest, number, require
 from ..tsm.identity import execution_coordinates
 from ..v2_contracts import AssuranceReceipt, FactAssuranceProof, TemporalJoinProof
-from . import database, facts
+from . import aggregate, database, facts, rollup
 from .calendar import cut, instant_key, native_boundary, native_instant, native_key
 from .planner_v2 import branches, lower_dispatch, schedule_digests, validate_grain
 from .projection import boolean_encoding
-from .pushdown import FactSQL, SQL, choose, func, lower_verified_plan, validate_pins
+from .pushdown import SQL, FactSQL, choose, func, lower_verified_plan, validate_pins
 
 
 def trust_label(level):
@@ -598,7 +598,29 @@ def proof_material(receipt, schedules, reads):
     }
 
 
-def _replay_plan(graph, logical, replay):
+class _Phase2ReplaySQL(FactSQL):
+    """Reconstruct 3951213c COALESCE(raw, 0) for digest verification only."""
+
+    def _typed_zero(self, op):
+        return False
+
+
+def _legacy_reductions(replay):
+    # Phase 2 predates all three fields. Early Phase 3 receipts have the
+    # parent seal and reduction states but no explicit version.
+    return not {"reduction_version", "parent_digest", "reduction_states"}.intersection(replay)
+
+
+def _phase2_zero_candidate(graph, replay):
+    decision = replay["decision"]
+    return (decision["engine"] == "sql_pushdown" and decision["dialect"] != "sqlite"
+            and _legacy_reductions(replay)
+            and any(op.op in {"count", "distinct"} and op.missing == "zero" and op.measure_term
+                    and graph.glossary.terms[op.measure_term].value_kind != "number"
+                    for op in graph.operands.values()))
+
+
+def _replay_plan(graph, logical, replay, *, compiler=FactSQL):
     """Recompile from the projected types that were checked in the read transaction."""
     dialects, decision = replay["source_dialects"], replay["decision"]
     pins, inputs = replay["source_pins"], replay["proof_inputs"]
@@ -610,9 +632,15 @@ def _replay_plan(graph, logical, replay):
         scan = branch.scan
         evidence = inputs[scan.fact_id]
         require(dialects[scan.source_id] == decision["dialect"], "replay_proof", "事实来源方言不符。")
-        builder = FactSQL(graph, branch, decision["dialect"])
+        builder = compiler(graph, branch, decision["dialect"])
         builder.control_types = evidence["fact_types"]
         builder.lookup_types = evidence["lookup_types"]
+        if "sqlite_scaled_bits" in evidence:
+            bound = database.SQLiteNumericRange(evidence["sqlite_scaled_bits"])
+            require(builder.dialect == "sqlite" and decision["engine"] == "hybrid_streaming"
+                    and bound.needs_stream(replay["raw_counts"][scan.fact_id]),
+                    "replay_proof", "SQLite 精确归并范围与下推决策不一致。")
+            builder.sqlite_range_guard = True
         database.validate_fact_types(builder, builder.control_types)
         for join in branch.joins:
             edge = graph.binding.relations[join.edge_id]
@@ -625,22 +653,45 @@ def _replay_plan(graph, logical, replay):
     return plan, builders
 
 
+def _control_instant(value, calendar, dialect, physical):
+    # A native date certifies closure at the next business cut. SQLite
+    # TG_CLOSURE has already converted it to an absolute UTC timestamp.
+    if dialect != "sqlite" and database.storage(physical) == "date":
+        value = cut(_day(value) + timedelta(days=1), calendar)
+    elif dialect != "sqlite":
+        return native_key(datetime.fromisoformat(value), calendar, dialect, physical)
+    return instant_key(value, calendar, offset=True)
+
+
+def latest_closed_watermark(graph, result):
+    """Earliest proven local closure. Neither as_of nor a dated count is a watermark."""
+    if result.assurance.requested_level == "L1":
+        return None
+    material = result.replay_material
+    closed = []
+    for fid in graph.facts:
+        inputs = material["proof_inputs"][fid]
+        marks = [entry for entry in inputs["controls"]
+                 if len(entry) == 3 and isinstance(entry[0], dict) and entry[0].get("watermark_column")]
+        if not marks:
+            return None
+        for (control, _, value), types in zip(marks, inputs["watermark_types"], strict=True):
+            column = control["watermark_closed_at_col"] or control["watermark_column"]
+            dialect = material["source_dialects"][control["source_id"]]
+            closed.append(_control_instant(value, graph.binding.calendar, dialect, types[column]))
+    # Compare all nine fractional digits before flooring to the UTC datetime wire precision.
+    return datetime.fromisoformat(min(closed)) if closed else None
+
+
 def _verify_watermark(builder, control, types, dialect, cutoff, values):
     scan, calendar = builder.branch.scan, builder.graph.binding.calendar
-
-    def instant(value):
-        # A native date certifies closure at the next business cut. SQLite
-        # TG_CLOSURE has already converted it to an absolute UTC timestamp.
-        if dialect != "sqlite" and database.storage(types[control.watermark_column]) == "date":
-            value = cut(_day(value) + timedelta(days=1), calendar)
-        elif dialect != "sqlite":
-            return native_key(datetime.fromisoformat(value), calendar, dialect, types[control.watermark_column])
-        return instant_key(value, calendar, offset=True)
 
     boundary = cut(scan.period.end, calendar).astimezone(UTC)
     deadline = boundary + timedelta(minutes=control.max_lateness_minutes)
     cutoff = _knowledge_cutoff(cutoff, scan)
-    mark, closed = map(instant, values)
+    columns = (control.watermark_column, control.watermark_closed_at_col or control.watermark_column)
+    mark, closed = (_control_instant(value, calendar, dialect, types[column])
+                    for value, column in zip(values, columns, strict=True))
     require(instant_key(boundary, calendar) <= mark <= closed <= instant_key(cutoff, calendar)
             and closed >= instant_key(deadline, calendar), "replay_proof", "水位未证明批次已闭合。")
 
@@ -739,7 +790,8 @@ def _verify_support(builder, result, fp):
 def _verify_reads(reads, expected):
     counts = {}
     for read, (fid, stmt, count) in zip(reads, expected, strict=True):
-        require(read["fact_id"] == fid and read["source_id"] == stmt.source_id and read["nodes"] == stmt.node_ids
+        require(read.keys() == {"fact_id", "source_id", "nodes", "statement_digest", "rows"}
+                and read["fact_id"] == fid and read["source_id"] == stmt.source_id and read["nodes"] == stmt.node_ids
                 and read["statement_digest"] == stmt.statement_digest and type(read["rows"]) is int
                 and read["rows"] >= 0 and (count is None or read["rows"] == count),
                 "replay_proof", "执行读取顺序、摘要、来源或行数不符。")
@@ -807,6 +859,57 @@ def _verify_fact_replay(builder, plan, result, statements, expected_schedules):
     return reads, inputs, groups + 1
 
 
+def _verify_latest_days(op, state, daily):
+    # Every winning cell needs at least one fact on its final day. All of
+    # its included rows must fit within the observed prefix ending that day.
+    ends, included = Counter(), Counter()
+    weight = "valid" if op.missing == "skip" else "qualified"
+    for cell in state["groups"] or [state["parent"]]:
+        ends[cell["at"]] += 1
+        included[cell["at"]] += cell[weight]
+    require(ends.keys() <= daily.keys(), "replay_proof", "最新时点超出事实证明期间。")
+    remaining = 0
+    for day, count in sorted(daily.items()):
+        remaining += count - included[day]
+        require(ends[day] <= count and remaining >= 0, "replay_proof", "最新时点与逐日实收计数不符。")
+
+
+def _verify_reductions(graph, groups, result, schedules, period, *, fact_proofs=None):
+    replay = result.replay_material
+    legacy = _legacy_reductions(replay)
+    if "reduction_version" in replay:
+        require(replay["reduction_version"] == rollup.REDUCTION_VERSION, "replay_proof", "归并回执版本不符。")
+    require(legacy or "parent_digest" in replay, "replay_proof", "含有归并状态的回执缺少 parent_digest。")
+    states = None if legacy else replay.get("reduction_states", {})
+    require(legacy or isinstance(states, dict), "replay_proof", "reduction_states 格式不符。")
+    mismatch = not legacy and replay["parent_digest"] != digest(
+        [result.parent_total, result.parent_operands, result.displayed_rows, result.hidden_net])
+    message = "parent_digest 与父值或展示输出摘要不一致。" if mismatch else ""
+    try:
+        require(result.parent_operands.keys() == graph.operands.keys(), "replay_proof", "父操作数范围不符。")
+        rollup.verify_reductions(graph, groups, result.parent_operands, replay["parent_support"],
+                                 result.full_partitions, states, period=period, rule_schedules=replay["rule_schedules"],
+                                 fact_proofs=fact_proofs)
+        operands = {oid: number(result.parent_operands[oid]) for oid in graph.operands}
+        for oid, op in graph.operands.items():
+            value = operands[oid]
+            if op.op == "latest" and states is not None:
+                _verify_latest_days(op, states[oid], replay["proof_inputs"][op.fact_id]["daily_counts"])
+            if op.domain == "nonnegative":
+                require(value >= 0, "replay_proof", f"非负操作数 {oid} 违反适用域。")
+            elif op.domain == "positive":
+                schedule = schedules[op.fact_id].get(oid)
+                filtered = op.where or (schedule and any(s.effective_predicate for s in schedule.slices))
+                empty = not replay["parent_support"][op.fact_id] or filtered
+                require(value > 0 or value == 0 and empty and op.op in {"sum", "count", "distinct"},
+                        "replay_proof", f"正值操作数 {oid} 违反适用域。")
+        _, total = aggregate.evaluate_v2(graph, operands, parent=True)
+        require(total == number(result.parent_total), "replay_proof", "父操作数无法还原父值。")
+    except Refusal as exc:
+        raise Refusal("replay_proof", message + exc.message) from None
+    require(not mismatch, "replay_proof", message)
+
+
 def verify_replay_proofs(graph, request, result, *, side="target", release_fingerprint=None, rule_compiler=None):
     """Rebind a sealed observation to its request without a live connection.
 
@@ -828,6 +931,10 @@ def verify_replay_proofs(graph, request, result, *, side="target", release_finge
                 and receipt.achieved_level >= receipt.requested_level == logical.assurance_target,
                 "replay_proof", "执行坐标、规则计划或完整性证明摘要不符。")
         plan, builders = _replay_plan(graph, logical, replay)
+        if result.plan_id != plan.plan_id and _phase2_zero_candidate(graph, replay):
+            # Never dispatch this compiler. All original plan, statement, read
+            # and proof checks below still apply to the reconstructed SQL.
+            plan, builders = _replay_plan(graph, logical, replay, compiler=_Phase2ReplaySQL)
         require(result.plan_id == plan.plan_id, "replay_proof", "执行计划摘要不符。")
         statements = {nid: stmt for stmt in plan.statements for nid in stmt.node_ids}
         checks, data, aggregate_rows = [], [], 0
@@ -839,6 +946,8 @@ def verify_replay_proofs(graph, request, result, *, side="target", release_finge
             data.extend(inputs)
             aggregate_rows += rows
         read_counts = _verify_reads(reads, checks + data)
+        _verify_reductions(graph, request.groups, result, schedules, builders[0].branch.scan.period,
+                           fact_proofs=proofs)
         _verify_join_counts(graph, proofs, request.groups, result.full_partitions, read_counts)
         controls = {fid: proof.control_digest for fid, proof in proofs.items()}
         minimum = min(p.achieved_level for p in proofs.values())
