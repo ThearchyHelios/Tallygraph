@@ -83,7 +83,7 @@ async def study(tmp_path, scratch_source):
             for t in ("inputs", "expected", "missing", "blank", "blocks", "positions")], p)
         state = {"materials": "核对两个输入", "locations": [[0, 6]], "tables": tables,
                  "zone": "UTC", "object": "m_trial", "previous": None,
-                 "proposal": proposal(variant()), "progress": {"status": "review", "can_submit": True}}
+                 "proposal": proposal(variant())}
         turn = Turn()
         yield s, p, state, turn
         await s.delete(snap)
@@ -183,21 +183,20 @@ async def test_missing_obligations_do_not_make_zero_or_counterexamples(study):
     assert none["results"][0]["issue"]["code"] == "no_control"
 
 
-async def test_cross_revision_key_and_prior_mapping(study, monkeypatch):
+async def test_cross_revision_key_and_prior_mapping(study):
+    # Synthetic read-only historical definition in the disposable fixture. No patched authorizer.
+    from tests.test_tally_correction import publish as historical_fixture
+
     s, p, state, turn = study
     saved = await trials.evaluate(s, p, state, turn)
     old = compile_rule(SimpleNamespace(id=turn.uid, state=state, revision=turn.revision), 0, "本地")
-    old.binding.calendar.zone = state["zone"]
-
-    async def authorized(*_):
-        return SimpleNamespace(d=old)
-
-    monkeypatch.setattr(trials, "authorize", authorized)
+    release = await historical_fixture(s, old)
+    assert not release.row.verified
     turn.revision += 1
     state["materials"] += "。"
     again = await trials.evaluate(s, p, state, turn)
     assert turn.keys[0] == turn.keys[1] and again["binding"] != saved["binding"]
-    state["previous"] = "old"
+    state["previous"] = release.row.id
     state["proposal"] = proposal(variant("b"))
     compared = await trials.evaluate(s, p, state, turn)
     assert compared["feedback"]["prior"]["value"] == "14"
@@ -209,81 +208,86 @@ async def test_cross_revision_key_and_prior_mapping(study, monkeypatch):
     assert changed["feedback"]["comparisons"][0]["status"] == "incomparable"
     await trials.evaluate(s, p, state, turn, Period(start="2032-02-29", end="2032-03-02"))
     assert len({digest(k) for k in turn.keys}) == 4
+    release.head.paused = True
+    await s.flush()
+    with pytest.raises(Refusal) as stopped:
+        await trials.evaluate(s, p, state, turn)
+    assert stopped.value.code == "paused"
 
 
-async def test_decision_rechecks_progress_materials_and_current_vector(study, monkeypatch):
-    s, p, state, turn = study
-    state["trial"] = await trials.evaluate(s, p, state, turn)
-    task = SimpleNamespace(id=turn.uid, revision=turn.revision, state=state)
+async def current_trial(study):
+    s, p, state, _ = study
+    view = await learning.save(s, p, None, deepcopy(state))
+    current = await trials.trial(s, p, view["id"], trials.Trial(revision=view["revision"]))
+    row = await learning.study(s, p, current["id"], current["revision"])
+    assert current["trial"]["feedback"]["results"][0]["value"] == "14"
+    assert current["trial"]["binding"] == trials._binding(row, current["trial"])
+    assert current["progress"]["verification"]["trial_basis"] and not current["progress"]["can_submit"]
+    return row, trials.Decision(revision=row.revision, index=0, basis="核对输入", independent=True)
 
-    async def load(*_):
-        return task
 
-    monkeypatch.setattr(learning, "study", load)
-    body = trials.Decision(revision=1, index=0, basis="核对输入", independent=True)
+async def test_decision_rechecks_progress_materials_and_current_vector(study):
+    from app.tally.host import learn_eligibility, learn_signing
+    from app.tally.tse import reader
 
-    async def preview():
-        return await trials.decide(s, p, turn.uid, body, preview=True)
+    s, p, _, _ = study
+    row, body = await current_trial(study)
+    uid = row.id
+    _, links, _ = await trials._plan(s, p, row)
+    baseline = (await reader.describe_sources(s, links, p))["vector"]
+    assert baseline == row.state["trial"]["vector"]
 
-    assert (await preview())["risk"] == "new"
-    task.revision += 1
-    with pytest.raises(Refusal) as stale:
-        await preview()
-    assert stale.value.code == "trial_changed"
-    task.revision -= 1
-    task.state = deepcopy(state)
-    task.state["trial"]["feedback"]["results"][0]["value"] = "0"
-    with pytest.raises(Refusal) as tampered:
-        await preview()
-    assert tampered.value.code == "trial_changed"
-    for key, value, code in (
-        ("progress", {"can_submit": False, "status": "interview"}, "pending_knowledge"),
-        ("progress", {}, "pending_knowledge"),
-        ("materials", "已变更", "trial_changed"),
-        ("zone", "Asia/Shanghai", "trial_changed"),
-        ("proposal", proposal(variant("b")), "trial_missing"),
-        ("trial", {**state["trial"], "method": "old"}, "trial_method"),
-    ):
-        task.state = {**state, key: value}
+    async def refusal(request, reason):
         with pytest.raises(Refusal) as blocked:
-            await preview()
-        assert blocked.value.code == code
-    task.state = deepcopy(state)
-    task.state.pop("progress")
-    task.state["trial"].pop("binding")
-    assert (await preview())["risk"] == "new"  # existing study before progress was introduced
-    task.state = state
-    asset = state["tables"]["T1"]
-    snap = await s.get(SourceSnapshot, asset["snapshot_id"])
+            await trials.decide(s, p, uid, request, preview=True)
+        assert blocked.value.code == reason
+
+    await refusal(body, "pending_knowledge")
+    await refusal(body.model_copy(update=dict(revision=body.revision+1)), "stale_study")
+    original = deepcopy(row.state)
+    for value in ({"can_submit": False, "status": "interview"}, {}, {"can_submit": True}):
+        detached = SimpleNamespace(id=uid, actor_id=row.actor_id, revision=row.revision,
+                                   state=dict(original, progress=value))
+        await learn_signing.authenticate(s, detached, p)
+        assert detached.learning_head == original["review_basis"]
+        assert not learn_eligibility.current(detached)
+    wrong = deepcopy(original["trial"])
+    wrong["feedback"]["results"][0]["value"] = "0"
+    unbound = deepcopy(original["trial"])
+    unbound.pop("binding")
+    for patch in (dict(materials="已变更"), dict(zone="Asia/Shanghai"), dict(proposal=proposal(variant("b"))),
+                  dict(trial=wrong), dict(trial={**original["trial"], "method": "old"}), dict(trial=unbound)):
+        detached = SimpleNamespace(id=uid, actor_id=row.actor_id, revision=row.revision,
+                                   state={**original, **patch})
+        await learn_signing.authenticate(s, detached, p)
+        assert detached.learning_gap == "invalid_history" and detached.learning_head is None
+        assert not learn_eligibility.current(detached) and learning.view(detached)["progress"]["trial_readonly"]
+    snap = await s.get(SourceSnapshot, original["tables"]["T1"]["snapshot_id"])
     snap.db_sha256 = "f" * 64
     await s.flush()
-    with pytest.raises(Refusal) as changed:
-        await preview()
-    assert changed.value.code == "trial_changed"
+    assert (await reader.describe_sources(s, links, p))["vector"] != baseline
+    await refusal(body, "scope_changed")
 
 
-async def test_expired_snapshot_and_changed_authority_block_a_valid_trial(study, monkeypatch):
-    s, p, state, turn = study
-    state["trial"] = await trials.evaluate(s, p, state, turn)
-
-    async def load(*_):
-        return SimpleNamespace(id=turn.uid, revision=turn.revision, state=state)
-
-    monkeypatch.setattr(learning, "study", load)
-    body = trials.Decision(revision=1, index=0, basis="核对输入", independent=True)
-    asset = state["tables"]["T1"]
-    source = await s.get(DataSource, asset["source_id"])
-    source.options = {"mask_columns": ["a"]}
+async def test_expired_snapshot_and_changed_authority_block_a_valid_trial(study):
+    s, p, _, _ = study
+    row, body = await current_trial(study)
+    uid, asset = row.id, row.state["tables"]["T1"]
+    src = await s.get(DataSource, asset["source_id"])
+    previous = src.options
+    src.options = {"mask_columns": ["a"]}
     await s.flush()
     with pytest.raises(Refusal) as masked:
-        await trials.decide(s, p, turn.uid, body)
-    assert masked.value.code == "masked_input"
-    source.options = {}
+        await trials.decide(s, p, uid, body, preview=True)
+    assert masked.value.code == "scope_changed"
+    src.options = previous
+    await s.flush()
+    assert (await learning.study(s, p, uid)).learning_head
     snap = await s.get(SourceSnapshot, asset["snapshot_id"])
     snap.retired_at = utcnow()
     await s.flush()
     with pytest.raises(Refusal) as expired:
-        await trials.decide(s, p, turn.uid, body)
+        await trials.decide(s, p, uid, body, preview=True)
     assert expired.value.code == "snapshot_expired"
 
 
