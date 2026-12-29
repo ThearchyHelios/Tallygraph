@@ -111,6 +111,34 @@ def _is_native_instant(dialect: str, sql_type: str) -> bool:
     return False
 
 
+_INT_TYPE_RE = re.compile(r"^(?:INT[248]?|INTEGER|SMALLINT|BIGINT|TINYINT|MEDIUMINT)(?:\(\d+\))?(?: UNSIGNED)?$")
+_TEXT_TYPE_RE = re.compile(r"^(?:TEXT|CLOB|UUID|(?:N?VAR)?CHAR(?:\(\d+(?: CHAR| BYTE)?\))?|BPCHAR(?:\(\d+\))?|CHARACTER(?: VARYING)?(?:\(\d+\))?)$")
+
+
+def _needs_key_stream(g: DefinitionGraph, fid: str, dialect: str, fact_types: dict[str, Any]) -> bool:
+    """Mirror tse/pushdown.py:FactSQL.needs_key_stream exactly."""
+    if dialect == "sqlite":
+        return False
+    fact = g.facts[fid]
+    fb = g.binding.facts[fid]
+    for term in fact.grain_terms:
+        kind = g.glossary.terms[term].value_kind
+        col = fb.term_columns[term]
+        physical = str(fact_types.get(col) or fb.physical_types.get(col) or "")
+        spec = " ".join(physical.upper().split())
+        if kind == "boolean":
+            is_bool_enc = spec in {"BOOLEAN", "BOOL"} or bool(_INT_TYPE_RE.fullmatch(spec)) or (bool(_TEXT_TYPE_RE.fullmatch(spec)) and spec != "UUID")
+            if not is_bool_enc:
+                return True
+        elif kind == "number":
+            if g.numeric.mode == "bounded_decimal":
+                if not _INT_TYPE_RE.fullmatch(spec):
+                    return True
+            elif spec and _TEXT_TYPE_RE.fullmatch(spec):
+                return True
+    return False
+
+
 def _parse_control_instant_ns(
     raw: Any, cal: Calendar, dialect: str, sql_type: str, field_name: str
 ) -> tuple[datetime, int]:
@@ -853,22 +881,8 @@ class CompositeExecutionResultV3(Contract):
 
                         rec_idx = 0
                         controls_list = f_in["controls"]
-                        expected_suffix: list[tuple[str, int]] = []
-                        for ctrl in fact_ctrls:
-                            if ctrl.control_table:
-                                expected_suffix.append((ctrl.source_id, closure.period.days))
-                            if ctrl.watermark_column:
-                                expected_suffix.append((ctrl.source_id, 1))
-                        if len(assurance_qs) < len(expected_suffix) + 1:
-                            raise ValueError(f"发布 {rid} 事实 {fid} 的 assurance 读取数量不足以覆盖基础核验与批次控制。")
-                        split_at = len(assurance_qs) - len(expected_suffix)
-                        prefix_qs, suffix_qs = assurance_qs[:split_at], assurance_qs[split_at:]
-                        for q_item, (exp_sid, exp_rows) in zip(suffix_qs, expected_suffix, strict=True):
-                            if q_item["source_id"] != exp_sid or q_item["rows"] != exp_rows:
-                                raise ValueError(
-                                    f"发布 {rid} 事实 {fid} 的批次控制读取来源或行数与控制声明不一致。"
-                                )
-
+                        roster_rows_val: int | None = None
+                        roster_file_digest: str | None = None
                         if roster is not None:
                             if rec_idx >= len(controls_list):
                                 raise ValueError(f"发布 {rid} 事实 {fid} 缺少独立应报清单证明记录。")
@@ -886,16 +900,9 @@ class CompositeExecutionResultV3(Contract):
                                 or digest(r_rec[4]) != digest(non_zero_daily)
                             ):
                                 raise ValueError(f"发布 {rid} 事实 {fid} 的独立清单证明记录与应报清单或逐日计数不符。")
-                            expected_roster_reads = 2 if roster.content_digest != r_rec[2] else 1
-                            roster_reads = [q for q in prefix_qs if q["source_id"] == roster.source_id]
-                            if len(roster_reads) != expected_roster_reads or not all(q["rows"] == r_rec[3] for q in roster_reads):
-                                raise ValueError(f"发布 {rid} 事实 {fid} 的清单读取次数或行数与清单证明记录不一致。")
-                            if any(q["source_id"] not in (fb.source_id, roster.source_id) for q in prefix_qs):
-                                raise ValueError(f"发布 {rid} 事实 {fid} 的基础核验读取包含非事实/清单来源。")
+                            roster_file_digest = r_rec[2]
+                            roster_rows_val = r_rec[3]
                             rec_idx += 1
-                        else:
-                            if any(q["source_id"] != fb.source_id for q in prefix_qs):
-                                raise ValueError(f"发布 {rid} 事实 {fid} 的基础核验读取包含非事实来源。")
                         for ctrl in fact_ctrls:
                             if ctrl.control_table:
                                 if rec_idx >= len(controls_list):
@@ -914,6 +921,49 @@ class CompositeExecutionResultV3(Contract):
                                 rec_idx += 1
                         if rec_idx != len(controls_list):
                             raise ValueError(f"发布 {rid} 事实 {fid} 的 proof_inputs.controls 包含多余或未登记控制记录。")
+
+                        # Reconstruct exact ordered assurance read sequence mirroring tse/assurance.py:254-262,658-696!
+                        fact_spec = g.facts[fid]
+                        dialects_map = mat.get("source_dialects") if isinstance(mat.get("source_dialects"), dict) else {}
+                        f_dialect = dialects_map.get(fb.source_id, "sqlite")
+                        f_types = f_in.get("fact_types") if isinstance(f_in.get("fact_types"), dict) else {}
+                        stream_keys = _needs_key_stream(g, fid, f_dialect, f_types)
+                        expected_assurance: list[tuple[str, int]] = []
+                        if fact_spec.moved_day_policy == "reject_moved_day":
+                            expected_assurance.append((fb.source_id, 1))
+                        if fact_spec.revision_mode in {"latest", "increments"} or fb.cancelled_column:
+                            expected_assurance.append((fb.source_id, 1))
+                        if roster is not None:
+                            assert roster_rows_val is not None and roster_file_digest is not None
+                            grain_kinds = {g.glossary.terms[t].value_kind for t in fact_spec.grain_terms}
+                            if {"number", "boolean"} & grain_kinds and roster.content_digest != roster_file_digest:
+                                expected_assurance.append((roster.source_id, roster_rows_val))
+                            expected_assurance.append((fb.source_id, fp.raw_row_count))
+                            expected_assurance.append((roster.source_id, roster_rows_val))
+                        elif stream_keys:
+                            expected_assurance.append((fb.source_id, fp.raw_row_count))
+                        else:
+                            expected_assurance.append((fb.source_id, sum(1 for n in daily.values() if n > 0)))
+                        has_static_join = any(len(jp.statement_digests) == 1 for jp in fp.join_proofs)
+                        if roster is not None or stream_keys or has_static_join:
+                            expected_assurance.append((fb.source_id, 1))
+                        for ctrl in fact_ctrls:
+                            if ctrl.control_table:
+                                expected_assurance.append((ctrl.source_id, closure.period.days))
+                            if ctrl.watermark_column:
+                                expected_assurance.append((ctrl.source_id, 1))
+
+                        if len(assurance_qs) != len(expected_assurance):
+                            raise ValueError(
+                                f"发布 {rid} 事实 {fid} 的 assurance 读取次数（{len(assurance_qs)}）"
+                                f"与所需核验序列长度（{len(expected_assurance)}）不一致。"
+                            )
+                        for q_item, (exp_sid, exp_rows) in zip(assurance_qs, expected_assurance, strict=True):
+                            if q_item["source_id"] != exp_sid or q_item["rows"] != exp_rows:
+                                raise ValueError(
+                                    f"发布 {rid} 事实 {fid} 的有序核验读取来源或行数不符"
+                                    f"（期望 {(exp_sid, exp_rows)}，实际 {(q_item['source_id'], q_item['rows'])}）。"
+                                )
 
                         f_sources = sorted({q["source_id"] for q in assurance_qs})
                         if fp.control_digest is not None:

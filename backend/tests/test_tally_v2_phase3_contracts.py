@@ -152,10 +152,21 @@ def _sealed_result(
             p_inputs[fid] = f_in
             f_ctrls = [c for c in g.assurance.batch_controls if c.fact_id == fid]
             f_ros = [r for r in g.assurance.effective_rosters() if r.fact_id == fid]
-            assurance_reads = [(fb.source_id, sum(1 for v in f_in["daily_counts"].values() if v > 0))]
+            raw_rows = sum(f_in["daily_counts"].values())
+            fact_spec = g.facts[fid]
+            assurance_reads: list[tuple[str, int]] = []
+            if fact_spec.moved_day_policy == "reject_moved_day":
+                assurance_reads.append((fb.source_id, 1))
+            if fact_spec.revision_mode in {"latest", "increments"} or fb.cancelled_column:
+                assurance_reads.append((fb.source_id, 1))
+            if (requested or level) != "L1" and f_ros:
+                r = f_ros[0]
+                assurance_reads.append((fb.source_id, raw_rows))
+                assurance_reads.append((r.source_id, raw_rows))
+                assurance_reads.append((fb.source_id, 1))
+            else:
+                assurance_reads.append((fb.source_id, sum(1 for v in f_in["daily_counts"].values() if v > 0)))
             if (requested or level) != "L1":
-                for r in f_ros:
-                    assurance_reads.append((r.source_id, sum(f_in["daily_counts"].values())))
                 for c in f_ctrls:
                     if c.control_table:
                         assurance_reads.append((c.source_id, period.days))
@@ -707,6 +718,62 @@ async def test_real_tse_sqlite_l3_two_row_roster_and_l1_draft_accepted(tmp_path)
         dag=dag, parent_result=parent_res, child_results={rev.release_id: real_child}, watermark_closure=closure,
     )
     assert comp.parent_result.assurance.achieved_level == "L3"
+
+    # Projected-key digest (non-file digest, text/identity grain -> 1 roster read, NOT 2!) MUST also pass!
+    from app.tally.tse.assurance import _RosterDigest
+    rd = _RosterDigest()
+    rd.add(("2026-01-01", "e1"))
+    rd.add(("2026-01-05", "e2"))
+    proj_digest = rd.finish()
+    rev_proj_g = rev_g.model_copy(update={
+        "assurance": rev_g.assurance.model_copy(update={
+            "rosters": [rev_g.assurance.rosters[0].model_copy(update={"content_digest": proj_digest})]
+        })
+    })
+    rev_proj = ReleaseWrapperV2(release_id="rel_l3_proj", space_id="workspace", version=1, definition=rev_proj_g, fingerprint=digest(rev_proj_g.wire()))
+    p_proj_g = p_g.model_copy(update={
+        "object_id": "rev_l3_proj_p",
+        "formulas": {"r": FormulaNode(node_id="r", label="r", op="metric_ref", metric_ref=MetricRef(release_id=rev_proj.release_id, object_id="rev_l3", version=1, fingerprint=rev_proj.fingerprint))},
+    })
+    parent_proj = ReleaseWrapperV2(release_id="rel_l3_proj_p", space_id="workspace", version=1, definition=p_proj_g, fingerprint=digest(p_proj_g.wire()))
+    dag_proj = MetricDagBundle(
+        parent_release=parent_proj, resolved_releases={rev_proj.release_id: rev_proj}, topological_releases=[rev_proj.release_id],
+        dependency_digest=_metric_dag_digest(parent_proj, {rev_proj.release_id: rev_proj}, [rev_proj.release_id]),
+    )
+    req_proj = ExecutionRequestV2(release_id=rev_proj.release_id, purpose="explore", period=period, requested_assurance="L3")
+    log_p = probe_exe.build_logical_plan(rev_proj.definition, req_proj, release_fingerprint=rev_proj.fingerprint)
+    phys_p = probe_exe.compile_physical_plan(rev_proj.definition, log_p, dialect="sqlite", source_pins=probe_exe.source_pins, actor_domain=probe_exe.actor_domain)
+    real_proj = await probe_exe.execute(rev_proj.definition, phys_p)
+    tse_assurance.verify_replay_proofs(rev_proj.definition, req_proj, real_proj, side="target", release_fingerprint=rev_proj.fingerprint)
+    dep_p = dep.model_copy(update={
+        "release_id": rev_proj.release_id, "release_fingerprint": rev_proj.fingerprint,
+        "graph_fingerprint": digest(rev_proj.definition.wire()), "referenced_nodes": [f"{parent_proj.release_id}:r"],
+    })
+    closure_p = closure.model_copy(update={
+        "parent_release_id": parent_proj.release_id, "parent_fingerprint": parent_proj.fingerprint,
+        "dependencies": [dep_p], "incomplete_watermarks": [rev_proj.release_id],
+    })
+    parent_res_p = parent_res.model_copy(update={
+        "replay_material": {**parent_res.replay_material, "release_id": parent_proj.release_id,
+                            "release_fingerprint": parent_proj.fingerprint, "graph_fingerprint": digest(parent_proj.definition.wire())}
+    })
+    comp_p = CompositeExecutionResultV3(
+        dag=dag_proj, parent_result=parent_res_p, child_results={rev_proj.release_id: real_proj}, watermark_closure=closure_p,
+    )
+    assert comp_p.parent_result.assurance.achieved_level == "L3"
+
+    # Dropping validation read and resealing MUST fail!
+    qs_drop = [q for q in real_proj.replay_material["queries"] if not (q["nodes"] == ["assurance"] and q["source_id"] == "src_f" and q["rows"] == 1 and q["statement_digest"] == real_proj.assurance.fact_proofs["f1"].statement_digests[-1])]
+    fp_drop = real_proj.assurance.fact_proofs["f1"].model_copy(update={"statement_digests": real_proj.assurance.fact_proofs["f1"].statement_digests[:-1]})
+    rec_drop = real_proj.assurance.model_copy(update={"fact_proofs": {"f1": fp_drop}})
+    mat_drop = {**real_proj.replay_material, "queries": qs_drop, "statement_digests": [q["statement_digest"] for q in qs_drop], "fact_proofs": rec_drop.wire()["fact_proofs"]}
+    mat_drop.pop("proof_digest", None)
+    mat_drop["proof_digest"] = digest([real_proj.plan_id, mat_drop, rec_drop.wire()])
+    bad_proj = real_proj.model_copy(update={"assurance": rec_drop, "replay_material": mat_drop})
+    with pytest.raises(ValidationError, match="assurance 读取次数"):
+        CompositeExecutionResultV3(
+            dag=dag_proj, parent_result=parent_res_p, child_results={rev_proj.release_id: bad_proj}, watermark_closure=closure_p,
+        )
 
 
 def test_multidim_whitespace_truncation_duplicates_and_coverage():
