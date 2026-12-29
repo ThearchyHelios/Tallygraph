@@ -152,7 +152,7 @@ class StudyState(dict):
 
 def compact(payload, action):
     """Constant-size references for consent, withholding, retries and effort reporting."""
-    from .learn_reextract import draft_fragments
+    from .learn_reextract import draft_index
 
     resources = payload.get("resources", {})
     keys = ("action", "method", "scope", "share_trial", "share_values", "destination", "learning_output")
@@ -160,7 +160,8 @@ def compact(payload, action):
                                 "base", "independent_extraction", "proposal_failed") if payload.get(k)}
     result["resources"] = {k: resources[k] for k in keys if k in resources}
     result["origin"] = payload.get("origin")
-    result["draft_fragments"] = draft_fragments(payload)
+    result["projection_version"] = 2
+    result["draft_fragments"], result["draft_fragments_complete"] = draft_index(payload)
     result["extraction_digest"] = digest(payload.get("independent_extraction"))
     result["interview"] = bool(payload.get("interview_open"))
     result["supplement"] = next((digest(a) for a in payload.get("answers", []) if a["action"] == action), None)
@@ -179,7 +180,15 @@ def head(row):
 
 def project_row(row, payload):
     from ..contracts import require
-    require(row.payload_digest == digest(payload) and row.delta == compact(payload, row.action_id),
+    expected = compact(payload, row.action_id)
+    if "projection_version" not in row.delta:
+        # Both historical variants were unversioned. Authenticate the original
+        # wire shape without migrating it or changing a link in the chain.
+        expected.pop("projection_version", None)
+        expected.pop("draft_fragments_complete", None)
+        if "draft_fragments" not in row.delta:
+            expected.pop("draft_fragments", None)
+    require(row.payload_digest == digest(payload) and digest(row.delta) == digest(expected),
             "invalid_history", "本版事实与学习事件不一致。", status=409)
     return dict(task_id=row.study_id, revision=row.revision, actor_id=row.actor_id, action_id=row.action_id,
                 kind=row.kind, current=payload, head=head(row), event_id=row.id)
@@ -202,3 +211,43 @@ async def load(session, task, payload):
                           event_id=row.id, payload_digest=row.payload_digest,
                           revision=revision, kind=row.kind, payload=row.delta))
     return Journal(index, project_row(events[-1], payload))
+
+
+async def extraction_history(session, task):
+    """Resolve overflow only for a model turn. Never copy old facts into the study."""
+    from sqlalchemy import select
+    from app.db.models_tally import TallyEvent
+    from ..contracts import Refusal
+    from . import learn_reextract, learn_signing, learning
+
+    journal = task.journal
+    if not journal:
+        return journal  # A stale retry may still resolve to its historical action.
+    pending = {entry["revision"] for entry in journal
+               if entry["payload"].get("draft_fragments_complete") is not True}
+    if not pending:
+        return journal
+    entries = list(journal)
+    state = task.state
+    history = {}
+    if min(pending) < task.revision:
+        rows = await session.scalars(select(TallyEvent.details).where(
+            TallyEvent.subject_id == task.id, TallyEvent.kind == "study_revision",
+            TallyEvent.actor_id == task.actor_id))
+        history = {r.get("revision"): r for r in rows}
+    for revision in range(task.revision, min(pending) - 1, -1):
+        entry = journal[revision - 1]
+        try:
+            if revision < task.revision:
+                state = learning.restore_prior(state, history[revision])
+            if state["review_basis"] != entry["head"] or digest(learn_signing.facts(state)) != entry["payload_digest"]:
+                break
+            if revision in pending:
+                fragments = learn_reextract.full_fragments(state)
+                projection = dict(entry["payload"], draft_fragments=fragments, draft_fragments_complete=True)
+                entries[revision - 1] = dict(entry, payload=projection)
+        except (KeyError, TypeError, AttributeError, ValueError, Refusal):
+            # The untouched incomplete entries force withholding. Never assume
+            # a missing reverse delta means the earlier draft was empty.
+            break
+    return Journal(entries, journal.current)

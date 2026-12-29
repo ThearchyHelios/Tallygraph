@@ -36,12 +36,6 @@ class PacketRequest(Contract):
     allow_empty_days: StrictBool = True
     glossary_overrides: dict[Key, Label] = Field(default_factory=dict, max_length=128)
 
-    @model_validator(mode="after")
-    def control(self):
-        if self.roster and self.batch:
-            raise ValueError("请选择一种完整性依据。")
-        return self
-
 
 class Selection(Contract):
     action: Literal["register", "withdraw", "restore", "defer"]
@@ -190,7 +184,9 @@ def _control(state, request):
     from .learn_signing import floor
     prop = state["mandate"]["original"]
     base = state["tables"][prop["fact"]["table"]]
-    item = request.batch or request.roster or prop.get("roster")
+    # Explicit roster + dated totals signs both proofs. Batch alone continues
+    # to select L2 even if the proposal happened to suggest a roster.
+    item = request.roster or request.batch or prop.get("roster")
     require(item, "no_control", "请指定独立清单或按日批次控制表。")
     if isinstance(item, dict):
         item = Relation.model_validate(item)
@@ -200,13 +196,21 @@ def _control(state, request):
     control = dict(tag=item.table, snapshot_id=table["snapshot_id"], floor=floor(),
                    allow_empty_days=request.allow_empty_days)
     if request.batch:
-        require(control["floor"] == "L2", "assurance_floor", "企业要求 L3 独立清单。")
-        require(item.day != item.count and {item.day, item.count} <= table["columns"].keys(),
+        batch = request.batch
+        daily = state["tables"].get(batch.table)
+        require(daily and (daily["source_id"], daily["table"]) != (base["source_id"], base["table"])
+                and (not request.roster or (daily["source_id"], daily["table"]) != (table["source_id"], table["table"])),
+                "control_scope", "按日控制数必须来自单独的已授权控制表。")
+        require(batch.day != batch.count and {batch.day, batch.count} <= daily["columns"].keys(),
                 "batch_scope", "批次控制须使用不同的日期列与总数列。")
-        spec = BatchControlRef(fact_id="base", source_id=table["source_id"], control_table=table["table"],
-                               control_day_column=item.day, control_count_column=item.count)
-        return dict(control, level="L2", batch=spec.wire(),
-                    physical={k: table["columns"][k] for k in (item.day, item.count)})
+        spec = BatchControlRef(fact_id="base", source_id=daily["source_id"], control_table=daily["table"],
+                               control_day_column=batch.day, control_count_column=batch.count)
+        physical = {k: daily["columns"][k] for k in (batch.day, batch.count)}
+        if not request.roster:
+            require(control["floor"] == "L2", "assurance_floor", "企业要求 L3 独立清单。")
+            return dict(control, level="L2", batch=spec.wire(), physical=physical)
+        control.update(batch=spec.wire(), batch_tag=batch.table, batch_snapshot=daily["snapshot_id"],
+                       batch_physical=physical)
     require(table["snapshot_id"] and base["source_id"] != table["source_id"]
             and base["snapshot_id"] != table["snapshot_id"] and item.day not in item.keys
             and len(item.keys) == len(set(item.keys)) == len(prop["fact"]["keys"])
@@ -279,18 +283,15 @@ async def _packet(s, p, task, request, packet_id):
             "stale_study", "请刷新当前修订并重新选择解释。", status=409)
     option = options_by_id[request.variant_index]
     control = _control(state, request)
+    identifiers = await access.catalog_identifiers(s, state["tables"].values())
+    original = m["original"]
+    access.check_labels(identifiers, [original["name"], original["unit"], *original.get("aliases", []),
+                                      *original["axes"].values(), *request.glossary_overrides.values()])
     grant = await learn_signing.authority(s, p, state, control)
     require(grant, "registration_authority", "当前账号无权登记所选来源。", status=403)
     proposal = {**m["original"], "roster": control.get("roster")}
     preview = dict(state, proposal=proposal, control=control, observation=None)
     definitions, links, _ = await trials._plan(s, p, SimpleNamespace(id=task.id, revision=task.revision, state=preview))
-    if control["level"] == "L3":
-        from .learn_completeness import roster_range
-        dates = links["expected"].model_copy(update={"key": [], "fields": {}})
-        roster, _, _ = await learning.read_trial(s, p, {"expected": dates})
-        control["roster_range"] = roster_range(definitions[0], roster["expected"])
-        for d in definitions:
-            d.program.evidence["control"] = control
     raw, receipts, vector = await learning.read_trial(s, p, links, period=request.period)
     runs = [trials._result(d, raw, request.period) for d in definitions]
     for result, _ in runs:
@@ -322,7 +323,9 @@ async def _packet(s, p, task, request, packet_id):
     for term, text in request.glossary_overrides.items():
         require(term in glossary.terms and text not in base["columns"], "unknown_term", "请使用已选业务词条。")
         glossary.terms[term].display_name = text
-    rendered, population = access.describe(access.business_graph(definition, glossary=glossary))
+    graph = access.business_graph(definition, glossary=glossary)
+    access.check_public_graph(graph, identifiers=identifiers)
+    rendered, population = access.describe(graph)
     census = learn_omissions.census(definition, raw["base"], request.period, witnesses[index],
                                    learn_omissions.fields(state))
     exceptions = _exceptions(state, option, request.period.wire(), results[index], census)
@@ -521,6 +524,8 @@ def _facts(state, signed):
     feedback = trial.get("feedback") or {}
     vector = trial.get("vector") or {}
     assets = [state["tables"][tag] for tag in (signed["rule"]["fact"]["table"], signed["control"]["tag"])]
+    if batch := signed["control"].get("batch_tag"):
+        assets.append(state["tables"][batch])
     pins = {a["source_id"] for a in assets} == set(vector) and all(
         (pin := vector[a["source_id"]]).get("snapshot") == a["snapshot_id"]
         and (not pin["snapshot"] or pin.get("sha"))
@@ -689,6 +694,8 @@ async def persist(s, task, state, last):
         s.add(TallyRegistration(**data))
         await s.flush()
         tags = {signed["rule"]["fact"]["table"], signed["control"]["tag"]}
+        if batch := signed["control"].get("batch_tag"):
+            tags.add(batch)
         assets = [state["tables"][t] for t in tags]
         for field, name in (("source_id", "source"), ("snapshot_id", "snapshot")):
             for item in {a[field] for a in assets if a.get(field)}:

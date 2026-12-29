@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..contracts import Json, digest, exact, number, require
+from ..contracts import Json, Period, digest, exact, number, require
 from ..tsm.capabilities import restriction
 from ..tsm.evaluation import Model, delta_scale, delta_unit
 from ..tsm.identity import executable_identity, version_domain
@@ -90,6 +90,7 @@ def allocate_v2(before: ReleaseWrapperV2, after: ReleaseWrapperV2,
     require(version_domain(before.definition) == version_domain(after.definition),
             "no_common_domain", "两端指标、粒度、单位、日历或精度不可比。")
     rules = [executable_identity(v.definition) for v in versions]
+    daily_rate = after.definition.policy.unequal_months == "daily_rate"
     inputs, observations, coordinates = {}, {}, {}
     domain = None
     for key in _AXES[mode]:
@@ -110,7 +111,14 @@ def allocate_v2(before: ReleaseWrapperV2, after: ReleaseWrapperV2,
         observation = _observation(result)
         require(observations.setdefault((rules[int(rule)], source), observation) == observation,
                 "inconsistent_observation", "相同规则和输入的原值或基础量不同。")
-        coordinates[key] = {"value": parent["value"], "formula": parent["formula"],
+        value = parent["value"]
+        if daily_rate:
+            days = Period.model_validate(material["period"]).days
+            value = exact(number(value) / days)
+        coordinates[key] = {"value": value, "formula": parent["formula"],
                             "release_id": release.release_id, "rules": release.fingerprint,
                             "input": source, "plan_id": result.plan_id, "assurance": result.assurance.wire()}
-    return allocate(after.definition, coordinates, mode)
+    result = allocate(after.definition, coordinates, mode)
+    if daily_rate:
+        result["unit"] += "/天"
+    return result

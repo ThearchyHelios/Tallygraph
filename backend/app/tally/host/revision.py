@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from ..contracts import Contract, Member, digest, require
 from ..tse.request import Request
+from ..v2_contracts import ExecutionRequestV2
 from ..tsm.graph import Scoped
 from . import access, learning, probing, records, service
 from .access import authorize, identity, manager
@@ -40,7 +41,8 @@ async def fork(s, p, uid, body):
         tables[code] = asset
     if batch := program.evidence.get("control", {}).get("batch"):
         source = learning.Source(source_id=batch["source_id"], table=batch["control_table"])
-        tables[program.evidence["control"]["tag"]] = (await learning.tables(s, [source], p))["T1"]
+        control = program.evidence["control"]
+        tables[control.get("batch_tag", control["tag"])] = (await learning.tables(s, [source], p))["T1"]
     prefix = (f"已发布的业务定义（版本 {rel.row.version}）：{m.name}，单位 {m.unit}。"
               f"{access.describe(rel.d)[0]}\n依据：")
     material = prefix + program.rule.quote
@@ -78,12 +80,23 @@ async def fork(s, p, uid, body):
 async def restate(s, p, uid, body):
     graph = await records.load(s, p, uid)
     row = graph[uid]
-    require(row.kind == "analysis" and row.actor_id == identity(p), "wrong_anchor", "请从本人获准的分析重述。")
+    require(row.kind in {"analysis", "analysis_v2"} and row.actor_id == identity(p),
+            "wrong_anchor", "请从本人获准的分析重述。")
     prior = await authorize(s, p, row.release_id, historical=True)
     rel = await authorize(s, p, body.release_id, purpose="restate")
     require(isinstance(prior.d, Scoped) and isinstance(rel.d, Scoped) and prior.row.family == rel.row.family
             and prior.row.id != rel.row.id and rel.head.release_id == rel.row.id,
             "wrong_lineage", "只能沿同一个已修订定义，按当前有效版本独立重述。")
+    if row.kind == "analysis_v2":
+        await service.verify_v2(s, p, uid)
+        request = ExecutionRequestV2.model_validate(row.body["request"]).model_copy(
+            update={"release_id": rel.row.id, "purpose": "restate"})
+        if not body.plan_id:
+            plan = await service.plan_v2(s, p, request, anchor_id=uid)
+            return {"plan": plan, "origin": plan["origin"],
+                    "before": access.describe(prior.d)[0], "after": access.describe(rel.d)[0]}
+        require(body.key, "no_key", "重述需要唯一的操作编号。")
+        return await service.execute_v2(s, p, request, plan_id=body.plan_id, key=body.key, anchor_id=uid)
     previous = Request.model_validate(row.body["request"])
     from ..tsm.identity import restatement
     old, new = prior.d.program, rel.d.program

@@ -23,8 +23,8 @@ from ..tsm.importer import signature
 from ..tsm import graph
 from . import learn_eligibility, learn_registration, learn_signing, native
 from .access import (
-    Release, decode, definition, encode, event, identity, manager, publication_label,
-    require_publishable, signer, validate_actor,
+    Release, business_graph, catalog_identifiers, check_public_graph, decode, definition, encode, event,
+    identity, manager, publication_label, require_publishable, signer, validate_actor,
 )
 from . import learn_completeness
 
@@ -140,6 +140,7 @@ async def _current_learning(s, d, *, pending=False):
     require(task and task.revision == program.revision, "stale_learning",
             "学习依据已有更新，请按当前业务决定重新核对候选和试算。", status=409)
     state = task.state
+    check_public_graph(business_graph(d), identifiers=await catalog_identifiers(s, state["tables"].values()))
     trial = state.get("trial") or {}
     evidence = program.evidence
     require(trial and trial.get("rule") == digest(state.get("proposal"))

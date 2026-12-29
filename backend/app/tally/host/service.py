@@ -22,14 +22,15 @@ from ..tse import aggregate, executor_v2, facts, planning, reader, rollup, mater
 from ..tse.request import Request, member_scope
 from ..tsm.binding import Tables
 from ..tsm.capabilities import restriction
-from ..tsm.evaluation import dimensions
+from ..tsm.evaluation import comparable_windows, dimensions
 from ..tsm.glossary import GlossaryRenderer
 from ..tsm.graph import Scoped
+from ..tsm.identity import restatement
 from ..tsm.ir import compile_authoring
 from ..tsm.model import ModelRevision
 from ..v2_contracts import ExecutionRequestV2, ExecutionResultV2, PhysicalPlan, ReleaseWrapperV2
 from . import actions, governance, learn_completeness, native, records, verification
-from .access import Release, authorize, current_sources, identity, validate_actor
+from .access import Release, authorize, check_release_labels, current_sources, grant_generation, identity, validate_actor
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,7 @@ class PlannedV2:
     vector: Json
     physical: dict[str, PhysicalPlan]
     public: Json
+    grant_generation: int
 
 
 def _wrapper(rel: Release) -> ReleaseWrapperV2:
@@ -73,18 +75,38 @@ def _wrapper(rel: Release) -> ReleaseWrapperV2:
                             definition=graph, fingerprint=rel.row.fingerprint)
 
 
-async def _previous(s, p, rel, q, *, historical=False):
+async def _previous(s, p, rel, q, *, historical=False, anchor=None):
     if q.purpose != "restate":
         return None
     uid = rel.row.manifest["previous"]
-    require(uid and q.reference_period, "version_material", "重述需要上版发布及参照业务窗。")
+    require(uid and (q.reference_period or anchor), "version_material", "重述需要上版发布及参照业务窗或原件。")
     prior = await authorize(s, p, uid, purpose="restate", historical=historical)
     require(prior.row.family == rel.row.family and prior.row.version < rel.row.version
             and (historical or rel.head.release_id == rel.row.id),
             "wrong_lineage", "只能沿同一口径按现行发布重述。")
     if not historical:
         check_enabled(prior, {"C10"})
-    return _wrapper(prior)
+    previous = _wrapper(prior)
+    # TAE requires a common execution domain for the C04 pair. A refreshed
+    # input cannot stand in for the preceding release's approved snapshot.
+    if q.reference_period:
+        require(previous.definition.provenance["evidence"]["pins"] == rel.d.program.evidence["pins"],
+                "different_scope", "两次发布的来源快照不同，不能按同一输入重述。", status=409)
+    return previous
+
+
+def _restatement_origin(p, anchor, previous, release, q):
+    if not anchor:
+        return None
+    require(previous and anchor.kind == "analysis_v2" and anchor.actor_id == identity(p)
+            and anchor.release_id == previous.release_id, "wrong_anchor", "需要本人在上版口径的分析原件。")
+    old = ExecutionRequestV2.model_validate(anchor.body["request"])
+    require(old.model_copy(update={"release_id": release.release_id, "purpose": "restate"}) == q,
+            "different_scope", "重述必须沿用原问题的窗口、筛选及展示范围。")
+    changes = restatement(previous.definition, release.definition, q.groups)
+    return dict(kind="restate", original=anchor.id, original_hash=anchor.fingerprint, version=previous.version,
+                fixed_groups=q.groups, semantic_changes=changes,
+                same_batch=previous.definition.provenance["evidence"]["pins"] == release.definition.provenance["evidence"]["pins"])
 
 
 async def _v2_sources(s, p, rel):
@@ -104,9 +126,10 @@ def _source_pins(vector):
     return {sid: v["snapshot"] or v["source"] for sid, v in vector.items()}
 
 
-async def _prepare_v2(s, p, rel, q, *, force_reference_engine=False) -> PlannedV2:
+async def _prepare_v2(s, p, rel, q, *, force_reference_engine=False, anchor=None) -> PlannedV2:
     release = _wrapper(rel)
     graph = release.definition
+    await check_release_labels(s, rel.d, graph)
     ops = {"C01"}
     if q.groups:
         ops.add("C02")
@@ -118,7 +141,15 @@ async def _prepare_v2(s, p, rel, q, *, force_reference_engine=False) -> PlannedV
     require(not q.as_of or q.as_of.utcoffset() is not None and q.as_of <= utcnow(),
             "future_cutoff", "知识时点必须带时区且不能晚于当前时刻。")
     require(set(q.groups) <= dimensions(graph), "different_grain", "分组必须使用已批准的业务维度。")
-    previous = await _previous(s, p, rel, q)
+    previous = await _previous(s, p, rel, q, anchor=anchor)
+    if previous and q.reference_period:
+        a, b = q.period, q.reference_period
+        require(a.start != b.start and comparable_windows(graph.policy.unequal_months,
+                dict(a.wire(), days=a.days), dict(b.wire(), days=b.days)),
+                "calendar_mismatch", "重述需要两个可比较的业务窗口。")
+        require(graph.policy.compare != "relative", "version_quantity", "跨版分配需要绝对量或百分点。")
+        restatement(previous.definition, graph, q.groups)
+    origin = _restatement_origin(p, anchor, previous, release, q)
     vector = await _v2_sources(s, p, rel)
     pins = _source_pins(vector)
     compiler = await executor_v2.PlanExecutor.from_session(s, p, graph, source_pins=pins)
@@ -126,7 +157,9 @@ async def _prepare_v2(s, p, rel, q, *, force_reference_engine=False) -> PlannedV
     physical = {side: compiler.preview(graph, q, release_fingerprint=release.fingerprint, side=side,
                                        force_reference_engine=force_reference_engine) for side in sides}
     target = physical["target"]
-    plan_id = digest([q.wire(), rel.context, identity(p), p.key_id, p.mode, vector,
+    generation = await grant_generation(s, p)
+    plan_id = digest([q.wire(), rel.context, identity(p), generation, p.key_id, p.mode, vector, origin,
+                      previous.fingerprint if previous else None,
                       {side: plan.plan_id for side, plan in physical.items()}])
     renderer = GlossaryRenderer()
     definition, population = renderer.render_definition(graph)
@@ -139,14 +172,17 @@ async def _prepare_v2(s, p, rel, q, *, force_reference_engine=False) -> PlannedV
                   engine=target.decision.engine, source_pins=pins, rendered_definition=definition,
                   rendered_population=population,
                   dimensions={k: graph.glossary.label_of(k) for k in sorted(dimensions(graph))})
-    return PlannedV2(release, previous, vector, physical, public)
+    if origin:
+        public["origin"] = origin
+    return PlannedV2(release, previous, vector, physical, public, generation)
 
 
-async def plan_v2(s: AsyncSession, p: Principal, q: ExecutionRequestV2) -> Json:
+async def plan_v2(s: AsyncSession, p: Principal, q: ExecutionRequestV2, *, anchor_id: str | None = None) -> Json:
     """Preview an authorized request using catalog metadata alone."""
     await validate_actor(s, p)
     rel = await authorize(s, p, q.release_id, purpose=q.purpose)
-    return (await _prepare_v2(s, p, rel, q)).public
+    anchor = (await records.load(s, p, anchor_id))[anchor_id] if anchor_id else None
+    return (await _prepare_v2(s, p, rel, q, anchor=anchor)).public
 
 
 def _analyze_v2(release, previous, q, results, disabled, label):
@@ -195,17 +231,22 @@ def _cost_v2(results):
 
 async def execute_v2(s: AsyncSession, p: Principal, q: ExecutionRequestV2, *, key: str,
                      plan_id: str | None = None, run_id: str | None = None,
-                     force_reference_engine: bool = False) -> Json:
+                     force_reference_engine: bool = False, anchor_id: str | None = None) -> Json:
     """One fenced action for the whole request, including proofs on both sides."""
     await validate_actor(s, p)
     rel = await authorize(s, p, q.release_id, purpose=q.purpose)
-    intent = digest([q.wire(), plan_id, run_id, force_reference_engine])
+    anchor = (await records.load(s, p, anchor_id))[anchor_id] if anchor_id else None
+    parents = [anchor.id] if anchor else []
+    intent = digest([q.wire(), plan_id, run_id, force_reference_engine, parents])
     if prior := await actions.existing(s, p, "query_v2", key, intent):
         return await records.present(s, p, prior, active_run=run_id)
-    plan = await _prepare_v2(s, p, rel, q, force_reference_engine=force_reference_engine)
+    plan = await _prepare_v2(s, p, rel, q, force_reference_engine=force_reference_engine, anchor=anchor)
     require(plan_id is None or plan_id == plan.public["plan_id"], "stale_plan",
             "发布、输入、权限或快照发生变化，请重新预览。", status=409)
     budget = dict(queries=q.query_budget, timeout_s=q.timeout_s, plan_id=plan.public["plan_id"],
+                  grant_generation=plan.grant_generation,
+                  registrations=[r.definition.provenance["evidence"]["registration"]["id"]
+                                 for r in (plan.release, plan.previous) if r],
                   scope=digest([plan.vector, plan.physical["target"].actor_domain, rel.head.disabled]))
     action = await actions.reserve(s, p, rel, kind="query_v2", purpose=q.purpose, key=key, intent=intent,
                                    vector=plan.vector, budget=budget)
@@ -224,7 +265,7 @@ async def execute_v2(s: AsyncSession, p: Principal, q: ExecutionRequestV2, *, ke
             results[side] = result
         current = await authorize(s, p, q.release_id, purpose=q.purpose)
         require(await _v2_sources(s, p, current) == plan.vector
-                and await _previous(s, p, current, q) == plan.previous,
+                and await _previous(s, p, current, q, anchor=anchor) == plan.previous,
                 "binding_drift", "执行期间来源或参照依据发生变化。", status=409)
         disabled = list(current.head.disabled)
         public = await asyncio.to_thread(_analyze_v2, plan.release, plan.previous, q, results, disabled,
@@ -232,7 +273,9 @@ async def execute_v2(s: AsyncSession, p: Principal, q: ExecutionRequestV2, *, ke
         body = dict(request=q.wire(), plan_id=plan.public["plan_id"], confirmed_plan=plan_id,
                     force_reference_engine=force_reference_engine, disabled=disabled, vector=plan.vector,
                     results={side: result.wire() for side, result in results.items()}, **public)
-        record = actions.seal(s, p, rel, action, kind="analysis_v2", body=body, parents=[], run_id=run_id)
+        if anchor:
+            body["origin"] = plan.public["origin"]
+        record = actions.seal(s, p, rel, action, kind="analysis_v2", body=body, parents=parents, run_id=run_id)
         if plan.previous:
             from .learn_registration import edge
             edge(s, "release", plan.previous.release_id, "record", record.id)
@@ -251,18 +294,24 @@ async def verify_v2(s: AsyncSession, p: Principal, record_id: str) -> Json:
     try:
         q = ExecutionRequestV2.model_validate(data["request"])
         results = {side: ExecutionResultV2.model_validate(value) for side, value in data["results"].items()}
-        action = await s.get(TallyAction, row.action_id)
+        action = await s.get(TallyAction, row.action_id, populate_existing=True)
+        await actions.verify_execution(s, action, data["results"], _cost_v2(results))
         require(q.release_id == row.release_id == action.release_id and q.purpose == row.purpose == action.purpose
                 and action.kind == "query_v2" and action.result_id == row.id
-                and action.reserved["plan_id"] == data["plan_id"] and action.consumed == _cost_v2(results)
-                and action.intent == digest([q.wire(), data["confirmed_plan"], row.run_id, data["force_reference_engine"]]),
+                and action.reserved["plan_id"] == data["plan_id"]
+                and action.intent == digest([q.wire(), data["confirmed_plan"], row.run_id,
+                                             data["force_reference_engine"], row.parents]),
                 "action_mismatch", "原操作、执行坐标或消耗与记录不符。")
         material = results["target"].replay_material
         require(action.reserved["scope"] == digest([data["vector"], material["actor_domain"], data["disabled"]])
                 and material["source_pins"] == _source_pins(data["vector"]),
                 "scope_changed", "封存的来源、授权或允许操作与派发时不符。")
-        previous = await _previous(s, p, rel, q, historical=True)
-        replay = await asyncio.to_thread(_analyze_v2, _wrapper(rel), previous, q, results, data["disabled"],
+        anchor = records_by_id[row.parents[0]] if row.parents else None
+        previous = await _previous(s, p, rel, q, historical=True, anchor=anchor)
+        release = _wrapper(rel)
+        require(data.get("origin") == _restatement_origin(p, anchor, previous, release, q),
+                "wrong_anchor", "重述原件或谱系与封存时不符。")
+        replay = await asyncio.to_thread(_analyze_v2, release, previous, q, results, data["disabled"],
                                          rel.row.manifest["trust_label"])
         require(digest(replay) == digest({key: data[key] for key in replay}),
                 "analysis_mismatch", "分析、保障标识、展示结果或声明与原件不符。")

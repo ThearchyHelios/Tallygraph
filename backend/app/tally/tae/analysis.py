@@ -153,7 +153,12 @@ def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | 
                                     else "仅解释本视角的会计贡献，不能推定业务原因。"))
             if op == "C10" and isinstance(m, DefinitionGraph) and version is not None:
                 require(release is not None and release.definition == m, "version_material", "缺少当前发布身份。")
+                if reference is not None or "C04" in failures:
+                    require(comparison, "comparison_required", "两端窗口或比较量未经核实，不能重述。")
                 result = allocate_v2(version.previous, release, version.cells, version.mode)
+                if comparison and version.mode == "restate":
+                    require(result["restated"] == comparison["value"] and result["unit"] == comparison["unit"],
+                            "different_quantity", "重述的比较量与同一参照不一致。")
                 view_id = digest([target["id"], op, result])
                 views[op] = {"id": view_id, **result}
                 claims.append(claim(op, target["scope"], [target["id"], view_id],

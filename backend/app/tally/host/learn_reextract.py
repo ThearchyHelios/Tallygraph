@@ -78,8 +78,7 @@ def _draft_fragments(value, key=""):
                 yield from _draft_fragments(child, key)
 
 
-def draft_fragments(payload):
-    """Bound the event index independently of draft size, answer count and revision."""
+def _fragments(payload):
     drafts = {k: payload.get(k) for k in ("proposal", "question", "notices", "grounding", "suggestions", "base")}
     mandate = payload.get("mandate")
     if isinstance(mandate, dict):
@@ -88,17 +87,30 @@ def draft_fragments(payload):
     if isinstance(extraction, dict):
         for field in ("second", "grounding", "notices"):
             drafts["independent_" + field] = extraction.get(field)
-    candidates = {}
     for key, draft in drafts.items():
         for priority, fragment in _draft_fragments(draft, key):
             compact = "".join(fragment.split())
-            raw = compact.encode("utf-8")
-            if len(raw) > _FRAGMENT_BYTES:
-                if priority == 2:
-                    continue  # Its smaller children are indexed separately.
-                compact = raw[:_FRAGMENT_BYTES].decode("utf-8", errors="ignore")
             if compact:
-                candidates[compact] = min(priority, candidates.get(compact, priority))
+                yield priority, compact
+
+
+def full_fragments(payload):
+    """Transient only. Never persist the expanded index in a study or event."""
+    return sorted({text for _, text in _fragments(payload)})
+
+
+def draft_index(payload):
+    """Bound the persisted index, recording loss even for a single skipped subtree."""
+    candidates = {}
+    complete = True
+    for priority, compact in _fragments(payload):
+        raw = compact.encode("utf-8")
+        if len(raw) > _FRAGMENT_BYTES:
+            complete = False
+            if priority == 2:
+                continue
+            compact = raw[:_FRAGMENT_BYTES].decode("utf-8", errors="ignore")
+        candidates[compact] = min(priority, candidates.get(compact, priority))
     # Generated labels take precedence over serialized containers. Charge JSON
     # escaping and separators too, including on stores that escape non-ASCII.
     fragments, remaining = [], _FRAGMENT_BUDGET - 2
@@ -109,16 +121,23 @@ def draft_fragments(payload):
             remaining -= cost
             if len(fragments) == _FRAGMENT_COUNT:
                 break
-    return fragments
+    return fragments, complete and len(fragments) == len(candidates)
+
+
+def draft_fragments(payload):
+    return draft_index(payload)[0]
 
 
 def _copies_draft(events, response, materials):
     text = "".join(_text(response).split())
     for event in events:
         payload = event["payload"]
-        fragments = payload.get("draft_fragments")
-        if fragments is None:
-            fragments = draft_fragments(payload)
+        if "draft_fragments" in payload or "extraction_digest" in payload:
+            if payload.get("draft_fragments_complete") is not True:
+                return True  # No complete, authenticated source for this answer.
+            fragments = payload["draft_fragments"]
+        else:
+            fragments = full_fragments(payload)
         if any(fragment in text and fragment not in materials for fragment in fragments):
             return True
     return False

@@ -450,7 +450,7 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
         _require_current(row)
     if row is not None and not evaluate and not request.selection:
         # The model receives only a transient consent index and the current facts.
-        state["learning_events"] = row.journal
+        state["learning_events"] = await learn_signing.event_store().extraction_history(s, row)
     kind = "trial" if evaluate else ("begin" if row is None else "answer")
     turn = learning_turn.Turn(s, p, state, row, request, kind)
     async with learn_eligibility.reservation(row.id if row is not None else None):

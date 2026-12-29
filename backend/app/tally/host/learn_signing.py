@@ -8,12 +8,12 @@ from sqlalchemy import select
 from app.db.base import new_id
 from app.data.rls import has_rls_policies
 from app.db.models import DataSource, SourceSnapshot, TableImport
-from app.db.models_tally import TallyEvent, TallyLearningAction as Action, TallyLearningEvent, TallyGrantGeneration
+from app.db.models_tally import TallyEvent, TallyLearningAction as Action, TallyLearningEvent
 from ..v2_contracts.host_storage import ScopedAuthorityDigest
 
 from ..contracts import Refusal, digest, require
 from . import learn_registration as registry, learning_turn
-from .access import event, identity, manager, resolve_person, validate_actor
+from .access import event, grant_generation, identity, manager, resolve_person, validate_actor
 
 
 def facts(state):
@@ -69,8 +69,7 @@ async def scoped_authority(session, p, state, control=None):
     uid = identity(p)
     # Role and membership mutations advance a durable epoch, even when reverted
     # before the next access. Reading a grant never creates a row or takes a lock.
-    generation = await session.scalar(select(TallyGrantGeneration.generation).where(
-        TallyGrantGeneration.actor_id == uid)) or 0
+    generation = await grant_generation(session, p)
     policy = [role, floor(), os.getenv("AGENTLAB_TALLY_GRANT_GENERATION", "0")]
     prop = state.get("proposal") or {}
     control = control or state.get("control")
@@ -80,6 +79,8 @@ async def scoped_authority(session, p, state, control=None):
         batch = ((state.get("observation") or {}).get("decision") or {}).get("batch")
         if control:
             tags.append(control["tag"])
+            if extra := control.get("batch_tag"):
+                tags.append(extra)
         elif batch or prop.get("roster"):
             tags.append((batch or prop["roster"])["table"])
     bound, objects = {}, []
@@ -107,7 +108,8 @@ async def scoped_authority(session, p, state, control=None):
                     TableImport.status != "retired"))]
             if len(parts) != len(snap.imports) or any(not raw or not build for _, raw, build in parts):
                 return None
-            objects.append({r[1] for r in parts})
+            if not control or tag != control.get("batch_tag"):
+                objects.append({r[1] for r in parts})
         elif source.origin != "manual" or key:
             return None
         table = (schema or {}).get("tables", {}).get(asset["table"])
