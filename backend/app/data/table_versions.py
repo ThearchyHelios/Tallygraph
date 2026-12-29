@@ -2224,11 +2224,15 @@ def _snapshots_in(versions: Any) -> set[str]:
 
 
 def tally_v2_snapshots(definition: dict[str, Any]) -> set[str]:
-    """Keep a live V2 release's facts AND independent proof inputs, even before its first run."""
+    """Protect a live graph's facts, dimension lookups and rosters before its first run."""
     if definition.get("format") != "tallygraph/2":
         return set()
+    binding = definition["binding"]
     assurance = definition.get("assurance", {})
-    links = [*definition["binding"].get("facts", {}).values(), *assurance.get("rosters", [])]
+    links = [*binding.get("facts", {}).values(), *assurance.get("rosters", [])]
+    # A role can pin a different source from its fact. Snapshot IDs already
+    # include the source, so several roles can safely retain the same version.
+    links.extend(edge for edge in binding.get("relations", {}).values() if edge.get("to_source_id"))
     if assurance.get("roster"):
         links.append(assurance["roster"])
     return {link["snapshot_id"] for link in links if link.get("snapshot_id")}

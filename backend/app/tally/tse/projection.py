@@ -13,12 +13,17 @@ from app.data.names import name_key
 from app.data.sql_identifiers import _format_col_ref, _format_table_ref
 
 from ..contracts import Json, Period, Refusal, digest, require
-from ..tsm.binding import Column, DayBinding, EvidenceBinding, FactBinding
+from ..tsm.binding import Column, DayBinding, EvidenceBinding, FactBinding, TimeKind
 from ..tsm.predicates import check_clock, storage as semantic_storage
 from .calendar import cut, resolve
 
 Link = FactBinding | EvidenceBinding
 _identifier = TypeAdapter(Column)
+
+
+class ProbeBinding(FactBinding):
+    """An unwindowed probe can share one projection across multiple temporal roles."""
+    clocks: dict[Column, TimeKind]
 
 
 @lru_cache(maxsize=256)
@@ -155,7 +160,12 @@ def verify_schema(schema: Json, source, link: Link, *, windowed: bool = True) ->
             require(mode == "local_time", "native_clock", "此驱动无法证明 Oracle 时间戳偏移，请提供已核对的本地时刻。")
         timestamps.discard(col)
 
-    if isinstance(link, FactBinding):
+    if isinstance(link, ProbeBinding):
+        require(not windowed and link.clocks.keys() == timestamps,
+                "clock_required", "无窗口探针须逐列绑定投影中的原生时间戳。")
+        for col, mode in link.clocks.items():
+            validate_clock(col, mode)
+    elif isinstance(link, FactBinding):
         # Unwindowed column projections use date_column for the first slot only.
         # A typed day, a physical timestamp or an actual window always needs its clock.
         if windowed or isinstance(link, DayBinding) or link.date_kind != "business_date" or link.date_column in timestamps:
