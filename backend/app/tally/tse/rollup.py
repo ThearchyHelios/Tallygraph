@@ -7,6 +7,7 @@ from fractions import Fraction
 from ..contracts import Json, digest, exact, number, require
 from ..tsm.evaluation import evaluate
 from ..tsm.model import ModelRevision
+from .facts import UNKNOWN_MEMBER, boolean_value
 
 REDUCTION_VERSION = "tse.reductions/1"
 
@@ -230,8 +231,6 @@ def _check_latest(graph, op, groups, rows, total, parts, state, period):
 
 
 def _distinct_key(kind, raw):
-    from .facts import boolean_value
-
     if kind == "number":
         return number(0 if raw is None else raw)
     if kind == "boolean":
@@ -240,7 +239,7 @@ def _distinct_key(kind, raw):
     return type(raw), raw
 
 
-def _check_distinct(graph, op, groups, rows, column, supports, weights):
+def _check_distinct(graph, op, groups, rows, column, supports, weights, state):
     total, *parts = column
     limits = weights if weights is not None else supports
     require(all(v.denominator == 1 and 0 <= v <= n and (weights is None or bool(v) == bool(n))
@@ -251,8 +250,6 @@ def _check_distinct(graph, op, groups, rows, column, supports, weights):
     require(max(parts, default=0) <= total <= sum(parts, Fraction()),
             "partition_gap", "父去重基数超出分组上下界。")
     if op.measure_term in groups:
-        from . import facts
-
         kind = graph.glossary.terms[op.measure_term].value_kind
         is_lookup_term = op.measure_term not in graph.binding.facts[op.fact_id].term_columns
         supplied_unknown_literal = is_lookup_term and kind in {"text", "identity", "code"} and any(
@@ -260,16 +257,24 @@ def _check_distinct(graph, op, groups, rows, column, supports, weights):
             and edge.unmatched_policy == "unknown_member" for edge in graph.binding.relations.values()
         )
         keys = set()
-        for row, value in zip(rows, parts, strict=True):
+        for idx, (row, value) in enumerate(zip(rows, parts, strict=True)):
             raw = row["groups"][op.measure_term]
             # Undo the display label only for the lookup's missing operand.
             # Its zero can coincide with a real 0 or False in another group.
-            if is_lookup_term and not supplied_unknown_literal and raw == facts.UNKNOWN_MEMBER:
+            if is_lookup_term and not supplied_unknown_literal and raw == UNKNOWN_MEMBER:
                 raw = None
+            if state is not None:
+                cell = state["groups"][idx]
+                if raw is None:
+                    require(cell["valid"] == 0, "partition_gap", "缺失分组的 valid 计数必须为 0。")
+                else:
+                    require(cell["valid"] == cell["qualified"], "partition_gap", "非空分组的 valid 计数必须等于 qualified。")
             require(value in (0, 1) and not (value and raw is None and op.missing != "zero"),
                     "partition_gap", "按度量分组的去重基数与分组键不符。")
+            # A filtered-out operand can still have a supported, visible group.
+            key = _distinct_key(kind, raw) if value or row["support"][op.fact_id] > 0 else None
             if value:
-                keys.add(_distinct_key(kind, raw))
+                keys.add(key)
         require(total == len(keys), "partition_gap", "父去重基数与可见有效分组成员去重数不一致。")
 
 
@@ -286,6 +291,11 @@ def verify_reductions(graph, groups, parent, supports, rows, states, *, period=N
         require(key not in members and key == tuple((type(v), v) for v in row["members"]),
                 "partition_gap", "分区成员重复或 members 与 groups 类型或值不一致。")
         members.add(key)
+        for term in groups:
+            if row["groups"][term] == UNKNOWN_MEMBER:
+                require(all(term not in binding.term_columns or row["support"].get(fid) == 0
+                            for fid, binding in graph.binding.facts.items()),
+                        "partition_gap", f"直连事实的分组键 {term} 存在保留缺失标记。")
     by_filter = {}
     for op in graph.operands.values():
         by_filter.setdefault(_filter_key(op, rule_schedules or {}), []).append(op)
@@ -303,7 +313,8 @@ def verify_reductions(graph, groups, parent, supports, rows, states, *, period=N
             if op.op == "distinct":
                 # An all-null skip reduction would have been refused. If valid
                 # is unavailable, qualified still bounds the cardinality.
-                _check_distinct(graph, op, groups, rows, column, sizes, weights or qualified)
+                _check_distinct(graph, op, groups, rows, column, sizes, weights or qualified,
+                                states[oid] if states else None)
                 continue
             if op.op in {"min", "max", "avg", "latest"} and weights is not None:
                 require(all(n > 0 for n in weights), "partition_gap", f"{oid} 缺少有效计入行。")

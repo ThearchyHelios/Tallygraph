@@ -556,19 +556,7 @@ async def test_distinct_grouped_by_measure_counts_only_unique_qualified_visible_
     assert result.parent_total == "1"
 
 
-@pytest.mark.parametrize("cross", [False, True], ids=["same-source", "cross-source"])
-@pytest.mark.parametrize(
-    "kind, policy",
-    [
-        ("number", "allow_null"),
-        ("boolean", "allow_null"),
-        ("code", "allow_null"),
-        ("text", "unknown_member"),
-        ("identity", "unknown_member"),
-        ("code", "unknown_member"),
-    ],
-)
-async def test_distinct_static_lookup_keeps_display_groups_and_replays_typed_keys(db, cross, kind, policy, monkeypatch):
+async def _static_distinct_lookup(db, cross, kind, policy):
     await db.execute(
         "DELETE FROM {departments} WHERE dept <> 'new'",
         "ALTER TABLE {departments} ADD rank_n INTEGER",
@@ -587,7 +575,24 @@ async def test_distinct_static_lookup_keeps_display_groups_and_replays_typed_key
     data["glossary"]["terms"]["dept"]["value_kind"] = kind
     if kind in {"number", "boolean"}:
         data["binding"]["relations"]["dept_edge"]["exposed_terms"]["dept"] = "rank_n"
-    child = _release("staff", DefinitionGraph.model_validate(data))
+    return DefinitionGraph.model_validate(data)
+
+
+@pytest.mark.parametrize("cross", [False, True], ids=["same-source", "cross-source"])
+@pytest.mark.parametrize(
+    "kind, policy",
+    [
+        ("number", "allow_null"),
+        ("boolean", "allow_null"),
+        ("code", "allow_null"),
+        ("text", "unknown_member"),
+        ("identity", "unknown_member"),
+        ("code", "unknown_member"),
+    ],
+)
+async def test_distinct_static_lookup_keeps_display_groups_and_replays_typed_keys(db, cross, kind, policy, monkeypatch):
+    supplied = policy == "unknown_member"
+    child = _release("staff", await _static_distinct_lookup(db, cross, kind, policy))
     dag = _bundle(_parent("root", {"level": child}), child)
     ex = await db.executor(cross=cross)
     q = request(release_id="root", groups=["dept"])
@@ -623,6 +628,75 @@ async def test_distinct_static_lookup_keeps_display_groups_and_replays_typed_key
         verify_composite_replay(CompositeExecutionResultV3.model_validate(result.wire()), q)
 
 
+def _relabel_group(result, groups, index, term, label):
+    for row in (result.full_partitions[index], result.displayed_rows[index]):
+        row["members"][groups.index(term)] = row["groups"][term] = row[term] = label
+    result.replay_material.update(parent_digest=_parent_digest(result), partition_digest=digest(result.full_partitions))
+    _reseal(result)
+
+
+@pytest.mark.parametrize("cross", [False, True], ids=["same-source", "cross-source"])
+@pytest.mark.parametrize("kind, key", [("number", "1"), ("boolean", "true")])
+async def test_relabel_matched_lookup_must_agree_with_valid_counts(db, cross, kind, key):
+    definition = await _static_distinct_lookup(db, cross, kind, "allow_null")
+    await db.execute("INSERT INTO {departments} (emp, dept, rank_n) VALUES (12, 'other', 1)")
+    ex = await db.executor(cross=cross)
+    q = request(groups=["dept"])
+    for reference in (False, True):
+        result = await ex.run(definition, q, force_reference_engine=reference)
+        verify_replay_proofs(definition, q, result)
+        assert result.parent_total == "2"
+        index = next(i for i, row in enumerate(result.full_partitions) if row["dept"] == key)
+        assert result.replay_material["reduction_states"]["distinct"]["groups"][index] == {"qualified": 1, "valid": 1}
+
+        # Pretend that staff 12 was unmatched and that its zero coincides with staff 11's real zero.
+        bad = result.model_copy(deep=True)
+        bad.parent_total = bad.parent_operands["distinct"] = "1"
+        _relabel_group(bad, q.groups, index, "dept", "__unknown__")
+        with pytest.raises(Refusal, match="valid 计数必须为 0"):
+            verify_replay_proofs(definition, q, bad)
+
+        # Conversely, conserved counts cannot make a visible non-null key missing.
+        state = result.replay_material["reduction_states"]["distinct"]
+        state["groups"][index]["valid"] = 0
+        state["parent"]["valid"] -= 1
+        _reseal(result)
+        with pytest.raises(Refusal, match="valid 计数必须等于 qualified"):
+            verify_replay_proofs(definition, q, result)
+
+
+@pytest.mark.parametrize("kind", ["number", "boolean"])
+async def test_relabel_filtered_zero_distinct_cannot_hide_supported_direct_groups(db, kind):
+    await db.execute(
+        "ALTER TABLE {orders} ADD rank_n INTEGER",
+        "UPDATE {orders} SET rank_n=CASE WHEN region='A' THEN 0 ELSE 1 END",
+    )
+    definition = _definition(
+        db,
+        _op("distinct", "rank_n", missing="zero", where=leaf("region", "eq", "A")),
+        _op("sum"),
+        terms={"rank_n": kind},
+        types={"rank_n": "INTEGER"},
+    )
+    ex = await db.executor()
+    q = request(groups=["rank_n", "region"])
+    for reference in (False, True):
+        result = await ex.run(definition, q, force_reference_engine=reference)
+        verify_replay_proofs(definition, q, result)
+        index = next(i for i, row in enumerate(result.full_partitions) if row["region"] == "B")
+        row = result.full_partitions[index]
+        assert row["operands"] == {"distinct": "0", "sum": "20"} and row["support"]["orders"] == 1
+        for term in q.groups:
+            bad = result.model_copy(deep=True)
+            _relabel_group(bad, q.groups, index, term, "__unknown__")
+            with pytest.raises(Refusal, match="保留缺失标记"):
+                verify_replay_proofs(definition, q, bad)
+
+        _relabel_group(result, q.groups, index, "rank_n", "not-a-typed-key")
+        with pytest.raises(Refusal, match="数值|布尔字段"):
+            verify_replay_proofs(definition, q, result)
+
+
 @pytest.mark.parametrize("kind", ["number", "boolean"])
 async def test_distinct_direct_typed_group_rejects_reserved_literal_even_when_resealed(db, kind):
     await db.execute(
@@ -636,10 +710,7 @@ async def test_distinct_direct_typed_group_rejects_reserved_literal_even_when_re
     result = await _parity(db, definition, q)
     assert result.parent_total == "1"
     # An unconditional conversion to None would accept this fake zero group.
-    for row in [*result.full_partitions, *result.displayed_rows]:
-        row["members"][0] = row["groups"]["rank_n"] = row["rank_n"] = "__unknown__"
-    result.replay_material.update(parent_digest=_parent_digest(result), partition_digest=digest(result.full_partitions))
-    _reseal(result)
+    _relabel_group(result, q.groups, 0, "rank_n", "__unknown__")
     with pytest.raises(Refusal) as error:
         verify_replay_proofs(definition, q, result)
     assert error.value.code == "replay_proof"
