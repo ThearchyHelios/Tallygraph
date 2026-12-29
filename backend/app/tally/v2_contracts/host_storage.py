@@ -1,23 +1,29 @@
-"""Contract 3: Slim Host, Normalized Relational Storage & Low-Friction Human Review.
+"""Contract 3: Slim Host, Normalized Relational Storage & Low-Friction Human Review (R1-hardened).
 
-Eliminates:
-- O(R^2) full-state JSON snapshot chains inside `TallyStudy.state`.
-- `SELECT User FOR UPDATE` on read endpoints (`GET /learning/{uid}`).
-- Inline 50,000-row manual/tab-pasted `Registration.members` payloads.
-- 60-checkbox raw-JSON forms and per-line manual prose justification rituals.
-- Ambient `AuditEvent` / unrelated-table snapshot invalidation of in-flight approvals.
+Fixes every R1 P0 finding:
+- Server-issued `ReviewPacket` bound to actor, head revision, rule digest, snapshots, policy & exceptions.
+- Explicit non-default `StrictBool` confirmations; `assurance_level` strictly matches `roster_binding.mode`.
+- Exact exception disposition coverage (no duplicates, no contradictions); glossary overrides trigger re-review.
+- Normalized relational records with CAS `expected_head_revision`, `action_id`, `sealed_trial_id`,
+  and D3 enforcement (satisfied factual/derived obligations MUST carry `evidence_refs`).
+- Lock-free GET reads (`grant_generation` + bound source snapshots only — zero `User FOR UPDATE`, zero ambient `AuditEvent`).
 """
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal, Self
+from typing import Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, StrictBool, model_validator
 
 from ..contracts import Contract, Json, Key, Label, Member, Period
-from .tsm_ir import AssuranceLevel
+from .tsm_ir import AssuranceLevel, PublishAssuranceLevel
 
 ClaimKind = Literal["normative", "factual", "derived", "hypothetical"]
+_ROSTER_MODE_TO_LEVEL = {
+    "L3_roster_snapshot": "L3",
+    "L2_batch_control": "L2",
+    "L1_explore_only": "L1",
+}
 
 
 class ConsequenceContrast(Contract):
@@ -47,7 +53,7 @@ class ExceptionDisposition(Contract):
 
 
 class RosterBinding(Contract):
-    """References an authorized roster table/snapshot — ZERO inline 50k row copy-paste."""
+    """References an authorized roster table/snapshot or L2 batch control — ZERO 50k paste."""
 
     mode: Literal["L3_roster_snapshot", "L2_batch_control", "L1_explore_only"]
     source_id: Member | None = None
@@ -55,24 +61,34 @@ class RosterBinding(Contract):
     snapshot_id: Member | None = None
     row_count: int = Field(default=0, ge=0)
     content_digest: str = Field(default="", max_length=128)
-    allow_empty_days: bool = True
-    independent_attested: bool = False
+    allow_empty_days: StrictBool = True
+    independent_attested: StrictBool = False
 
     @model_validator(mode="after")
     def valid_mode(self) -> Self:
-        if self.mode == "L3_roster_snapshot" and (not self.source_id or not self.table):
-            raise ValueError("L3 模式必须绑定独立清单数据源与表名。")
+        if self.mode == "L3_roster_snapshot":
+            if not (self.source_id and self.table and self.content_digest):
+                raise ValueError("L3 模式必须绑定独立清单数据源、表名及服务端计算的内容摘要。")
+        elif self.mode == "L2_batch_control":
+            if not self.source_id:
+                raise ValueError("L2 批次控制模式必须绑定受管数据源。")
         return self
 
 
 class ReviewPacket(Contract):
-    """Low-friction review payload replacing 60-checkbox raw JSON & 50k-row paste forms."""
+    """Server-issued low-friction review payload bound to exact study revision & evidence."""
 
+    packet_id: str = Field(min_length=8, max_length=128)
     study_id: Member
-    revision: int = Field(ge=0)
+    actor_id: Member
+    head_revision: int = Field(ge=0)
     selected_variant_index: int = Field(ge=0)
-    rendered_definition: str
-    rendered_population: str
+    option_digest: str = Field(min_length=16, max_length=128)
+    evidence_digest: str = Field(min_length=16, max_length=128)
+    authority_digest: str = Field(min_length=16, max_length=128)
+    period: Period
+    rendered_definition: str = Field(min_length=1)
+    rendered_population: str = Field(min_length=1)
     contrasts: list[ConsequenceContrast] = Field(default_factory=list, max_length=12)
     exceptions: list[ExceptionItem] = Field(default_factory=list, max_length=32)
     achieved_assurance: AssuranceLevel
@@ -80,56 +96,84 @@ class ReviewPacket(Contract):
 
 
 class RegistrationCommandV2(Contract):
-    """Concise, consequence- & exception-driven owner registration command."""
+    """Concise, consequence- & exception-driven owner registration command bound to ReviewPacket."""
 
     study_id: Member
-    revision: int = Field(ge=0)
+    packet_id: str = Field(min_length=8, max_length=128)
+    expected_head_revision: int = Field(ge=0)
+    option_digest: str = Field(min_length=16, max_length=128)
+    sealed_trial_id: Member
     variant_index: int = Field(ge=0)
     period: Period
     roster_binding: RosterBinding
-    assurance_level: AssuranceLevel = "L2"
+    assurance_level: PublishAssuranceLevel = "L2"
     exception_dispositions: list[ExceptionDisposition] = Field(default_factory=list, max_length=64)
     glossary_overrides: dict[Key, Label] = Field(default_factory=dict, max_length=128)
-    confirm_semantics: bool = True
-    confirm_authority: bool = True
+    # Explicit required StrictBool — never defaults to True!
+    confirm_semantics: StrictBool
+    confirm_authority: StrictBool
+
+    @model_validator(mode="after")
+    def validate_consistency(self) -> Self:
+        if not (self.confirm_semantics and self.confirm_authority):
+            raise ValueError("正式登记必须由本人显式确认业务语义与签认权限。")
+        bound_level = _ROSTER_MODE_TO_LEVEL[self.roster_binding.mode]
+        if bound_level != self.assurance_level:
+            raise ValueError(
+                f"登记信任级别 {self.assurance_level} 与所绑定的清单/控制模式 {self.roster_binding.mode} 不一致。"
+            )
+        if self.assurance_level == "L3" and not self.roster_binding.independent_attested:
+            raise ValueError("L3 登记必须显式确认应报清单来源独立性。")
+        seen_ids: set[str] = set()
+        for disp in self.exception_dispositions:
+            if disp.item_id in seen_ids:
+                raise ValueError(f"异常项 {disp.item_id} 存在重复或矛盾处置。")
+            seen_ids.add(disp.item_id)
+        return self
 
 
 class ScopedAuthorityDigest(Contract):
-    """Hashes ONLY actor grant + bound fact/roster snapshots (never ambient AuditEvents)."""
+    """Hashes ONLY actor grant generation + specifically bound source snapshots (never ambient AuditEvents)."""
 
     actor_id: Member
     role: Literal["admin", "builder", "user"]
+    grant_generation: int = Field(ge=0)
     bound_sources: dict[Member, str] = Field(default_factory=dict)
     digest: str = Field(min_length=16, max_length=128)
 
 
 class LearningEventRecord(Contract):
-    """Relational row contract for `tally_learning_events` (replaces state JSON chain)."""
+    """Relational row contract for `tally_learning_events` (unique `(study_id, revision)` + atomic CAS)."""
 
     event_id: Member
     study_id: Member
     revision: int = Field(ge=0)
-    kind: Literal["begin", "propose", "answer", "trial", "register", "withdraw", "restore", "reextract"]
+    action_id: Member | None = None
+    kind: Literal["begin", "propose", "answer", "trial", "register", "withdraw", "restore", "defer", "reextract"]
     actor_id: Member
     parent_digest: str = Field(default="", max_length=128)
     payload_digest: str = Field(min_length=16, max_length=128)
+    # Bounded delta only — never embeds full O(R^2) state snapshot or 50k roster rows!
     delta: Json = Field(default_factory=dict)
     created_at: datetime | None = None
 
 
 class RegistrationRecord(Contract):
-    """Relational row contract for `tally_registrations`."""
+    """Relational row contract for `tally_registrations` bound to action & sealed trial."""
 
     registration_id: Member
     study_id: Member
     revision: int = Field(ge=0)
-    status: Literal["active", "withdrawn", "superseded"] = "active"
+    action_id: Member
+    sealed_trial_id: Member
+    status: Literal["active", "withdrawn", "deferred", "superseded"] = "active"
     actor_id: Member
-    assurance_level: AssuranceLevel
+    assurance_level: PublishAssuranceLevel
     authority_digest: str = Field(min_length=16, max_length=128)
     definition_digest: str = Field(min_length=16, max_length=128)
     roster_binding: RosterBinding
     period: Period
+    re_review_required: StrictBool = False
     created_at: datetime | None = None
 
 
@@ -138,6 +182,7 @@ class ObligationRecord(Contract):
 
     obligation_id: Member
     study_id: Member
+    revision: int = Field(ge=0)
     registration_id: Member | None = None
     claim_kind: ClaimKind
     control_key: str = Field(min_length=1, max_length=128)
@@ -145,13 +190,19 @@ class ObligationRecord(Contract):
     evidence_refs: list[str] = Field(default_factory=list, max_length=32)
     detail: str = Field(default="", max_length=500)
 
+    @model_validator(mode="after")
+    def enforce_d3_evidence(self) -> Self:
+        if self.status == "satisfied" and self.claim_kind in ("factual", "derived") and not self.evidence_refs:
+            raise ValueError(f"D3 约束：{self.claim_kind} 类主张标为 satisfied 时必须附带可核验证据引用。")
+        return self
+
 
 class DependencyEdgeRecord(Contract):
     """Relational reverse-dependency edge for G4 invalidation & belief revision."""
 
     edge_id: Member
-    upstream_kind: Literal["source", "snapshot", "release", "registration", "claim"]
+    upstream_kind: Literal["source", "snapshot", "release", "registration", "obligation", "claim"]
     upstream_id: Member
-    downstream_kind: Literal["release", "record", "watch", "investigation"]
+    downstream_kind: Literal["release", "registration", "obligation", "record", "watch", "investigation"]
     downstream_id: Member
     relation: Literal["reads", "derives_from", "attests", "invalidates"] = "derives_from"

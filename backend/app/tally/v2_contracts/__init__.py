@@ -1,4 +1,4 @@
-"""TallyGraph TSM 2.0 frozen cross-module contracts (Phase 0).
+"""TallyGraph TSM 2.0 frozen cross-module contracts (Phase 0 — R1-hardened).
 
 All Wave A parallel workers (W1-W4) and Wave B independent reviewers (R1-R2)
 implement and verify against these shared typed schemas and protocols.
@@ -26,14 +26,20 @@ from .llm_protocol import (
     ModelCallSpec,
     ModelDecodeDiagnostic,
     ModelResponseEnvelope,
+    ProtocolMode,
     ProtocolPolicy,
+    RepairScope,
 )
 from .tse_plan import (
     AggregateAccumulator,
     AggregateNode,
+    AlignNode,
     AssuranceCheckNode,
     AssuranceReceipt,
+    CompiledStatement,
     DisplayProjectNode,
+    ExecutionRequestV2,
+    ExecutionResultV2,
     FilterNode,
     FormulaEvalNode,
     JoinNode,
@@ -43,9 +49,11 @@ from .tse_plan import (
     PlanExecutor,
     PushdownDecision,
     ScanNode,
+    TypedParam,
 )
 from .tsm_ir import (
     FORMAT_V2,
+    AnalysisPolicyV2,
     AssuranceLevel,
     AssurancePolicy,
     BatchControlRef,
@@ -66,6 +74,8 @@ from .tsm_ir import (
     PhysicalBindingV2,
     PredicateExpr,
     PredicateLeaf,
+    PublishAssuranceLevel,
+    ReleaseWrapperV2,
     RosterSourceRef,
     RuleLayer,
     UnequalMonthPolicy,
@@ -73,7 +83,9 @@ from .tsm_ir import (
 
 __all__ = [
     "FORMAT_V2",
+    "AnalysisPolicyV2",
     "AssuranceLevel",
+    "PublishAssuranceLevel",
     "AssurancePolicy",
     "BatchControlRef",
     "BusinessGlossary",
@@ -93,14 +105,19 @@ __all__ = [
     "PhysicalBindingV2",
     "PredicateExpr",
     "PredicateLeaf",
+    "ReleaseWrapperV2",
     "RosterSourceRef",
     "RuleLayer",
     "UnequalMonthPolicy",
     "AggregateAccumulator",
     "AggregateNode",
+    "AlignNode",
     "AssuranceCheckNode",
     "AssuranceReceipt",
+    "CompiledStatement",
     "DisplayProjectNode",
+    "ExecutionRequestV2",
+    "ExecutionResultV2",
     "FilterNode",
     "FormulaEvalNode",
     "JoinNode",
@@ -110,6 +127,7 @@ __all__ = [
     "PlanExecutor",
     "PushdownDecision",
     "ScanNode",
+    "TypedParam",
     "ClaimKind",
     "ConsequenceContrast",
     "DependencyEdgeRecord",
@@ -127,5 +145,7 @@ __all__ = [
     "ModelCallSpec",
     "ModelDecodeDiagnostic",
     "ModelResponseEnvelope",
+    "ProtocolMode",
     "ProtocolPolicy",
+    "RepairScope",
 ]

@@ -1,25 +1,33 @@
-"""Contract 1: Unified TSM 2.0 DefinitionGraph IR & Business Glossary.
+"""Contract 1: Unified TSM 2.0 DefinitionGraph IR & Business Glossary (R1-hardened).
 
 Eliminates the Manual (`tallygraph/1`) vs Learned (`tallygraph/scoped-2`) split:
-- Every metric (authored or learned) compiles to a single `DefinitionGraph`.
-- Strictly separates population scope `P`, operand-local scope `U/Q`, and
-  post-aggregation display filtering `D` (`implementation.md` §1.1).
-- Decouples human/AI-readable business semantics from physical column privacy via
-  `BusinessGlossary`, replacing the vacuous `execution_view.py` condition counter.
+- Every metric (authored, learned, or scalar) compiles to a single `DefinitionGraph`.
+- Strictly enforces exact typed literals (no raw binary floats in predicates),
+  explicit single rounding point for `bounded_decimal`, unit consistency on
+  additive formulas, acyclic rule overrides, and complete physical term bindings.
+- Separates population scope `P`, operand-local scope `U/Q`, and post-attribution
+  display mask `D` (`implementation.md` §1.1).
 """
 from __future__ import annotations
 
+import re
+from datetime import date
 from typing import Annotated, Any, Literal, Protocol, Self, runtime_checkable
 
 from pydantic import Field, StrictBool, StrictInt, StringConstraints, model_validator
 
-from ..contracts import Constraint, Contract, Json, Key, Label, Member, Operation, Period, number
+from ..contracts import Constraint, Contract, Json, Key, Label, Member, Operation, Period, Purpose, number
 from ..tsm.binding import Calendar, Column, DateKind
 
 FORMAT_V2 = "tallygraph/2"
 AssuranceLevel = Literal["L1", "L2", "L3"]
+PublishAssuranceLevel = Literal["L2", "L3"]
 UnequalMonthPolicy = Literal["reject", "calendar_month", "daily_rate"]
-ScalarValue = str | StrictInt | StrictBool | float
+LiteralStr = Annotated[str, StringConstraints(strip_whitespace=False)]
+_ASSURANCE_RANK = {"L1": 1, "L2": 2, "L3": 3}
+_BINARY_FLOAT_RE = re.compile(r"\b(?:FLOAT|REAL|DOUBLE|FLOAT4|FLOAT8|BINARY_FLOAT|BINARY_DOUBLE)\b", re.I)
+_MAX_PREDICATE_DEPTH = 12
+_MAX_PREDICATE_NODES = 128
 
 
 class NumericPolicy(Contract):
@@ -28,6 +36,8 @@ class NumericPolicy(Contract):
     mode: Literal["strict_exact", "bounded_decimal"] = "strict_exact"
     decimal_scale: int | None = Field(default=None, ge=0, le=18)
     rounding: Literal["HALF_UP", "HALF_EVEN"] = "HALF_EVEN"
+    # Single deterministic quantization boundary before predicate filtering and aggregation.
+    rounding_stage: Literal["ingest_before_filter"] = "ingest_before_filter"
 
     @model_validator(mode="after")
     def valid_scale(self) -> Self:
@@ -47,33 +57,55 @@ class RosterSourceRef(Contract):
     day_column: Column
     day_kind: DateKind = "business_date"
     key_columns: list[Column] = Field(min_length=1, max_length=8)
-    content_digest: str = Field(default="", max_length=128)
-    independent_attested: bool = False
+    content_digest: str = Field(min_length=16, max_length=128)
+    independent_attested: StrictBool = False
+
+    @model_validator(mode="after")
+    def unique_ordered_keys(self) -> Self:
+        if len(set(self.key_columns)) != len(self.key_columns) or self.day_column in self.key_columns:
+            raise ValueError("应报清单业务键不得重复或包含日期列。")
+        return self
 
 
 class BatchControlRef(Contract):
-    """L2 batch watermark / control-total reference enabling real-time DB & event publishing."""
+    """L2 batch watermark or dated control-total proof (never proof-free L2)."""
 
     source_id: Member
+    fact_id: Key | None = None
     table: Member | None = None
     watermark_column: Column | None = None
+    watermark_closed_at_col: Column | None = None
     control_table: Member | None = None
+    control_day_column: Column | None = None
     control_count_column: Column | None = None
     max_lateness_minutes: int = Field(default=0, ge=0, le=43200)
 
+    @model_validator(mode="after")
+    def requires_concrete_proof(self) -> Self:
+        has_watermark = bool(self.watermark_column)
+        has_control = bool(self.control_table and self.control_count_column)
+        if not (has_watermark or has_control):
+            raise ValueError("L2 批次控制必须至少绑定闭合水位列或控制总数表。")
+        return self
+
 
 class AssurancePolicy(Contract):
-    """Tiered assurance policy (R-A4). High-sensitivity metrics may lock `L3`."""
+    """Tiered assurance policy (R-A4). L1 is explore-only and never publishable."""
 
-    minimum_publish_level: AssuranceLevel = "L2"
-    allow_empty_days: bool = True
+    enterprise_floor: PublishAssuranceLevel = "L2"
+    minimum_publish_level: PublishAssuranceLevel = "L2"
+    allow_empty_days: StrictBool = True
     roster: RosterSourceRef | None = None
-    batch_control: BatchControlRef | None = None
+    batch_controls: list[BatchControlRef] = Field(default_factory=list, max_length=24)
 
     @model_validator(mode="after")
     def check_level_requirements(self) -> Self:
+        if _ASSURANCE_RANK[self.minimum_publish_level] < _ASSURANCE_RANK[self.enterprise_floor]:
+            raise ValueError("指标发布门槛不得低于企业安全底线。")
         if self.minimum_publish_level == "L3" and self.roster is None:
             raise ValueError("锁定 L3 发布门槛时必须绑定独立应报清单来源。")
+        if self.minimum_publish_level == "L2" and not (self.batch_controls or self.roster):
+            raise ValueError("L2 发布门槛必须声明批次水位/控制总数或独立清单依据。")
         return self
 
 
@@ -86,8 +118,8 @@ class GlossaryTerm(Contract):
     value_kind: Literal["text", "code", "number", "date", "boolean", "identity"] = "text"
     unit: str = Field(default="", max_length=40)
     business_meaning: str = Field(default="", max_length=500)
-    # Optional approved codebook mapping raw values -> human/AI-readable business labels.
-    codebook: dict[str, Label] = Field(default_factory=dict, max_length=500)
+    # Raw storage codes preserve exact whitespace (P1 R1 fix).
+    codebook: dict[LiteralStr, Label] = Field(default_factory=dict, max_length=500)
 
 
 class BusinessGlossary(Contract):
@@ -96,26 +128,33 @@ class BusinessGlossary(Contract):
     version: str = Field(default="1.0", max_length=32)
     terms: dict[Key, GlossaryTerm] = Field(default_factory=dict, max_length=256)
 
+    @model_validator(mode="after")
+    def matching_keys(self) -> Self:
+        for key, term in self.terms.items():
+            if key != term.term_id:
+                raise ValueError(f"词汇键 {key} 与 term_id {term.term_id} 不一致。")
+        return self
+
     def label_of(self, term_id: str) -> str:
         term = self.terms.get(term_id)
         return term.display_name if term else term_id
 
     def value_label(self, term_id: str, raw_value: Any) -> str:
         term = self.terms.get(term_id)
+        if term and isinstance(raw_value, str) and raw_value in term.codebook:
+            return term.codebook[raw_value]
         if term and str(raw_value) in term.codebook:
             return term.codebook[str(raw_value)]
         return str(raw_value)
 
 
-LiteralStr = Annotated[str, StringConstraints(strip_whitespace=False)]
-
-
 class PredicateLeaf(Contract):
-    """Typed predicate atom referencing a logical `term_id` (not raw physical SQL)."""
+    """Typed predicate atom over logical `term_id`. Exact canonical literals only (NO float)."""
 
     term_id: Key
     op: Literal["eq", "ne", "gt", "ge", "lt", "le", "in", "not_in", "is_null", "present"]
-    values: list[LiteralStr | StrictInt | StrictBool | float] = Field(default_factory=list, max_length=500)
+    # Numbers are represented as StrictInt or canonical exact decimal/fraction text (never IEEE binary float).
+    values: list[LiteralStr | StrictInt | StrictBool] = Field(default_factory=list, max_length=500)
 
     @model_validator(mode="after")
     def arity(self) -> Self:
@@ -131,14 +170,14 @@ class PredicateLeaf(Contract):
 
 
 class PredicateExpr(Contract):
-    """Composable 3-valued boolean expression tree over logical `term_id`s."""
+    """Composable bounded 3-valued boolean tree over logical `term_id`s."""
 
     op: Literal["leaf", "all", "any", "not"]
     leaf: PredicateLeaf | None = None
     children: list[PredicateExpr] = Field(default_factory=list, max_length=64)
 
     @model_validator(mode="after")
-    def shape(self) -> Self:
+    def shape_and_bounds(self) -> Self:
         if self.op == "leaf":
             if self.leaf is None or self.children:
                 raise ValueError("leaf 节点必须且只能包含 leaf。")
@@ -148,6 +187,18 @@ class PredicateExpr(Contract):
         else:
             if self.leaf is not None or not self.children:
                 raise ValueError("all/any 节点必须至少包含 1 个子节点。")
+
+        node_count = 0
+
+        def walk(node: PredicateExpr, depth: int) -> None:
+            nonlocal node_count
+            node_count += 1
+            if depth > _MAX_PREDICATE_DEPTH or node_count > _MAX_PREDICATE_NODES:
+                raise ValueError("谓词树超过最大深度（12）或最大节点数（128）。")
+            for ch in node.children:
+                walk(ch, depth + 1)
+
+        walk(self, 1)
         return self
 
     def referenced_terms(self) -> set[str]:
@@ -156,6 +207,14 @@ class PredicateExpr(Contract):
         out: set[str] = set()
         for child in self.children:
             out.update(child.referenced_terms())
+        return out
+
+    def leaves(self) -> list[PredicateLeaf]:
+        if self.op == "leaf" and self.leaf is not None:
+            return [self.leaf]
+        out: list[PredicateLeaf] = []
+        for child in self.children:
+            out.extend(child.leaves())
         return out
 
 
@@ -173,6 +232,15 @@ class EntityRelation(Contract):
     valid_from_col: Column | None = None
     valid_to_col: Column | None = None
     known_at_col: Column | None = None
+    exposed_terms: dict[Key, Column] = Field(default_factory=dict, max_length=64)
+
+    @model_validator(mode="after")
+    def temporal_columns(self) -> Self:
+        if self.temporal_mode == "scd2_interval" and not (self.valid_from_col and self.valid_to_col):
+            raise ValueError("scd2_interval 时态关系必须声明 valid_from_col 与 valid_to_col。")
+        if self.temporal_mode == "as_of" and not self.known_at_col:
+            raise ValueError("as_of 时态关系必须声明 known_at_col。")
+        return self
 
 
 class RuleLayer(Contract):
@@ -183,7 +251,13 @@ class RuleLayer(Contract):
     overrides: list[Key] = Field(default_factory=list, max_length=32)
     effective: Period | None = None
     predicate: PredicateExpr
-    provenance_ref: str = Field(default="", max_length=256)
+    provenance_ref: str = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def no_self_override(self) -> Self:
+        if self.layer_id in self.overrides:
+            raise ValueError("规则层不能覆盖自身。")
+        return self
 
 
 class FactSpec(Contract):
@@ -196,6 +270,12 @@ class FactSpec(Contract):
     revision_mode: Literal["rows", "unique", "latest", "increments", "effective_view"] = "unique"
     missing_group: Literal["unknown", "structural_zero"] = "unknown"
     population: PredicateExpr | None = None
+
+    @model_validator(mode="after")
+    def unique_grain(self) -> Self:
+        if len(set(self.grain_terms)) != len(self.grain_terms) or self.day_term in self.grain_terms:
+            raise ValueError("grain_terms 不得重复或包含 day_term。")
+        return self
 
 
 class OperandSpec(Contract):
@@ -220,11 +300,12 @@ class OperandSpec(Contract):
 
 
 class MetricRef(Contract):
-    """Cross-metric DAG reference (G3 multi-metric composition seam)."""
+    """Cross-metric DAG reference pinned to an immutable release revision."""
 
     release_id: Member
     object_id: Key
     version: int = Field(ge=1)
+    fingerprint: str = Field(min_length=16, max_length=128)
 
 
 class FormulaNode(Contract):
@@ -264,11 +345,12 @@ class EvaluationScope(Contract):
 
 
 class DisplaySpec(Contract):
-    """Post-aggregation display filter `D` & ordering — NEVER shrinks denominator `P`."""
+    """Post-attribution display mask `D` & ordering — NEVER shrinks parent `P` or C06 proofs."""
 
     filters: list[Constraint] = Field(default_factory=list, max_length=32)
     order_by: Literal["value_desc", "value_asc", "contribution_abs_desc", "member_asc"] = "member_asc"
     limit: int | None = Field(default=None, ge=1, le=10000)
+    include_hidden_summary: StrictBool = True
 
 
 class FactBindingV2(Contract):
@@ -283,11 +365,11 @@ class FactBindingV2(Contract):
     known_at_column: Column | None = None
     revision_column: Column | None = None
     cancelled_column: Column | None = None
+    effective_view_proof: str = Field(default="", max_length=300)
     # Maps logical `term_id` -> physical column name.
-    term_columns: dict[Key, Column] = Field(default_factory=dict, max_length=256)
-    # Physical SQL types recorded from catalog metadata.
+    term_columns: dict[Key, Column] = Field(min_length=1, max_length=256)
     physical_types: dict[Column, str] = Field(default_factory=dict, max_length=256)
-    allow_views: bool = True
+    allow_views: StrictBool = True
 
 
 class PhysicalBindingV2(Contract):
@@ -298,10 +380,21 @@ class PhysicalBindingV2(Contract):
     facts: dict[Key, FactBindingV2] = Field(default_factory=dict, max_length=24)
     relations: dict[Key, EntityRelation] = Field(default_factory=dict, max_length=32)
     readers: list[str] = Field(default_factory=list, max_length=200)
-    uses: list[str] = Field(
+    reader_groups: list[str] = Field(default_factory=list, max_length=100)
+    uses: list[Purpose] = Field(
         default_factory=lambda: ["explore", "workflow", "monitor", "report", "investigation", "restate"]
     )
     basis: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def matching_binding_keys(self) -> Self:
+        for fid, fb in self.facts.items():
+            if fid != fb.fact_id:
+                raise ValueError(f"绑定键 {fid} 与 fact_id {fb.fact_id} 不一致。")
+        for eid, rel in self.relations.items():
+            if eid != rel.edge_id:
+                raise ValueError(f"关系键 {eid} 与 edge_id {rel.edge_id} 不一致。")
+        return self
 
 
 class AnalysisPolicyV2(Contract):
@@ -311,25 +404,54 @@ class AnalysisPolicyV2(Contract):
     compare: Literal["difference", "percentage_points", "relative"] = "difference"
     unequal_months: UnequalMonthPolicy = "calendar_month"
     direction: Literal["higher", "lower", "neutral"] = "neutral"
+    ratio: tuple[Key, Key] | None = None
+    min_group_size: int = Field(default=1, ge=1, le=100000)
     allowed: list[Operation] = Field(default_factory=lambda: [f"C{i:02d}" for i in range(1, 11)])
     max_groups: int = Field(default=5000, ge=1, le=50000)
 
 
+def _validate_literal_domain(leaf: PredicateLeaf, term: GlossaryTerm) -> None:
+    if leaf.op in {"is_null", "present"}:
+        return
+    if term.value_kind in ("text", "code", "identity") and leaf.op in {"gt", "ge", "lt", "le"}:
+        raise ValueError(f"无序字段 {term.term_id}（{term.value_kind}）不支持顺序比较 {leaf.op}。")
+    for raw in leaf.values:
+        if term.value_kind == "boolean":
+            if not isinstance(raw, bool):
+                raise ValueError(f"布尔字段 {term.term_id} 只接受布尔字面量。")
+        elif term.value_kind == "number":
+            if isinstance(raw, bool):
+                raise ValueError(f"数值字段 {term.term_id} 不接受布尔字面量。")
+            number(raw)
+        elif term.value_kind == "date":
+            if not isinstance(raw, str):
+                raise ValueError(f"日期字段 {term.term_id} 须使用 ISO 日期字符串。")
+            try:
+                date.fromisoformat(raw)
+            except ValueError as exc:
+                raise ValueError(f"日期字段 {term.term_id} 的值 {raw!r} 不是合法 ISO 日期。") from exc
+        else:
+            if not isinstance(raw, str):
+                raise ValueError(f"文本/编码字段 {term.term_id} 只接受字符串字面量。")
+
+
 class DefinitionGraph(Contract):
-    """Single-track TSM 2.0 semantic + physical IR replacing Manual & Scoped."""
+    """Single-track TSM 2.0 semantic + physical IR replacing Manual, Scoped & Scalar."""
 
     format: Literal["tallygraph/2"] = FORMAT_V2
     object_id: Key
     name: Label
     aliases: list[Label] = Field(default_factory=list, max_length=50)
     owner: Label
+    space_id: str = Field(default="workspace", min_length=1, max_length=96)
     unit: str = Field(default="", max_length=40)
     display_format: Literal["number", "percent"] = "number"
     digits: int = Field(default=2, ge=0, le=8)
+    scalar_only: StrictBool = False
     glossary: BusinessGlossary
     evaluation_scope: EvaluationScope = Field(default_factory=EvaluationScope)
-    facts: dict[Key, FactSpec] = Field(min_length=1, max_length=24)
-    operands: dict[Key, OperandSpec] = Field(min_length=1, max_length=64)
+    facts: dict[Key, FactSpec] = Field(default_factory=dict, max_length=24)
+    operands: dict[Key, OperandSpec] = Field(default_factory=dict, max_length=64)
     formulas: dict[Key, FormulaNode] = Field(default_factory=dict, max_length=64)
     output: Key
     rule_layers: list[RuleLayer] = Field(default_factory=list, max_length=64)
@@ -337,8 +459,11 @@ class DefinitionGraph(Contract):
     numeric: NumericPolicy = Field(default_factory=NumericPolicy)
     policy: AnalysisPolicyV2 = Field(default_factory=AnalysisPolicyV2)
     binding: PhysicalBindingV2
+    provenance: Json = Field(default_factory=dict)
 
     def topological_order(self) -> list[str]:
+        if self.scalar_only:
+            return [self.output]
         ordered: list[str] = []
         visiting: set[str] = set()
 
@@ -360,40 +485,188 @@ class DefinitionGraph(Contract):
         return ordered
 
     def is_linear_additive(self, node_id: str) -> bool:
-        """True for sum/count operands and add/subtract linear combinations of them (R-A7)."""
+        """Memoized check: sum/count operands and add/subtract linear combinations (R-A7)."""
+        memo: dict[str, bool] = {}
+
+        def check(nid: str) -> bool:
+            if nid in memo:
+                return memo[nid]
+            if nid in self.operands:
+                op = self.operands[nid]
+                res = op.op in ("sum", "count") and op.merge_axes == "all"
+            else:
+                node = self.formulas.get(nid)
+                res = bool(node and node.op in ("add", "subtract") and all(check(c) for c in node.inputs))
+            memo[nid] = res
+            return res
+
+        return check(node_id)
+
+    def node_unit(self, node_id: str) -> str:
         if node_id in self.operands:
             op = self.operands[node_id]
-            return op.op in ("sum", "count") and op.merge_axes == "all"
-        node = self.formulas.get(node_id)
-        if node and node.op in ("add", "subtract"):
-            return all(self.is_linear_additive(child) for child in node.inputs)
-        return False
+            return op.unit or (self.glossary.terms[op.measure_term].unit if op.measure_term else "")
+        return self.formulas[node_id].unit
 
     @model_validator(mode="after")
     def validate_graph(self) -> Self:
+        if "C01" not in self.policy.allowed:
+            raise ValueError("可执行发布至少须允许 C01 读取。")
+        if self.policy.compare == "percentage_points" and self.display_format != "percent":
+            raise ValueError("percentage_points 比较要求 percent 显示口径。")
+        if self.scalar_only:
+            if self.facts or self.operands or self.formulas:
+                raise ValueError("纯标量定义不得声明 facts/operands/formulas。")
+            return self
+        if not self.facts or not self.operands:
+            raise ValueError("非标量定义必须至少包含 1 个 fact 与 1 个 operand。")
+
+        # 1. Exact dict key == embedded id checks
+        for fid, fact in self.facts.items():
+            if fid != fact.fact_id:
+                raise ValueError(f"事实键 {fid} 与 fact_id {fact.fact_id} 不一致。")
+        for oid, op in self.operands.items():
+            if oid != op.operand_id:
+                raise ValueError(f"操作数键 {oid} 与 operand_id {op.operand_id} 不一致。")
+        for nid, fnode in self.formulas.items():
+            if nid != fnode.node_id:
+                raise ValueError(f"公式键 {nid} 与 node_id {fnode.node_id} 不一致。")
+
         if set(self.operands) & set(self.formulas):
             raise ValueError("operands 与 formulas 节点标识不能重复。")
         reachable = set(self.topological_order())
         if reachable != set(self.operands) | set(self.formulas):
             raise ValueError("存在未连接至 output 的游离计算节点。")
+
+        # 2. Validate units on add/subtract and ratio declarations
+        for nid, fnode in self.formulas.items():
+            if fnode.op in ("add", "subtract"):
+                child_units = {self.node_unit(c) for c in fnode.inputs}
+                if len(child_units) > 1 or (fnode.unit and child_units != {fnode.unit}):
+                    raise ValueError(f"公式 {nid} 不能直接加减不同单位（{sorted(child_units)}）。")
+            if fnode.op == "metric_ref" and fnode.metric_ref and fnode.metric_ref.object_id == self.object_id:
+                raise ValueError("跨指标引用禁止自循环引用自身 object_id。")
+        if self.policy.ratio:
+            n, d = self.policy.ratio
+            if n == d or not (self.is_linear_additive(n) and self.is_linear_additive(d)):
+                raise ValueError("比率策略的分子、分母必须为不同且可加的节点。")
+
+        # 3. Validate all predicate expressions against glossary terms & domains
+        all_exprs: list[PredicateExpr] = []
+        if self.evaluation_scope.population:
+            all_exprs.append(self.evaluation_scope.population)
+        for fact in self.facts.values():
+            if fact.population:
+                all_exprs.append(fact.population)
         for op in self.operands.values():
             if op.fact_id not in self.facts:
                 raise ValueError(f"操作数 {op.operand_id} 引用了未知事实 {op.fact_id}。")
-            if op.measure_term and op.measure_term not in self.glossary.terms:
-                raise ValueError(f"操作数 {op.operand_id} 的 measure_term 未在词汇表登记。")
-            if op.where and not op.where.referenced_terms() <= set(self.glossary.terms):
-                raise ValueError(f"操作数 {op.operand_id} 的 where 条件引用了未登记词汇。")
-        if self.evaluation_scope.population:
-            if not self.evaluation_scope.population.referenced_terms() <= set(self.glossary.terms):
-                raise ValueError("总体条件引用了未在词汇表登记的逻辑字段。")
+            if op.measure_term:
+                if op.measure_term not in self.glossary.terms:
+                    raise ValueError(f"操作数 {op.operand_id} 的 measure_term 未在词汇表登记。")
+                if self.glossary.terms[op.measure_term].value_kind != "number" and op.op in ("sum", "avg"):
+                    raise ValueError(f"操作数 {op.operand_id} 的 {op.op} 要求数值类型字段。")
+            if op.where:
+                all_exprs.append(op.where)
+
+        # 4. Validate rule layers: unique IDs, valid override targets, acyclic overrides
+        layer_map: dict[str, RuleLayer] = {}
+        for layer in self.rule_layers:
+            if layer.layer_id in layer_map:
+                raise ValueError(f"重复规则层标识 {layer.layer_id}。")
+            layer_map[layer.layer_id] = layer
+            all_exprs.append(layer.predicate)
+        visiting_layers: set[str] = set()
+        visited_layers: set[str] = set()
+
+        def visit_layer(lid: str) -> None:
+            if lid in visiting_layers:
+                raise ValueError(f"规则层覆盖存在循环：{lid}。")
+            if lid in visited_layers:
+                return
+            visiting_layers.add(lid)
+            for target in layer_map[lid].overrides:
+                if target not in layer_map:
+                    raise ValueError(f"规则层 {lid} 覆盖了不存在的层 {target}。")
+                visit_layer(target)
+            visiting_layers.remove(lid)
+            visited_layers.add(lid)
+
+        for lid in layer_map:
+            visit_layer(lid)
+
+        for expr in all_exprs:
+            for leaf in expr.leaves():
+                if leaf.term_id not in self.glossary.terms:
+                    raise ValueError(f"谓词引用了未在词汇表登记的逻辑字段 {leaf.term_id}。")
+                _validate_literal_domain(leaf, self.glossary.terms[leaf.term_id])
+
+        # 5. Validate physical fact bindings, term coverage, revision columns, clocks, and strict_exact floats
+        relation_terms_by_fact: dict[str, set[str]] = {fid: set() for fid in self.facts}
+        for rel in self.binding.relations.values():
+            if rel.from_fact not in self.facts:
+                raise ValueError(f"关系边 {rel.edge_id} 引用了未知事实 {rel.from_fact}。")
+            relation_terms_by_fact[rel.from_fact].update(rel.exposed_terms.keys())
+
         for fid, fact in self.facts.items():
             if fid not in self.binding.facts:
                 raise ValueError(f"事实 {fid} 缺少物理绑定。")
+            fb = self.binding.facts[fid]
             if fact.day_term not in self.glossary.terms:
                 raise ValueError(f"事实 {fid} 的 day_term 未在词汇表登记。")
             if not set(fact.grain_terms) <= set(self.glossary.terms):
                 raise ValueError(f"事实 {fid} 的 grain_terms 未在词汇表登记。")
+            if fact.revision_mode in ("latest", "increments") and not fb.revision_column:
+                raise ValueError(f"事实 {fid} 的修订模式 {fact.revision_mode} 必须声明 revision_column。")
+            if fact.revision_mode == "effective_view" and not fb.effective_view_proof:
+                raise ValueError(f"事实 {fid} 的 effective_view 模式必须提供 effective_view_proof。")
+            if fb.day_kind != "business_date" and not self.evaluation_scope.calendar_zone:
+                raise ValueError(f"事实 {fid} 的时间戳列需要明确 calendar_zone。")
+
+            # Term coverage check across fact grain, day, fact population, global population & operands on this fact
+            needed_terms: set[str] = {fact.day_term, *fact.grain_terms}
+            if fact.population:
+                needed_terms.update(fact.population.referenced_terms())
+            if self.evaluation_scope.population:
+                needed_terms.update(self.evaluation_scope.population.referenced_terms())
+            for op in self.operands.values():
+                if op.fact_id == fid:
+                    if op.measure_term:
+                        needed_terms.add(op.measure_term)
+                    if op.where:
+                        needed_terms.update(op.where.referenced_terms())
+            bound_terms = set(fb.term_columns.keys()) | relation_terms_by_fact[fid]
+            missing_terms = sorted(needed_terms - bound_terms)
+            if missing_terms:
+                raise ValueError(f"事实 {fid} 的物理绑定缺少逻辑字段映射：{missing_terms}。")
+
+            # Enforce strict_exact rejects binary float columns in physical_types
+            if self.numeric.mode == "strict_exact":
+                for col, sql_type in fb.physical_types.items():
+                    if _BINARY_FLOAT_RE.search(sql_type):
+                        raise ValueError(
+                            f"strict_exact 模式禁止绑定二进制浮点列 {col}（{sql_type}）；"
+                            "请切换为 bounded_decimal 并声明 decimal_scale。"
+                        )
+
+        # 6. L3 roster independence check against fact sources
+        if self.assurance.roster:
+            fact_sources = {(fb.source_id, fb.table) for fb in self.binding.facts.values()}
+            if (self.assurance.roster.source_id, self.assurance.roster.table) in fact_sources:
+                raise ValueError("L3 独立应报清单不能指向同一事实表。")
         return self
+
+
+class ReleaseWrapperV2(Contract):
+    """Immutable release envelope preserving legacy replay mappings alongside DefinitionGraph."""
+
+    release_id: Member
+    space_id: str = Field(min_length=1, max_length=96)
+    version: int = Field(ge=1)
+    definition: DefinitionGraph
+    fingerprint: str = Field(min_length=16, max_length=128)
+    legacy_format: Literal["tallygraph/1", "tallygraph/scoped-2"] | None = None
+    legacy_fingerprint: str | None = None
 
 
 @runtime_checkable
