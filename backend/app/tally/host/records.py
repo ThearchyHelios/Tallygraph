@@ -15,6 +15,17 @@ from . import native
 from .access import authorize, current_sources, descriptor, identity, validate_actor
 
 
+def result_digest(results):
+    """Commit the entire wire, including every child, local operand, partition and alias."""
+    return digest(["tally.full-results/3", results])
+
+
+def statements_of(result):
+    if "dag" in result:
+        return result["parent_result"]["replay_material"]["dependency_queries"]
+    return result["replay_material"]["queries"]
+
+
 async def original(s: AsyncSession, uid: str) -> TallyRecord:
     row = await s.get(TallyRecord, uid)
     require(row, "record_unavailable", "原件不存在或无权访问。", status=404)
@@ -26,6 +37,12 @@ async def original(s: AsyncSession, uid: str) -> TallyRecord:
     action = await s.get(TallyAction, row.action_id, populate_existing=True)
     require(action and action.state == "committed" and data["attempt"] == action.attempt
             and action.actor_id == row.actor_id, "uncommitted", "原件尚未提交。", status=409)
+    if (action.reserved.get("full_results") or "committed_result_digest" in data
+            or (data.get("method_manifest") or {}).get("edition") == "tae.graph/3.0.0"):
+        receipt = action.consumed.get("execution", {})
+        require(action.reserved.get("full_results") and receipt.get("record_fingerprint") == row.fingerprint
+                and data.get("committed_result_digest") == receipt.get("committed_result_digest")
+                == result_digest(data.get("results")), "result_mismatch", "完整执行结果与提交时的摘要不符。", status=409)
     return row
 
 
@@ -78,6 +95,10 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
                 "run_reference_missing", "终态运行清单无法确认本次语义原件。", status=409)
         if row.kind == "version" and row.body.get("bitemporal"):
             await authorize(s, p, row.body["request"]["original_release_id"], historical=True)
+        if "committed_result_digest" in row.body:
+            for rid in {k for value in row.body["results"].values()
+                        for k in value.get("dag", {}).get("resolved_releases", {})}:
+                await authorize(s, p, rid, historical=True)
         await current_sources(s, p, row.body.get("vector", {}))
         if row.body.get("workflow"):
             receipt = row.body["workflow"]
@@ -252,6 +273,22 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
         public = {key: data[key] for key in (
             "id", "kind", "plan_id", "trust_label", "assurance", "engine", "aggregate_rows",
             "parent_total", "parent_operands", "analysis", "claims", "displayed_rows", "hidden_net")}
+        if "committed_result_digest" in data:
+            public.update({key: data[key] for key in ("dag", "watermark_closure", "reference_watermark_closure",
+                          "reused_child_aliases", "analysis_plan", "axis_discovery", "search", "committed_result_digest")
+                           if key in data})
+            # Search ranks and certifies whole cells first. Never expose the full
+            # joint table through either public copy of a masked search.
+            if public.get("search") and (mask := data["request"].get("display")):
+                def masked(view):
+                    shown = {k: v for k, v in view.items() if k != "certified_cells"}
+                    if not mask.get("include_hidden_summary", True):
+                        shown["coverage"] = None
+                    return shown
+
+                public["search"] = masked(public["search"])
+                views = analysis["views"]
+                public["analysis"] = {**analysis, "views": {**views, "C08": masked(views["C08"])}}
         if data.get("origin"):
             public["origin"] = data["origin"]
         if isinstance(rel.d, DefinitionGraph):

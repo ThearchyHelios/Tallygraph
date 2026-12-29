@@ -80,15 +80,21 @@ async def scoped_authority(session, p, state, control=None):
         bindings = (control or {}).get("fact_controls", {})
         try:
             projection = semantic_projection(prop, fact_controls=bindings)
-            if control and control.get("by_fact"):
+            if control and "by_fact" in control:
                 expected, _ = registry.selected(state["mandate"], {"index": control["variant"]}, control)
                 if projection != semantic_projection(expected, fact_controls=bindings):
                     return None
         except (KeyError, IndexError, TypeError, ValueError):
             return None
+        from .learn_inventory import checked_refs
+        if refs := checked_refs(state, prop):
+            from .learning import published_metrics
+            catalog = await published_metrics(session, p, state["published_metrics"], zone=state["zone"],
+                                              object_id=state["object"], previous=state.get("previous"))
+            policy.append({k: catalog[k] for k in refs})
         policy.extend([projection.wire(), control])
         tags = sorted(registry.bound_tags(prop, control if control and control.get("by_fact") else None))
-        if control and not control.get("by_fact"):
+        if control and "by_fact" not in control:
             tags.append(control["tag"])
     elif prop:
         tags.append(prop["fact"]["table"])

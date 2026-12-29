@@ -90,6 +90,7 @@ export function selectionRequest(item: Data, action: 'withdraw' | 'restore' | 'd
 
 export function factsOf(option: Option): { id: string; fact: Data }[] {
   const main = option.execution.fact
+  if (!main && option.execution.composite && option.execution.semantic_projection) return []
   return [{ id: main?.fact_id || 'base', fact: main },
     ...(option.execution.extra_facts || []).map((fact: Data) => ({ id: fact.fact_id || fact.table, fact }))]
 }
@@ -117,7 +118,7 @@ export function packetCommand(item: Data, packet: TallyReviewPacket, input: Sign
     if (binding.mode !== 'L3_roster_snapshot' || !id(binding.snapshot_id) || input.independent !== true) return
   } else if (level !== 'L2' || view.enterprise_floor === 'L3' || binding.mode !== 'L2_batch_control') return
   const option = view.options.find(o => o.index === packet.selected_variant_index)!
-  const controls = packet.fact_controls
+  const controls = packet.fact_controls ?? (option.execution.composite && !option.execution.fact ? {} : undefined)
   const signed: Record<string, TallyRosterBinding> = Object.create(null)
   if (packet.rule_conflicts?.length) return
   if (controls || option.execution.semantic_projection || option.execution.extra_facts?.length) {
@@ -133,7 +134,7 @@ export function packetCommand(item: Data, packet: TallyReviewPacket, input: Sign
       signed[fact.id] = { mode, source_id, table, snapshot_id, row_count, content_digest, allow_empty_days,
         independent_attested: independent }
     }
-    if (!Object.values(signed).some(b => b.mode === binding.mode && b.source_id === binding.source_id &&
+    if (!option.execution.composite && !Object.values(signed).some(b => b.mode === binding.mode && b.source_id === binding.source_id &&
         b.table === binding.table && b.content_digest === binding.content_digest && b.snapshot_id === binding.snapshot_id &&
         b.allow_empty_days === binding.allow_empty_days && b.row_count === binding.row_count)) return
   }

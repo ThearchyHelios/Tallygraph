@@ -149,7 +149,7 @@ function Preview({ item, view, option, submit }: { item: Data; view: Registratio
   const ready = controls.every(c => c.valid) && period.start && period.end && period.start < period.end && (!needsTime || at)
   const preview = () => job.run(async () => {
     show(undefined)
-    const primary = controls[0].selection
+    const primary = controls[0]?.selection
     const body: TallyPacketRequest = {
       revision: item.revision, variant_index: option.index, period, allow_empty_days: true,
       ...(at && { as_of: new Date(at).toISOString() }),
@@ -161,6 +161,7 @@ function Preview({ item, view, option, submit }: { item: Data; view: Registratio
   return <>
     <fieldset className="tg-stack" disabled={job.busy} onChange={() => { show(undefined); job.clear() }}>
       <legend>登记期间与核对依据</legend>
+      {option.execution.composite && <p>引用项按固定发布版本核验，保障等级取所有输入的最低等级。</p>}
       <div className="tg-dates">
         <Field label="起日（含）"><input className="field" type="date" value={period.start}
           onChange={e => setPeriod({ ...period, start: e.target.value })} /></Field>
@@ -189,7 +190,7 @@ export function LearnRegistration({ item, view, blocked, submit }: {
     <legend>本任务登记 · {status[view.status]}</legend>
     {view.period && <p>{view.period.start} 至 {view.period.end}（不含截止日） · {item.trust_label}</p>}
     {view.as_of && <p>已登记知识时点　{view.as_of}</p>}
-    {view.fact_controls && <Bindings controls={view.fact_controls} />}
+    {view.fact_controls && Object.keys(view.fact_controls).length > 0 && <Bindings controls={view.fact_controls} />}
     {view.re_review_required ? <p role="alert">试算发现新的差异。请重新查看影响与例外并登记，再按登记期间试算。</p> :
       view.lifecycle === 'pending_trial' && <p role="status">等待按登记期间重新试算，暂不能送审。</p>}
     {view.actions.includes('register') && <details className="tg-details" open={view.re_review_required || view.status !== 'confirmed'}>

@@ -154,6 +154,9 @@ async def _fork_graph(s, p, rel, body):
     state = dict(zone=graph.binding.calendar.zone, object=graph.object_id, space_id=graph.space_id,
                  tables=tables, materials=material, previous=rel.row.id, base=base, readers=graph.binding.readers,
                  question="请说明要纠正的业务决定，未涉及的规则沿用原版本。")
+    if meta.get("published_metrics"):
+        state["published_metrics"] = await learning.published_metrics(
+            s, p, meta["published_metrics"], zone=state["zone"], object_id=state["object"], previous=rel.row.id)
     if body.refresh:
         state.update(refresh=True, proposal=proposal, locations=[[len(prefix), len(material)]], probes=[],
                      audit={"inherited": rel.row.id}, question="", interview_open=False,

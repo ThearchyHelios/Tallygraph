@@ -5,6 +5,7 @@ import type {
 } from '@agentlab/sdk'
 import { actionKey, change, fmt, metric, offset, operations, periodText, send, useJob, useRemote,
   type Catalog, type Data, type Period, type Release } from './api'
+import { DiscoveryEvidence } from './DiscoveryEvidence'
 import { Definition, ErrorLine, Field, Table } from './common'
 
 const modes: Record<TallyBiTemporalMode, string> = {
@@ -100,7 +101,7 @@ export function GraphResult({ value, release }: { value: TallyResultV2; release?
   const unit = (typeof view?.unit === 'string' && view.unit) || comparison?.unit || release?.unit || ''
   const rows = value.displayed_rows
   const contributions = rows.some(r => r.net != null)
-  return <section className="tg-panel tg-stack" aria-label="统一定义查询结果" aria-live="polite">
+  return <><section className="tg-panel tg-stack" aria-label="统一定义查询结果" aria-live="polite">
     <div className="tg-line"><h2>{release?.name || '查询结果'}</h2><TrustBadge label={value.assurance.achieved_level} /></div>
     <p className="tg-meta">{value.trust_label}</p>
     <h3>本期总值　{release ? metric(value.parent_total, release) : value.parent_total}</h3>
@@ -118,7 +119,7 @@ export function GraphResult({ value, release }: { value: TallyResultV2; release?
     </details>}
     {value.assurance.claim_limits.map((line, i) => <p className="tg-meta" key={i}>{line}</p>)}
     <p className="tg-meta">分析方法　{value.analysis.edition}</p>
-  </section>
+  </section><DiscoveryEvidence value={value} /></>
 }
 
 export function TemporalRecord({ result }: { result: Data }) {
@@ -146,7 +147,7 @@ export function Instant({ label, value, onChange, required = false }: {
       onChange={e => onChange(e.target.value)} /></Field>
 }
 
-function Dates({ name, period, update }: { name: string; period: Period; update: (p: Period) => void }) {
+export function Dates({ name, period, update }: { name: string; period: Period; update: (p: Period) => void }) {
   return <div className="tg-dates">
     <Field label={name + '起日（含）'}><input type="date" className="field" required value={period.start}
       onChange={e => update({ ...period, start: e.target.value })} /></Field>
@@ -239,6 +240,7 @@ export function TemporalQuery({ release, initial, children }: { release: Release
       </fieldset>
     </form>
     <div className="tg-stack">
+      {preview && <DiscoveryEvidence value={preview.plan} preview />}
       {split ? <RestatementPanel value={split} /> : result ? <GraphResult value={result} release={release} /> :
         <section className="tg-panel tg-stack"><div><TrustBadge label={release.trust_label} /></div><Definition release={release} /></section>}
     </div>

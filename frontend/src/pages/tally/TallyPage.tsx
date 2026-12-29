@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { ArrowRight, Bell, ChartNoAxesCombined, Factory, FileSearch, GitBranch, History as HistoryIcon, Inbox as Mail, Layers, RefreshCw } from 'lucide-react'
+import { ArrowRight, Bell, Network, ChartNoAxesCombined, Factory, FileSearch, GitBranch, History as HistoryIcon, Inbox as Mail, Layers, RefreshCw } from 'lucide-react'
 import { PageHeader } from '../../components/ui'
 import { actionKey, send, useJob, useRemote, type Catalog, type Plan, type Release, type Result } from './api'
 import { ErrorLine } from './common'
 import { QueryForm, exampleQuery } from './QueryForm'
 import { ResultView } from './ResultView'
+import { CompositeDiscovery } from './CompositeDiscovery'
 import { History } from './History'
 import { Modeling } from './Modeling'
 import { Inbox } from './Report'
@@ -57,6 +58,7 @@ export default function TallyPage() {
   const done = (value: Result) => { reload(); navigate('/tally/records/' + value.id) }
   const tabs = [
     { to: '', title: '查询与归因', icon: ChartNoAxesCombined },
+    { to: 'discovery', title: '计划与多维排查', icon: Network },
     { to: 'history', title: '历史与复核', icon: HistoryIcon },
     ...(data?.releases.some(r => Object.keys(r.inquiry_scopes ?? {}).length) ?
       [{ to: 'investigations', title: '单点调查', icon: FileSearch }] : []),
@@ -85,6 +87,7 @@ export default function TallyPage() {
         {!data && !error && <p role="status">正在加载指标目录…</p>}
         {data && section === 'records' && record.data && <ResultView key={record.data.id} result={record.data}
           builder={data.builder} onDone={done} onRefresh={reload} askRefresh={epoch} />}
+        {data && section === 'discovery' && <CompositeDiscovery releases={releases} key={epoch} />}
         {data && section === 'history' && <History onDone={done} refresh={epoch} />}
         {data && section === 'investigations' && <InquiryDesk releases={data.releases} onDone={done} />}
         {data && section === 'ask' && (releases.length ?

@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Query
-from pydantic import Field
+from pydantic import Field, StrictInt
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,10 +16,10 @@ from app.db.models_tally import (
     TallyAction, TallyDelivery, TallyDraft, TallyEvent, TallyHead, TallyRecord,
 )
 from app.tally.contracts import (
-    AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, require,
+    AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, Search, require,
 )
 from app.tally.host import learn_completeness, learn_library, learn_preflight, learn_registration
-from app.tally.v2_contracts import BiTemporalAttributionResult
+from app.tally.v2_contracts import AnalysisGoal, BiTemporalAttributionResult
 from app.tally.v2_contracts.host_storage import RegistrationCommandV2
 from app.tally.host import (
     actions, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
@@ -94,8 +94,18 @@ class WatchRegistration(monitor.Registration):
     rule: WatchRule
 
 
+class PlanAnalysis(Contract):
+    request: QueryV2
+    goal: AnalysisGoal
+    reuse_record_ids: list[Member] = Field(default_factory=list, max_length=8)
+
+
 class ExecuteV2(Contract):
     request: QueryV2
+    goal: AnalysisGoal | None = None
+    reuse_record_ids: list[Member] = Field(default_factory=list, max_length=8)
+    search: Search | None = None
+    cancellation_budget: StrictInt = Field(default=1, ge=1, le=512)
     key: Member
     plan_id: Member | None = None
 
@@ -270,25 +280,49 @@ async def resolve_question(body: questions.Question, s: Session, p: Actor) -> Js
     return await questions.resolve(s, p, body)
 
 
+async def _checked_v2(call):
+    """Keep invalid internal coordinates out of driver errors and Pydantic input echoes."""
+    try:
+        return await call
+    except (ValueError, OverflowError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise Refusal("invalid_coordinates", "无法核对请求的发布、时间、维度或分析坐标。") from exc
+
+
+@router.post("/v2/plan-analysis", tags=["TallyGraph 3.0"])
+async def plan_analysis(body: PlanAnalysis, s: Session, p: Actor) -> Json:
+    return await _checked_v2(service.plan_analysis(s, p, body.request, body.goal,
+                                                  reuse_record_ids=body.reuse_record_ids))
+
+
+@router.post("/v2/discover", tags=["TallyGraph 3.0"])
+async def discover(body: ExecuteV2, s: Session, p: Actor) -> Json:
+    goal = body.goal or AnalysisGoal(goal="multi_dim_discover", comparing=True, groups=body.request.groups)
+    return await _checked_v2(service.execute_v2(
+        s, p, body.request, key=body.key, plan_id=body.plan_id, goal=goal, discover=True,
+        reuse_record_ids=body.reuse_record_ids, search=body.search, cancellation_budget=body.cancellation_budget))
+
+
 @router.post("/v2/plan", tags=["TallyGraph 2.0"])
 async def plan_v2(body: QueryV2, s: Session, p: Actor) -> Json:
-    return await service.plan_v2(s, p, body)
+    return await _checked_v2(service.plan_v2(s, p, body))
 
 
 @router.post("/v2/execute", tags=["TallyGraph 2.0"])
 async def execute_v2(body: ExecuteV2, s: Session, p: Actor) -> Json:
-    return await service.execute_v2(s, p, body.request, key=body.key, plan_id=body.plan_id)
+    return await _checked_v2(service.execute_v2(
+        s, p, body.request, key=body.key, plan_id=body.plan_id, goal=body.goal,
+        reuse_record_ids=body.reuse_record_ids, search=body.search, cancellation_budget=body.cancellation_budget))
 
 
 @router.post("/v2/restate", tags=["TallyGraph 2.2"])
 async def restate_bitemporal(body: versions.BiTemporalRequest, s: Session, p: Actor,
                             key: OperationKey = None) -> BiTemporalAttributionResult:
-    return await versions.restate_bitemporal(s, p, body, key=key)
+    return await _checked_v2(versions.restate_bitemporal(s, p, body, key=key))
 
 
 @router.post("/v2/records/{uid}/verify", tags=["TallyGraph 2.0"])
 async def verify_v2(uid: str, s: Session, p: Actor) -> Json:
-    return await service.verify_v2(s, p, uid)
+    return await _checked_v2(service.verify_v2(s, p, uid))
 
 
 @router.post("/plan")
@@ -526,27 +560,32 @@ async def preflight_learning(body: learn_preflight.Request, p: Actor) -> Json:
 
 @router.post("/learning")
 async def start_learning(s: Session, p: Actor, body: learning.Begin) -> Json:
-    return await learning.begin(s, p, body)
+    return await trials.project_study(s, p, await learning.begin(s, p, body))
 
 
 @router.post("/learning/manual")
 async def start_manual_study(s: Session, p: Actor, body: learning.ManualStudy) -> Json:
-    return await learning.begin_manual(s, p, body)
+    return await trials.project_study(s, p, await learning.begin_manual(s, p, body))
 
 
 @router.get("/learning/{uid}")
 async def get_learning(uid: str, s: Session, p: Actor) -> Json:
-    return learning.view(await learning.study(s, p, uid))
+    task = await learning.study(s, p, uid)
+    return await trials.project_study(s, p, learning.view(task), task)
 
 
 @router.post("/learning/{uid}/reuse")
 async def reuse_registration(uid: str, s: Session, p: Actor, body: learn_library.Reuse) -> Json:
-    return await learn_library.reuse(s, p, uid, body)
+    return await trials.project_study(s, p, await learn_library.reuse(s, p, uid, body))
 
 
 @router.post("/learning/{uid}/answer")
 async def respond_learning(uid: str, s: Session, p: Actor, body: learning.Continue) -> Json:
-    return await learning.respond(s, p, uid, body)
+    if body.selection:
+        task = await learning.study(s, p, uid)
+        if trials.has_formula(task.state.get("proposal")):
+            return await trials.project_study(s, p, await trials.composite_turn(s, p, task, body))
+    return await trials.project_study(s, p, await learning.respond(s, p, uid, body))
 
 
 
@@ -558,12 +597,12 @@ async def build_review_packet(uid: str, body: learn_registration.PacketRequest, 
 @router.post("/learning/{uid}/register-v2")
 async def register_v2(uid: str, body: RegistrationCommandV2, s: Session, p: Actor) -> Json:
     require(uid == body.study_id, "wrong_study", "审核包与指定任务不符。")
-    return await learn_registration.register_v2(s, p, body)
+    return await trials.project_study(s, p, await learn_registration.register_v2(s, p, body))
 
 
 @router.post("/learning/{uid}/trial")
 async def trial_rule(uid: str, body: trials.Trial, s: Session, p: Actor) -> Json:
-    return await trials.trial(s, p, uid, body)
+    return await trials.project_study(s, p, await trials.trial(s, p, uid, body))
 
 
 @router.post("/learning/{uid}/impact")
@@ -609,7 +648,7 @@ async def verify_probes(uid: str, s: Session, p: Actor) -> Json:
 
 @router.post("/releases/{uid}/revise")
 async def revise_learned(uid: str, body: revision.Revise, s: Session, p: Actor) -> Json:
-    return await revision.fork(s, p, uid, body)
+    return await trials.project_study(s, p, await revision.fork(s, p, uid, body))
 
 
 @router.post("/records/{uid}/restate")

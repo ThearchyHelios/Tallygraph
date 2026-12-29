@@ -288,22 +288,26 @@ async def require_publishable(s, row):
     require(row.manifest.get("format") == "tallygraph/2" and row.manifest.get("trust_label") == label,
             "trust_label", "发布缺少有效的保障标识。", status=409)
     evidence = row.manifest["definition"]["provenance"]["evidence"]["registration"]
-    await require_active_registration(s, evidence["id"], controls_digest=_registered_controls(evidence))
+    controls = _registered_controls(evidence, local=bool(row.manifest["definition"].get("facts")))
+    await require_active_registration(s, evidence["id"], controls_digest=controls)
 
 
-def _registered_controls(registration):
+def _registered_controls(registration, *, local=True):
     if "semantic_projection" not in registration:
         return None
     controls = registration.get("fact_controls")
-    require(controls and digest(controls) == registration["semantic_projection"]["controls_digest"],
+    require(isinstance(controls, dict) and bool(controls) == local
+            and digest(controls) == registration["semantic_projection"]["controls_digest"],
             "registration_changed", "逐事实核对依据与已签认的执行定义不符。", status=409)
     return digest(controls)
 
 
 def registration_budget(releases):
-    receipts = [r.definition.provenance["evidence"]["registration"] for r in releases if r]
-    budget = {"registrations": [reg["id"] for reg in receipts]}
-    controls = {reg["id"]: _registered_controls(reg) for reg in receipts if "semantic_projection" in reg}
+    receipts = [(r.definition.provenance["evidence"]["registration"], bool(r.definition.facts))
+                for r in releases if r]
+    budget = {"registrations": [reg["id"] for reg, _ in receipts]}
+    controls = {reg["id"]: _registered_controls(reg, local=local)
+                for reg, local in receipts if "semantic_projection" in reg}
     if controls:
         budget["control_digests"] = controls
     return budget
@@ -346,7 +350,7 @@ def decode(data):
     meta = g.provenance
     evidence = {**meta["evidence"], "glossary": g.glossary.wire()}
     ctl = evidence["control"]
-    if (meta.get("semantic_projection") or g.binding.relations or g.rule_layers or set(g.facts) != {"base"}
+    if (meta.get("semantic_projection") or any(n.metric_ref for n in g.formulas.values()) or g.binding.relations or g.rule_layers or set(g.facts) != {"base"}
             or any(b.known_at_column or b.revision_column or b.cancelled_column for b in g.binding.facts.values())):
         # Native V2 graphs cannot be losslessly expressed by the historical scoped projection.
         from ..tsm.ir import compile_authoring
@@ -620,6 +624,7 @@ def _graph_descriptor(release):
         k in g.binding.facts[f].term_columns or any(e.from_fact == f and k in e.exposed_terms
                                                     for e in g.binding.relations.values()) for f in g.facts)]
     return dict(**release.context, graph_format=g.format, learned=True, needs_types=False,
+                **({"composite": True} if any(n.metric_ref for n in g.formulas.values()) else {}),
                 active=head.release_id == row.id, paused=head.paused, space_id=g.space_id, object_id=g.object_id,
                 binding_key=g.binding.key, name=g.name, aliases=g.aliases, description=description, population=population,
                 owner=g.owner, unit=g.unit, format=g.display_format, digits=g.digits, output=g.output, basis=description,
@@ -632,6 +637,48 @@ def _graph_descriptor(release):
                 formulas={k: dict(label=v.label, inputs=v.inputs, op=v.op) for k, v in g.formulas.items()},
                 trust_label=row.manifest["trust_label"], supports_as_of=all(
                     b.known_at_column for b in g.binding.facts.values()))
+
+
+async def check_analysis_labels(s, rel, graph, children, goal):
+    """Check identifiers and business labels exposed by a plan across the whole DAG."""
+    graphs = [(rel.d, graph), *((child.d, DefinitionGraph.model_validate(child.row.manifest["definition"]))
+                                for child in children.values())]
+    labels = [*goal.groups, *goal.preferred_methods]
+    for _, g in graphs:
+        labels.extend([g.name, g.unit, *g.glossary.terms, *g.operands, *g.formulas])
+        labels.extend(term.display_name for term in g.glossary.terms.values())
+    for label in labels:
+        require(not re.search(r"(?i)\b(select\s+.+?\s+from|(?:password|token|secret|api_key)\s*[:=]|\w+://)", label),
+                "private_label", "公开的指标和维度不得包含查询语句或连接信息。")
+    for d, g in graphs:
+        await check_release_labels(s, d, g, labels=labels)
+
+
+def disabled_axes(axes):
+    from ..v2_contracts import AxisDiscoveryResult, AxisRejection
+    rejected = [AxisRejection(term_id=a.term_id, code="policy_disabled", reason="当前发布或依赖已暂停分组。")
+                for a in axes.common_axes]
+    return AxisDiscoveryResult(required_facts=axes.required_facts, criterion=axes.criterion,
+                               rejected_axes=[*axes.rejected_axes, *rejected])
+
+
+def public_dag(bundle):
+    """Only authorized business nodes and edges, never manifests or execution bindings."""
+    from ..tsm.metrics import references
+    root = bundle.parent_release
+    return dict(parent_release_id=root.release_id, dependency_digest=bundle.dependency_digest,
+                topological_releases=bundle.topological_releases,
+                nodes=[dict(release_id=r.release_id, name=r.definition.name, version=r.version,
+                            minimum_publish_level=r.definition.assurance.minimum_publish_level,
+                            has_local_facts=bool(r.definition.facts), references=references(r.definition))
+                       for r in [*(bundle.resolved_releases[k] for k in bundle.topological_releases), root]])
+
+
+def public_closure(closure):
+    wire = closure.wire()
+    wire["dependencies"] = [{k: v for k, v in pin.items() if k != "source_pins"}
+                            for pin in wire["dependencies"]]
+    return wire
 
 
 def _public_fact_proof(proof):

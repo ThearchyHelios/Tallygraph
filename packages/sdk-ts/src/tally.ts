@@ -99,11 +99,188 @@ export type TallyBiTemporalAttributionResult = {
   qualification_and_rule_delta: null
 })
 
+export interface TallyMetricDag {
+  parent_release_id: string
+  dependency_digest: string
+  topological_releases: string[]
+  nodes: {
+    release_id: string
+    name: string
+    version: number
+    minimum_publish_level: TallyAssuranceLevel
+    has_local_facts: boolean
+    references: Record<string, string>
+  }[]
+}
+
+/** Public business coordinates. Physical source pins stay in the host's sealed record. */
+export interface TallyCommonWatermarkClosure {
+  parent_release_id: string
+  parent_fingerprint: string
+  period: TallyPeriod
+  as_of: string | null
+  calendar: {
+    zone: string; cutoff: string; closed_through: string | null; require_closed: boolean
+    shifts: Record<string, string>; exceptions: Record<string, string>
+  }
+  dependencies: {
+    release_id: string
+    object_id: string
+    version: number
+    release_fingerprint: string
+    graph_fingerprint: string
+    referenced_nodes: string[]
+    unit: string
+    achieved_level: TallyAssuranceLevel
+    latest_closed_watermark: string | null
+    parent_total: string
+  }[]
+  parent_has_local_facts?: boolean
+  parent_local_watermark?: string | null
+  parent_local_achieved_level?: TallyAssuranceLevel | null
+  common_watermark: string | null
+  minimum_achieved_level: TallyAssuranceLevel
+  incomplete_watermarks: string[]
+}
+
+export interface TallyAnalysisGoal {
+  goal: 'read' | 'compare' | 'locate_drivers' | 'formula_decompose' | 'multi_dim_discover' | 'restate'
+  comparing?: boolean
+  groups?: string[]
+  preferred_methods?: string[]
+  allow_auto_axis?: boolean
+  max_plan_nodes?: number
+  max_query_cost?: number
+}
+
+export interface TallyObservationReuse {
+  observation_id: string
+  release_fingerprint: string
+  side: 'target' | 'reference'
+  period: TallyPeriod
+  as_of: string | null
+  groups: string[]
+  actor_domain: string
+  source_pins_digest: string
+}
+
+export interface TallyAnalysisPlanV3 {
+  edition: 'tae.graph/3.0.0'
+  plan_id: string
+  release_fingerprint: string
+  actor_domain: string
+  source_pins_digest: string
+  goal: Required<TallyAnalysisGoal>
+  period: TallyPeriod
+  reference_period: TallyPeriod | null
+  as_of: string | null
+  selected_steps: {
+    step_id: string
+    operation: TallyOperation
+    method_id: string
+    required: boolean
+    sides: ('target' | 'reference')[]
+    groups: string[]
+    estimated_cost: number
+    reused_observations: TallyObservationReuse[]
+    required_proofs: string[]
+  }[]
+  rejected_methods: { method_id: string; operation: TallyOperation; code: string; reason: string }[]
+  pruned_dominated: string[]
+  unexplored_branches: string[]
+  explored_nodes: number
+  explored_cost: number
+  complete: boolean
+}
+
+export interface TallyAxisDiscoveryResult {
+  criterion: string
+  required_facts: string[]
+  selected_axis: string | null
+  common_axes: {
+    term_id: string
+    label: string
+    origin: 'direct_fact' | 'static_relation' | 'temporal_relation'
+    identity_signature: string
+    temporal_mode: 'static' | 'scd2_interval' | 'as_of'
+    temporal_anchor: 'fact_day' | 'period_end' | 'as_of_date'
+    fact_coverage: string[]
+    eligible: boolean
+  }[]
+  rejected_axes: { term_id: string; reason: string; code: string }[]
+}
+
+export interface TallyMultiDimSearchResult {
+  method: 'joint.bounded_abs/2'
+  search_scope: 'global'
+  additive: false
+  groups: string[]
+  unit: string
+  total_cells: number
+  certified_cells?: { members: string[]; support: [number, number]; net: string }[]
+  candidates: {
+    candidate_id: string
+    predicate: Record<string, string>
+    labels: string[]
+    cells: number[]
+    support: [number, number]
+    global_net: string
+    abs_upper_bound: string
+    cancellation_ratio: string
+    rank: number
+    reserved_for_cancellation: boolean
+    local: Json | null
+  }[]
+  searched_axes: string[][]
+  unvisited_axes: string[][]
+  marginal_cancellation_reserved: number
+  visited: number
+  unsupported: number
+  eligible: number
+  cutoff_ties: number
+  complete: boolean
+  scope_disclosure: string
+  coverage: { basis: 'global'; covered: number[]; union: string; uncovered: string; unit: string } | null
+}
+
+export interface TallyPlanAnalysisRequest {
+  request: TallyRequestV2
+  goal: TallyAnalysisGoal
+  reuse_record_ids?: string[]
+}
+
+export interface TallyAnalysisPreview extends TallyPlanV2 {
+  edition: 'tae.graph/3.0.0'
+  groups: string[]
+  analysis_plan: TallyAnalysisPlanV3
+  axis_discovery: TallyAxisDiscoveryResult
+}
+
+export interface TallyDiscoveryRequest extends Omit<TallyPlanAnalysisRequest, 'goal'> {
+  key: string
+  plan_id?: string | null
+  goal?: TallyAnalysisGoal & { goal: 'multi_dim_discover'; comparing: true }
+  search?: TallyOptions['search']
+  cancellation_budget?: number
+}
+
+export interface TallyDiscoveryResult extends TallyResultV2 {
+  analysis_plan: TallyAnalysisPlanV3
+  axis_discovery: TallyAxisDiscoveryResult
+  search: TallyMultiDimSearchResult
+  committed_result_digest: string
+}
+
 export interface TallyPlanV2 {
+  edition?: 'tae.graph/3.0.0'
+  groups?: string[]
+  dag?: TallyMetricDag
+  analysis_plan?: TallyAnalysisPlanV3
+  axis_discovery?: TallyAxisDiscoveryResult
   plan_id: string
   trust_label: string
   assurance: { target_level: TallyAssuranceLevel; requested_level: TallyAssuranceLevel; allow_empty_days: boolean }
-  engine: 'sql_pushdown' | 'hybrid_streaming' | 'python_exact_ref'
+  engine: 'sql_pushdown' | 'hybrid_streaming' | 'python_exact_ref' | 'composite' | 'graph'
   source_pins: Record<string, string>
   dimensions: Record<string, string>
   rendered_definition: string
@@ -153,6 +330,14 @@ export interface TallyClaimV2 {
 }
 
 export interface TallyResultV2 {
+  dag?: TallyMetricDag
+  watermark_closure?: TallyCommonWatermarkClosure
+  reference_watermark_closure?: TallyCommonWatermarkClosure
+  reused_child_aliases?: Record<string, string>
+  analysis_plan?: TallyAnalysisPlanV3
+  axis_discovery?: TallyAxisDiscoveryResult
+  search?: TallyMultiDimSearchResult
+  committed_result_digest?: string
   id: string
   record_id: string
   kind: 'analysis_v2'
@@ -176,6 +361,8 @@ export interface TallyResultV2 {
       limit?: string
     }[]
     edition: string
+    plan?: TallyAnalysisPlanV3
+    axis_discovery?: TallyAxisDiscoveryResult
     status: 'complete' | 'partial'
     claims: TallyClaimV2[]
     options: TallyOptions & { display?: TallyDisplaySpec }
@@ -357,8 +544,11 @@ export function createTallyClient(requestJson: <T>(path: string, init?: RequestI
       post<Json & { request?: Partial<TallyRequest>; status: 'clarify' | 'review' }>('/resolve', { text, ...options }),
     plan: (request: TallyRequest) => post<TallyPlan>('/plan', request),
     planV2: (request: TallyRequestV2) => post<TallyPlanV2>('/v2/plan', request),
-    executeV2: (request: TallyRequestV2, planId: string | null, key: string) =>
-      post<TallyResultV2>('/v2/execute', { request, plan_id: planId, key }),
+    planAnalysis: (body: TallyPlanAnalysisRequest) => post<TallyAnalysisPreview>('/v2/plan-analysis', body),
+    discover: (body: TallyDiscoveryRequest) => post<TallyDiscoveryResult>('/v2/discover', body),
+    executeV2: (request: TallyRequestV2, planId: string | null, key: string,
+      options?: Omit<TallyPlanAnalysisRequest, 'request'> & Pick<TallyDiscoveryRequest, 'search' | 'cancellation_budget'>) =>
+      post<TallyResultV2>('/v2/execute', { ...options, request, plan_id: planId, key }),
     restateBitemporal: (request: TallyBiTemporalRequest) =>
       post<TallyBiTemporalAttributionResult>('/v2/restate', request),
     restateRecordBitemporal: (id: string, request: {

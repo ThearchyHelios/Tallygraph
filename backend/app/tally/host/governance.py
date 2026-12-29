@@ -21,7 +21,10 @@ from ..tse.reader import describe_sources, describe_tables
 from ..tsm.binding import Definition, Tables
 from ..tsm.importer import signature
 from ..tsm import graph
-from ..v2_contracts import DefinitionGraph
+from ..tsm.metrics import references, resolve_dag
+from ..v2_contracts import DefinitionGraph, ReleaseWrapperV2
+from ..v2_contracts.phase3_planning import _MAX_METRIC_RELEASES
+from . import access
 from . import learn_eligibility, learn_registration, learn_signing, native
 from .access import (
     Release, graph_metadata, business_graph, catalog_identifiers, check_public_graph, decode, definition, encode, event,
@@ -64,11 +67,92 @@ async def check_native(s: AsyncSession, path: Tables, *, publishing: bool) -> No
                     "metric_changed", "原生指标已修订，请重新提取并复核。", status=409)
 
 
+def release_wrapper(rel: Release) -> ReleaseWrapperV2:
+    from ..tsm.ir import compile_authoring
+    row = rel.row
+    raw = row.manifest["definition"]
+    require(row.manifest.get("format") == raw.get("format") == "tallygraph/2"
+            and raw.get("lifecycle") == "published" and raw.get("object_id") == row.object_id
+            and raw.get("space_id") == row.space_id,
+            "assurance_required", "需要已核准发布的统一业务定义。")
+    return ReleaseWrapperV2(release_id=row.id, space_id=row.space_id, version=row.version,
+                            definition=compile_authoring(raw), fingerprint=row.fingerprint)
+
+
+def candidate_wrapper(d):
+    # The root has no release manifest until the publication transaction.
+    return ReleaseWrapperV2(release_id=d.object_id, space_id=d.space_id, version=1, definition=d,
+                            fingerprint=digest(d.wire()))
+
+
+async def resolve_metrics(s, p, parent, *, manifest=None, purpose="explore", historical=False):
+    """Load only the pinned closure. An old pin still requires today's audience and live registration."""
+    pending = set(references(parent.definition).values())
+    children, wrappers = {}, {}
+    manifests = {parent.release_id: manifest} if manifest is not None else {}
+    while pending:
+        rid = pending.pop()
+        require(len(children) < _MAX_METRIC_RELEASES, "metric_budget", "依赖发布数超过上限。")
+        require(rid != parent.release_id, "metric_cycle", "跨指标发布存在循环引用。")
+        # Historical authorization checks both the pinned and current reader grants.
+        await s.get(TallyRelease, rid, populate_existing=True)
+        rel = await access.authorize(s, p, rid, purpose=purpose, historical=True)
+        wrapper = release_wrapper(rel)
+        if not historical:
+            require(not rel.head.paused, "paused", "依赖指标已暂停。", status=409)
+            await require_publishable(s, rel.row)
+            await access.check_release_labels(s, rel.d, wrapper.definition)
+            require(not access.restriction(wrapper.definition, "C01", rel.head.disabled),
+                    "operation_disabled", "依赖指标未开放观测。", status=409)
+        children[rid], wrappers[rid], manifests[rid] = rel, wrapper, rel.row.manifest
+        pending.update(set(references(wrapper.definition).values()) - children.keys())
+    bundle = resolve_dag(parent, wrappers, release_manifests=manifests)
+    return bundle, children
+
+
+def source_evidence(vector):
+    return {sid: digest([v["snapshot"], v["sha"], v["source"]]) for sid, v in vector.items()}
+
+
+async def metric_metadata(s, p, bundle, children):
+    """Verify each local path against its own approval, then unify shared sources exactly once."""
+    vectors = {}
+    root = bundle.parent_release
+    for rid in [*bundle.topological_releases, root.release_id]:
+        rel = children.get(rid)
+        d = bundle.resolved_releases.get(rid, root).definition
+        if rel and not isinstance(rel.d, DefinitionGraph):
+            meta = await describe_sources(s, rel.d.program.links(), p)
+            key = rel.d.binding.implementations[0].key
+        else:
+            meta = await graph_metadata(s, p, d)
+            key = d.binding.key
+        local = meta["vector"]
+        if rel:
+            require(pin_metadata(meta) == rel.row.manifest["contracts"]["paths"][key],
+                    "binding_drift", "依赖发布的来源或字段已变化。", status=409)
+        combined = dict(local)
+        for child in sorted(set(references(d).values())):
+            for sid, item in vectors[child].items():
+                current = combined.setdefault(sid, item)
+                require(all(current[k] == item[k] for k in ("source", "snapshot", "sha", "domain", "kind")),
+                        "version_conflict", "同一来源不能混用不同快照或授权。")
+        if rel:
+            require(source_evidence(combined) == d.provenance["evidence"]["pins"],
+                    "binding_drift", "依赖来源批次与签认的依据不符。", status=409)
+        vectors[rid] = combined
+    return meta, combined
+
+
 async def validate_bindings(s: AsyncSession, d: Definition, p: Principal, *, publishing: bool = True) -> Json:
     if isinstance(d, DefinitionGraph):
-        meta = await graph_metadata(s, p, d)
-        require(_evidence(d)["pins"] == {sid: digest([v["snapshot"], v["sha"], v["source"]])
-                                         for sid, v in meta["vector"].items()},
+        if references(d):
+            bundle, children = await resolve_metrics(s, p, candidate_wrapper(d))
+            meta, vector = await metric_metadata(s, p, bundle, children)
+        else:
+            meta = await graph_metadata(s, p, d)
+            vector = meta["vector"]
+        require(_evidence(d)["pins"] == source_evidence(vector),
                 "trial_changed", "来源与试算批次不一致。")
         return {"paths": {d.binding.key: pin_metadata(meta)}, "evidence": {}}
     paths = {}
@@ -147,6 +231,13 @@ async def impact(s: AsyncSession, d: Definition, p: Principal) -> Json:
             "contracts": checked, "definition_hash": digest(encode(d))}
 
 
+def review_feedback(feedback):
+    # Avoid recursively embedding child manifests and private SQL in every descendant.
+    if any("composite" in r for r in feedback.get("results", ())):
+        return {"graph_trial": True, "composite_digest": digest(feedback), "period": feedback["period"]}
+    return feedback
+
+
 async def _current_learning(s, d, *, pending=False):
     """Tie a *pending* learned draft to the study actually submitted, never to a newer answer.
 
@@ -169,7 +260,7 @@ async def _current_learning(s, d, *, pending=False):
             and digest(state["materials"]) == evidence.get("material")
             and trial.get("method") == evidence.get("method")
             and digest(trial.get("receipts")) == evidence.get("receipts")
-            and trial.get("feedback") == evidence.get("feedback"),
+            and review_feedback(trial.get("feedback") or {}) == evidence.get("feedback"),
             "stale_learning", "试算、业务决定或审核条件已失效。", status=409)
     await learn_signing.authenticate(s, task)
     require(not await learn_eligibility.in_flight(s, task.id),
@@ -382,6 +473,14 @@ async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
         native_graph = isinstance(d, DefinitionGraph)
         if native_graph:
             from .access import graph_pins
+            if references(d):
+                # One derives_from edge per release pair. Keep repeated formula occurrences in the manifest.
+                manifest["metric_refs"] = references(d)
+                parent = ReleaseWrapperV2(release_id=uid, space_id=d.space_id, version=version,
+                                          definition=d, fingerprint=digest(manifest))
+                await resolve_metrics(s, p, parent, manifest=manifest)
+                for child in sorted(set(references(d).values())):
+                    learn_registration.edge(s, "release", child, "release", uid)
             for sid, snapshot in graph_pins(d).items():
                 sources.add(("source", sid))
                 if snapshot:

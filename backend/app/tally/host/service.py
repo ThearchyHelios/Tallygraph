@@ -13,12 +13,12 @@ from app.db.models_tally import TallyAction, TallyRecord
 from app.engine.issuance import decide_tier
 
 from .. import editions
-from ..contracts import AnalysisOptions, Json, Refusal, digest, exact, number, require
+from ..contracts import AnalysisOptions, Json, Refusal, Search, digest, exact, number, require
 from ..tae import analysis
 from ..tae.analysis import METHODS, analyze
 from ..tae.requirements import contribution, requirements
 from ..tae.version import VersionEvidence
-from ..tse import aggregate, assurance, executor_v2, facts, planning, reader, rollup, materials as contracts
+from ..tse import aggregate, assurance, composite, executor_v2, facts, planning, reader, rollup, materials as contracts
 from ..tse.request import Request, member_scope
 from ..tsm.binding import Tables
 from ..tsm.capabilities import restriction
@@ -26,8 +26,10 @@ from ..tsm.evaluation import comparable_windows, dimensions
 from ..tsm.glossary import GlossaryRenderer
 from ..tsm.graph import Scoped
 from ..tsm.identity import restatement
-from ..tsm.ir import compile_authoring
+from ..tsm.metrics import references
 from ..tsm.model import ModelRevision
+from ..v2_contracts import (EDITION_V3, AnalysisGoal, AnalysisPlanV3, AxisDiscoveryResult,
+                            CompositeExecutionResultV3, MetricDagBundle, ObservationReuseRef)
 from ..v2_contracts import DefinitionGraph, ExecutionRequestV2, ExecutionResultV2, PhysicalPlan, ReleaseWrapperV2
 from . import access, actions, governance, learn_completeness, native, records, verification
 from .access import Release, authorize, check_release_labels, current_sources, grant_generation, identity, validate_actor
@@ -66,13 +68,7 @@ class PlannedV2:
 
 
 def _wrapper(rel: Release) -> ReleaseWrapperV2:
-    manifest = rel.row.manifest
-    require(manifest["format"] == manifest["definition"].get("format") == "tallygraph/2"
-            and manifest["definition"].get("lifecycle") == "published",
-            "assurance_required", "需要已核准发布的统一业务定义。")
-    graph = compile_authoring(manifest["definition"])
-    return ReleaseWrapperV2(release_id=rel.row.id, space_id=rel.row.space_id, version=rel.row.version,
-                            definition=graph, fingerprint=rel.row.fingerprint)
+    return governance.release_wrapper(rel)
 
 
 async def _previous(s, p, rel, q, *, historical=False, anchor=None):
@@ -204,6 +200,8 @@ async def plan_v2(s: AsyncSession, p: Principal, q: ExecutionRequestV2, *, ancho
     await validate_actor(s, p)
     rel = await authorize(s, p, q.release_id, purpose=q.purpose)
     anchor = (await records.load(s, p, anchor_id))[anchor_id] if anchor_id else None
+    if isinstance(rel.d, DefinitionGraph) and references(rel.d):
+        return (await _preview_analysis(s, p, rel, q, _default_goal(q), (), anchor=anchor)).public
     return (await _prepare_v2(s, p, rel, q, anchor=anchor)).public
 
 
@@ -256,13 +254,371 @@ def _cost_v2(results):
     return dict(queries=len(reads), rows=sum(r["rows"] for r in reads))
 
 
+@dataclass(frozen=True)
+class AnalysisPreview:
+    release: ReleaseWrapperV2
+    request: ExecutionRequestV2
+    bundle: MetricDagBundle | None
+    children: dict[str, Release]
+    vector: Json
+    generation: int
+    disabled: list[str]
+    methods: AnalysisPlanV3
+    reused: dict[str, TallyRecord]
+    public: Json
+
+
+def _default_goal(q):
+    comparing = q.reference_period is not None
+    name = ("locate_drivers" if q.groups else "formula_decompose") if comparing else "read"
+    return AnalysisGoal(goal=name, comparing=comparing, groups=q.groups, allow_auto_axis=False,
+                        preferred_methods=["joint_discovery"] if comparing and len(q.groups) >= 2 else [])
+
+
+async def _metric_context(s, p, rel, q, *, historical=False):
+    release = _wrapper(rel)
+    if not references(release.definition):
+        return None, {}
+    return await governance.resolve_metrics(s, p, release, manifest=rel.row.manifest,
+                                            purpose=q.purpose, historical=historical)
+
+
+async def _analysis_vector(s, p, rel, bundle, children):
+    if not bundle:
+        return await _v2_sources(s, p, rel)
+    meta, vector = await governance.metric_metadata(s, p, bundle, children)
+    graph = bundle.parent_release.definition
+    require(governance.pin_metadata(meta) == rel.row.manifest["contracts"]["paths"][graph.binding.key]
+            and governance.source_evidence(vector) == graph.provenance["evidence"]["pins"],
+            "binding_drift", "复合发布的来源或批次与签认依据不符。", status=409)
+    return vector
+
+
+def _parent(result):
+    return result.parent_result if isinstance(result, CompositeExecutionResultV3) else result
+
+
+def _decode_result(value):
+    kind = CompositeExecutionResultV3 if "dag" in value else ExecutionResultV2
+    return kind.model_validate(value)
+
+
+def _sides(q):
+    return ("target", "reference") if q.reference_period else ("target",)
+
+
+async def _observations(s, p, record_ids, release, q, vector, domain):
+    """Only the server may derive reusable observations, from full verified records owned by this actor."""
+    observations, rows = [], {}
+    for uid in sorted(set(record_ids)):
+        graph = await records.load(s, p, uid)
+        row = graph[uid]
+        require(row.kind == "analysis_v2" and row.actor_id == identity(p), "not_analysis", "复用需要本人的分析原件。")
+        if row.release_id != release.release_id or row.body["manifest"] != release.fingerprint:
+            continue
+        old = ExecutionRequestV2.model_validate(row.body["request"])
+        if (row.body["vector"] != vector or old.purpose != q.purpose or old.as_of != q.as_of
+                or old.scope_filters != q.scope_filters or old.groups != q.groups or old.display != q.display
+                or old.requested_assurance != q.requested_assurance):
+            continue
+        if any(event["kind"] != "reviewed" for event in await records.notices(s, graph, p=p)):
+            continue
+        await verify_v2(s, p, uid)
+        for side in _sides(q):
+            period = q.period if side == "target" else q.reference_period
+            if (old.period if side == "target" else old.reference_period) != period:
+                continue
+            value = _parent(_decode_result(row.body["results"][side]))
+            material = value.replay_material
+            if material["actor_domain"] != domain or material["source_pins"] != _source_pins(vector):
+                continue
+            obs = ObservationReuseRef(observation_id=value.plan_id, side=side, period=period, as_of=q.as_of,
+                                      groups=q.groups, release_fingerprint=release.fingerprint, actor_domain=domain,
+                                      source_pins_digest=digest(material["source_pins"]))
+            observations.append(obs)
+            rows.setdefault((side, value.plan_id), row)
+    return observations, rows
+
+
+async def _preview_analysis(s, p, rel, q, goal, record_ids, *, force_reference_engine=False, anchor=None):
+    from ..tae.axes import DefaultAxisDiscoverer
+    from ..tae.planner import DefaultGoalMethodPlanner
+
+    _check_as_of(q.as_of)
+    release = _wrapper(rel)
+    g = release.definition
+    check_enabled(rel, {"C01"})
+    require(goal.comparing == bool(q.reference_period) and (not goal.groups or not q.groups or goal.groups == q.groups),
+            "different_grain", "目标与请求的比较窗口或分组不一致。")
+    if q.groups and not goal.groups:
+        goal = goal.model_copy(update={"groups": q.groups})
+    bundle, children = await _metric_context(s, p, rel, q)
+    await access.check_analysis_labels(s, rel, g, children, goal)
+    vector = await _analysis_vector(s, p, rel, bundle, children)
+    pins = _source_pins(vector)
+    compiler = await executor_v2.PlanExecutor.from_session(s, p, bundle or g, source_pins=pins)
+    disabled = sorted(set(rel.head.disabled) | {op for child in children.values()
+                                              for op in child.head.disabled if op in ("C01", "C02", "C04", "C10")})
+    axes = DefaultAxisDiscoverer().discover_axes(g, bundle=bundle)
+    if "C02" in disabled:
+        axes = access.disabled_axes(axes)
+    groups = list(goal.groups)
+    if not groups and goal.allow_auto_axis and goal.goal in ("locate_drivers", "multi_dim_discover"):
+        groups = [a.term_id for a in axes.common_axes[:2 if goal.goal == "multi_dim_discover" else 1]]
+    require(len(groups) <= 8, "axis_limit", "本次执行最多支持八个维度。")
+    q = ExecutionRequestV2.model_validate({**q.wire(), "groups": groups})
+    candidates, rows = await _observations(s, p, record_ids, release, q, vector, compiler.actor_domain)
+    methods = DefaultGoalMethodPlanner().plan_analysis(
+        g, goal, release_fingerprint=release.fingerprint, actor_domain=compiler.actor_domain,
+        source_pins_digest=digest(pins), period=q.period, reference_period=q.reference_period, as_of=q.as_of,
+        existing_observations=candidates, disabled=tuple(disabled), bundle=bundle)
+    reused = {o.side: rows[o.side, o.observation_id] for step in methods.selected_steps for o in step.reused_observations}
+    require(not anchor or not reused, "wrong_anchor", "重述与复用观测不能同时提交。")
+    previous = await _previous(s, p, rel, q, anchor=anchor)
+    origin = _restatement_origin(p, anchor, previous, release, q)
+    generation = await grant_generation(s, p)
+    plans = {}
+    eligible = {a.term_id: a.label for a in axes.common_axes}
+    if set(groups) <= eligible.keys():
+        for side in _sides(q):
+            if bundle:
+                steps = composite.preview_composite(bundle, q, executor=compiler, side=side,
+                                                    force_reference_engine=force_reference_engine)
+            else:
+                steps = {q.release_id: compiler.preview(g, q, release_fingerprint=release.fingerprint, side=side,
+                                                        force_reference_engine=force_reference_engine)}
+            plans[side] = {rid: plan.plan_id for rid, plan in steps.items()}
+    plan_id = digest([q.wire(), rel.context, identity(p), generation, p.key_id, p.mode, vector, plans, origin,
+                      {rid: r.context for rid, r in children.items()}, methods.plan_id,
+                      {side: r.fingerprint for side, r in reused.items()}])
+    renderer = GlossaryRenderer()
+    definition, population = renderer.render_definition(g, bundle=bundle)
+    if q.scope_filters and plans:
+        book = next((r.definition.glossary for r in (bundle.resolved_releases.values() if bundle else ())
+                     if q.scope_filters.referenced_terms() <= r.definition.glossary.terms.keys()), g.glossary)
+        population += " 且 " + renderer.render_predicate(q.scope_filters, book)
+    public = dict(plan_id=plan_id, edition=EDITION_V3, analysis_plan=methods.wire(), axis_discovery=axes.wire(),
+                  groups=groups, dimensions=eligible, trust_label=rel.row.manifest["trust_label"],
+                  engine="composite" if bundle else "graph", rendered_definition=definition,
+                  rendered_population=population, source_pins={f"T{i}": digest([sid, pin])
+                  for i, (sid, pin) in enumerate(sorted(pins.items()), 1)},
+                  assurance=dict(target_level=max(q.requested_assurance, g.assurance.minimum_publish_level),
+                                 requested_level=q.requested_assurance, allow_empty_days=g.assurance.allow_empty_days))
+    if bundle:
+        public["dag"] = access.public_dag(bundle)
+    if origin:
+        public["origin"] = origin
+    return AnalysisPreview(release, q, bundle, children, vector, generation, disabled, methods, reused, public)
+
+
+async def plan_analysis(s, p, q, goal, *, reuse_record_ids=()):
+    await validate_actor(s, p)
+    rel = await authorize(s, p, q.release_id, purpose=q.purpose)
+    preview = await _preview_analysis(s, p, rel, q, goal, reuse_record_ids)
+    return preview.public
+
+
+def _analyze_v3(release, q, results, disabled, methods, search, cancellation_budget):
+    require(set(results) == set(_sides(q)), "missing_side", "执行回执与请求端点不符。")
+    target = results["target"]
+    parent = _parent(target)
+    result = analysis.analyze_v3(release, q, target, results.get("reference"), plan=methods,
+                                 options=AnalysisOptions(search=search), disabled=tuple(disabled),
+                                 cancellation_budget=cancellation_budget)
+    if "C02" in disabled:
+        result["axis_discovery"] = access.disabled_axes(AxisDiscoveryResult.model_validate(result["axis_discovery"])).wire()
+    views = result["views"]
+    view = views.get("C06") or views.get("C05") or (views.get("C07") or {}).get("drilldown")
+    public = dict(analysis=result, analysis_plan=result["plan"], axis_discovery=result["axis_discovery"],
+                  claims=result["claims"], trust_label=parent.assurance.trust_label, assurance=parent.assurance.wire(),
+                  parent_total=parent.parent_total, parent_operands=parent.parent_operands,
+                  displayed_rows=view["rows"] if view else parent.displayed_rows,
+                  hidden_net=view.get("hidden_net") if view else parent.hidden_net)
+    if "C08" in views:
+        public["search"] = {k: v for k, v in views["C08"].items() if k not in ("id", "comparison_id")}
+    if isinstance(target, CompositeExecutionResultV3):
+        leaves = [*target.hybrid_local_results.values(),
+                  *(child for child in target.child_results.values() if "queries" in child.replay_material)]
+        public.update(engine="composite", dag=access.public_dag(target.dag),
+                      aggregate_rows=sum(v.replay_material["aggregate_rows"] for v in leaves),
+                      watermark_closure=access.public_closure(target.watermark_closure),
+                      reused_child_aliases=target.reused_child_aliases)
+        if "reference" in results:
+            public["reference_watermark_closure"] = access.public_closure(results["reference"].watermark_closure)
+    else:
+        public.update(engine=target.replay_material["decision"]["engine"],
+                      aggregate_rows=target.replay_material["aggregate_rows"])
+    return public
+
+
+def _analysis_cost(results, reused):
+    reads = [q for side, result in results.items() if side not in reused for q in records.statements_of(result)]
+    return dict(queries=len(reads), rows=sum(q["rows"] for q in reads))
+
+
+def _analysis_intent(original, inputs, confirmed, run_id, force, anchor_id):
+    return digest([EDITION_V3, original, inputs, confirmed, run_id, force, anchor_id])
+
+
+async def _execute_analysis(s, p, rel, q, *, goal, key, plan_id, run_id, force_reference_engine,
+                            anchor, search, cancellation_budget, reuse_record_ids, discover):
+    original = q.wire()
+    goal = goal or _default_goal(q)
+    search = search or Search()
+    require(not discover or (goal.goal == "multi_dim_discover" and search.depth >= 2),
+            "joint_required", "发现需要联合维度分析目标和至少两层搜索。")
+    require(type(cancellation_budget) is int and 1 <= cancellation_budget <= 512,
+            "search_budget", "必须保留正负抵消探索额度。")
+    inputs = dict(goal=goal.wire(), search=search.wire(), cancellation_budget=cancellation_budget,
+                  reuse_record_ids=sorted(set(reuse_record_ids)), discover=discover)
+    intent = _analysis_intent(original, inputs, plan_id, run_id, force_reference_engine, anchor and anchor.id)
+    if prior := await actions.existing(s, p, "query_v2", key, intent):
+        return await records.present(s, p, prior, active_run=run_id)
+    preview = await _preview_analysis(s, p, rel, q, goal, reuse_record_ids,
+                                      force_reference_engine=force_reference_engine, anchor=anchor)
+    q, bundle = preview.request, preview.bundle
+    require(plan_id is None or plan_id == preview.public["plan_id"], "stale_plan",
+            "发布、输入、权限或快照发生变化，请重新预览。", status=409)
+    required = {"C01"}
+    if q.groups:
+        required.add("C02")
+    if q.reference_period:
+        required.add("C04")
+    if discover:
+        required.add("C08")
+    require(required <= {step.operation for step in preview.methods.selected_steps}
+            and all(step.groups == q.groups for step in preview.methods.selected_steps),
+            "plan_unavailable", "预算、授权或公共维度不满足本次执行，请查看规划的排除原因。")
+    if q.purpose == "restate":
+        check_enabled(rel, {"C10"})
+    reused = {side: {"id": r.id, "fingerprint": r.fingerprint} for side, r in preview.reused.items()}
+    parents = [anchor.id] if anchor else sorted({r.id for r in preview.reused.values()})
+    dependencies = list(bundle.resolved_releases.values()) if bundle else []
+    domain = preview.methods.actor_domain
+    budget = dict(queries=q.query_budget, timeout_s=q.timeout_s, plan_id=preview.public["plan_id"],
+                  full_results=True, reused=reused, grant_generation=preview.generation,
+                  dependency_heads={r.row.family: r.head.generation for r in preview.children.values()},
+                  **access.registration_budget([preview.release, *dependencies]),
+                  scope=digest([q.wire(), preview.vector, domain, preview.disabled, preview.methods.wire()]))
+    action = await actions.reserve(s, p, rel, kind="query_v2", purpose=q.purpose, key=key, intent=intent,
+                                   vector=preview.vector, budget=budget)
+    async with actions.dispatch(s, p, action) as work:
+        results = {}
+        for side in _sides(q):
+            await work.guard()
+            if side in reused:
+                source = preview.reused[side]
+                result = _decode_result(source.body["results"][side])
+            else:
+                remaining = q.query_budget - work.cost["queries"]
+                require(remaining > 0, "query_budget", "核验与计算超过查询预算。")
+                kwargs = dict(side=side, source_pins=_source_pins(preview.vector), meter=work, query_budget=remaining,
+                              force_reference_engine=force_reference_engine)
+                try:
+                    if bundle:
+                        result = await composite.execute_composite_request(s, p, bundle, q, **kwargs)
+                    else:
+                        result = await executor_v2.execute_request(s, p, preview.release.definition, q,
+                                                                   release_fingerprint=preview.release.fingerprint, **kwargs)
+                except Refusal as exc:
+                    exc.details = access.public_observation(exc.details)
+                    raise
+            require(_parent(result).replay_material["actor_domain"] == domain,
+                    "scope_changed", "执行期间来源或授权发生变化。", status=409)
+            results[side] = result
+        current = await authorize(s, p, q.release_id, purpose=q.purpose)
+        latest, children = await _metric_context(s, p, current, q)
+        require(latest == bundle and await _analysis_vector(s, p, current, latest, children) == preview.vector,
+                "binding_drift", "执行期间来源或依赖发布发生变化。", status=409)
+        for receipt in reused.values():
+            graph = await records.load(s, p, receipt["id"])
+            require(graph[receipt["id"]].fingerprint == receipt["fingerprint"]
+                    and not any(e["kind"] != "reviewed" for e in await records.notices(s, graph, p=p)),
+                    "reuse_changed", "复用的原件已失效。", status=409)
+        public = await asyncio.to_thread(_analyze_v3, preview.release, q, results, preview.disabled,
+                                         preview.methods, search, cancellation_budget)
+        require(not discover or "search" in public, "uncertified_joint", "缺少已核验的全量联合格，不能出具排名。")
+        body = dict(request=q.wire(), submitted=original, analysis_input=inputs, plan_id=preview.public["plan_id"],
+                    confirmed_plan=plan_id, force_reference_engine=force_reference_engine,
+                    disabled=preview.disabled, vector=preview.vector,
+                    results={side: result.wire() for side, result in results.items()}, **public)
+        if anchor:
+            body["origin"] = preview.public["origin"]
+        record = actions.seal(s, p, rel, action, kind="analysis_v2", body=body, parents=parents, run_id=run_id)
+        for dep in dependencies:
+            from .learn_registration import edge
+            edge(s, "release", dep.release_id, "record", record.id)
+        work.finish(record, **_analysis_cost(body["results"], reused))
+    return await records.present(s, p, record.id, active_run=run_id)
+
+
+async def _verify_analysis(s, p, row, rel, graph):
+    data = row.body
+    q = ExecutionRequestV2.model_validate(data["request"])
+    inputs = data["analysis_input"]
+    action = await s.get(TallyAction, row.action_id, populate_existing=True)
+    reused = action.reserved["reused"]
+    await actions.verify_execution(s, action, data["results"], _analysis_cost(data["results"], reused))
+    methods = AnalysisPlanV3.model_validate(data["analysis_plan"])
+    origin = data.get("origin")
+    anchor = graph[origin["original"]] if origin else None
+    parents = [anchor.id] if anchor else sorted({r["id"] for r in reused.values()})
+    require(row.release_id == q.release_id == action.release_id and row.purpose == q.purpose == action.purpose
+            and row.parents == parents and action.result_id == row.id and action.kind == "query_v2"
+            and action.reserved["plan_id"] == data["plan_id"] and action.reserved["full_results"]
+            and action.intent == _analysis_intent(data["submitted"], inputs, data["confirmed_plan"], row.run_id,
+                                                 data["force_reference_engine"], anchor and anchor.id)
+            and action.reserved["scope"] == digest([q.wire(), data["vector"], methods.actor_domain,
+                                                    data["disabled"], methods.wire()]),
+            "action_mismatch", "原始请求、权限或执行范围与提交事件不符。")
+    release = _wrapper(rel)
+    previous = await _previous(s, p, rel, q, historical=True, anchor=anchor)
+    require(origin == _restatement_origin(p, anchor, previous, release, q), "wrong_anchor", "封存的重述原件不符。")
+    bundle, _ = await _metric_context(s, p, rel, q, historical=True)
+    results = {}
+    for side, value in data["results"].items():
+        if side in reused:
+            source = graph[reused[side]["id"]]
+            require(source.id in inputs["reuse_record_ids"] and source.release_id == row.release_id
+                    and source.fingerprint == reused[side]["fingerprint"]
+                    and digest(source.body["results"][side]) == digest(value),
+                    "reuse_changed", "复用的观测与原件不符。")
+        result = _decode_result(value)
+        material = _parent(result).replay_material
+        require(material["source_pins"] == _source_pins(data["vector"]) and material["actor_domain"] == methods.actor_domain,
+                "scope_changed", "封存的输入或授权不符。")
+        if bundle:
+            require(result.dag == bundle, "release_mismatch", "复合执行依据与固定发布不一致。")
+            await asyncio.to_thread(composite.verify_composite_replay, result, q, side=side)
+        else:
+            await asyncio.to_thread(assurance.verify_replay_proofs, release.definition, q, result, side=side,
+                                    release_fingerprint=release.fingerprint)
+        results[side] = result
+    replay = await asyncio.to_thread(_analyze_v3, release, q, results, data["disabled"], methods,
+                                     Search.model_validate(inputs["search"]), inputs["cancellation_budget"])
+    require(digest(replay) == digest({key: data[key] for key in replay}), "analysis_mismatch",
+            "封存的分析、展示或闭合依据与回放不符。")
+    return dict(id=row.id, verified=True, scope="sealed_execution_results", edition=EDITION_V3,
+                trust_label=replay["trust_label"], checks=["committed_result_digest", *replay],
+                notices=await records.notices(s, graph, p=p))
+
+
 async def execute_v2(s: AsyncSession, p: Principal, q: ExecutionRequestV2, *, key: str,
                      plan_id: str | None = None, run_id: str | None = None,
-                     force_reference_engine: bool = False, anchor_id: str | None = None) -> Json:
+                     force_reference_engine: bool = False, anchor_id: str | None = None,
+                     goal: AnalysisGoal | None = None, search: Search | None = None,
+                     cancellation_budget: int = 1, reuse_record_ids=(), discover=False) -> Json:
     """One fenced action for the whole request, including proofs on both sides."""
     await validate_actor(s, p)
     rel = await authorize(s, p, q.release_id, purpose=q.purpose)
     anchor = (await records.load(s, p, anchor_id))[anchor_id] if anchor_id else None
+    if goal or discover or isinstance(rel.d, DefinitionGraph) and references(rel.d):
+        return await _execute_analysis(s, p, rel, q, goal=goal, key=key, plan_id=plan_id, run_id=run_id,
+                                       force_reference_engine=force_reference_engine, anchor=anchor, search=search,
+                                       cancellation_budget=cancellation_budget, reuse_record_ids=reuse_record_ids,
+                                       discover=discover)
+    require(not reuse_record_ids and not search and cancellation_budget == 1,
+            "goal_required", "复用观测与搜索选项需要指定分析目标。")
     parents = [anchor.id] if anchor else []
     intent = digest([q.wire(), plan_id, run_id, force_reference_engine, parents])
     if prior := await actions.existing(s, p, "query_v2", key, intent):
@@ -326,6 +682,8 @@ async def verify_v2(s: AsyncSession, p: Principal, record_id: str) -> Json:
     data = row.body
     actions.check_graph_method(data)
     try:
+        if data["method_manifest"]["edition"] == EDITION_V3:
+            return await _verify_analysis(s, p, row, rel, records_by_id)
         q = ExecutionRequestV2.model_validate(data["request"])
         results = {side: ExecutionResultV2.model_validate(value) for side, value in data["results"].items()}
         action = await s.get(TallyAction, row.action_id, populate_existing=True)
@@ -360,7 +718,7 @@ async def verify_v2(s: AsyncSession, p: Principal, record_id: str) -> Json:
                                          rel.row.manifest["trust_label"], data["method_manifest"]["edition"])
         require(digest(replay) == digest({key: data[key] for key in replay}),
                 "analysis_mismatch", "分析、保障标识、展示结果或声明与原件不符。")
-    except (KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError, OverflowError) as exc:
         raise Refusal("contract_drift", "原件缺少可验证的执行回执。") from exc
     return dict(id=row.id, verified=True, scope="sealed_execution_results", edition=replay["analysis"]["edition"],
                 trust_label=replay["trust_label"], checks=list(replay), notices=await records.notices(s, records_by_id, p=p))
