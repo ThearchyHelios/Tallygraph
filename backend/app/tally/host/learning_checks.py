@@ -17,6 +17,7 @@ from app.db.models import DataSource
 from ..contracts import Contract, Refusal, digest, number, require
 from ..editions import active
 from ..tse import calendar, qualified
+from ..tse.projection import ProbeBinding
 from ..tsm import predicates
 from ..tsm.binding import Calendar
 from ..tsm.knowledge import Test
@@ -542,25 +543,20 @@ def probe_key(state, method, name, args, tables):
     return key
 
 
-async def _bind_probe_clocks(s, link, columns, zone, day, known_at):
+async def _bind_probe_clocks(s, link, columns, zone, clocks):
     """Give the unwindowed probe reader the same native clocks as graph execution."""
-    native = {col: columns[col] for col in (day, known_at)
+    native = {col: columns[col] for col in clocks
               if col and predicates.storage(columns[col]) == "timestamp"}
     if not native:
-        return
+        return link
     source = await s.get(DataSource, link.source_id)
     require(source and source.kind in tally_readonly.SUPPORTED, "unknown_source", "来源已不可用。")
     dialect = tally_readonly.dialect(source)
     modes = {col: "instant" if calendar.native_instant(dialect, physical) else "local_time"
              for col, physical in native.items()}
-    link._calendar = Calendar(zone=zone)
-    if day in modes:
-        link.date_column = day
-    # A projection's first slot can itself be the knowledge timestamp.
-    if link.date_column in modes:
-        link.date_kind = modes[link.date_column]
-    if known_at in modes:
-        link.known_at, link.known_at_kind = known_at, modes[known_at]
+    bound = ProbeBinding(**link.wire(), clocks=modes)
+    bound._calendar = Calendar(zone=zone)
+    return bound
 
 
 def make_tools(s, p, state, turn) -> list[BaseTool]:
@@ -593,9 +589,13 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
         try:
             projection, summarize = prepare()
             links = {table: learning.projection(catalog[table], sorted(cols)) for table, cols in projection.items()}
-            for table, day, known_at in clocks:
-                await _bind_probe_clocks(s, links[table], catalog[table]["columns"],
-                                         state.get("zone") or Calendar().zone, day, known_at)
+            # A self-join reads the union of the roles' columns exactly once.
+            by_table = defaultdict(set)
+            for table, *names in clocks:
+                by_table[table].update(names)
+            for table, names in by_table.items():
+                links[table] = await _bind_probe_clocks(
+                    s, links[table], catalog[table]["columns"], state.get("zone") or Calendar().zone, names)
         except agent.Repair:
             record["status"] = "rejected"
             raise
@@ -721,7 +721,7 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
 
         return await run("check_relation_cardinality", spec.wire(), prepare, clocks=(
             (spec.table, spec.fact_day_col, spec.fact_known_at_col),
-            (spec.dimension_table, None, spec.known_at_col),
+            (spec.dimension_table, spec.known_at_col),
         ))
 
     @tool(args_schema=TemporalProbeSpec)

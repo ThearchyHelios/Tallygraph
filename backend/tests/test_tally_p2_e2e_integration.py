@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from sqlalchemy import select, update
 
 from app.core.crypto import encrypt
@@ -16,10 +17,14 @@ from app.data import introspect, table_versions, tally_readonly
 from app.db.base import new_id, utcnow
 from app.db.models import DataSource, SourceSnapshot, User
 from app.db.models_tally import TallyPin, TallyRecord, TallyRegistration
-from app.tally.contracts import Period, digest, number
-from app.tally.host import access, actions, governance, learn_registration, learning, learning_checks, service, trials
+from app.tally.contracts import Period, Refusal, digest, number
+from app.tally.host import (
+    access, actions, governance, learn_registration, learning, learning_checks, learning_turn, service, trials,
+)
 from app.tally.tse import assurance, executor_v2
 from app.tally.tse.planner_v2 import build_logical_plan
+from app.tally.tse.projection import ProbeBinding, verify_schema
+from app.tally.tsm.binding import Calendar
 from app.tally.tsm.knowledge import Proposal, semantic_projection
 from app.tally.tsm.rules import DefaultRuleCompiler
 from app.tally.v2_contracts import AlignNode, DisplaySpec, ExecutionRequestV2, ExecutionResultV2, TemporalProbeSpec
@@ -144,6 +149,74 @@ async def test_probe_binds_wall_clock_and_instant_to_study_zone(task, db):
             period=WINDOW.wire(), as_of="2026-01-03T04:00:00Z"))
         summary = result["summary"]
         assert summary["input_rows"] == summary["matched_rows"] == 1
+
+
+def test_probe_requires_exact_clock_coverage_and_an_unwindowed_read():
+    source = DataSource(id="src", kind="sqlite")
+    schema = {"tables": {"events": {"columns": [dict(name=c, type="DATETIME") for c in ("a", "z")]}}}
+
+    def check(clocks, windowed=False):
+        link = ProbeBinding(source_id=source.id, table="events", date_column="a",
+                            fields={"c0": "a", "c1": "z"}, clocks=clocks)
+        link._calendar = Calendar(zone="UTC")
+        return verify_schema(schema, source, link, windowed=windowed)
+
+    both = dict(a="local_time", z="local_time")
+    assert check(both)
+    for clocks, windowed, code in [(dict(a="local_time"), False, "clock_required"),
+                                   (dict(both, extra="instant"), False, "clock_required"),
+                                   (dict(both, z="instant"), False, "unsafe_cast"),
+                                   (both, True, "clock_required")]:
+        with pytest.raises(Refusal) as refused:
+            check(clocks, windowed)
+        assert refused.value.code == code
+
+
+@pytest.mark.parametrize(("fact_clock", "timed_day"), [("a_seen", False), ("m_seen", False), ("m_seen", True)])
+async def test_as_of_self_join_binds_both_clocks_in_one_metered_read(task, db, fact_clock, timed_day):
+    # Only a_seen sorts ahead of d and k. Both fact clocks carry the same
+    # local time, and the dimension sees the move before the fact does.
+    local = "TIMESTAMP WITHOUT TIME ZONE" if db.dialect == "postgres" else "DATETIME"
+    day, suffix = (local, " 09:00:00") if timed_day else ("DATE", "")
+    if db.dialect == "sqlite":
+        dimension, early, late = local, "'2026-01-03 11:00:00'", "'2026-01-03 12:00:00'"
+    else:
+        dimension, early, late = db.clock, db.stamp("2026-01-03 03:00:00"), db.stamp("2026-01-03 04:00:00")
+    await db.execute(
+        f"""CREATE TABLE {{returns}} (d {day}, k INTEGER, rev INTEGER,
+            a_seen {local}, m_seen {local}, z_seen {dimension})""",
+        f"""INSERT INTO {{returns}} VALUES
+            ('2026-01-01{suffix}',1,1,'2026-01-03 20:00:00','2026-01-03 20:00:00',{early}),
+            ('2026-01-02{suffix}',1,2,'2026-01-04 08:00:00','2026-01-04 08:00:00',{late})""",
+    )
+    sources = await register_tables(task.s, db, "returns")
+    body = learning.Begin(materials=MATERIAL, zone="Asia/Shanghai", sources=sources,
+                          share_values=True, consent=task.body.consent)
+    state = dict(tables=await learning.tables(task.s, sources, task.p), zone=body.zone, materials=body.materials)
+    turn = learning_turn.Turn(task.s, task.p, state, None, body, "begin")
+    await turn.reserve()
+    try:
+        tools = {t.name: t for t in learning_checks.make_tools(task.s, task.p, state, turn)}
+        args = dict(table="T1", dimension_table="T1", allow_self_join=True, role="peer",
+                    join_keys=[dict(fact_col="k", dim_col="k")], temporal_mode="as_of",
+                    fact_key_cols=["k"], fact_revision_mode="latest", fact_revision_col="rev",
+                    fact_known_at_col=fact_clock, known_at_col="z_seen")
+        for controls in (dict(fact_day_col="d", as_of=BEFORE), dict(fact_day_col="d", as_of=AFTER),
+                         dict(as_of=BEFORE)):
+            result = await tools["check_relation_cardinality"].ainvoke(args | controls)
+            summary = result["summary"]
+            if controls.get("fact_day_col") and controls["as_of"] == BEFORE:
+                assert summary["input_rows"] == summary["matched_rows"] == 1
+            else:
+                assert summary["diagnostic_mode"] == "raw_only" and summary["input_rows"] == 2
+                assert not summary["contrasts"] and not summary["matched_rows"] and not summary["unmatched_rows"]
+            query, = turn.usage["reads"][-1]["queries"]
+            receipt, = state["probes"][-1]["receipts"]
+            assert query["query_id"] == receipt["query_id"] and query["rows"] == receipt["row_count"] == 2
+        used = turn.resources["used"]
+        assert used["reads"] == used["queries"] == used["receipts"] == 3
+    finally:
+        await turn.abort(RuntimeError())
 
 
 async def learn_and_publish(task, db, wire, author, reader):
