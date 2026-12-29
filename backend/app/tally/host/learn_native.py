@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 
 from ..contracts import Refusal, digest, require
-from . import learn_output
+from . import learn_output, learn_tasks
 
 INVALID = "接入没有返回本步菜单内唯一、完整的函数调用。"
 CONSENT = "实际函数菜单、上下文或模型授权与本步不一致。"
 _META = {"retrieve", "profile", "check_identity", "check_distribution", "check_correspondence"}
+_TASK = {"retrieve": "metadata", "profile": "metadata", "check_identity": "relations",
+         "check_correspondence": "relations", "check_distribution": "fields",
+         "select_evidence": "evidence", "report_gap": "draft", "submit_proposal": "rules"}
 
 
 def _compact(value):
@@ -63,7 +67,15 @@ def _functions(stage, tools, allow_question):
         if name == "proposal":
             yield _function("submit_proposal", "提出可核对的完整候选，保留每种解释及其原文引用。", params)
         else:
-            yield _function(name, descriptions[name], params)
+            yield _function(name, learn_tasks.prompt(_TASK[name]) + descriptions[name], params)
+
+
+def _revision(task):
+    contract = learn_output.schema("independent", ())
+    properties = contract["properties"]["action"]["properties"]["proposal"]["properties"]
+    fields = {key: properties[key] for key in learn_tasks.FIELDS[task]}
+    return _function("revise_" + task, learn_tasks.PROMPTS[task] + "只重交本项。不修改其他已核对字段。",
+                     _closed(learn_output._object(**fields), contract["$defs"]))
 
 
 def _call(tool_calls):
@@ -128,8 +140,15 @@ class Menu:
                 and len(tools) == len({t.name for t in tools}), "consent", CONSENT)
         self.turn, self.stage, self.tools = turn, stage, tuple(tools)
         self.seen = set()
+        self.task = self.original = None
+
+    def focus(self, task, proposal):
+        require(self.stage in ("proposal", "amend") and task in learn_tasks.FIELDS, "consent", CONSENT)
+        self.task, self.original = task, deepcopy(proposal)
 
     def options(self):
+        if self.task:
+            return dict(tools=[_revision(self.task)], tool_choice="required", parallel_tool_calls=False)
         turn = self.turn
         left = turn.resources["remaining"]
         follow_up = min(turn.steps_left, left["steps"], left["seconds"]) > 0 and left["output_tokens"] >= 3200
@@ -185,10 +204,13 @@ class Menu:
             from jsonschema import Draft202012Validator
             if not Draft202012Validator(params).is_valid(args):
                 raise ValueError
-            if name == "submit_proposal":
+            if self.task or name == "submit_proposal":
                 obj = dict(args)
                 for key in ("axes", "types", "basis"):
-                    obj[key] = learn_output._mapping(obj[key])
+                    if key in obj:
+                        obj[key] = learn_output._mapping(obj[key])
+                if self.task:
+                    obj = {**self.original, **obj}
             elif name in ("report_gap", "select_evidence"):
                 obj = args
             else:
@@ -201,11 +223,16 @@ class Menu:
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
             raise Refusal("model_protocol_invalid", INVALID) from None
         state = self.turn.state
+        # A materialized observation can change a candidate's basis. It cannot make
+        # the same physical lookup fresh within the immutable authorized catalog.
+        observations = ([] if name in _META else
+                        [read["digest"] for read in self.turn.usage["reads"] if read.get("adopted")])
         key = digest([self.stage, self.turn.vector, self.turn.input_hash, self.turn.answers_hash,
-                      state.get("proposal"), state.get("trial"), name, obj])
+                      state.get("proposal"), state.get("trial"), observations, name, obj])
         repeated = key in self.seen
         self.seen.add(key)
         item.update(format_status="tool_checked", function=name, native_call=digest([uid, name, args]),
+                    task=self.task or ("independent" if self.stage == "independent" else _TASK[name]),
                     call_key=key, repeated=repeated)
         return message.model_copy(update={"content": _compact(obj), "additional_kwargs": {"repeated": repeated},
                                           "tool_calls": [] if self.stage == "independent" else message.tool_calls})

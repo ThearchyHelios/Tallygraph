@@ -1,0 +1,154 @@
+"""Narrow learning tasks tested through real SDK serialization and isolated unsigned studies."""
+import json
+
+import httpx2
+import pytest
+
+from app.tally.contracts import Refusal, digest
+from app.tally.host import learn_reextract, learn_tasks, learning, learning_turn
+from tests.test_tally_learning_runtime import task
+from tests.test_tally_p3_model_output import proposal
+from tests.test_tally_p3_native_tools import call, configured, menu, submit
+from tests.test_tally_p4_reextract import begin, isolated, opened
+from tests.test_tally_r4_guard_models import wire
+
+
+def tasks(state, usage):
+    run = state["learning_tasks"]
+    assert run["version"] == usage["learning_tasks"] == digest({k: v for k, v in run.items() if k != "version"})
+    assert run["action"] == usage["action"]
+    assert set(run["nodes"]) == set(learn_tasks.DEPENDENCIES)
+    for key, parents in learn_tasks.DEPENDENCIES.items():
+        node = run["nodes"][key]
+        assert node["parents"] == {p: run["nodes"][p]["fingerprint"] for p in parents}
+        assert node["runs"] >= 1 and node["output"]
+    return run["nodes"]
+
+
+async def test_one_packet_supplies_six_separately_bound_results_without_forcing_six_calls(configured, wire):
+    t = configured
+    wire.responses.extend([submit(t), submit(t)])
+    state, event, usage = await begin(t)
+    report = tasks(state, usage)
+    assert learn_reextract.verify(event, usage)
+    assert len(wire.requests) == 2 and all(n["runs"] == 1 for n in report.values())
+    assert [m["task"] for m in usage["models"]] == ["rules", "independent"]
+    assert state["learning_tasks"]["draft"]["options"][0]["positions"][:3] == ["goal", "fact", "fact.day"]
+    assert state["learning_tasks"]["draft"]["contrasts"]
+    assert "signed" not in state["mandate"]
+    assert "learning_tasks" not in wire.requests[-1].content.decode()
+
+
+def invalid(t, name):
+    obj = proposal(t)
+    if name == "relations":
+        obj["fact"]["keys"] = ["not_visible"]
+    elif name == "fields":
+        obj["axes"] = [{"key": "not_visible", "value": "axis"}]
+    elif name == "rules":
+        obj["variants"][0]["left"].update(field="seq")
+    else:
+        obj["grounding"]["claims"][0]["quote"] = "not_in_this_material"
+    return obj
+
+
+@pytest.mark.parametrize("name", ["relations", "fields", "rules", "draft"])
+async def test_only_the_failed_scope_can_be_replaced(configured, wire, name):
+    t = configured
+    args = {k: proposal(t)[k] for k in learn_tasks.FIELDS[name]}
+    wire.responses.extend([call("submit_proposal", invalid(t, name)), call("revise_" + name, args), submit(t)])
+    state, event, usage = await begin(t)
+    first, repair, independent = wire.requests
+    assert list(menu(first)) == ["submit_proposal"] and list(menu(independent)) == ["submit_proposal"]
+    patch = menu(repair)
+    assert list(patch) == ["revise_" + name]
+    assert set(patch["revise_" + name]["properties"]) == set(args)
+    assert "not_visible" not in independent.content.decode() and "revise_" not in independent.content.decode()
+    assert learn_reextract.verify(event, usage)
+    assert usage["models"][0]["repair_task"] == name and usage["models"][1]["correction"] is True
+    assert usage["models"][1]["task"] == name
+    assert state["resources"]["used"]["queries"] == 1
+    assert state["resources"]["used"]["model_dispatches"] == 3
+    nodes = tasks(state, usage)
+    assert {n: v["runs"] for n, v in nodes.items()} == {n: 2 if n == name else 1 for n in nodes}
+
+
+@pytest.mark.parametrize("change", ["different_task", "extra"])
+async def test_narrow_retry_cannot_change_verified_siblings(configured, wire, change):
+    t = configured
+    answer = call("revise_fields", dict(axes=[], types=[], name="other")) if change == "extra" else submit(t)
+    wire.responses.extend([call("submit_proposal", invalid(t, "fields")), answer, submit(t)])
+    with pytest.raises(Refusal) as caught:
+        await begin(t)
+    assert caught.value.code == "model_protocol_invalid" and len(wire.requests) == 2
+    action, = await learning_turn.actions(t.s, t.p)
+    assert not action["usage"]["reads"] and action["counts"]["model_adopted"] == 0
+
+
+async def test_catalog_changes_and_amended_links_invalidate_dependent_checks(configured, wire):
+    t = configured
+
+    async def choose(request):
+        options = json.loads(json.loads(request.content)["messages"][1]["content"])["menu"]
+        row = options["actions"][0]
+        return httpx2.Response(200, request=request, json=call("select_evidence",
+                              dict(action_id=row["action_id"], fingerprint=options["fingerprint"])))
+
+    wire.responses.extend([call("profile", dict(table="T1", columns=["seq"])), submit(t, roster=None),
+                           choose, submit(t), submit(t)])
+    state, event, usage = await begin(t, share_values=True)
+    assert learn_reextract.verify(event, usage)
+    nodes = tasks(state, usage)
+    assert {k: v["runs"] for k, v in nodes.items()} == {
+        "metadata": 2, "relations": 2, "fields": 2, "rules": 2, "evidence": 1, "draft": 1}
+    assert [m["task"] for m in usage["models"]] == ["metadata", "rules", "evidence", "rules", "independent"]
+    assert [r["kind"] for r in usage["reads"]] == ["probe", "probe", "trial"]
+
+
+@pytest.mark.parametrize(("kind", "task_name"), [("check_identity", "relations"), ("profile", "fields")])
+async def test_new_measured_evidence_limits_the_amendment_menu(configured, wire, kind, task_name):
+    t = configured
+
+    async def choose(request):
+        options = json.loads(json.loads(request.content)["messages"][1]["content"])["menu"]
+        row = next(item for item in options["actions"] if item["kind"] == kind)
+        return httpx2.Response(200, request=request, json=call("select_evidence",
+                              dict(action_id=row["action_id"], fingerprint=options["fingerprint"])))
+
+    first = proposal(t)
+    first["variants"][0]["population"] = dict(field="seq", op="eq", values=[1])
+    first["issues"] = [dict(slot="types", kind="fact", quote=t.body.materials, question="核实字段", impact="")]
+    patch = {key: first[key] for key in learn_tasks.FIELDS[task_name]}
+    wire.responses.extend([call("submit_proposal", first), choose, call("revise_" + task_name, patch), submit(t)])
+    state, event, usage = await begin(t, share_values=True, share_trial=True)
+    assert list(menu(wire.requests[2])) == ["revise_" + task_name]
+    assert usage["models"][2]["task"] == task_name and len(wire.requests) == 4
+    assert state["proposal"]["variants"][0]["population"] == [[first["variants"][0]["population"]]]
+    assert [r["kind"] for r in usage["reads"]] == ["trial", "probe"]
+    assert learn_reextract.verify(event, usage)
+    nodes = tasks(state, usage)
+    assert nodes["metadata"]["runs"] == (2 if kind == "profile" else 1)
+    assert nodes["relations"]["runs"] == nodes["fields"]["runs"] == nodes["rules"]["runs"] == 2
+    assert nodes["draft"]["status"] == "draft" and state["learning_tasks"]["draft"]["issues"] == 1
+
+
+async def test_new_answer_rebinds_rule_and_descendants_without_granting_new_authority(configured, wire):
+    t = configured
+    wire.responses.extend([submit(t), submit(t)])
+    prior, _, first = await begin(t)
+    before = tasks(prior, first)
+    uid = prior["learning_events"][0]["task_id"]
+    wire.responses.extend([submit(t), submit(t)])
+    answer = learning.Continue(revision=1, response="补充待核实的依据", answer_kind="correction",
+                               consent=t.body.consent)
+    result = await learning.respond(t.s, t.p, uid, answer)
+    assert not result["progress"]["can_submit"]
+    state, event, usage = await opened(t, result)
+    after = tasks(state, usage)
+    assert learn_reextract.verify(event, usage)
+    assert {k for k in before if before[k]["fingerprint"] != after[k]["fingerprint"]} == {
+        "rules", "evidence", "draft"}
+    assert prior["learning_tasks"]["version"] != state["learning_tasks"]["version"]
+    assert state["learning_tasks"]["draft"]["pending"] and "signed" not in state["mandate"]
+    assert "补充待核实的依据" not in wire.requests[-1].content.decode()
+    assert len(wire.requests) == 4

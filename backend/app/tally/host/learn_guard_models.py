@@ -100,12 +100,17 @@ class Binding:
         self.stage = self.contract = self.expected = self.returned = None
         self.native = None
 
-    def prepare(self, stage, prompt, tools=()):
+    def prepare(self, stage, prompt, tools=(), *, revision=None):
         """Only the host can select a stage and enumerate its permitted actions."""
         self.stage = stage
+        require(revision is None or (stage == "amend" and self.output["format"] == learn_output.TOOLS),
+                "consent", _CONSENT)
         if self.output["format"] == learn_output.TOOLS:
             from .learn_native import Menu
             self.native = Menu(self.turn, stage, tools)
+            if revision:
+                self.native.focus(*revision)
+                return prompt
             if stage in ("independent", "inquiry"):
                 return prompt
             return prompt + ("\n以当前原生函数菜单为准。每步调用一项，不写正文，也不单独返回 JSON。"

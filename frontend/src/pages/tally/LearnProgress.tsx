@@ -47,6 +47,7 @@ function usageText(action: Data) {
 
 function Resources({ data }: { data: Data }) {
   const used = data.used || {}
+  const metrics = used.step_metrics
   const missing = gaps(used)
   const rows = Object.keys(counters).filter(k =>
     used[k] != null || data.limits?.[k] != null || data.remaining?.[k] != null ||
@@ -61,6 +62,15 @@ function Resources({ data }: { data: Data }) {
       </tr>)}
     </Table>}
     {!!missing.length && <p className="tg-warn">{missing.join(' · ')}。已记录用量仅供核对。</p>}
+    {metrics?.counts && <div className="tg-stack">
+      <p>确认派发 {metrics.denominator} 步，纠错 {metrics.counts.correction} 步。
+        {typeof metrics.shares?.correction === 'number'
+          ? '纠错占比 ' + (100 * metrics.shares.correction).toFixed(1) + '%。' : '纠错占比暂不可算。'}</p>
+      <p>JSON 错误 {metrics.counts.json_syntax} 步 · 协议错误 {metrics.counts.protocol} 步 ·
+        来源绑定错误 {metrics.counts.source_binding} 步 · 主动取证 {metrics.counts.evidence} 步 ·
+        自动试算 {metrics.counts.automatic_trial} 步</p>
+      <small>同一步可能同时纠错、取证。另有 {metrics.dispatch_unknown} 步派发不明、{metrics.unclassified} 步无法分类。</small>
+    </div>}
   </>
 }
 
@@ -201,7 +211,33 @@ function Effort({ effort }: { effort?: Data | null }) {
       (decisionLabels[key] || '未知') + ' ' + count + ' 项').join(' · ')}</p>
       : <p>本版没有可分类的候选差异，无法判断需要多少项业务决定。</p>}
     {effort.retained > 0 && <p>本次试算保留 {effort.retained} 项未决问题。授权只适用于已确认的范围和期间。</p>}
+    {effort.review_items && <p>登记复核累计处理 {effort.review_items.paragraphs} 段材料、
+      {effort.review_items.differences} 处分歧、{effort.review_items.domain_reviews} 组取值。</p>}
     <p>仅统计已保存的操作。实际阅读时间和独立业务判断数需另行记录。</p>
+  </details>
+}
+
+const taskLabels: Record<string, string> = {
+  metadata: '目录与剖析', relations: '候选关联', fields: '字段语义',
+  rules: '规则候选', evidence: '取证', draft: '登记草案',
+}
+const checkLabels: Record<string, string> = {
+  not_run: '未执行', stale: '依据已变', rejected: '需修正', checked: '结构已核对',
+  observed: '有观测记录', unmeasured: '缺少实测', draft: '仅有草案',
+}
+
+function Tasks({ data }: { data?: Data }) {
+  if (!data?.nodes) return null
+  return <details className="tg-details">
+    <summary>最近一次学习的分项核对</summary>
+    <Table title="各项核对与重跑" headers={['任务', '最近状态', '核对次数']}>
+      {Object.entries(taskLabels).map(([id, label]) => {
+        const check = data.nodes[id]
+        return <tr key={id}><th scope="row">{label}</th>
+          <td>{checkLabels[check?.status] ?? '未知'}</td><td>{check?.runs ?? '—'}</td></tr>
+      })}
+    </Table>
+    <p>一次模型调用可以提供多项输入。每项独立核对，结果只反映当时的候选和证据。</p>
   </details>
 }
 
@@ -229,6 +265,7 @@ export function Progress({ item }: { item: Data }) {
         暂缓后保留待决事项，本次不会送审。</p>}
     </div>}
     <Effort effort={p?.effort} />
+    <Tasks data={item.learning_tasks} />
     {p && Object.entries({ open: '待确认', conflicts: '冲突', facts: '已知事实', actions: '本轮操作' })
       .map(([key, label]) => p[key]?.length > 0 && <details key={key} className="tg-details" open={key === 'conflicts'}>
         <summary>{label} · {p[key].length}</summary>

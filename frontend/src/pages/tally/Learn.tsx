@@ -21,6 +21,12 @@ export function ModelChoice({ providers, value, change, learning = false }: {
       <option value="">{providers.length ? '选择接入' : '请先在设置中启用真实模型'}</option>
       {providers.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model} · {p.host}</option>)}
     </select></Field>
+    {learning && selected?.learning_output && <p className="tg-note">
+      {selected.learning_output.status === 'unsupported' ? '输出协议与当前模型不匹配，请在模型接入设置中重新声明。' :
+        selected.learning_output.format === 'openai_tools_strict' ? '已声明严格原生工具调用。实际工具和参数会逐步核对。' :
+        selected.learning_output.format === 'json_schema' ? '已声明严格 JSON Schema。每次提交均须符合约束。' :
+        '此接入未声明严格输出能力。'}
+    </p>}
     {selected && <label className="tg-pick"><input type="checkbox" checked={!!value.approved}
       onChange={e => change({ ...value, approved: e.target.checked })} />
       {learning ? '我有权并同意将本次材料、历次回答、问题、已有规则和所选表的目录交给 ' + selected.host :
