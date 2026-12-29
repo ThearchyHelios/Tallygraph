@@ -635,8 +635,15 @@ class DefinitionGraph(Contract):
                 raise ValueError("已发布的纯标量定义必须绑定固定工作流 WorkflowBindingV2。")
             return self
 
+        has_metric_ref = any(f.op == "metric_ref" for f in self.formulas.values())
         if not self.facts or not self.operands:
-            raise ValueError("非标量定义必须至少包含 1 个 fact 与 1 个 operand。")
+            if not (has_metric_ref and not self.facts and not self.operands):
+                raise ValueError("非标量定义必须至少包含 1 个 fact 与 1 个 operand。")
+        if has_metric_ref and not self.facts:
+            if self.rule_layers:
+                raise ValueError("纯跨指标组合定义不得挂载局部 rule_layers，规则层须保留在子指标中。")
+            if self.binding.facts or self.binding.relations:
+                raise ValueError("纯跨指标组合定义不得包含未使用的物理事实或关系绑定。")
 
         # 1. Exact dict key == embedded id checks
         for fid, fact in self.facts.items():
