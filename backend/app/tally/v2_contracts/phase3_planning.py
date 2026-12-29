@@ -1226,6 +1226,52 @@ class CompositeExecutionResultV3(Contract):
                                 _record_exact_v(msig_k, pst_k["valid"], gv_ints)
                             _record_lb(fsig_k, pst_k["valid"], gv_ints)
 
+            # Cross-check identical (fsig, measure_term, missing) DISTINCT equality, same-term skip/zero DISTINCT
+            # reconciliation, and unequal extrema raising per-cell row floor to 2!
+            dist_by_msig_miss: dict[tuple[Any, str], tuple[Fraction, list[Fraction]]] = {}
+            dist_skip_by_msig: dict[Any, tuple[Fraction, list[Fraction]]] = {}
+            dist_zero_by_msig: dict[Any, tuple[Fraction, list[Fraction]]] = {}
+            extrema_by_msig_miss: dict[tuple[Any, str], list[tuple[Fraction, list[Fraction]]]] = {}
+            for oid_k, op_k in target_g.operands.items():
+                fsig_k = _operand_filter_sig(target_g, oid_k, rule_scheds)
+                msig_k = (*fsig_k, op_k.measure_term or "")
+                pv_k = parent_vals[oid_k]
+                gvs_k = [group_val_maps[i][oid_k] for i in range(len(parts))]
+                if op_k.op == "distinct" and op_k.measure_term:
+                    dkey = (msig_k, op_k.missing)
+                    if dkey in dist_by_msig_miss:
+                        prev_p, prev_g = dist_by_msig_miss[dkey]
+                        if exact(prev_p) != exact(pv_k) or any(
+                            exact(a) != exact(b) for a, b in zip(prev_g, gvs_k, strict=True)
+                        ):
+                            raise ValueError(f"{label} 同过滤同度量同缺失策略的 DISTINCT 操作数 {oid_k} 结果不一致。")
+                    else:
+                        dist_by_msig_miss[dkey] = (pv_k, gvs_k)
+                    if op_k.missing == "skip":
+                        dist_skip_by_msig[msig_k] = (pv_k, gvs_k)
+                    elif op_k.missing == "zero":
+                        dist_zero_by_msig[msig_k] = (pv_k, gvs_k)
+                elif op_k.op in {"min", "max", "avg", "latest"} and op_k.measure_term:
+                    extrema_by_msig_miss.setdefault((msig_k, op_k.missing), []).append((pv_k, gvs_k))
+            for msig_k, (zp, zg) in dist_zero_by_msig.items():
+                if msig_k in dist_skip_by_msig:
+                    sp, sg = dist_skip_by_msig[msig_k]
+                    if not (Fraction(0) <= zp - sp <= Fraction(1)):
+                        raise ValueError(f"{label} 同过滤同度量 DISTINCT(zero) 与 DISTINCT(skip) 父基数差超出 [0, 1]。")
+                    for idx_d, (zv, sv) in enumerate(zip(zg, sg, strict=True)):
+                        if not (Fraction(0) <= zv - sv <= Fraction(1)):
+                            raise ValueError(f"{label} 分组[{idx_d}] 同过滤同度量 DISTINCT(zero) 与 DISTINCT(skip) 基数差超出 [0, 1]。")
+            for (msig_k, _miss_k), ext_list in extrema_by_msig_miss.items():
+                if len(ext_list) < 2:
+                    continue
+                fsig_k = msig_k[:3]
+                p_vals_e = {exact(pv_e) for pv_e, _ in ext_list}
+                g_lbs_e = [
+                    2 if len({exact(gvs_e[i]) for _, gvs_e in ext_list}) >= 2 else 1
+                    for i in range(len(parts))
+                ]
+                _record_lb(fsig_k, 2 if len(p_vals_e) >= 2 else 1, g_lbs_e)
+
             # Derive exact denominators from sibling SUM + AVG pairs on the same (fsig, measure_term).
             for oid_k, op_k in target_g.operands.items():
                 if op_k.op != "avg" or not op_k.measure_term:
@@ -1551,121 +1597,268 @@ class CompositeExecutionResultV3(Contract):
                                     if has_exact_q
                                     else sum(group_q_lo[j] for j in range(len(parts)) if j not in set(unknown_indices))
                                 )
-                                # Constrain per-unknown-group literal/NULL feasibility using exact same-measure valid counts when available!
+                                # Constrain per-unknown-group literal/NULL modes using exact valid counts, sibling skip/zero DISTINCT,
+                                # and exact per-group subset-sum DP over unmatched literals L and matched NULLs M!
                                 _, ex_g_vs = exact_gv_by_msig.get(msig_cur, (None, [None] * len(parts)))
-                                must_lit = False
-                                must_null = False
-                                can_any_lit = False
-                                can_any_null = False
-                                known_l_lo = 0
-                                known_l_hi = 0
-                                known_l_hi_bounded = True
+                                sib_skip_pair = dist_skip_by_msig.get(msig_cur)
+                                sib_zero_pair = dist_zero_by_msig.get(msig_cur)
+                                # If both zero & skip DISTINCT exist on this exact (fsig, measure_term), parent diff constrains global null!
+                                req_global_lit: bool | None = None
+                                req_global_null: bool | None = None
+                                if sib_skip_pair is not None:
+                                    sp_parent, _ = sib_skip_pair
+                                    sp_delta = int(sp_parent) - len(active_keys)
+                                    if sp_delta not in (0, 1):
+                                        raise ValueError(
+                                            f"{label} 同过滤同度量 DISTINCT(skip) 父基数（{int(sp_parent)}）与可见非空去重数冲突。"
+                                        )
+                                    req_global_lit = sp_delta == 1
+                                    if sib_zero_pair is not None:
+                                        zp_parent, _ = sib_zero_pair
+                                        req_global_null = int(zp_parent - sp_parent) == 1
+
+                                non_u_q_upper = (
+                                    ex_p_q - u_q_lower
+                                    if has_exact_q
+                                    else sum(
+                                        group_q_hi[j] if group_q_hi[j] is not None else 0
+                                        for j in range(len(parts))
+                                        if j not in set(unknown_indices)
+                                    )
+                                )
+                                non_u_hi_bounded = has_exact_q or all(
+                                    group_q_hi[j] is not None
+                                    for j in range(len(parts))
+                                    if j not in set(unknown_indices)
+                                )
+                                # Per-group feasible (lit, null) modes with exact minimum (l_lo, m_lo) and upper q_hi!
+                                group_modes: list[list[tuple[bool, bool, int, int, int | None]]] = []
                                 for idx in unknown_indices:
                                     pv_i = int(part_vals[idx])
                                     gv_exact = ex_g_vs[idx]
                                     gq_lo_i = group_q_lo[idx]
                                     gq_hi_i = group_q_hi[idx]
-                                    if gv_exact is not None:
-                                        if gq_hi_i is not None and gv_exact > gq_hi_i:
-                                            raise ValueError(f"{label} 未知分组[{idx}] 同度量有效计数大于最大可能支持量。")
-                                        lit_i = gv_exact > 0
-                                        known_l_lo += gv_exact
-                                        known_l_hi += gv_exact
-                                        if op.missing == "zero":
-                                            null_i_req = pv_i - int(lit_i)
-                                            if null_i_req not in (0, 1):
-                                                raise ValueError(
-                                                    f"{label} 未知分组[{idx}] 去重基数（{pv_i}）与同度量精确有效计数（{gv_exact}）冲突。"
-                                                )
-                                            if null_i_req == 1 and gq_hi_i is not None and gv_exact >= gq_hi_i:
-                                                raise ValueError(
-                                                    f"{label} 未知分组[{idx}] 全部行均非空却声称包含缺失零值。"
-                                                )
-                                            if null_i_req == 0 and gv_exact < gq_lo_i:
-                                                raise ValueError(
-                                                    f"{label} 未知分组[{idx}] 存在缺失行却未计入缺失零值。"
-                                                )
-                                            must_lit = must_lit or lit_i
-                                            must_null = must_null or (null_i_req == 1)
-                                            can_any_lit = can_any_lit or lit_i
-                                            can_any_null = can_any_null or (null_i_req == 1)
-                                        else:
-                                            if pv_i != int(lit_i):
-                                                raise ValueError(
-                                                    f"{label} 未知分组[{idx}] 去重基数（{pv_i}）与同度量精确有效计数（{gv_exact}）冲突。"
-                                                )
-                                            must_lit = must_lit or lit_i
-                                            can_any_lit = can_any_lit or lit_i
-                                    else:
-                                        if pv_i == 2:
-                                            must_lit = True
-                                            must_null = True
-                                            can_any_lit = True
-                                            can_any_null = True
-                                            known_l_lo += 1
-                                            if gq_hi_i is not None:
-                                                known_l_hi += max(0, gq_hi_i - 1)
-                                            else:
-                                                known_l_hi_bounded = False
-                                        elif pv_i == 1:
-                                            can_any_lit = True
-                                            if op.missing == "zero":
-                                                can_any_null = True
-                                            else:
-                                                must_lit = True
-                                                known_l_lo += 1
-                                            if gq_hi_i is not None:
-                                                known_l_hi += gq_hi_i
-                                            else:
-                                                known_l_hi_bounded = False
+                                    skip_lit_i: bool | None = None
+                                    zero_null_i: bool | None = None
+                                    if sib_skip_pair is not None:
+                                        sv_i = int(sib_skip_pair[1][idx])
+                                        if sv_i not in (0, 1):
+                                            raise ValueError(f"{label} 未知分组[{idx}] 同度量 DISTINCT(skip) 基数非法。")
+                                        skip_lit_i = sv_i == 1
+                                        if sib_zero_pair is not None:
+                                            zv_i = int(sib_zero_pair[1][idx])
+                                            zero_null_i = (zv_i - sv_i) == 1
+                                    if gv_exact is not None and gq_hi_i is not None and gv_exact > gq_hi_i:
+                                        raise ValueError(f"{label} 未知分组[{idx}] 同度量有效计数大于最大可能支持量。")
+                                    modes_i: list[tuple[bool, bool, int, int, int | None]] = []
+                                    # Mode (False, False): empty qualified
+                                    if (
+                                        pv_i == 0
+                                        and gq_lo_i == 0
+                                        and gv_exact in (None, 0)
+                                        and skip_lit_i in (None, False)
+                                        and zero_null_i in (None, False)
+                                    ):
+                                        modes_i.append((False, False, 0, 0, 0))
+                                    # Mode (False, True): matched SQL NULL only
+                                    if (
+                                        ((op.missing == "zero" and pv_i == 1) or (op.missing == "skip" and pv_i == 0))
+                                        and gv_exact in (None, 0)
+                                        and skip_lit_i in (None, False)
+                                        and zero_null_i in (None, True)
+                                        and (gq_hi_i is None or gq_hi_i >= 1)
+                                    ):
+                                        m_lo = max(1, gq_lo_i)
+                                        if gq_hi_i is None or m_lo <= gq_hi_i:
+                                            modes_i.append((False, True, 0, m_lo, gq_hi_i))
+                                    # Mode (True, False): unmatched literal only
+                                    if (
+                                        pv_i == 1
+                                        and skip_lit_i in (None, True)
+                                        and zero_null_i in (None, False)
+                                        and (gq_hi_i is None or gq_hi_i >= 1)
+                                    ):
+                                        l_lo = gv_exact if gv_exact is not None else max(1, gq_lo_i)
+                                        l_hi = gv_exact if gv_exact is not None else gq_hi_i
+                                        if l_lo >= max(1, gq_lo_i) and (gq_hi_i is None or l_lo <= gq_hi_i) and (l_hi is None or l_lo <= l_hi):
+                                            modes_i.append((True, False, l_lo, 0, l_hi))
+                                    # Mode (True, True): BOTH literal and matched SQL NULL
+                                    if (
+                                        ((op.missing == "zero" and pv_i == 2) or (op.missing == "skip" and pv_i == 1))
+                                        and skip_lit_i in (None, True)
+                                        and zero_null_i in (None, True)
+                                        and (gq_hi_i is None or gq_hi_i >= 2)
+                                    ):
+                                        l_lo = gv_exact if gv_exact is not None else 1
+                                        l_hi = gv_exact if gv_exact is not None else (None if gq_hi_i is None else gq_hi_i - 1)
+                                        if l_lo >= 1 and (l_hi is None or l_lo <= l_hi):
+                                            m_lo = 1 if l_hi is None else max(1, gq_lo_i - l_hi)
+                                            if gq_hi_i is None or l_lo + m_lo <= gq_hi_i:
+                                                modes_i.append((True, True, l_lo, m_lo, gq_hi_i))
+                                    if not modes_i:
+                                        raise ValueError(
+                                            f"{label} 按度量键 {op.measure_term} 分组的未知分组[{idx}] 与同过滤条件兄弟证据冲突。"
+                                        )
+                                    group_modes.append(modes_i)
+
                                 feasible = False
                                 for has_lit in (False, True):
                                     for has_null in ((False, True) if op.missing == "zero" else (False,)):
                                         if int(has_lit) + int(has_null) != delta:
                                             continue
-                                        if must_lit and not has_lit:
+                                        if req_global_lit is not None and has_lit != req_global_lit:
                                             continue
-                                        if must_null and not has_null:
+                                        if req_global_null is not None and op.missing == "zero" and has_null != req_global_null:
                                             continue
-                                        if has_lit and not can_any_lit:
+                                        # Filter per-group modes allowed under this global (has_lit, has_null).
+                                        # Note: under missing="skip", NULL rows can still exist invisibly without changing delta!
+                                        allowed_per_g: list[list[tuple[bool, bool, int, int, int | None]]] = []
+                                        possible_g = True
+                                        for modes_i in group_modes:
+                                            filt_m = [
+                                                m
+                                                for m in modes_i
+                                                if (not m[0] or has_lit)
+                                                and (op.missing == "skip" or not m[1] or has_null)
+                                            ]
+                                            if not filt_m:
+                                                possible_g = False
+                                                break
+                                            allowed_per_g.append(filt_m)
+                                        if not possible_g:
                                             continue
-                                        if has_null and not can_any_null:
-                                            continue
-                                        if n_two > 0 and not (has_lit and has_null):
-                                            continue
-                                        if n_pos > 0 and not (has_lit or has_null):
-                                            continue
-                                        if n_pos == 0 and (has_lit or has_null):
-                                            continue
-                                        if has_lit and has_null and n_two == 0 and n_pos < 2:
-                                            continue
+                                        # Check join proofs via exact per-group DP over (saw_lit, saw_null) & literal sum L!
                                         ok_jp = True
-                                        for jp in edge_jps:
-                                            n_in, u_unm = jp.input_fact_rows, jp.unmatched_rows
-                                            lo_l = max(known_l_lo, q_lower - (n_in - u_unm))
-                                            hi_l = min(u_unm, u_sup_active if has_u_upper else u_unm)
-                                            if known_l_hi_bounded:
-                                                hi_l = min(hi_l, known_l_hi)
-                                            if lo_l > hi_l:
-                                                ok_jp = False
-                                                break
-                                            if not has_lit and lo_l > 0:
-                                                ok_jp = False
-                                                break
-                                            if has_lit and hi_l < max(1, n_two):
-                                                ok_jp = False
-                                                break
-                                            if op.missing == "zero":
-                                                if not has_null and u_q_lower > hi_l:
+                                        jp_targets = edge_jps if edge_jps else [None]
+                                        for jp in jp_targets:
+                                            if jp is None:
+                                                # Still check that saw_lit == has_lit and (for zero) saw_null == has_null is reachable.
+                                                flags = {(False, False)}
+                                                for filt_m in allowed_per_g:
+                                                    flags = {
+                                                        (fl or m[0], fn or m[1])
+                                                        for fl, fn in flags
+                                                        for m in filt_m
+                                                    }
+                                                if not any(
+                                                    fl == has_lit and (op.missing == "skip" or fn == has_null)
+                                                    for fl, fn in flags
+                                                ):
                                                     ok_jp = False
                                                     break
-                                                if has_null:
-                                                    if (n_in - u_unm) - non_u_q_lower < max(1, n_two):
-                                                        ok_jp = False
+                                                continue
+                                            n_in, u_unm = jp.input_fact_rows, jp.unmatched_rows
+                                            m_cap = (n_in - u_unm) - non_u_q_lower
+                                            if m_cap < 0:
+                                                ok_jp = False
+                                                break
+                                            q_u_req = max(0, q_lower - non_u_q_upper) if non_u_hi_bounded else 0
+                                            # Exact per-group DP: map (saw_lit, saw_null) -> dict[l_sum, min_m_sum]
+                                            # (or bitset when all modes have fixed l+m, and general Pareto pruning for small U!)
+                                            # Split fixed single-mode groups vs 2-mode ambiguous groups for O(1) bitset speed!
+                                            fixed_l = 0
+                                            fixed_m = 0
+                                            fixed_q_hi: int | None = 0
+                                            saw_l0 = False
+                                            saw_n0 = False
+                                            ambig: list[list[tuple[bool, bool, int, int, int | None]]] = []
+                                            for filt_m in allowed_per_g:
+                                                if len(filt_m) == 1:
+                                                    ml, mn, ll, mm, qh = filt_m[0]
+                                                    saw_l0 = saw_l0 or ml
+                                                    saw_n0 = saw_n0 or mn
+                                                    fixed_l += ll
+                                                    fixed_m += mm
+                                                    fixed_q_hi = None if (fixed_q_hi is None or qh is None) else fixed_q_hi + qh
+                                                else:
+                                                    ambig.append(filt_m)
+                                            if fixed_l > u_unm or fixed_m > m_cap:
+                                                ok_jp = False
+                                                break
+                                            rem_u = u_unm - fixed_l
+                                            rem_m = m_cap - fixed_m
+                                            if not ambig:
+                                                ok_one = (
+                                                    saw_l0 == has_lit
+                                                    and (op.missing == "skip" or saw_n0 == has_null)
+                                                    and (fixed_q_hi is None or fixed_q_hi >= q_u_req)
+                                                )
+                                                if not ok_one:
+                                                    ok_jp = False
+                                                    break
+                                                continue
+                                            # Check max reachable q_hi across ambig modes
+                                            max_ambig_q = 0
+                                            ambig_q_bounded = fixed_q_hi is not None
+                                            for filt_m in ambig:
+                                                if any(m[4] is None for m in filt_m):
+                                                    ambig_q_bounded = False
+                                                    break
+                                                max_ambig_q += max(m[4] for m in filt_m if m[4] is not None)
+                                            if ambig_q_bounded and fixed_q_hi is not None and fixed_q_hi + max_ambig_q < q_u_req:
+                                                ok_jp = False
+                                                break
+                                            # Every ambig group has 2 modes: (False, True, 0, w, ...) vs (True, False, w, 0, ...),
+                                            # OR under skip: (False, True, 0, m_lo) vs (True, False/True, l_lo, m_lo).
+                                            # Fast exact bitset DP if every ambig group has constant l+m == w_i and rem_u <= 50000!
+                                            const_sum = all(
+                                                len({m[2] + m[3] for m in filt_m}) == 1 for filt_m in ambig
+                                            )
+                                            if const_sum and rem_u <= 50_000:
+                                                tot_w = sum(filt_m[0][2] + filt_m[0][3] for filt_m in ambig)
+                                                lo_w = max(0, tot_w - rem_m)
+                                                if lo_w > rem_u:
+                                                    ok_jp = False
+                                                    break
+                                                mask = (1 << (rem_u + 1)) - 1
+                                                dp: dict[tuple[bool, bool], int] = {(saw_l0, saw_n0): 1}
+                                                for filt_m in ambig:
+                                                    ndp: dict[tuple[bool, bool], int] = {}
+                                                    for (fl, fn), bits in dp.items():
+                                                        for ml, mn, ll, _mm, _qh in filt_m:
+                                                            if ll > rem_u:
+                                                                continue
+                                                            shifted = (bits << ll) & mask
+                                                            if shifted:
+                                                                nk = (fl or ml, fn or mn)
+                                                                ndp[nk] = ndp.get(nk, 0) | shifted
+                                                    dp = ndp
+                                                    if not dp:
                                                         break
-                                                    if has_u_upper and lo_l > u_sup_active - max(1, n_two):
-                                                        ok_jp = False
+                                                valid_mask = mask ^ ((1 << lo_w) - 1) if lo_w > 0 else mask
+                                                if not any(
+                                                    fl == has_lit
+                                                    and (op.missing == "skip" or fn == has_null)
+                                                    and (bits & valid_mask) != 0
+                                                    for (fl, fn), bits in dp.items()
+                                                ):
+                                                    ok_jp = False
+                                                    break
+                                            else:
+                                                # General Pareto DP: (fl, fn) -> dict[l_sum, min_m_sum]
+                                                gdp: dict[tuple[bool, bool], dict[int, int]] = {(saw_l0, saw_n0): {0: 0}}
+                                                for filt_m in ambig:
+                                                    ngdp: dict[tuple[bool, bool], dict[int, int]] = {}
+                                                    for (fl, fn), lm_map in gdp.items():
+                                                        for cur_l, cur_m in lm_map.items():
+                                                            for ml, mn, ll, mm, _qh in filt_m:
+                                                                nl, nm = cur_l + ll, cur_m + mm
+                                                                if nl <= rem_u and nm <= rem_m:
+                                                                    nk = (fl or ml, fn or mn)
+                                                                    bucket = ngdp.setdefault(nk, {})
+                                                                    if nl not in bucket or nm < bucket[nl]:
+                                                                        bucket[nl] = nm
+                                                    gdp = ngdp
+                                                    if not gdp:
                                                         break
+                                                if not any(
+                                                    fl == has_lit
+                                                    and (op.missing == "skip" or fn == has_null)
+                                                    and bool(lm_map)
+                                                    for (fl, fn), lm_map in gdp.items()
+                                                ):
+                                                    ok_jp = False
+                                                    break
                                         if ok_jp:
                                             feasible = True
                                             break
