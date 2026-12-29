@@ -1,6 +1,7 @@
 """Real managed reads through the frozen V2 contracts, including exact differential checks."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import sqlite3
@@ -28,7 +29,7 @@ from app.tally.v2_contracts import (
     AggregateNode, AlignNode, DefinitionGraph, ExecutionRequestV2, FilterNode, NumericPolicy,
     PlanExecutor as PlanProtocol, PredicateExpr, TypedParam,
 )
-from tests.tally_sqlite_writer import spilled_control
+from tests.tally_sqlite_writer import crash_control, spilled_control
 
 FRIDAY = "2026-01-02"
 PERIOD = dict(start=FRIDAY, end="2026-01-03")
@@ -305,6 +306,129 @@ async def test_sqlite_descriptor_is_released_after_success_or_in_place_change(tm
 
 
 @pytest.mark.parametrize("journal", ["DELETE", "MEMORY"])
+@pytest.mark.parametrize("second_reader", ["live", "upload", "failed_hash"])
+async def test_overlapping_readers_retain_the_first_sqlite_lock(tmp_path, journal, second_reader):
+    sales = source(tmp_path, rows=[FACTS[0]])
+    with closing(sqlite3.connect(sales.database)) as db:
+        db.executescript("CREATE TABLE padding(data BLOB); UPDATE totals SET n=99 WHERE n=1;")
+    other = sales
+    if second_reader != "live":
+        sha = hashlib.sha256((tmp_path / "sales.db").read_bytes()).hexdigest()
+        other = table_versions.SourceView(id="upload", name="Upload", database=sales.database,
+                                         snapshot_id="snap", expected_sha256=sha if second_reader == "upload" else "0"*64)
+
+    async def read_again():
+        with pytest.raises(engine.SnapshotTampered) if second_reader == "failed_hash" else nullcontext():
+            async with tally_readonly.batch(other, 5) as second:
+                assert first.file_identity == second.file_identity
+                assert second.conn.info["tally_file"].fd == fd
+
+    async with tally_readonly.batch(sales, 10) as first:
+        fd = first.conn.info["tally_file"].fd
+        await asyncio.to_thread(asyncio.run, read_again())
+        # The first reader has touched only sqlite_master. The control page
+        # is still uncached when another process tries to spill the update.
+        with spilled_control(sales.database, journal, "UPDATE totals SET n=1 WHERE n=99"):
+            count = await first.conn.exec_driver_sql("SELECT n FROM totals WHERE d=?", (FRIDAY,))
+            assert count.scalar_one() == 99
+        assert os.path.samestat(os.fstat(fd), os.stat(sales.database))
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+async def test_raced_open_defers_duplicate_close_to_the_actual_inode(tmp_path, monkeypatch):
+    sales = source(tmp_path, rows=[FACTS[0]])
+    with closing(sqlite3.connect(sales.database)) as db:
+        db.executescript("CREATE TABLE padding(data BLOB); UPDATE totals SET n=99 WHERE n=1;")
+    other = tmp_path / "other.db"
+    other.touch()
+    extra = table_versions.SourceView(id="other", name="Other", database=str(other), origin="manual", immutable=False)
+    original = os.open
+    duplicates = []
+
+    def raced_open(path, flags, *args, **kwargs):
+        if path == str(other.resolve()):
+            assert flags & os.O_NOFOLLOW
+            fd = original(sales.database, flags, *args, **kwargs)
+            duplicates.append(fd)
+            return fd
+        return original(path, flags, *args, **kwargs)
+
+    async with tally_readonly.batch(sales, 10) as first:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", raced_open)
+            with pytest.raises(engine.SnapshotTampered):
+                async with tally_readonly.batch(extra, 5):
+                    pytest.fail("raced descriptor admitted")
+        duplicate, = duplicates
+        assert os.path.samestat(os.fstat(duplicate), os.stat(sales.database))
+        with spilled_control(sales.database, "MEMORY", "UPDATE totals SET n=1 WHERE n=99"):
+            count = await first.conn.exec_driver_sql("SELECT n FROM totals WHERE d=?", (FRIDAY,))
+            assert count.scalar_one() == 99
+    with pytest.raises(OSError):
+        os.fstat(duplicate)
+
+
+@pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm", ".hardlink"])
+@pytest.mark.parametrize("after_lock", [False, True])
+async def test_canonical_sidecars_and_link_count_checked_on_both_sides_of_lock(
+        tmp_path, monkeypatch, suffix, after_lock):
+    sales = source(tmp_path)
+    real = tmp_path / "sales.db"
+    alias = tmp_path / "link.db"
+    alias.symlink_to(real)
+    sales.database = str(alias)
+    extra = tmp_path / (real.name + suffix)
+    setup = tally_readonly._setup
+    acquired = []
+
+    def introduce():
+        if suffix == ".hardlink":
+            extra.hardlink_to(real)
+        else:
+            extra.touch()
+
+    async def observe_setup(*args):
+        await setup(*args)
+        acquired.append(True)
+        if after_lock:
+            introduce()
+
+    monkeypatch.setattr(tally_readonly, "_setup", observe_setup)
+    if not after_lock:
+        introduce()
+    with pytest.raises(engine.SnapshotTampered):
+        async with tally_readonly.batch(sales, 5):
+            pytest.fail("unsafe connection reached the reader")
+    assert bool(acquired) == after_lock
+
+
+async def test_crashed_writer_cannot_hide_a_hot_journal_at_a_hard_link(tmp_path):
+    sales = source(tmp_path, rows=[FACTS[0]])
+    writer = tmp_path / "sales.db"
+    with closing(sqlite3.connect(writer)) as db:
+        db.executescript("CREATE TABLE padding(data BLOB); UPDATE totals SET n=99 WHERE n=1;")
+    crash_control(writer, "UPDATE totals SET n=1 WHERE n=99")
+    with closing(sqlite3.connect(writer.as_uri() + "?mode=ro", uri=True)) as db:
+        with pytest.raises(sqlite3.OperationalError) as hot:
+            db.execute("SELECT n FROM totals")
+        assert hot.value.sqlite_errorcode == sqlite3.SQLITE_READONLY_ROLLBACK
+    with pytest.raises(Refusal) as direct:
+        await executor(sales).run(graph(), request())
+    assert direct.value.code == "snapshot_changed"
+    alias = tmp_path / "reader.db"
+    alias.hardlink_to(writer)
+    sales.database = str(alias)
+    assert not os.path.exists(str(alias) + "-journal")
+    with pytest.raises(Refusal) as hidden:
+        await executor(sales).run(graph(), request())
+    assert hidden.value.code == "snapshot_changed"
+    alias.unlink()
+    with closing(sqlite3.connect(writer)) as db:
+        assert db.execute("SELECT n FROM totals WHERE d=?", (FRIDAY,)).fetchone() == (99,)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "MEMORY"])
 async def test_live_descriptor_refuses_spilled_control_pages(tmp_path, journal):
     sales = source(tmp_path, rows=[FACTS[0]])
     writer = tmp_path / "sales.db"
@@ -323,7 +447,14 @@ async def test_live_descriptor_refuses_spilled_control_pages(tmp_path, journal):
             assert bypass.execute("SELECT n FROM totals WHERE d=?", (FRIDAY,)).fetchone() == (1,)
         with pytest.raises(Refusal) as locked:
             await ex.run(graph(), request(timeout_s=1))
-        assert locked.value.code in {"read_timeout", "read_unavailable"}
+        if journal == "DELETE":
+            assert locked.value.code == "snapshot_changed"
+        else:
+            assert locked.value.code in {"read_timeout", "read_unavailable"}
+    if journal == "DELETE":
+        alias.unlink()
+        sales.database = str(writer)
+        ex = executor(sales)
     with closing(sqlite3.connect(writer)) as db:
         assert db.execute("SELECT n FROM totals WHERE d=?", (FRIDAY,)).fetchone() == (99,)
     with pytest.raises(Refusal) as mismatch:
@@ -387,7 +518,7 @@ async def test_descriptor_reads_refuse_wal_header_and_uncheckpointed_control_cha
 async def test_dated_control_must_be_a_distinct_physical_relation_across_source_ids(tmp_path):
     sales = source(tmp_path, rows=[FACTS[0]])
     alias = tmp_path / "alias.db"
-    alias.hardlink_to(sales.database)
+    alias.symlink_to(sales.database)
     other = table_versions.SourceView(id="alias", name="Alias", origin="manual", database=str(alias),
                                       immutable=False)
     ex = executor(sales, other)

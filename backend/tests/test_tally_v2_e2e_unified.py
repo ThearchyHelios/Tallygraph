@@ -27,7 +27,7 @@ from app.tally.host import access, actions, governance, learn_registration, lear
 from app.tally.tse import database, executor_v2, reader
 from app.tally.v2_contracts import DefinitionGraph, DisplaySpec, ExecutionRequestV2
 from tests import test_tally_m1_registration as fixtures
-from tests.tally_sqlite_writer import spilled_control
+from tests.tally_sqlite_writer import crash_control, spilled_control
 
 
 BASE = Period(start="2026-01-01", end="2026-01-02")
@@ -438,7 +438,7 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
                 learn_registration.PacketRequest(revision=1, variant_index=0, period=BASE, batch=BATCH))
         assert collision.exception.code == "private_label"
 
-    async def sales_studies(self, *, daily=None):
+    async def sales_studies(self, *, daily=None, direct=False):
         fact, totals, alias = (settings.data_dir / f"{name}.sqlite" for name in ("fact", "totals", "alias"))
         for path in (fact, totals):
             with closing(sqlite3.connect(path)) as db, db:
@@ -451,7 +451,7 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
 
         def point_to(path):
             alias.unlink(missing_ok=True)
-            alias.hardlink_to(path)
+            alias.symlink_to(path)
 
         if daily:
             with closing(sqlite3.connect(fact)) as db, db:
@@ -461,8 +461,9 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
                 """)
             schema[daily] = schema["sales"]
         point_to(fact if daily else totals)
+        control = totals if direct else alias
         sources = [DataSource(id=new_id(), name=new_id(), kind="sqlite", readonly=True, origin="manual",
-                              database=str(path), schema_cache={"tables": schema}) for path in (fact, alias)]
+                              database=str(path), schema_cache={"tables": schema}) for path in (fact, control)]
         self.s.add_all(sources)
         await self.s.commit()
         choices = [learning.Source(source_id=sources[0].id, table="sales"),
@@ -554,7 +555,7 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
             assert alias.samefile(fact)
             opened.append((left.file_identity, right.file_identity))
             replacement = alias.with_suffix(".restore")
-            replacement.hardlink_to(totals)
+            replacement.symlink_to(totals)
             replacement.replace(alias)
             assert alias.samefile(totals) and not alias.samefile(fact)
             return await compare(left, lt, right, rt)
@@ -593,8 +594,11 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
                 await learn_registration.build_review_packet(self.s, self.actor, uid, request)
             with self.assertRaises(Refusal) as execute:
                 await service.execute_v2(self.s, self.actor, q, plan_id=plan["plan_id"], key=new_id())
-        assert review.exception.code in {"invalid_control", "read_timeout"}
-        assert execute.exception.code in {"read_unavailable", "read_timeout"}
+        if journal == "DELETE":
+            assert review.exception.code == execute.exception.code == "snapshot_changed"
+        else:
+            assert review.exception.code in {"invalid_control", "read_timeout"}
+            assert execute.exception.code in {"read_unavailable", "read_timeout"}
         assert not await self.s.scalar(select(TallyRecord.id).where(
             TallyRecord.kind == "analysis_v2", TallyRecord.release_id == q.release_id))
         with closing(sqlite3.connect(alias)) as db:
@@ -608,6 +612,69 @@ class UnifiedPipeline(unittest.IsolatedAsyncioTestCase):
 
     async def test_memory_journal_cannot_certify_an_uncommitted_control(self):
         await self.check_spilled_control("MEMORY")
+
+    async def test_overlapping_control_readers_never_certify_spilled_pages(self):
+        begin, request, _, totals, alias, _ = await self.sales_studies()
+        rel = await self.publish(await begin(), "L2")
+        q = ExecutionRequestV2(release_id=rel.row.id, period=BASE, timeout_s=2)
+        plan = await service.plan_v2(self.s, self.actor, q)
+        uid = (await begin())["id"]
+        control = await self.s.scalar(select(DataSource).where(DataSource.database == str(alias)))
+        with closing(sqlite3.connect(totals)) as db:
+            db.executescript("CREATE TABLE padding(data BLOB); UPDATE sales SET control_count=99;")
+        for journal in ("MEMORY", "DELETE"):
+            async with tally_readonly.batch(control, 10) as first:
+                async with tally_readonly.batch(control, 5) as second:
+                    assert first.file_identity == second.file_identity
+                with spilled_control(totals, journal, "UPDATE sales SET control_count=1"):
+                    with self.assertRaises(Refusal) as review:
+                        await learn_registration.build_review_packet(self.s, self.actor, uid, request)
+                    with self.assertRaises(Refusal) as execute:
+                        await service.execute_v2(self.s, self.actor, q, plan_id=plan["plan_id"], key=new_id())
+                    if journal == "DELETE":
+                        assert review.exception.code == execute.exception.code == "snapshot_changed"
+                    else:
+                        assert review.exception.code == "batch_mismatch"
+                        assert execute.exception.code == "control_mismatch"
+                    result = await first.conn.exec_driver_sql("SELECT control_count FROM sales")
+                    assert result.scalar_one() == 99
+        assert not await self.s.scalar(select(TallyRecord.id).where(
+            TallyRecord.kind == "analysis_v2", TallyRecord.release_id == q.release_id))
+
+    async def check_crashed_control(self, *, direct):
+        begin, request, _, totals, alias, _ = await self.sales_studies(direct=direct)
+        rel = await self.publish(await begin(), "L2")
+        q = ExecutionRequestV2(release_id=rel.row.id, period=BASE)
+        plan = await service.plan_v2(self.s, self.actor, q)
+        uid = (await begin())["id"]
+        packet = await learn_registration.build_review_packet(self.s, self.actor, uid, request)
+        with closing(sqlite3.connect(totals)) as db:
+            db.executescript("CREATE TABLE padding(data BLOB); UPDATE sales SET control_count=99;")
+        crash_control(totals, "UPDATE sales SET control_count=1")
+        if not direct:
+            alias.unlink()
+            alias.hardlink_to(totals)
+            assert not os.path.exists(str(alias) + "-journal")
+        with closing(sqlite3.connect(alias.as_uri() + "?mode=ro&immutable=1", uri=True)) as bypass:
+            assert bypass.execute("SELECT control_count FROM sales").fetchone() == (1,)
+        with self.assertRaises(Refusal) as review:
+            await learn_registration.build_review_packet(self.s, self.actor, uid, request)
+        with self.assertRaises(Refusal) as register:
+            await learn_registration.register_v2(self.s, self.actor, fixtures.packet_command(packet))
+        with self.assertRaises(Refusal) as execute:
+            await service.execute_v2(self.s, self.actor, q, plan_id=plan["plan_id"], key=new_id())
+        assert review.exception.code == register.exception.code == execute.exception.code == "snapshot_changed"
+        assert not await self.s.scalar(select(TallyRecord.id).where(
+            TallyRecord.kind == "analysis_v2", TallyRecord.release_id == q.release_id))
+        assert os.path.exists(str(totals) + "-journal")
+        with closing(sqlite3.connect(totals)) as db:
+            assert db.execute("SELECT control_count FROM sales").fetchone() == (99,)
+
+    async def test_crashed_control_refused_at_original_path(self):
+        await self.check_crashed_control(direct=True)
+
+    async def test_crashed_control_refused_through_hard_link(self):
+        await self.check_crashed_control(direct=False)
 
     async def test_sqlite_control_swap_inside_sqlite_connect_cannot_certify_the_fact(self):
         begin, request, fact, totals, alias, point_to = await self.sales_studies()
