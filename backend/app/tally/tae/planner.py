@@ -142,7 +142,8 @@ class DefaultGoalMethodPlanner:
         underlying = players == "underlying"
         factors = sorted(footprints[graph.output]) if underlying else (
             list(dict.fromkeys(k for k in top.inputs if footprints[k])) if top else [])
-        linked = [] if underlying else linked_player_groups(graph, bundle)
+        canonical_groups = linked_player_groups(graph, bundle)
+        linked = [] if underlying else canonical_groups
         product = (top and top.op == "multiply" and len(factors) == len(top.inputs)
                    and set(factors) == set(top.inputs) and not linked)
         preferred = goal.preferred_methods
@@ -255,7 +256,8 @@ class DefaultGoalMethodPlanner:
                 chosen.add(name)
                 plan.selected_steps.append(PlannedMethodStep(
                     step_id="step_" + name, method_id=name, operation=spec.operation, sides=sides, groups=groups,
-                    required=name not in ("member_drilldown", "rollup") or name in preferred,
+                    required=name not in ("member_drilldown", "rollup") or name in preferred
+                    or f"{spec.operation}.{name}" in preferred,
                     estimated_cost=cost, reused_observations=reuse if name in ("read", "grouped_read") else [],
                     required_proofs=spec.required_proofs,
                 ))
@@ -264,6 +266,7 @@ class DefaultGoalMethodPlanner:
                                                              code=exc.code, reason=exc.message))
         plan.complete = not plan.unexplored_branches
         plan.plan_id = digest([digest(graph.wire()), bundle.dependency_digest if bundle else None, players,
+                               [group.wire() for group in canonical_groups],
                                plan.model_dump(mode="json", exclude={"plan_id"})])
         return AnalysisPlanV3.model_validate(plan.wire())
 

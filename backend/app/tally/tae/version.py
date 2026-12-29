@@ -9,6 +9,7 @@ from ..contracts import Json, Period, Refusal, digest, exact, number, require
 from ..tsm.capabilities import restriction
 from ..tsm.evaluation import Model, delta_scale, delta_unit, dimensions
 from ..tsm.identity import executable_identity, version_domain
+from ..tsm.metrics import references
 from ..v2_contracts import (
     BiTemporalAttributionResult, BiTemporalEvidence, DefinitionGraph, ExecutionRequestV2,
     ExecutionResultV2, ReleaseWrapperV2,
@@ -18,6 +19,13 @@ from .requirements import _required_sources, execution_parent
 
 _AXES = {"restate": ("10", "11"), "ordered": ("00", "01", "11"),
          "symmetric": ("00", "01", "10", "11")}
+
+
+def _require_local_rules(releases: tuple[ReleaseWrapperV2, ReleaseWrapperV2]) -> None:
+    # Both C10 evidence formats carry only ExecutionResultV2. Even an unused
+    # rule axis cannot establish a referenced release's pins and child results.
+    require(not any(references(r.definition) for r in releases),
+            "unresolved_metric", "跨版重述缺少引用指标的固定发布与子执行证明。")
 
 
 def _observation(result: ExecutionResultV2) -> str:
@@ -60,6 +68,7 @@ class VersionEvidence:
 
 def allocate(model: Model, cells: Json, mode: str) -> Json:
     if isinstance(model, DefinitionGraph):
+        require(not references(model), "unresolved_metric", "跨版重述缺少引用指标的固定发布与子执行证明。")
         require(not model.scalar_only and not restriction(model, "C10"),
                 "not_approved", "跨版求值缺少可复核的操作数或授权。")
     require(mode in _AXES, "version_method", "未登记的跨版分配方法。")
@@ -91,6 +100,7 @@ def allocate_v2(before: ReleaseWrapperV2, after: ReleaseWrapperV2,
     versions = (before, after)
     require(all(isinstance(v, ReleaseWrapperV2) for v in versions) and before.release_id != after.release_id
             and before.fingerprint != after.fingerprint, "version_material", "请提供两个独立的发布身份和指纹。")
+    _require_local_rules(versions)
     require(all(not g.scalar_only and "restate" in g.binding.uses and not restriction(g, "C10")
                 for g in (before.definition, after.definition)), "not_approved", "两套口径均须具备跨版求值授权。")
     require(version_domain(before.definition) == version_domain(after.definition),
@@ -169,6 +179,7 @@ def restate_bitemporal(evidence: BiTemporalEvidence) -> BiTemporalAttributionRes
     UTC knowledge instant. Neither an endpoint label nor a plan ID defines an axis.
     """
     releases = evidence.original_release, evidence.current_release
+    _require_local_rules(releases)
     before, after = (r.definition for r in releases)
     instants = evidence.as_of_before, evidence.as_of_after
     mode = evidence.mode

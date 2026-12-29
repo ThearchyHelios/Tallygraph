@@ -7,7 +7,7 @@ from ..contracts import AnalysisOptions, Json, Period, Refusal, digest, exact, n
 from ..tsm.capabilities import dependencies
 from ..tsm.evaluation import Model, additive, checked_unit, dimensions, evaluate, measures, ratio_of
 from ..tsm.identity import execution_coordinates
-from ..tsm.metrics import references
+from ..tsm.metrics import references, verified_bundle
 from ..v2_contracts import (
     CompositeExecutionResultV3, DefinitionGraph, ExecutionRequestV2, ExecutionResultV2, FactAssuranceProof,
     ReleaseWrapperV2, local_fact_subgraph,
@@ -268,14 +268,7 @@ def _verify_support(graph: DefinitionGraph, result: ExecutionResultV2, parents: 
                 "membership_gap", "执行材料与回执的关联证明不一致。")
 
 
-def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2, *, side: str | None = None,
-                     request: ExecutionRequestV2 | None = None, release: ReleaseWrapperV2 | None = None,
-                     inputs: DefinitionGraph | None = None, _composite=False) -> Json:
-    checked_unit(graph)
-    if side is None:
-        side = result.replay_material.get("side")
-        require(side in ("reference", "target", "trial"), "different_scope", "执行回执缺少端点坐标。")
-    _verify_coordinates(graph, result.replay_material, request=request, side=side, release=release, inputs=inputs)
+def _verify_receipt(graph: DefinitionGraph, result: ExecutionResultV2, request: ExecutionRequestV2 | None) -> Period:
     receipt = result.assurance
     level = receipt.achieved_level
     require(receipt.numeric_mode == graph.numeric.mode, "numeric_policy", "回执数值精度与口径不同。")
@@ -293,6 +286,21 @@ def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2, *, side:
                  graph.assurance.allow_empty_days and receipt.allow_empty_days),
             "incomplete", "实收回执存在未获准的空日、缺日、缺键、多键或重键。")
     require(result.parent_total is not None, "no_value", "缺少独立父级原值。")
+    return period
+
+
+def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2, *, side: str | None = None,
+                     request: ExecutionRequestV2 | None = None, release: ReleaseWrapperV2 | None = None,
+                     inputs: DefinitionGraph | None = None, _composite=False) -> Json:
+    # Referenced totals may only enter via composite_endpoint's verified children.
+    require(not references(graph) and (inputs is None or not references(inputs)),
+            "unresolved_metric", "引用指标须提供完整的固定发布与子执行证明。")
+    checked_unit(graph)
+    if side is None:
+        side = result.replay_material.get("side")
+        require(side in ("reference", "target", "trial"), "different_scope", "执行回执缺少端点坐标。")
+    _verify_coordinates(graph, result.replay_material, request=request, side=side, release=release, inputs=inputs)
+    period = _verify_receipt(graph, result, request)
     parent = {"value": exact(number(result.parent_total))}
     if graph.scalar_only:
         require(not result.full_partitions and not result.parent_operands, "scalar_only", "固定标量没有分区或操作数。")
@@ -436,7 +444,7 @@ def composite_endpoint(graph: DefinitionGraph, result: CompositeExecutionResultV
         result = CompositeExecutionResultV3.model_validate(result.wire())
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
         raise Refusal("invalid_composite", "复合指标的依赖、来源、闭合水位或执行证明不一致。") from None
-    dag = result.dag
+    dag = verified_bundle(graph, result.dag)
     parent = dag.parent_release
     require(parent.definition == graph and (release is None or release == parent),
             "release_mismatch", "执行发布与复合指标身份不一致。")
@@ -464,9 +472,9 @@ def composite_endpoint(graph: DefinitionGraph, result: CompositeExecutionResultV
         res = result.parent_result if is_parent else result.child_results[rid]
         g, refs = rel.definition, references(rel.definition)
         require(not g.provenance.get("replay_only"), "not_approved", "引用指标仅获准历史回放。")
-        require(res.assurance.achieved_level >= request.requested_assurance,
-                "insufficient_assurance", "引用指标完整性未达到请求门槛。")
-        require(res.assurance.numeric_mode == g.numeric.mode, "numeric_policy", "引用指标数值精度与口径不同。")
+        _verify_receipt(g, res, request)
+        empty = set(res.assurance.verified_empty_days)
+        require(len(empty) == len(res.assurance.verified_empty_days), "incomplete", "完整性回执包含重复的空日。")
         if g.scalar_only:
             require(rid not in primitives, "player_mismatch", "跨指标基础量身份不唯一。")
             points[rid] = {"parent": {"value": res.parent_total}, "partition": {}, "cells": []}
@@ -488,6 +496,11 @@ def composite_endpoint(graph: DefinitionGraph, result: CompositeExecutionResultV
         if not refs:
             points[rid] = local
             continue
+        inputs = [result.child_results[child] for child in set(refs.values())]
+        if local:
+            inputs.append(result.hybrid_local_results[rid])
+        common_empty = set.intersection(*(set(item.assurance.verified_empty_days) for item in inputs))
+        require(empty == common_empty, "incomplete", "复合指标的空日与组成项的共同证明不符。")
         if "partition_digest" in res.replay_material:
             require(res.replay_material["partition_digest"] == digest(res.full_partitions),
                     "membership_gap", "复合指标完整分区与原始摘要不一致。")
@@ -508,6 +521,7 @@ def composite_endpoint(graph: DefinitionGraph, result: CompositeExecutionResultV
         receipt = res.assurance.wire()
         proof = {"plan_id": res.plan_id, "assurance": receipt, "parent_support": counts,
                  "full_partition": digest(res.full_partitions), "dependency_digest": dag.dependency_digest,
+                 "linked_groups_digest": digest([group.wire() for group in dag.linked_player_groups]),
                  "children": {k: digest(p["partition"]) for k, p in children.items()},
                  "local": digest(local["partition"]) if local else None,
                  "graph_fingerprint": digest(g.wire()), "domain": execution_domain(res), "side": side}

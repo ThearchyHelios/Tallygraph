@@ -7,11 +7,11 @@ from itertools import combinations
 from math import comb
 
 from ..contracts import Json, Refusal, Search, digest, exact, number, require
-from ..tsm.evaluation import Model, additive, delta_scale, evaluate, measures
+from ..tsm.evaluation import Model, additive, delta_scale, evaluate, measures, ratio_of
 from ..v2_contracts import (
-    CertifiedJointCell, DisplaySpec, MultiDimCandidate, MultiDimCoverage, MultiDimSearchResult,
+    CertifiedJointCell, DisplaySpec, MetricDagBundle, MultiDimCandidate, MultiDimCoverage, MultiDimSearchResult,
 )
-from .contributions import display_indices
+from .contributions import contributions, display_indices
 
 
 def _sum_indices(rows: list[Json], indices: set[int]) -> Fraction:
@@ -124,42 +124,32 @@ def search(model: Model, table: Json, options: Search, *, base: Json, target: Js
     return result
 
 
-def _certified_cells(table, base, target):
-    groups, rows = table["groups"], table["rows"]
-    require("display" not in table and table.get("scope", "global") == "global"
-            and table.get("check", "verified") == "verified",
-            "membership_gap", "排查只能使用未经展示筛选的全量贡献表。")
-    sides = []
-    for endpoint in base, target:
-        cells = {tuple(c["members"]): c for c in endpoint["cells"]}
-        require(len(cells) == len(endpoint["cells"]) and endpoint.get("groups", groups) == groups,
-                "different_grain", "排查端点的分组或成员身份不一致。")
-        sides.append(cells)
-    joint = sides[0].keys() | sides[1].keys()
-    require(len(rows) == len(joint) and {tuple(r["members"]) for r in rows} == joint,
-            "membership_gap", "联合格与两端完整成员集合不一致。")
-    certified = []
-    for row in rows:
-        key = tuple(row["members"])
-        require(len(key) == len(groups) and len(row.get("labels", key)) == len(groups),
-                "different_grain", "联合格成员粒度不一致。")
-        support = row.get("support")
-        require(isinstance(support, list) and len(support) == 2 and all(type(s) is int and s >= 0 for s in support),
-                "missing_support", "联合格缺少样本量证明。")
-        for side, cells in enumerate(sides):
-            expected = cells[key].get("support") if key in cells else 0
-            require(expected is None or expected == support[side], "missing_support", "联合格支持度与端点不一致。")
-        certified.append(CertifiedJointCell(members=list(key), support=support, net=exact(number(row["net"]))))
+def _certified_table(model, table, base, target, bundle):
+    """Rebuild each signed movement from the observed parents and joint cells.
+
+    Conservation alone cannot detect equal and opposite edits to individual nets.
+    The incoming table may only identify the same unmasked C05/C06 result.
+    """
+    require("display" not in table and table.get("scope") == "global"
+            and all(isinstance(ep, dict) and {"groups", "cells", "parent", "partition", "coverage"} <= ep.keys()
+                    for ep in (base, target)),
+            "membership_gap", "排查需要两个已核验端点及未经展示筛选的全量贡献表。")
+    ratio = bool(ratio_of(model, bundle=bundle))
+    require(ratio or additive(model, model.output, bundle=bundle), "no_basis", "缺少可核对的联合格贡献口径。")
+    certified = contributions(model, base, target, ratio=ratio, bundle=bundle)
+    require(certified == table, "membership_gap", "联合格与两端独立重算的完整贡献表不符。")
     return certified
 
 
 def search_v3(model: Model, table: Json, options: Search, *, base: Json, target: Json,
-              display: DisplaySpec | None = None, cancellation_budget: int = 1) -> MultiDimSearchResult:
+              display: DisplaySpec | None = None, cancellation_budget: int = 1,
+              bundle: MetricDagBundle | None = None) -> MultiDimSearchResult:
     """Project only certified cells. Prioritize offsetting marginals and their opposing children.
 
     Projection bounds are computed before spending a candidate visit. Only a
     whole bucket can be scored. No threshold on its signed sum prunes children.
     """
+    table = _certified_table(model, table, base, target, bundle)
     groups, rows, unit = table["groups"], table["rows"], table["unit"]
     require(2 <= len(groups) <= 16 and len(set(groups)) == len(groups) and options.depth >= 2,
             "joint_required", "联合搜索至少需要两个不同维度和两层搜索深度。")
@@ -169,21 +159,9 @@ def search_v3(model: Model, table: Json, options: Search, *, base: Json, target:
     require(sum(comb(len(groups), size) for size in range(1, depth + 1)) <= 512,
             "search_budget", "轴组合超过可逐项披露的上限，请缩小联合维度或深度。")
     projections = [axes for size in range(1, depth + 1) for axes in combinations(range(len(groups)), size)]
-    cells = _certified_cells(table, base, target)
+    cells = [CertifiedJointCell(members=row["members"], support=row["support"], net=row["net"]) for row in rows]
     nets = [number(c.net) for c in cells]
-    delta = sum(nets, Fraction())
-    require(all(number(table[k]) == delta for k in ("total", "delta") if k in table),
-            "not_conserved", "联合格未能还原全量贡献差额。")
-    if "partition" in base and "partition" in target:
-        require(table.get("partition") == [base["partition"], target["partition"]]
-                and table.get("parents") == [digest(base["parent"]), digest(target["parent"])],
-                "membership_gap", "联合格证明与两端完整分区不一致。")
-        coordinates = [{tuple(c["members"]): digest(c) for c in ep["cells"]} for ep in (base, target)]
-        require(all(row.get("coordinates") == [side.get(tuple(row["members"])) for side in coordinates]
-                    for row in rows), "membership_gap", "联合格与原始分区单元不一致。")
-    if "parent" in base and "parent" in target:
-        require(delta == (number(target["parent"]["value"]) - number(base["parent"]["value"])) * delta_scale(model),
-                "not_conserved", "联合格未能还原端点差额。")
+    delta = number(table["delta"])
 
     def buckets(axes, indices):
         by_key = {}
@@ -206,18 +184,15 @@ def search_v3(model: Model, table: Json, options: Search, *, base: Json, target:
                 if lost > 0 and max(support) >= options.support:
                     yield (-lost, -lost / bound, (axis,), key, indices)
 
-    # A bounded priority queue prevents many large, one-directional marginals
-    # from consuming every visit before any interaction is examined.
-    quota = min(cancellation_budget, options.limit, options.max_candidates)
-    reserved, refinements = {}, {}
-    for _, _, axes, key, indices in nsmallest(quota, marginals()):
-        reserved[axes, key] = len(reserved)
-        # Pick the second dimension that reveals most opposite movement.
+    def opposing_children(axes, indices):
+        # Drill through a cancelling level (e.g. a 3-D checkerboard) until
+        # a projection exposes both signs. Break ties by projection order.
         best, pair = Fraction(), []
-        for axis in range(len(groups)):
-            if axis in axes:
+        for child_axes in projections:
+            if len(child_axes) <= 1 or axes[0] not in child_axes:
                 continue
-            child_axes = tuple(sorted((*axes, axis)))
+            if pair and len(child_axes) > len(pair[0][0]):
+                break
             parts = []
             for child_key, subset in buckets(child_axes, indices).items():
                 net, _, support = score(subset)
@@ -229,9 +204,21 @@ def search_v3(model: Model, table: Json, options: Search, *, base: Json, target:
             if min(-low[0], high[0]) > best:
                 best = min(-low[0], high[0])
                 pair = [(child_axes, low[1]), (child_axes, high[1])]
-        for child in pair:
-            if len(refinements) < options.max_candidates - quota:
-                refinements.setdefault(child, len(refinements))
+        return pair
+
+    # Charge only real reservations. Secure both signs of a branch before
+    # spending any of the remaining visit or output slots on another marginal.
+    capacity = min(options.limit, options.max_candidates)
+    quota = min(cancellation_budget, capacity)
+    reserved, refinements = {}, {}
+    for _, _, axes, key, indices in nsmallest(quota, marginals()):
+        if len(reserved) + len(refinements) >= capacity:
+            break
+        reserved[axes, key] = len(reserved)
+        if len(reserved) + len(refinements) < capacity:
+            for child in opposing_children(axes, indices):
+                if len(reserved) + len(refinements) < capacity:
+                    refinements.setdefault(child, len(refinements))
 
     # Visit levels in order. At each level, reserve visits before assigning
     # the balance in descending safe-bound order. Partial axes stay searched.
@@ -241,12 +228,12 @@ def search_v3(model: Model, table: Json, options: Search, *, base: Json, target:
     pending = set(reserved) | set(refinements)
     for axes in projections:
         axis_names = [groups[i] for i in axes]
-        if visited == options.max_candidates:
+        priority = [key for a, key in pending if a == axes]
+        if not priority and visited + len(pending) == options.max_candidates:
             unvisited.append(axis_names)
             complete = False
             continue
         projection = buckets(axes, range(len(cells)))
-        priority = [key for a, key in pending if a == axes]
         priority.sort(key=lambda k: (reserved if len(axes) == 1 else refinements)[axes, k])
         for key in priority:
             pending.remove((axes, key))

@@ -7,7 +7,7 @@ from math import comb, prod
 
 from ..contracts import AnalysisOptions, Json, Refusal, digest, exact, number, require
 from ..tsm.evaluation import Model, delta_scale, evaluate, linear_nodes, measures, order
-from ..tsm.metrics import factor_dependencies, linked_player_groups as derive_groups, references
+from ..tsm.metrics import factor_dependencies, linked_player_groups as derive_groups, references, verified_bundle
 from ..v2_contracts import DefinitionGraph, LinkedPlayerGroup, MetricDagBundle
 from .contributions import ZERO, account, apply_display_mask, paired_cells, value, verify_cell
 
@@ -194,17 +194,18 @@ def _transitive_value(bundle: MetricDagBundle, values: dict[str, Fraction], cert
 def _atomic_shapley(blocks, base, target, evaluate_mask, work):
     n = len(blocks)
     require(0 < n <= 12 and (1 << n) * work <= 160000, "formula_budget", "精确联动替换超出求值预算。")
-    states = []
-    for mask in range(1 << n):
+    # Guard both endpoints before interpreting any failure as a mixed state.
+    first, last = evaluate_mask(set()), evaluate_mask(set().union(*blocks))
+    require((first, last) == (base, target), "player_mismatch", "替换集合无法还原原始端点。")
+    states = [first]
+    for mask in range(1, (1 << n) - 1):
         changed = {k for i, block in enumerate(blocks) if mask & (1 << i) for k in block}
         try:
             states.append(evaluate_mask(changed))
         except Refusal as exc:
-            if mask in (0, (1 << n) - 1):
-                raise
             raise Refusal("illegal_mixed_state", "联动替换后仍有非法混合状态，仅保留已核验端点。",
                           guard=exc.code, base=exact(base), target=exact(target)) from None
-    require((states[0], states[-1]) == (base, target), "player_mismatch", "替换集合无法还原原始端点。")
+    states.append(last)
     allocation = _allocation(n, states)
     require(sum(allocation, ZERO) == target - base, "not_conserved", "联动替换未还原已证差额。")
     wire = [exact(v) for v in states]
@@ -223,7 +224,20 @@ def linked_shapley(m: DefinitionGraph, names: list[str], b: dict[str, Fraction],
     even on the all-target coalition.
     """
     require(len(names) == len(set(names)), "player_mismatch", "替换因子不得重复。")
-    groups = derive_groups(m, None if underlying else bundle, players=names, explicit=linked_player_groups or ())
+    if bundle:
+        bundle = verified_bundle(m, bundle)
+    local = factor_dependencies(m, bundle)
+    refs = references(m)
+    require(not refs or bundle, "unresolved_metric", "缺少已核对的引用指标。")
+    required = set(names) | {m.output}
+    if not underlying:
+        required.update(m.operands)
+        required.update(refs)
+    covered = set(names) if underlying else set().union(*(local.get(k, ()) for k in names))
+    require(required <= b.keys() and required <= t.keys() and covered == local[m.output]
+            and (underlying or set(names) <= local.keys()),
+            "player_mismatch", "替换因子或端点基础量与公式不一致。")
+    groups = derive_groups(m, bundle, players=names, underlying=underlying, explicit=linked_player_groups or ())
     owners = {k: group for group in groups for k in group.member_nodes}
     blocks = []
     for key in names:
@@ -232,8 +246,6 @@ def linked_shapley(m: DefinitionGraph, names: list[str], b: dict[str, Fraction],
             blocks.append(block)
     # Direct replacement needs only verified child totals, whereas underlying
     # replacement replays each child in dependency order on its own primitives.
-    local = factor_dependencies(m, bundle)
-    refs = references(m)
     work = len(local)
     if underlying and bundle:
         work += sum(len(r.definition.topological_order()) for r in bundle.resolved_releases.values())
@@ -257,18 +269,9 @@ def linked_shapley(m: DefinitionGraph, names: list[str], b: dict[str, Fraction],
 def shapley(m: Model, names: list[str], b: dict[str, Fraction], t: dict[str, Fraction], *,
             underlying: bool, bundle: MetricDagBundle | None = None,
             linked_player_groups: list[LinkedPlayerGroup] | None = None) -> tuple[list[Fraction], Json]:
-    """Keep the original allocation for legal states, retry only justified atomic groups."""
+    """Definition graphs always replace through the guard-checked primitive graph."""
     if not isinstance(m, DefinitionGraph):
         return _shapley(m, names, b, t, underlying=underlying)
-    if not (linked_player_groups or bundle):
-        try:
-            return _shapley(m, names, b, t, underlying=underlying)
-        except Refusal as exc:
-            if exc.code in ("formula_budget", "player_mismatch", "missing_measure", "missing_metric"):
-                raise
-            if underlying or not derive_groups(m, players=names):
-                raise Refusal("illegal_mixed_state", "替换产生非法混合状态，仅保留已核验端点。",
-                              guard=exc.code, base=exact(b[m.output]), target=exact(t[m.output])) from None
     return linked_shapley(m, names, b, t, underlying=underlying, bundle=bundle,
                           linked_player_groups=linked_player_groups)
 
@@ -284,16 +287,14 @@ def formula_v3(m: DefinitionGraph, base: Json, target: Json, options: AnalysisOp
     names = (sorted(dependencies[m.output]) if underlying
              else list(dict.fromkeys(k for k in top.inputs if dependencies[k])))
     require(names, "no_players", "没有可替换的输入。")
-    groups = [] if underlying else derive_groups(m, bundle, players=names, explicit=linked_player_groups or ())
+    groups = derive_groups(m, bundle, players=names, underlying=underlying, explicit=linked_player_groups or ())
     method = method or options.method
     if method == "auto":
         method = "integral" if not underlying and top.op == "multiply" and len(names) == len(top.inputs) else "shapley"
         if groups:
             method = "linked_shapley"
-    if method in ("lmdi", "integral"):
-        require(not groups, "non_multilinear", "存在联动因子，不能作为独立乘积替换。")
-        return formula(m, base, target, options.model_copy(update={"method": method}))
-    require(method in ("shapley", "linked_shapley"), "method_ineligible", "未登记的公式替换方法。")
+    require(method in ("shapley", "linked_shapley", "integral", "lmdi"),
+            "method_ineligible", "未登记的公式替换方法。")
     sides = []
     for ep in base, target:
         verify_cell(m, ep["parent"], bundle=bundle)
@@ -305,9 +306,32 @@ def formula_v3(m: DefinitionGraph, base: Json, target: Json, options: AnalysisOp
         sides.append(state)
     b, t = sides
     certified = frozenset(k for ep in (base, target) for k in ep.get("certified_zeros", ())) if bundle else frozenset()
-    allocation, details = linked_shapley(m, names, b, t, underlying=underlying, bundle=bundle,
-                                         linked_player_groups=groups, certified_zeros=certified)
-    method = "linked_shapley" if details["linked_player_groups"] else "shapley"
+
+    def replacements():
+        return linked_shapley(m, names, b, t, underlying=underlying, bundle=bundle,
+                              linked_player_groups=groups, certified_zeros=certified)
+
+    error = ZERO
+    if method in ("integral", "lmdi"):
+        require(not groups and top.op == "multiply" and len(names) == len(top.inputs)
+                and set(names) == set(top.inputs), "non_multilinear", "乘积要求独立的直接因子各出现一次。")
+        before, after = ([side[k] for k in names] for side in sides)
+        require(prod(before) == b[m.output] and prod(after) == t[m.output], "product_mismatch", "乘积不能还原两端。")
+        details = {"replacement_groups": [[k] for k in names], "linked_player_groups": []}
+        if method == "integral":
+            allocation = product_integral(before, after)
+            if len(names) <= 8:
+                check, details = replacements()
+                require(check == allocation, "product_check", "多项式积分与逐项替换结果不一致。")
+        else:
+            allocation = lmdi(before, after)
+            details["precision"] = "decimal65"
+            error = (t[m.output] - b[m.output] - sum(allocation)) * delta_scale(m)
+            require(abs(error) <= Fraction(1, 10**50) * max(1, abs(t[m.output]), abs(b[m.output])),
+                    "numeric_residual", "对数平均法运算误差超出核验范围。")
+    else:
+        allocation, details = replacements()
+        method = "linked_shapley" if details["linked_player_groups"] else "shapley"
     owners = {k: group.group_id for group in groups for k in group.member_nodes}
     rows = []
     for block, amount in zip(details["replacement_groups"], allocation, strict=True):
@@ -320,6 +344,6 @@ def formula_v3(m: DefinitionGraph, base: Json, target: Json, options: AnalysisOp
             row = {"key": owners[key], "label": "联动替换", "member_nodes": block,
                    "base": {k: exact(b[k]) for k in block}, "target": {k: exact(t[k]) for k in block}}
         rows.append({**row, "net": exact(amount * delta_scale(m))})
-    table = account(m, base, target, rows, f"formula.{method}/1", bundle=bundle)
+    table = account(m, base, target, rows, f"formula.{method}/1", epsilon=error, bundle=bundle)
     return {**table, **details, "players": options.players, "positions": top.inputs, "order": order(m),
             "factor_dependencies": {k: sorted(v) for k, v in dependencies.items()}}

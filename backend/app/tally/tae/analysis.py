@@ -347,6 +347,21 @@ def _formula_view(graph, base, current, options, bundle, method, plan):
     return result
 
 
+def _verify_reuse(observations, points, material, request):
+    """A preview's reuse list is a request. Only a verified endpoint can discharge it."""
+    # _v3_points already established the common release, actor and pins.
+    for obs in observations or ():
+        point = points.get(obs.side)
+        period = request.period if obs.side == "target" else request.reference_period
+        require(point and point["id"] == obs.observation_id and point["groups"] == obs.groups
+                and all(p["id"] != obs.observation_id for side, p in points.items() if side != obs.side)
+                and point["partition"]["side"] == obs.side and period == obs.period and request.as_of == obs.as_of
+                and material["release_fingerprint"] == obs.release_fingerprint
+                and digest(material["source_pins"]) == obs.source_pins_digest
+                and material["actor_domain"] == obs.actor_domain,
+                "observation_mismatch", "复用观测的标识、端点或授权坐标与已核验原件不同。")
+
+
 def analyze_v3(
     graph: DefinitionGraph | ReleaseWrapperV2, request: ExecutionRequestV2,
     target: ExecutionResultV2 | CompositeExecutionResultV3,
@@ -384,6 +399,7 @@ def analyze_v3(
     if not plan and options.method != "auto" and goal.goal in ("locate_drivers", "formula_decompose"):
         preferences = list(dict.fromkeys([options.method, *goal.preferred_methods]))
         goal = goal.model_copy(update={"preferred_methods": preferences})
+    _verify_reuse(existing_observations, points, material, request)
     expected = plan_analysis(
         graph, goal, release_fingerprint=material["release_fingerprint"], actor_domain=material["actor_domain"],
         source_pins_digest=digest(material["source_pins"]), period=request.period,
@@ -398,10 +414,13 @@ def analyze_v3(
     specs = {s.method_id: s for s in MethodRegistry().list_methods()}
     claims, checks, missing, views, receipts = [], [], [], {}, {}
     comparison = table = None
+    # Retain explicit requirements even if the planner rejected the method.
+    drilldown_required = bool({"member_drilldown", "C07.member_drilldown"}.intersection(goal.preferred_methods))
     for step in plan.selected_steps:
         op = step.operation
         if step.method_id == "member_drilldown":
             # The parent and its optional drilldown share one view digest.
+            drilldown_required = step.required
             continue
         observed = {side: {"observation": p["id"], "parent": digest(p["parent"]),
                            "partition": digest(p["partition"]), "assurance": p["assurance"]}
@@ -451,7 +470,8 @@ def analyze_v3(
                         if op == "C08":
                             require(table, "no_basis", "缺少已核对的全量联合格。")
                             result = search_v3(graph, table, options.search, base=base, target=current,
-                                               display=options.display, cancellation_budget=cancellation_budget).wire()
+                                               display=options.display, cancellation_budget=cancellation_budget,
+                                               bundle=bundle).wire()
                         else:
                             full = contributions(graph, base, current, ratio=op == "C06", bundle=bundle)
                             require(full["delta"] == comparison["value"], "different_quantity", "贡献与比较量不一致。")
@@ -472,6 +492,15 @@ def analyze_v3(
             if step.required:
                 missing.append(op)
             checks.append(condition(op, exc.code, "violated", exc.message, stage="verify", limit="不得出具本项结论"))
+    if drilldown_required and "drilldown" not in views.get("C07", {}):
+        issue = views.get("C07", {}).get("drilldown_issue")
+        reason = next((r for r in plan.rejected_methods if r.method_id == "member_drilldown"), None)
+        if not issue:
+            issue = Refusal(reason.code if reason else "missing_prerequisite",
+                            reason.reason if reason else "未能核验所需的公式成员分解。").wire()
+        missing.append("member_drilldown")
+        checks.append(condition("C07", issue["code"], "violated", issue["message"], subject="member_drilldown",
+                                stage="verify", limit="不得出具成员分解结论"))
     requested = set(options.operations) | {"C01"}
     if goal.groups:
         requested.add("C02")

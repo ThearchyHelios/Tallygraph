@@ -4,6 +4,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import UTC, datetime, timedelta, timezone
 from fractions import Fraction
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -11,9 +12,12 @@ import pytest
 from app.tally.contracts import AnalysisOptions, Period, Refusal, Search, digest, exact, number
 from app.tally.tae.analysis import EDITION_V3, METHODS, analyze_v3
 from app.tally.tae.axes import DefaultAxisDiscoverer, discover_axes
-from app.tally.tae.formula import linked_shapley, shapley
+from app.tally.tae.contributions import contributions
+from app.tally.tae.formula import formula_v3, linked_shapley, shapley
 from app.tally.tae.planner import DefaultGoalMethodPlanner, MethodRegistry, plan_analysis
+from app.tally.tae.requirements import execution_endpoint, execution_parent
 from app.tally.tae.search import search_v3
+from app.tally.tae.version import allocate, allocate_v2, restate_bitemporal
 from app.tally.tse.executor_v2 import PlanExecutor
 from app.tally.tsm.evaluation import additive, checked_unit, evaluate, ratio_of
 from app.tally.tsm.glossary import GlossaryRenderer
@@ -24,7 +28,7 @@ from app.tally.v2_contracts import (
     CommonWatermarkClosure, CompositeExecutionResultV3, DefinitionGraph, DisplaySpec, EntityRelation,
     ExecutionRequestV2, ExecutionResultV2, FormulaNode, GlossaryTerm, GoalMethodPlanner, LinkedPlayerGroup,
     MetricDagBundle, MetricDagResolver, MetricDependencyPin, MetricRef, MultiDimSearchResult,
-    ObservationReuseRef, PhysicalBindingV2, PredicateExpr, PredicateLeaf, ReleaseWrapperV2,
+    ObservationReuseRef, PhysicalBindingV2, PredicateExpr, PredicateLeaf, ReleaseWrapperV2, local_fact_subgraph,
 )
 from tests.test_tally_p2_tsm_rules_tae import _aligned, _bitemporal, _multifact
 from tests.test_tally_v2_phase3_contracts import _leaf_release, _pure_composite
@@ -193,6 +197,51 @@ def test_direct_illegal_mixed_state_relinks_without_zero_fill_and_underlying_fai
     assert sum(allocation) == t[g.output] - b[g.output]
 
 
+def test_public_shapley_replaces_shared_ratio_players_together_even_when_mixes_are_legal():
+    graph = _multifact("product")
+    base = evaluate(graph, {"actual": Fraction(10), "plan": Fraction(12), "capacity": Fraction(20)})
+    target = evaluate(graph, {"actual": Fraction(30), "plan": Fraction(20), "capacity": Fraction(40)})
+    allocation, proof = shapley(graph, ["fill", "load"], base, target, underlying=False)
+    assert allocation == [Fraction(1, 4)]
+    assert proof["states"] == ["1/2", "3/4"]
+    assert proof["replacement_groups"] == [["fill", "load"]]
+    assert proof["linked_player_groups"][0]["shared_primitives"] == ["plan"]
+
+
+@pytest.mark.parametrize("side", ["base", "target"])
+def test_public_shapley_cannot_substitute_around_positive_domain_guard(side):
+    graph = flagship()
+    graph.operands["left"].domain = "positive"
+    good = evaluate(graph, {"left": Fraction(1), "right": Fraction(2)})
+    bad = {**good, "left": Fraction(-1), graph.output: Fraction(-1, 2)}
+    base, target = (bad, good) if side == "base" else (good, bad)
+    with pytest.raises(Refusal) as exc:
+        shapley(graph, ["left", "right"], base, target, underlying=False)
+    assert exc.value.code == "measure_domain"
+
+
+def test_underlying_formula_preserves_explicit_atomic_constraints():
+    graph = _guarded()
+
+    def point(actual, plan, capacity):
+        inputs = {"actual": Fraction(actual), "plan": Fraction(plan), "capacity": Fraction(capacity)}
+        state = {key: exact(v) for key, v in evaluate(graph, inputs).items()}
+        return {"parent": {"value": state[graph.output], "formula": state,
+                           "states": {k: {"value": state[k]} for k in inputs}}}
+
+    base, target = point(10, 5, 10), point(5, 2, 6)
+    options = AnalysisOptions(players="underlying", method="shapley")
+    with pytest.raises(Refusal) as exc:
+        formula_v3(graph, base, target, options)
+    assert exc.value.code == "illegal_mixed_state"
+    group = LinkedPlayerGroup(group_id="balance", member_nodes=["actual", "plan"], reason="共同约束")
+    view = formula_v3(graph, base, target, options, linked_player_groups=[group])
+    assert view["method"] == "formula.linked_shapley/1" and view["linked_player_groups"] == [group.wire()]
+    assert view["states"] == ["20", "50/3", "12", "10"]
+    assert [r["key"] for r in view["rows"]] == ["balance", "capacity"]
+    assert view["total"] == "-10"
+
+
 def _plan(graph, goal, **kwargs):
     coordinates = dict(release_fingerprint=digest(graph.wire()), actor_domain="ledger", period=DAY,
                        reference_period=DAY.previous() if goal.comparing else None,
@@ -251,6 +300,72 @@ def test_budget_disclosures_and_no_invented_reads(budget):
     assert not plan.complete and plan.unexplored_branches and all(s.strip() for s in plan.unexplored_branches)
     assert plan.explored_cost <= goal.max_query_cost and plan.explored_nodes <= goal.max_plan_nodes
     assert "C08" not in {s.operation for s in plan.selected_steps}
+
+
+def _observations(base, target):
+    observations = []
+    for result in (base, target):
+        material = result.replay_material
+        observations.append(ObservationReuseRef(
+            observation_id=result.plan_id, source_pins_digest=digest(material["source_pins"]),
+            **{k: material[k] for k in ("release_fingerprint", "side", "period", "actor_domain", "as_of", "groups")},
+        ))
+    return observations
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_verified_observation_ids_reduce_actual_cost_and_replay_exactly(count):
+    graph, query = flagship(), request()
+    base, target = pair(graph)
+    goal = AnalysisGoal(goal="compare", comparing=True, groups=query.groups, max_query_cost=1)
+    result = analyze_v3(graph, query, target, base, goal=goal,
+                        existing_observations=_observations(base, target)[:count])
+    plan = AnalysisPlanV3.model_validate(result["plan"])
+    if count:
+        assert result["status"] == "complete" and plan.explored_cost == 2 - count
+        assert result["comparison"]["value"] == "20"
+    else:
+        assert result["status"] == "partial" and not plan.complete and result["comparison"] is None
+    assert analyze_v3(graph, query, target, base, plan=plan) == result
+
+
+@pytest.mark.parametrize("forgery", ["ghost", "swap", "missing_endpoint", "actor_domain", "groups", "period",
+                                     "release_fingerprint", "source_pins_digest", "as_of", "side"])
+def test_observation_reuse_must_match_independent_endpoints_before_discounts(forgery):
+    graph, query = flagship(), request()
+    base, target = pair(graph)
+    goal = AnalysisGoal(goal="compare", comparing=True, groups=query.groups, max_query_cost=1)
+    obs = _observations(base, target)
+    if forgery == "ghost":
+        obs[0].observation_id, obs[1].observation_id = "ghost_a", "ghost_b"
+    elif forgery == "swap":
+        obs[0].observation_id, obs[1].observation_id = target.plan_id, base.plan_id
+    elif forgery == "missing_endpoint":
+        base = None
+    else:
+        setattr(obs[0], forgery, {"period": query.period, "as_of": INSTANT, "groups": [],
+                                  "side": "target"}.get(forgery, "x" * 32))
+    with pytest.raises(Refusal) as exc:
+        analyze_v3(graph, query, target, base, goal=goal, existing_observations=obs)
+    assert exc.value.code == "observation_mismatch"
+    if forgery in {"ghost", "swap", "missing_endpoint"}:
+        # Recompute a consistent preview, including its digest. Execution must
+        # still corroborate both read IDs without trusting the supplied plan.
+        preview = _plan(graph, goal, period=query.period, reference_period=query.reference_period,
+                        source_pins_digest=digest(target.replay_material["source_pins"]), as_of=None,
+                        existing_observations=obs)
+        with pytest.raises(Refusal) as exc:
+            analyze_v3(graph, query, target, base, plan=preview)
+        assert exc.value.code == "observation_mismatch"
+
+
+def test_reuse_rejects_an_id_ambiguous_across_endpoints_even_when_only_one_is_requested():
+    graph, query = flagship(), request()
+    base, target = pair(graph)
+    base.plan_id = target.plan_id
+    with pytest.raises(Refusal) as exc:
+        analyze_v3(graph, query, target, base, existing_observations=_observations(base, target)[:1])
+    assert exc.value.code == "observation_mismatch"
 
 
 def test_disallowed_grain_never_reused_on_an_independent_parent_read():
@@ -322,16 +437,32 @@ def test_axis_discovery_rejections_dedup_temporal_and_transitive_intersection():
 
 
 def _joint(data):
-    rows = [dict(members=[a, b], labels=[a, b], support=[3, 3], net=n) for a, b, n in data]
-    table = dict(groups=["region", "channel"], unit="CNY", rows=rows, scope="global", check="verified",
-                 total=exact(sum(number(r["net"]) for r in rows)))
-    endpoint = {"cells": [dict(members=r["members"], support=3) for r in rows]}
-    return table, endpoint
+    graph = _leaf_release("sales", "sales").definition
+    groups = ["region", "channel", "segment"][:len(data[0]) - 1]
+    for key in groups:
+        _dim(graph, key, key)
+    graph = DefinitionGraph.model_validate(graph.wire())
+    query = ExecutionRequestV2(release_id="sales", period=DAY, reference_period=DAY.previous(), groups=groups)
+
+    def point(side):
+        rows = []
+        for *members, net in data:
+            value = net if side == "target" else "0"
+            rows.append({"members": members, "groups": dict(zip(groups, members, strict=True)), "value": value,
+                         "operands": {"m1": value}, "support": {"f1": 3}})
+        total = exact(sum(number(r["value"]) for r in rows))
+        raw = _result(side, {"m1": total}, total, rows, graph=graph, query=query, side=side,
+                      source_pins={"src1": "snap_f1"}, parent_support={"f1": 3 * len(rows)})
+        return execution_endpoint(graph, raw, groups, request=query, side=side)
+
+    base, target = point("reference"), point("target")
+    return graph, contributions(graph, base, target, ratio=False), base, target
 
 
-def test_safe_bound_reserves_cancelling_children_under_tight_budget_and_preserves_whitespace():
-    table, ep = _joint([("A", "WEB", "1000"), (" E ", "WEB", "50"), (" E ", "STORE", "-50")])
-    result = search_v3(flagship(), table, Search(limit=3, max_candidates=3), base=ep, target=ep)
+@pytest.mark.parametrize("quota", [1, 3, 100])
+def test_safe_bound_reserves_cancelling_children_under_tight_budget_and_preserves_whitespace(quota):
+    g, table, b, t = _joint([("A", "WEB", "1000"), (" E ", "WEB", "50"), (" E ", "STORE", "-50")])
+    result = search_v3(g, table, Search(limit=3, max_candidates=3), base=b, target=t, cancellation_budget=quota)
     assert MultiDimSearchResult.model_validate(result.wire()) == result
     assert result.visited == result.eligible == 3 and result.marginal_cancellation_reserved == 1
     assert not result.complete and "已检查范围内" in result.scope_disclosure
@@ -340,32 +471,79 @@ def test_safe_bound_reserves_cancelling_children_under_tight_budget_and_preserve
     assert parent.predicate == {"region": " E "} and parent.labels == [" E "]
     assert (parent.global_net, parent.abs_upper_bound, parent.cancellation_ratio) == ("0", "100", "1")
     assert {c.global_net for c in result.candidates if len(c.predicate) == 2} == {"50", "-50"}
-    assert result.coverage.basis == "global" and result.coverage.covered == [1, 2]
+    assert result.coverage.basis == "global" and result.coverage.covered == [0, 1]
     assert result.coverage.union == "0" and result.coverage.uncovered == "1000"
 
 
 def test_global_search_mask_exact_ties_partial_axis_and_empty_support():
-    table, ep = _joint([("A", "W", "1/3"), ("B", "S", "1/3")])
-    all_rows = search_v3(flagship(), table, Search(), base=ep, target=ep)
-    limited = search_v3(flagship(), table, Search(limit=2), base=ep, target=ep)
+    g, table, b, t = _joint([("A", "W", "1/3"), ("B", "S", "1/3")])
+    all_rows = search_v3(g, table, Search(), base=b, target=t)
+    limited = search_v3(g, table, Search(limit=2), base=b, target=t)
     assert limited.complete and limited.cutoff_ties == 4 and limited.visited == 6
     assert all(c.rank == 1 for c in limited.candidates)
-    masked = search_v3(flagship(), table, Search(), base=ep, target=ep,
+    masked = search_v3(g, table, Search(), base=b, target=t,
                        display=DisplaySpec(filters=[dict(dimension="region", members=["A"])], limit=1))
     assert masked.search_scope == "global" and masked.certified_cells == all_rows.certified_cells
     assert masked.visited == masked.eligible == all_rows.visited
     assert masked.coverage.uncovered == masked.coverage.union == "1/3"
     assert masked.candidates[0] in all_rows.candidates
-    partial = search_v3(flagship(), table, Search(max_candidates=5), base=ep, target=ep)
+    partial = search_v3(g, table, Search(max_candidates=5), base=b, target=t)
     assert not partial.complete and not partial.unvisited_axes and partial.visited == 5
-    unsupported = search_v3(flagship(), table, Search(support=4), base=ep, target=ep)
+    unsupported = search_v3(g, table, Search(support=4), base=b, target=t)
     assert unsupported.unsupported == unsupported.visited == 6 and unsupported.coverage is None
     with pytest.raises(Refusal):
-        search_v3(flagship(), {**table, "display": {}}, Search(), base=ep, target=ep)
+        search_v3(g, {**table, "display": {}}, Search(), base=b, target=t)
     with pytest.raises(Refusal):
-        search_v3(flagship(), {**table, "rows": table["rows"][:1]}, Search(), base=ep, target=ep)
+        search_v3(g, {**table, "rows": table["rows"][:1]}, Search(), base=b, target=t)
     with pytest.raises(Refusal):
-        search_v3(flagship(), {**table, "total": "1"}, Search(), base=ep, target=ep)
+        search_v3(g, {**table, "total": "1"}, Search(), base=b, target=t)
+    with pytest.raises(Refusal):
+        search_v3(g, table, Search(), base={"cells": b["cells"]}, target={"cells": t["cells"]})
+
+
+@pytest.mark.parametrize("quota", [1, 3])
+def test_cancellation_reservation_refines_through_zero_pair_projections(quota):
+    data = [(*coords, "50" if coords.count("A") % 2 else "-50") for coords in product("AB", repeat=3)]
+    g, table, b, t = _joint(data)
+    result = search_v3(g, table, Search(depth=3, limit=3, max_candidates=3),
+                       base=b, target=t, cancellation_budget=quota)
+    assert result.visited == result.eligible == 3
+    assert result.marginal_cancellation_reserved == 1
+    assert not result.complete and "已检查范围内" in result.scope_disclosure
+    parent = next(c for c in result.candidates if c.reserved_for_cancellation)
+    assert (parent.global_net, parent.cancellation_ratio, parent.abs_upper_bound) == ("0", "1", "200")
+    children = [c for c in result.candidates if len(c.predicate) == 3]
+    assert {c.global_net for c in children} == {"50", "-50"}
+    assert all(parent.predicate.items() <= c.predicate.items() for c in children)
+    assert result.coverage.union == result.coverage.uncovered == "0"
+    assert len(result.searched_axes) == 2 and len(result.unvisited_axes) == 5
+
+
+@pytest.mark.parametrize("ratio", [True, False])
+@pytest.mark.parametrize("tamper", ["nets", "unit", "support", "endpoint"])
+def test_search_reconciles_each_movement_and_unit_independently_of_the_supplied_table(ratio, tamper):
+    if ratio:
+        graph, query = flagship(), request(groups=["region", "channel"])
+        base, target = (execution_endpoint(graph, result, query.groups, request=query)
+                        for result in pair(graph, groups=query.groups))
+        table = contributions(graph, base, target, ratio=True)
+    else:
+        graph, table, base, target = _joint([("E", "W", "10"), ("S", "W", "10")])
+    certified = search_v3(graph, table, Search(), base=base, target=target)
+    assert [cell.net for cell in certified.certified_cells] == ["10", "10"]
+    assert max(number(c.abs_upper_bound) for c in certified.candidates) == 20
+    if tamper == "nets":
+        table["rows"][0]["net"], table["rows"][1]["net"] = "1000010", "-999990"
+        assert sum(number(row["net"]) for row in table["rows"]) == number(table["total"])
+    elif tamper == "support":
+        table["rows"][0]["support"][0] += 1
+    elif tamper == "unit":
+        table["unit"] = "fabricated"
+    else:
+        target["cells"][0]["value"] = "0"
+    with pytest.raises(Refusal) as exc:
+        search_v3(graph, table, Search(), base=base, target=target)
+    assert exc.value.code == "membership_gap"
 
 
 def test_v3_replays_a_bound_plan_and_rejects_forged_coordinates_or_steps():
@@ -409,6 +587,24 @@ def test_shared_product_preserves_linked_parent_and_separate_member_view():
         "actual": "40/3", "plan": "0", "capacity": "0"}
 
 
+@pytest.mark.parametrize("required", [False, True])
+def test_failed_required_member_drilldown_is_partial_without_losing_the_parent(required):
+    graph, query = flagship(), request()
+    base, target = pair(graph)
+    target.full_partitions[0]["region"] = "NEW"
+    target.replay_material["partition_digest"] = digest(target.full_partitions)
+    goal = AnalysisGoal(goal="formula_decompose", comparing=True, groups=query.groups,
+                        preferred_methods=["member_drilldown"] if required else [])
+    result = analyze_v3(graph, query, target, base, goal=goal)
+    assert result["views"]["C07"]["total"] == result["comparison"]["value"] == "20"
+    assert result["views"]["C07"]["drilldown_issue"]["code"] == "unproved_absence"
+    assert "C07" in {c["kind"] for c in result["claims"]} and "C07" not in result["missing"]
+    assert result["status"] == ("partial" if required else "complete")
+    assert ("member_drilldown" in result["missing"]) == required
+    assert any(c["code"] == "unproved_absence" and c["subject"] == "member_drilldown"
+               for c in result["checks"]) == required
+
+
 def test_bitemporal_method_requires_approved_crossed_evidence():
     evidence = _bitemporal()
     for key in ("00", "01", "10", "11"):
@@ -424,13 +620,56 @@ def test_bitemporal_method_requires_approved_crossed_evidence():
     assert analyze_v3(current, q, evidence.cell_11, goal=goal)["missing"] == ["C10"]
 
 
-async def _sqlite_pair(tmp_path, *, nonadditive=False, misaligned=False, filtered=False):
+@pytest.mark.parametrize("axis", ["0", "1"])
+@pytest.mark.parametrize("unproved", ["0", "2000000"])
+def test_c10_rejects_unproved_child_totals_on_either_rule_axis(axis, unproved):
+    evidence = _bitemporal()
+    rel = evidence.original_release if axis == "0" else evidence.current_release
+    graph = rel.definition
+    graph.formulas["extra"] = _ref("extra", _leaf_release("extra", "adjustment", unit=graph.unit))
+    graph.formulas["adjusted"] = FormulaNode(node_id="adjusted", label="调整后", op="add", inputs=["amt", "extra"])
+    graph.output = "adjusted"
+    rel.fingerprint = digest(graph.wire())
+    for key in ("00", "01", "10", "11"):
+        cell = getattr(evidence, "cell_" + key)
+        cell.replay_material["groups"] = []
+        if key[0] == axis:
+            cell.replay_material.update(release_fingerprint=rel.fingerprint, graph_fingerprint=digest(graph.wire()))
+            cell.parent_operands["extra"] = unproved if key[1] == "1" else "0"
+            cell.parent_total = exact(number(cell.parent_total) + number(cell.parent_operands["extra"]))
+    evidence = BiTemporalEvidence.model_validate(evidence.wire())
+    with pytest.raises(Refusal) as exc:
+        execution_parent(graph, getattr(evidence, "cell_" + axis + "1"), release=rel)
+    assert exc.value.code == "unresolved_metric"
+    with pytest.raises(Refusal) as exc:
+        restate_bitemporal(evidence)
+    assert exc.value.code == "unresolved_metric"
+    with pytest.raises(Refusal) as exc:
+        allocate(graph, {"10": {"value": "0"}, "11": {"value": unproved}}, "restate")
+    assert exc.value.code == "unresolved_metric"
+    with pytest.raises(Refusal) as exc:
+        allocate_v2(evidence.original_release, evidence.current_release,
+                    {"10": evidence.cell_10, "11": evidence.cell_11}, "restate")
+    assert exc.value.code == "unresolved_metric"
+    if axis == "0":
+        current = evidence.current_release
+        query = ExecutionRequestV2(release_id=current.release_id, period=evidence.period, purpose="restate",
+                                   as_of=evidence.as_of_after,
+                                   scope_filters=evidence.cell_11.replay_material["scope_filters"])
+        result = analyze_v3(current, query, evidence.cell_11, version=evidence, goal=AnalysisGoal(goal="restate"))
+        assert result["status"] == "partial" and result["missing"] == ["C10"]
+        assert result["receipts"]["C10"]["issue"]["code"] == "unresolved_metric"
+        assert "C10" not in result["views"]
+
+
+async def _sqlite_pair(tmp_path, *, nonadditive=False, misaligned=False, filtered=False, shape="rate"):
+    hybrid = shape == "hybrid"
     database = tmp_path / "sales.sqlite"
     with sqlite3.connect(database) as db:
         db.execute("CREATE TABLE tbl1 (d DATE, eid TEXT, region TEXT, amt INTEGER, cost INTEGER, wm TEXT)")
         db.executemany("INSERT INTO tbl1 VALUES (?,?,?,?,?, '2026-02-01T00:00:00Z')", [
             ("2026-01-01", "1", "east", 60, 30), ("2026-01-01", "2", "west", 40, 30),
-            ("2026-01-02", "3", "east", 90, 50), ("2026-01-02", "4", "west", 60, 25),
+            ("2026-01-02", "3", "east", 90, 50), ("2026-01-02", "4", "west", 60, 45 if hybrid else 25),
         ])
     db.close()
     src = SimpleNamespace(id="src1", name="live", kind="sqlite", enabled=True, readonly=True, origin="manual",
@@ -445,19 +684,38 @@ async def _sqlite_pair(tmp_path, *, nonadditive=False, misaligned=False, filtere
     cost.definition.binding.facts["f1"].term_columns["amt"] = "cost"
     if nonadditive:
         cost.definition.operands["m1"].op = "max"
-    if filtered:
+    if filtered or hybrid:
         cost.definition.operands["m1"].domain = "positive"
         cost.definition.operands["m1"].where = PredicateExpr(
             op="leaf", leaf=PredicateLeaf(term_id="amt", op="gt", values=["30"]))
     rev, cost = _wrap(rev.definition, "r"), _wrap(cost.definition, "c")
     parent = _pure_composite(rev, cost)
+    if shape == "triple":
+        graph = parent.definition
+        graph.formulas["profit"] = FormulaNode(node_id="profit", label="双倍收入", op="add", inputs=["rev", "rev"])
+        graph.formulas["rate"] = FormulaNode(node_id="rate", label="合计", op="add", inputs=["profit", "rev", "cost"])
+        parent = _wrap(graph, parent.release_id)
+    if hybrid:
+        graph = cost.definition.model_copy(deep=True)
+        graph.unit = ""
+        graph.formulas = {"rev": _ref("rev", rev),
+                          "out": FormulaNode(node_id="out", label="乘积", op="multiply", inputs=["m1", "rev"])}
+        graph.output = "out"
+        parent = _wrap(graph, "hybrid")
     dag = resolve_dag(parent, _map(rev, cost))
     q = ExecutionRequestV2(release_id=parent.release_id, period=DAY, reference_period=DAY.previous(), groups=["region"])
     wm = datetime(2026, 2, 1, tzinfo=UTC)
 
+    def parent_value(r, c):
+        if hybrid:
+            return exact(r * c)
+        if shape == "triple":
+            return exact(3 * r + c)
+        return exact((r - c) / r)
+
     async def side_result(side, period):
-        children, pins = {}, []
-        for key, rel in (("rev", rev), ("cost", cost)):
+        children, pins, locals_by_rid = {}, [], {}
+        for key, rel in ({"rev": rev} if hybrid else {"rev": rev, "cost": cost}).items():
             child_q = q.model_copy(update={"release_id": rel.release_id})
             child = await executor.run(rel.definition, child_q, release_fingerprint=rel.fingerprint, side=side)
             children[rel.release_id] = child
@@ -469,25 +727,35 @@ async def _sqlite_pair(tmp_path, *, nonadditive=False, misaligned=False, filtere
             ))
         closure = CommonWatermarkClosure(parent_release_id=parent.release_id, parent_fingerprint=parent.fingerprint,
                                          period=period, dependencies=pins, common_watermark=wm, minimum_achieved_level="L2")
-        revenue, expense = (number(children[rid].parent_total) for rid in ("r", "c"))
+        if hybrid:
+            local = local_fact_subgraph(parent.definition)
+            expense_result = await executor.run(local, q, release_fingerprint=digest(local.wire()), side=side)
+            locals_by_rid[parent.release_id] = expense_result
+        else:
+            expense_result = children["c"]
+        revenue, expense = number(children["r"].parent_total), number(expense_result.parent_total)
         partitions = {rid: {row["groups"]["region"]: row["value"] for row in child.full_partitions}
-                      for rid, child in children.items()}
+                      for rid, child in (("r", children["r"]), ("c", expense_result))}
         rows = []
         for region in sorted(partitions["r"].keys() & partitions["c"].keys()):
             r, c = partitions["r"][region], partitions["c"][region]
-            rows.append({"members": [region], "groups": {"region": region}, "operands": {},
-                         "metric_ref_values": {"rev": r, "cost": c}, "support": {"r:f1": 1, "c:f1": 1},
-                         "value": exact((number(r) - number(c)) / number(r))})
+            rows.append({"members": [region], "groups": {"region": region}, "operands": {"m1": c} if hybrid else {},
+                         "metric_ref_values": {"rev": r} if hybrid else {"rev": r, "cost": c},
+                         "support": {"r:f1": 1, ("f1" if hybrid else "c:f1"): 1},
+                         "value": parent_value(number(r), number(c))})
         parent_result = ExecutionResultV2(
-            plan_id="composite_" + side, parent_total=exact((revenue - expense) / revenue), full_partitions=rows,
-            assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2",
-                                       trust_label="L2 closed", control_digest=digest(closure.wire())),
+            plan_id="composite_" + side, parent_total=parent_value(revenue, expense), full_partitions=rows,
+            parent_operands=expense_result.parent_operands if hybrid else {},
+            assurance=expense_result.assurance if hybrid else AssuranceReceipt(
+                requested_level="L2", achieved_level="L2", trust_label="L2 closed", control_digest=digest(closure.wire())),
             replay_material={**execution_coordinates(parent.definition, q, side), "actor_domain": executor.actor_domain,
                              "release_fingerprint": parent.fingerprint, "source_pins": executor.source_pins,
-                             "metric_ref_values": {"rev": exact(revenue), "cost": exact(expense)},
+                             "metric_ref_values": ({"rev": exact(revenue)} if hybrid else
+                                                   {"rev": exact(revenue), "cost": exact(expense)}),
                              "partition_digest": digest(rows), "partition_complete": not misaligned},
         )
         return CompositeExecutionResultV3(dag=dag, parent_result=parent_result, child_results=children,
+                                           hybrid_local_results=locals_by_rid,
                                            watermark_closure=closure)
 
     return parent, q, await side_result("target", DAY), await side_result("reference", DAY.previous())
@@ -525,6 +793,12 @@ async def test_composite_drilldown_refusal_preserves_verified_parent(tmp_path, p
     assert "drilldown" not in view and view["drilldown_issue"]["code"] == (
         "nonadditive_input" if problem == "nonadditive" else "unaligned_members")
     assert "C07" in {c["kind"] for c in result["claims"]} and "C07" not in result["missing"]
+    required = AnalysisGoal(goal="formula_decompose", comparing=True, groups=query.groups,
+                            preferred_methods=["C07.member_drilldown"])
+    report = analyze_v3(release, query, t, b, goal=required)
+    assert report["status"] == "partial" and report["missing"] == [*result["missing"], "member_drilldown"]
+    assert report["views"]["C07"]["total"] == view["total"]
+    assert report["views"]["C07"]["drilldown_issue"] == view["drilldown_issue"]
 
 
 async def test_positive_row_domain_respects_a_verified_empty_filtered_aggregate(tmp_path):
@@ -537,3 +811,128 @@ async def test_positive_row_domain_respects_a_verified_empty_filtered_aggregate(
     view = result["views"]["C07"]
     assert view["total"] == view["drilldown"]["total"] == "-1/3"
     assert view["states"][0] == "1" and view["states"][-1] == "2/3"
+
+
+
+async def test_hybrid_integral_uses_the_same_certified_filtered_zero_as_guarded_shapley(tmp_path):
+    release, q, t, b = await _sqlite_pair(tmp_path, shape="hybrid")
+    assert b.parent_result.parent_operands == {"m1": "0"} and t.parent_result.parent_operands == {"m1": "95"}
+    views = []
+    for method in ("integral", "shapley"):
+        result = analyze_v3(release, q, t, b, options=AnalysisOptions(operations=["C07"], method=method))
+        view = result["views"]["C07"]
+        assert view["method"] == f"formula.{method}/1"
+        assert view["total"] == view["drilldown"]["total"] == result["comparison"]["value"] == "14250"
+        assert view["states"][0] == "0" and view["states"][-1] == "14250"
+        views.append(view)
+    assert views[0]["rows"] == views[1]["rows"]
+    assert views[0]["states_hash"] == views[1]["states_hash"]
+    graph = release.definition
+    base, target = (execution_endpoint(graph, res, q.groups, request=q) for res in (b, t))
+    assert base["certified_zeros"] == ["m1"]
+    with pytest.raises(Refusal) as exc:
+        formula_v3(graph, base, target, AnalysisOptions(method="lmdi"), bundle=t.dag)
+    assert exc.value.code == "lmdi_domain"
+    base["parent"]["states"]["m1"].pop("certified_zero")
+    with pytest.raises(Refusal) as exc:
+        formula_v3(graph, base, target, AnalysisOptions(method="integral"), bundle=t.dag)
+    assert exc.value.code == "measure_domain"
+    base["parent"]["states"]["m1"]["certified_zero"] = True
+    base["parent"]["states"]["m1"]["value"] = "-1"
+    with pytest.raises(Refusal) as exc:
+        formula_v3(graph, base, target, AnalysisOptions(method="integral"), bundle=t.dag)
+    assert exc.value.code == "measure_domain"
+
+
+async def test_mutable_group_annotations_cannot_reallocate_under_the_same_dag_or_replay_plan(tmp_path):
+    release, q, target, base = await _sqlite_pair(tmp_path, shape="triple")
+    graph = release.definition
+    goal = AnalysisGoal(goal="formula_decompose", comparing=True, groups=q.groups)
+    result = analyze_v3(release, q, target, base, goal=goal)
+    plan = AnalysisPlanV3.model_validate(result["plan"])
+    canonical = linked_player_groups(graph, target.dag)
+    assert canonical[0].member_nodes == ["profit", "rev"]
+    assert [r["net"] for r in result["views"]["C07"]["rows"]] == ["150", "15"]
+    proof = execution_endpoint(graph, target, q.groups, request=q)["partition"]
+    groups = [g.wire() for g in canonical]
+    assert proof["linked_groups_digest"] == digest(groups)
+    assert plan.plan_id == digest([digest(graph.wire()), target.dag.dependency_digest, "direct", groups,
+                                   plan.model_dump(mode="json", exclude={"plan_id"})])
+    for edit in ("append", "remove", "rename"):
+        t, b = target.model_copy(deep=True), base.model_copy(deep=True)
+        for endpoint in (t, b):
+            group = endpoint.dag.linked_player_groups[0]
+            if edit == "append":
+                group.member_nodes.append("cost")
+            elif edit == "remove":
+                endpoint.dag.linked_player_groups.clear()
+            else:
+                group.group_id = "forged"
+            assert MetricDagBundle.model_validate(endpoint.dag.wire()).dependency_digest == target.dag.dependency_digest
+            assert linked_player_groups(graph, endpoint.dag) == canonical
+        with pytest.raises(Refusal) as exc:
+            analyze_v3(release, q, t, b, plan=plan)
+        assert exc.value.code == "player_mismatch"
+        with pytest.raises(Refusal) as exc:
+            _plan(graph, goal, bundle=t.dag)
+        assert exc.value.code == "player_mismatch"
+    assert analyze_v3(release, q, target, base, plan=plan) == result
+
+
+@pytest.mark.parametrize("change", [
+    {"missing_days": [DAY.start]}, {"missing_keys_count": 1}, {"extra_keys_count": 1}, {"duplicate_keys_count": 1},
+    {"verified_empty_days": [DAY.end]}, {"verified_empty_days": [DAY.start], "allow_empty_days": False},
+    {"verified_empty_days": [DAY.start]}, {"verified_empty_days": [DAY.start, DAY.start]},
+])
+async def test_pure_composite_parent_receipt_must_prove_complete_coverage(tmp_path, change):
+    release, q, target, base = await _sqlite_pair(tmp_path)
+    target.parent_result.assurance = target.parent_result.assurance.model_copy(update=change)
+    target = CompositeExecutionResultV3.model_validate(target.wire())
+    with pytest.raises(Refusal) as exc:
+        analyze_v3(release, q, target, base, options=AnalysisOptions(operations=["C06", "C07"]))
+    assert exc.value.code == "incomplete"
+
+
+
+async def test_nested_pure_child_receipt_is_checked_even_when_root_and_fact_receipts_are_valid(tmp_path):
+    child, q, target, _ = await _sqlite_pair(tmp_path)
+    root = _combine("wrapper", child)
+    query = q.model_copy(update={"release_id": root.release_id})
+    dag = resolve_dag(root, {**target.dag.resolved_releases, child.release_id: child})
+    raw, closure = target.parent_result, target.watermark_closure
+    pin = MetricDependencyPin(
+        release_id=child.release_id, object_id=child.definition.object_id, version=child.version,
+        release_fingerprint=child.fingerprint, graph_fingerprint=digest(child.definition.wire()),
+        referenced_nodes=["wrapper:x0"], unit="", achieved_level="L2",
+        source_pins=raw.replay_material["source_pins"], latest_closed_watermark=closure.common_watermark,
+        parent_total=raw.parent_total,
+    )
+    closure = closure.model_copy(update={"parent_release_id": root.release_id, "parent_fingerprint": root.fingerprint,
+                                         "dependencies": [*closure.dependencies, pin]})
+    rows = [{**r, "metric_ref_values": {"x0": r["value"]}} for r in raw.full_partitions]
+    outer = ExecutionResultV2(
+        plan_id="outer_plan", parent_total=raw.parent_total, full_partitions=rows, assurance=raw.assurance.model_copy(),
+        replay_material={**raw.replay_material, **execution_coordinates(root.definition, query, "target"),
+                         "release_fingerprint": root.fingerprint, "metric_ref_values": {"x0": raw.parent_total},
+                         "partition_digest": digest(rows)},
+    )
+    composite = CompositeExecutionResultV3(
+        dag=dag, parent_result=outer, child_results={**target.child_results, child.release_id: raw},
+        watermark_closure=closure,
+    )
+    assert execution_endpoint(root.definition, composite, q.groups, request=query)["parent"]["value"] == "1/2"
+    raw.assurance.duplicate_keys_count = 1
+    assert outer.assurance.duplicate_keys_count == 0
+    with pytest.raises(Refusal) as exc:
+        execution_endpoint(root.definition, composite, q.groups, request=query)
+    assert exc.value.code == "incomplete"
+
+
+@pytest.mark.parametrize("owner", ["hybrid", "leaf"])
+async def test_incomplete_fact_backed_receipts_block_composite_claims(tmp_path, owner):
+    release, q, target, base = await _sqlite_pair(tmp_path, shape="hybrid")
+    result = target.parent_result if owner == "hybrid" else target.child_results["r"]
+    result.assurance = result.assurance.model_copy(update={"missing_days": [DAY.start]})
+    with pytest.raises(Refusal) as exc:
+        analyze_v3(release, q, target, base)
+    assert exc.value.code in {"invalid_composite", "incomplete"}

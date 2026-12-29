@@ -32,6 +32,8 @@ def verified_bundle(graph: DefinitionGraph, bundle: MetricDagBundle) -> MetricDa
     except ValidationError as exc:
         raise _invalid_dag(exc) from None
     require(checked.parent_release.definition == graph, "release_mismatch", "指标依赖与父口径不一致。")
+    require(checked.linked_player_groups == linked_player_groups(graph, checked),
+            "player_mismatch", "联动因子分组与固定发布的共享基础量不符。")
     return checked
 
 
@@ -69,16 +71,21 @@ def factor_dependencies(graph: DefinitionGraph, bundle: MetricDagBundle | None =
 
 def linked_player_groups(graph: DefinitionGraph, bundle: MetricDagBundle | None = None, *,
                          players: Iterable[str] | None = None,
+                         underlying: bool = False,
                          explicit: Iterable[LinkedPlayerGroup] = ()) -> list[LinkedPlayerGroup]:
     """Connected components of shared primitives and any declared atomic constraints."""
     top = graph.formulas.get(graph.output)
     footprints = factor_dependencies(graph, bundle)
-    names = set(players if players is not None else top.inputs if top else ())
+    if underlying:
+        footprints = {k: frozenset([k]) for k in footprints[graph.output]}
+    if players is None:
+        players = footprints if underlying else top.inputs if top else ()
+    names = set(players)
     names = {k for k in names if footprints.get(k)}
     edges = {k: set() for k in names}
     constraints = list(explicit)
-    if bundle:
-        constraints.extend(bundle.linked_player_groups)
+    # The frozen dependency digest excludes the mutable group list. Only the
+    # graph and intentional, call-local constraints can determine components.
     for group in constraints:
         members = set(group.member_nodes)
         require(members <= names, "player_mismatch", "联动替换组必须由当前直接因子组成。")
