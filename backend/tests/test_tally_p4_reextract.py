@@ -135,16 +135,14 @@ async def test_original_unselected_offer_remains_recheckable_but_unsigned(isolat
     assert "census" in learn_dispositions.checklist(changed, choice)["missing"]
 
 
-async def test_no_remaining_step_is_explicit_missing_evidence(isolated, wire):
+async def test_primary_retrieval_leaves_the_last_step_for_blind_extraction(isolated, wire):
     t = isolated
-    # Valid, distinct tool calls can still use the primary turn's full allowance.
-    wire.responses.extend([reply(json.dumps(dict(tool="retrieve", args=dict(offset=i)))) for i in range(5)]
+    wire.responses.extend([reply(json.dumps(dict(tool="retrieve", args=dict(offset=i)))) for i in range(4)]
                           + [plain(t), plain(t)])
     state, event, usage = await begin(t)
-    result = learn_reextract.review(state)
-    assert len(wire.requests) == 6 and state["resources"]["remaining"]["steps"] > 0
-    assert result["status"] == "not_run" and result["reason"] == "budget_exhausted"
-    assert result["pending"][0]["kind"] == "unavailable" and not learn_reextract.verify(event, usage)
+    assert len(wire.requests) == 6 and len(state["retrievals"]) == 4
+    assert len(json.loads(wire.requests[-1].content)["messages"]) == 2
+    assert usage["models"][-1]["stage"] == "independent" and learn_reextract.verify(event, usage)
 
 
 @pytest.mark.parametrize("extra_first", [True, False])

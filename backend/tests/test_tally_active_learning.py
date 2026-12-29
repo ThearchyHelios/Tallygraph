@@ -110,11 +110,11 @@ def check_keys(**more):
 async def observe(app, *tools, text, question="如何取得当前规则的证据？", **kwargs):
     # Exercise the final question-only protocol with no candidate. A model
     # can ask the same question at each step without creating a contrast.
-    actions = [*tools, *[{"question": question}]*(6-len(tools))]
+    actions = [*tools, *[{"question": question}]*(5-len(tools))]
     current = await app.start(text=text, actions=actions, **kwargs)
     assert not current.view["question"] and gap(current, "missing_proposal")
     assert "trial" not in current.state and not current.decisions
-    assert len(app.trace) == 6 and all(r["kind"] == "probe" for r in app.reads)
+    assert len(app.trace) == 5 and all(r["kind"] == "probe" for r in app.reads)
     current.charge(0)
     return current
 
@@ -253,7 +253,7 @@ async def check_moves(app, error, notice, claim=None):
 @pytest.mark.asyncio
 async def test_one_harness_call_and_trial_without_extra_metadata(app):
     first = await app.start(plan())
-    assert app.context["步数上限"] == 6
+    assert app.context["步数上限"] == 5
     assert steps(first) == ["submit"] and len(app.reads) == 1
     assert app.reads[0]["kind"] == "trial" and app.reads[0]["origin"] == "automatic"
     assert app.reads[0]["status"] == "received"
@@ -301,9 +301,9 @@ async def test_bidirectional_review_rejects_incorrect_shared_conditions(app, mut
         invalid(first, bound(bad, *controls))
     assert first.state["trial"]["rule"] == digest(first.state["proposal"])
     if mutation != "unit":
-        rejected_turn = await app.start(text=BASE+EITHER, actions=[bound(bad, *controls)]*6)
+        rejected_turn = await app.start(text=BASE+EITHER, actions=[bound(bad, *controls)]*5)
         failed(rejected_turn)
-        assert not app.reads and steps(rejected_turn) == ["repair"]*6
+        assert not app.reads and steps(rejected_turn) == ["repair"]*5
 
 
 @pytest.mark.asyncio
@@ -373,7 +373,7 @@ async def test_rejected_alternative_cannot_replace_choice_or_be_resent_for_revie
     assert steps(held) == ["repair", "repair", "submit"]
     same_question(first, held)
     assert held.view["resources"]["used"]["trials"] == 1
-    failed_choice = await app.answer(held, "仍选第一项", actions=[bound(incorrect, expected)]*6)
+    failed_choice = await app.answer(held, "仍选第一项", actions=[bound(incorrect, expected)]*5)
     failed(failed_choice)
     assert not app.reads and failed_choice.view["resources"]["used"]["trials"] == 1
 
@@ -442,7 +442,7 @@ async def test_probe_before_question_and_no_unauthorized_feedback(app):
 async def test_real_harness_menu_includes_bounded_retrieval_and_check_tools(app):
     result = await app.start(plan(), actions=[retrieve(query="分母"), profile("score")], share=True)
     assert steps(result) == ["retrieve", "profile", "submit"]
-    assert app.context["步数上限"] == 6 and result.view["resources"]["used"]["retrievals"] == 1
+    assert app.context["步数上限"] == 5 and result.view["resources"]["used"]["retrievals"] == 1
     assert probe(result)["score"]["distinct"] == 4
     assert [r["kind"] for r in app.reads] == ["probe", "trial"]
 
@@ -803,7 +803,7 @@ async def test_request_evidence_revalidates_and_trials_current_alternatives(app)
 async def test_no_authority_from_a_mere_question_or_invented_impact(app):
     msg = {"question": "请您确认一下可以吗？", "issues": [{
         "slot": "right.score", "quote": "score>5", "impact": "改变所有结果", "question": "请您确认一下可以吗？"}]}
-    result = await app.start(text=BASE+EITHER, actions=[msg]*6)
+    result = await app.start(text=BASE+EITHER, actions=[msg]*5)
     assert result.view["progress"]["status"] == "material" and not result.view["question"]
     assert gap(result, "missing_contrast") and gap(result, "missing_proposal")
     assert not result.decisions and not app.reads and not result.state.get("trial")
@@ -872,7 +872,7 @@ async def test_draft_with_no_independent_roster_stops_without_a_trial(app):
 async def test_unsupported_code_triggers_targeted_probe_not_a_vote(app):
     text = ALL.replace("排除 flag=X", "排除未确认记录")
     question = {"question": "未确认记录的编码是什么？"}
-    result = await app.start(text=text, actions=[profile("flag"), *[question]*5])
+    result = await app.start(text=text, actions=[profile("flag"), *[question]*4])
     attempt, = result.view["probes"]
     assert attempt["status"] == "permission" and attempt["args"] == {"table": "T1", "columns": ["flag"]}
     assert not app.reads and not result.view["question"] and "trial" not in result.state
@@ -894,25 +894,25 @@ async def test_already_answered_question_cannot_force_a_second_read_or_interview
 async def test_retry_budget_and_terminal_model_failure_do_not_reuse_live_artifacts(app):
     await interrupted(app, await app.start(plan()), "继续", "unspecified")
     initial = await app.start(plan(), text=ALL+"补充资料。")
-    failure = await app.answer(initial, "继续", kind="unspecified", actions=[blocked_tool()]*6)
+    failure = await app.answer(initial, "继续", kind="unspecified", actions=[blocked_tool()]*3)
     failed(failure)
-    assert failure.view["audit"]["error"] == "agent_incomplete" and len(app.trace) == 6
+    assert failure.view["audit"]["error"] == "agent_incomplete" and len(app.trace) == 3
     assert not app.trace[0]["adopted"] and not app.reads
-    exhausted = await app.answer(failure, "查阅总体", kind="fact", actions=[*[blocked_tool()]*5, retrieve(query="总体")])
+    exhausted = await app.answer(failure, "查阅总体", kind="fact", actions=[retrieve(offset=i) for i in range(5)])
     failed(exhausted)
-    assert len(app.trace) == 6 and exhausted.view["audit"]["error"] == "agent_incomplete"
+    assert len(app.trace) == 5 and exhausted.view["audit"]["error"] == "agent_incomplete"
     assert exhausted.view["resources"]["used"]["turns"] == 3 and not app.reads
     renewed = await app.answer(exhausted, "补充说明", plan(), kind="fact")
     results(renewed, left=[3], right=[3])
     assert not renewed.view["question"] and renewed.view["resources"]["used"]["turns"] == 4
-    assert [len(r) for r in app.requests][2:4] == [6, 6]
+    assert [len(r) for r in app.requests][2:4] == [3, 5]
 
 
 @pytest.mark.asyncio
 async def test_confirmed_position_and_answer_survive_model_failure(app):
     await interrupted(app, await boundary(app), "第二项", "decision")
     first = await app.start(alternatives(), text=BASE+EITHER+"补充材料。")
-    saved = await app.answer(first, "第二项", actions=[blocked_tool()]*6)
+    saved = await app.answer(first, "第二项", actions=[blocked_tool()]*3)
     failed(saved)
     assert saved.state["answers"][0]["issue_id"] == first.offer["issue_id"]
     assert saved.events[0]["payload"]["locations"] == first.state["locations"]
@@ -989,7 +989,8 @@ async def test_nontrivial_quote_must_address_an_actual_claim(app):
 
 
 @pytest.mark.asyncio
-async def test_whole_structured_flow_fits_in_six_steps_without_another_ask(app):
+@pytest.mark.parametrize("mismatch", ["condition", "identity"])
+async def test_whole_structured_flow_fits_in_six_steps_without_another_ask(app, mismatch):
     text = ALL.replace("唯一键 node_id 和 seq。", "唯一键 node_id。也可用 seq 共同标识。")
     bad = plan()
     bad["variants"][0]["left"]["where"] = None
@@ -997,11 +998,12 @@ async def test_whole_structured_flow_fits_in_six_steps_without_another_ask(app):
     first["fact"]["keys"] = first["roster"]["keys"] = ["node_id"]
     actions = [retrieve(query="身份"), profile("node_id", "seq"),
                plan(issues=[{"slot": "left", "kind": "unrecognized"}]),
-               bound(bad, claim("left", atom("flag", "ne", "X"), "排除 flag=X")),
-               bound(first, identity("T1", "seq", "seq"))]
+               (bound(bad, claim("left", atom("flag", "ne", "X"), "排除 flag=X")) if mismatch == "condition"
+                else bound(first, identity("T1", "seq", "seq")))]
     current = await app.start(plan(), text=text, actions=actions, share=True, trial=True)
-    assert len(app.trace) == len(app.requests[-1]) == app.context["步数上限"] == 6
-    assert steps(current) == ["retrieve", "profile", "repair", "repair", "repair", "submit"]
+    assert len(app.trace) == len(app.requests[-1]) == 6
+    assert app.context["步数上限"] == 5 and app.trace[-1]["stage"] == "independent"
+    assert steps(current) == ["retrieve", "profile", "repair", "repair", "submit"]
     assert [r["kind"] for r in app.reads] == ["probe", "trial"] and not current.view["question"]
     assert probe(current)["node_id"]["distinct"] == 3 and probe(current)["seq"]["distinct"] == 2
     results(current, left=[3], right=[3])
@@ -1033,7 +1035,7 @@ async def test_draft_can_never_hide_a_named_outstanding_issue_by_omitting_questi
 @pytest.mark.asyncio
 async def test_an_interview_cannot_be_inferred_from_a_rejected_attempt(app):
     rejected_question = {"question": "分子是否需要排除 flag=X？"}
-    result = await app.start(actions=[rejected_question, *[blocked_tool()]*5])
+    result = await app.start(actions=[rejected_question, *[blocked_tool()]*3])
     failed(result)
     assert app.trace[0]["decision"] == "repair" and not app.trace[0]["adopted"]
     assert not app.reads and not result.state["interview_open"]
@@ -1132,7 +1134,7 @@ async def test_answerable_obligation_retains_its_identity_when_a_redraft_fails(a
         v["population"] = None
     bad = bound(bad, claim("population", atom("pool", "eq", "R"), "pool=R"))
     invalid(first, bad)
-    held = await app.answer(first, "仍在核对资料。", actions=[bad]*6, kind="fact")
+    held = await app.answer(first, "仍在核对资料。", actions=[bad]*5, kind="fact")
     failed(held)
     assert held.state["answers"][0]["issue_id"] == first.offer["issue_id"]
     assert held.events[0]["payload"]["inquiry"] == first.state["inquiry"]
@@ -1207,12 +1209,13 @@ async def test_distinct_predicate_disjunction_is_not_an_enumeration(app):
 
 
 @pytest.mark.asyncio
-async def test_six_rejected_replies_remain_individually_auditable(app):
-    current = await app.start(actions=[blocked_tool()]*6)
+async def test_unknown_tool_exhausts_repair_allowance_with_individual_receipts(app):
+    current = await app.start(actions=[blocked_tool()]*3)
     failed(current)
-    assert [row["step"] for row in current.view["audit"]["steps"]] == list(range(1, 7))
-    assert steps(current) == ["repair"]*6 and not app.reads
-    assert len(app.trace) == 6 and all(m["decision"] == "repair" and not m["adopted"] for m in app.trace)
+    assert [row["step"] for row in current.view["audit"]["steps"]] == [1, 2, 3]
+    assert steps(current) == ["repair"]*3 and not app.reads
+    assert [m["decision"] for m in app.trace] == ["repair", "repair", "refused"]
+    assert all(not m["adopted"] and m["diagnostic"]["category"] == "tool_not_found" for m in app.trace)
     for attempt, step in zip(app.trace, current.view["audit"]["steps"], strict=True):
         assert attempt["repair_kind"] == step["repair_kind"] == "protocol"
         for field in ("input_tokens", "output_tokens"):
@@ -1264,14 +1267,16 @@ async def test_a_named_boundary_requires_an_independent_operator_match(app, oper
 
 
 @pytest.mark.asyncio
-async def test_named_calls_are_scoped_to_one_authorized_action_per_step(app):
-    actions = [{"retrieve": [{"query": "范围"}, {"query": "条件"}]},
-               {"profile": {"columns": ["score"], "table": "T1"}, "question": "?"},
-               {"tool": "profile", "args": {"columns": ["score"], "table": "T1"}, "extra": True},
+@pytest.mark.parametrize("mixed", [
+    {"profile": {"columns": ["score"], "table": "T1"}, "question": "?"},
+    {"tool": "profile", "args": {"columns": ["score"], "table": "T1"}, "extra": True},
+])
+async def test_named_calls_are_scoped_to_one_authorized_action_per_step(app, mixed):
+    actions = [{"retrieve": [{"query": "范围"}, {"query": "条件"}]}, mixed,
                {"retrieve": [{"query": "分母"}]}, {"profile": [{"columns": ["score"], "table": "T1"}]}]
     result = await app.start(plan(), actions=actions, share=True)
-    assert steps(result) == ["repair"]*3 + ["retrieve", "profile", "submit"]
-    assert result.view["audit"]["steps"][3]["envelope"] == "named"
+    assert steps(result) == ["repair"]*2 + ["retrieve", "profile", "submit"]
+    assert result.view["audit"]["steps"][2]["envelope"] == "named"
     assert [r["kind"] for r in app.reads] == ["probe", "trial"]
     assert result.view["probes"][0]["args"] == {"table": "T1", "columns": ["score"]}
     assert probe(result)["score"]["distinct"] == 4 and len(result.view["retrievals"]) == 1
@@ -1477,9 +1482,9 @@ async def test_missing_explicit_comparison_is_not_a_licence_to_interview(app):
     missing["right"]["where"] = None
     incomplete = plan(variants=[missing], question="分母是否需要限制 score？")
     explicit = claim("right", atom("score", "ge", 5), "score>=5")
-    result = await app.start(text=text, actions=[bound(incomplete, explicit)]*6)
+    result = await app.start(text=text, actions=[bound(incomplete, explicit)]*5)
     failed(result)
-    assert not app.reads and steps(result) == ["repair"]*6
+    assert not app.reads and steps(result) == ["repair"]*5
     result.charge(0)
     invalid(result, bound(incomplete, explicit))
 
@@ -1638,10 +1643,10 @@ async def test_an_action_defined_by_a_separate_code_is_required_on_every_qualify
         for snippet in ("未封存的项", "可用"):
             coordinates(current, snippet)
     else:
-        failed_proposal = await app.start(actions=[p]*6, text=text, data=data)
+        failed_proposal = await app.start(actions=[p]*5, text=text, data=data)
         failed(failed_proposal)
         invalid(failed_proposal, p)
-        assert not app.reads and steps(failed_proposal) == ["repair"]*6
+        assert not app.reads and steps(failed_proposal) == ["repair"]*5
 
 
 async def test_source_linking_uses_literals_and_requires_an_independent_predicate_occurrence(app):
@@ -1847,8 +1852,8 @@ async def test_missing_class_delegation_without_a_proposal(app, complete, wordin
         same_question(first, last)
     else:
         first = await observe(app, text=doc, question=wording)
-        prior = await app.answer(first, "请补充证据再确认", actions=[draft]*6, kind="need_evidence")
-        last = await app.answer(prior, report, actions=[draft]*6, kind="fact")
+        prior = await app.answer(first, "请补充证据再确认", actions=[draft]*5, kind="need_evidence")
+        last = await app.answer(prior, report, actions=[draft]*5, kind="fact")
         for current in (first, prior, last):
             assert gap(current, "missing_proposal") and "trial" not in current.state
             current.charge(0)
@@ -2129,7 +2134,7 @@ async def test_control_mapping_must_be_sourced_checked_and_proposed(app, case):
     request = correspondence()
     if case == "other_key":
         request["args"]["other_keys"] = list(reversed(KEYS))
-    held = await app.answer(first, "核实清单对应", actions=[request, *[{"question": QUESTION}]*5],
+    held = await app.answer(first, "核实清单对应", actions=[request, *[{"question": QUESTION}]*4],
                             kind="need_evidence", share=True)
     assert len(app.reads) == 1 and not held.view["question"] and "trial" not in held.state
     if case == "other_key":

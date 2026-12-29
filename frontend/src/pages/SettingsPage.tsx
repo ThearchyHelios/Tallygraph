@@ -281,7 +281,7 @@ interface ProviderForm {
   models: { id: string; label?: string; context?: number; pricing?: any }[]
   enabled: boolean
   extra: Record<string, any>
-  tally_learning_format?: 'openai_tools_strict' | 'json_schema'
+  tally_learning_format?: 'native_tools_strict' | 'native_tools_tolerant' | 'json_schema' | 'json_object' | 'prompt_validated'
 }
 
 /**
@@ -576,14 +576,19 @@ function ProviderEditor({ provider, catalog, onClose, onSaved }: {
           )}
         </Field>
 
-        {['openai', 'openai_compatible'].includes(form.kind) &&
-          <Field label="业务学习输出协议" hint="声明仅绑定当前地址和默认模型。更换后请重新声明。连接测试不验证工具能力，协议不符时学习会暂停。">
+        {['openai', 'openai_compatible', 'anthropic'].includes(form.kind) &&
+          <Field label="业务学习输出协议" hint="仅绑定当前地址和默认模型，更换后请重新声明。兼容模式允许省略可选字段。连接测试不验证工具能力。">
             {p => <select {...p} className="field" value={form.tally_learning_format ?? ''}
               onChange={e => set({ tally_learning_format: (e.target.value || undefined) as ProviderForm['tally_learning_format'] })}>
               <option value="">{form.extra?.tally_learning_output
                 ? '保持原有声明（不自动转移至其他模型）' : '暂不声明原生能力'}</option>
-              <option value="openai_tools_strict">原生工具调用 · 严格模式</option>
-              <option value="json_schema">原生 JSON Schema · 严格模式</option>
+              {form.kind !== 'anthropic' && <>
+                <option value="native_tools_tolerant">原生工具调用 · 兼容模式</option>
+                <option value="native_tools_strict">原生工具调用 · 严格模式</option>
+                <option value="json_schema">原生 JSON Schema · 严格模式</option>
+                <option value="json_object">JSON 对象 · 本地校验结构</option>
+              </>}
+              <option value="prompt_validated">提示词约束 · 本地校验输出</option>
             </select>}
           </Field>}
 

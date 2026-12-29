@@ -308,7 +308,8 @@ async def run(s, p, state, consent, turn):
             "unreserved_turn", "本轮材料或答复与已登记的输入不一致。", status=409)
     await turn.check()
     book = Materials(state)
-    steps = min(turn.available_steps, 6)
+    reserve = turn.policy.reserve_reextract_steps
+    steps = max(0, turn.available_steps - reserve)
     context = book.context(turn)
     if state.get("answers"):
         # A supplement guides another proposal. It cannot independently establish
@@ -366,7 +367,7 @@ async def run(s, p, state, consent, turn):
         flow.current = "draft"
         try:
             parsed = candidate(state, obj, compile_rule=flow.compile)
-            if "proposal" not in parsed and turn.steps_left > 0 and not learn_inquiry.exploratory(state, turn):
+            if "proposal" not in parsed and turn.available_steps > reserve and not learn_inquiry.exploratory(state, turn):
                 raise agent.Repair("单问缺少可核对的候选。请先查阅未读材料或核对获准来源，列出可试算的具体解释。")
             if parsed.get("proposal"):
                 flow.packet = obj
@@ -414,7 +415,7 @@ async def run(s, p, state, consent, turn):
             # Let a consented native contrast use the existing select_evidence
             # menu. Eager evaluation otherwise consumes its handle before inquiry.
             contrast = (native and turn.share_values and turn.share_trial and len(proposal["variants"]) > 1
-                        and turn.available_steps >= turn.policy.reserve_reextract_steps + 3)
+                        and turn.available_steps >= reserve + 3)
             if not contrast or not any(a["kind"] == "trial" for a in (await learn_inquiry.inspect(state, turn))["actions"]):
                 state["trial"] = await trials.evaluate(s, p, state, turn)
         try:

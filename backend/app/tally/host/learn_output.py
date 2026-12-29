@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import json
 
+import app.harness_path  # noqa: F401
+from agentlab_harness.dispatch import strict_json, unique_pairs
+
 from ..contracts import Refusal, digest
 from ..v2_contracts.llm_protocol import ModelCallSpec, ModelDecodeDiagnostic, ModelResponseEnvelope, ProtocolMode
 
@@ -118,23 +121,10 @@ def schema(stage, tools, *, strict=True):
     return root
 
 
-def _unique(pairs):
-    out = {}
-    for name, value in pairs:
-        if name in out:
-            raise ValueError("Duplicate property")
-        out[name] = value
-    return out
-
-
 def _mapping(entries):
     if any(p["key"].strip() != p["key"] for p in entries):
         raise ValueError("Ambiguous key")
-    return _unique((p["key"], p["value"]) for p in entries)
-
-
-def _invalid_constant(_):
-    raise ValueError("Non-finite number")
+    return unique_pairs((p["key"], p["value"]) for p in entries)
 
 
 def decode(text, contract, stage):
@@ -142,7 +132,7 @@ def decode(text, contract, stage):
     from jsonschema import Draft202012Validator
 
     try:
-        data = json.loads(text, object_pairs_hook=_unique, parse_constant=_invalid_constant)
+        data = strict_json(text)
     except (ValueError, TypeError, RecursionError) as exc:
         raise Refusal("model_json_invalid", "接入未返回唯一、完整的 JSON 对象。") from exc
     try:
@@ -194,13 +184,31 @@ def schema_problem(contract, value):
     return category, ".".join(map(str, path)) or "$", str(issue.validator)
 
 
+def usage_counts(usage):
+    """Charge a known count once. A contradictory alias never authorizes adoption."""
+    counts = {}
+    valid = all(type(n) is int and 0 <= n < 2**63 for n in usage.values())
+    for canonical, alias in (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens")):
+        values = {usage[k] for k in (canonical, alias)
+                  if type(usage.get(k)) is int and 0 <= usage[k] < 2**63}
+        counts[canonical] = max(values, default=None)
+        valid &= len(values) <= 1
+    return counts, valid
+
+
+def truncated(reason):
+    return isinstance(reason, str) and reason.strip().lower() in (
+        "length", "max_tokens", "max_output_tokens", "incomplete", "model_context_window_exceeded",
+        "context_window_exceeded", "context_length_exceeded",
+    )
+
+
 def decode_response(spec: ModelCallSpec, data: dict, *, usage: dict) -> ModelResponseEnvelope:
     """Normalize a single assistant response before exposing an action to any tool."""
     policy = spec.policy
     model = data.get("model")
     result = dict(model_id=model if isinstance(model, str) else "")
-    details = dict(input_tokens=usage.get("input_tokens", usage.get("prompt_tokens")),
-                   output_tokens=usage.get("output_tokens", usage.get("completion_tokens")))
+    details, consistent = usage_counts(usage)
 
     def outcome(category, field=None, detail="", *, repair=False):
         diagnostic = ModelDecodeDiagnostic(category=category, recoverable=repair, field_path=field,
@@ -208,16 +216,17 @@ def decode_response(spec: ModelCallSpec, data: dict, *, usage: dict) -> ModelRes
         return ModelResponseEnvelope(ok=category == "ok", diagnostic=diagnostic, **result)
 
     choices = data.get("choices")
-    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
-        return outcome("multiple_tool_calls", "choices", "要求唯一回复。")
-    choice = choices[0]
+    single = isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict)
+    choice = choices[0] if single else {}
     stop = choice.get("finish_reason")
     if isinstance(stop, str):
         details["finish_reason"] = stop[:80]
-    if any(n is None for n in usage.values()):
-        return outcome("transport_error", "usage", "模型用量回执无效。")
-    if (details["output_tokens"] or 0) > spec.max_tokens or stop in ("length", "max_tokens", "incomplete"):
+    if (details["output_tokens"] or 0) > spec.max_tokens or truncated(stop):
         return outcome("budget_exhausted", "max_tokens", "模型回复超限或被截断。")
+    if not consistent:
+        return outcome("transport_error", "usage", "模型用量回执无效或计数不一致。")
+    if not single:
+        return outcome("multiple_tool_calls", "choices", "要求唯一回复。")
     if model != spec.destination_model:
         return outcome("transport_error", "model", "模型标识与授权不一致。")
     message = choice.get("message")
@@ -270,14 +279,15 @@ def decode_response(spec: ModelCallSpec, data: dict, *, usage: dict) -> ModelRes
         if spec.mode == "prompt_validated" and spec.stage != "reextract":
             # The harness also handles a complete, tagged action in prompt mode.
             raw = raw.strip()
-            if raw.startswith("<tool_call>"):
-                result["raw_text"] = raw
-                return outcome("ok")
             if raw.startswith("```") and raw.endswith("```"):
                 raw = raw.split("\n", 1)[-1][:-3].strip()
     result["raw_text"] = raw
     try:
-        obj = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid_constant)
+        if spec.mode == "prompt_validated" and spec.stage != "reextract" and raw.startswith("<tool_call>"):
+            from agentlab_harness.agent.structured import action
+            obj = action(raw)
+        else:
+            obj = strict_json(raw)
         if not isinstance(obj, dict):
             return outcome("schema_validation", "$", "回复须为 JSON 对象。", repair=True)
         result["arguments"] = obj

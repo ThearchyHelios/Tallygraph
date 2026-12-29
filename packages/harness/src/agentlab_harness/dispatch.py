@@ -2,12 +2,46 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+import math
 from typing import Any, Awaitable, Callable
+
+
+def unique_pairs(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError("Duplicate JSON property")
+        result[name] = value
+    return result
+
+
+def _invalid_number(_):
+    raise ValueError("Non-finite JSON number")
+
+
+def _finite_number(token):
+    value = float(token)
+    if not math.isfinite(value):
+        _invalid_number(token)
+    return value
+
+
+def strict_json(text: str | bytes) -> Any:
+    """One wire decoder for envelopes, arguments, tagged parameters and replay."""
+    try:
+        return json.loads(text, object_pairs_hook=unique_pairs, parse_constant=_invalid_number,
+                          parse_float=_finite_number)
+    except json.JSONDecodeError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise json.JSONDecodeError("Invalid, ambiguous or non-finite JSON", "", 0) from exc
 
 
 @dataclass(frozen=True)
 class Dispatch:
     meter: Callable[[Any, list], Awaitable[Any]] | None = None
+    diagnose: Callable[[str, str, str], dict] | None = None
     observe: Callable[[str, dict], None] | None = None
     call_key: Callable[[str, dict], str] | None = None
     run_tool: Callable[[Any, str, dict, dict], Awaitable[Any]] | None = None

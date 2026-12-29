@@ -109,13 +109,13 @@ async def test_inquiry_can_only_select_a_host_issued_action(configured, wire):
 async def test_repeated_invalid_submission_is_not_an_override(configured, wire):
     t = configured
     invalid = submit(t, grounding=proposal(t, table="T2")["grounding"])
-    wire.responses.extend([deepcopy(invalid) for _ in range(6)] + [submit(t)])
+    wire.responses.extend([deepcopy(invalid) for _ in range(5)] + [submit(t)])
     state, event, usage = await begin(t, share_values=True)
-    assert len(wire.requests) == 6 and "proposal" not in state
+    assert len(wire.requests) == 5 and "proposal" not in state
     assert set(menu(wire.requests[-1])) == {"submit_proposal", "report_gap"}
     assert all(m["repeated"] and not m["adopted"] for m in usage["models"][1:])
     assert not usage["reads"] and not learn_reextract.verify(event, usage)
-    assert state["resources"]["used"]["output_tokens"] == 78
+    assert state["resources"]["used"]["output_tokens"] == 65
 
 
 @pytest.mark.parametrize("change", ["endpoint", "model", "provider_kind"])

@@ -1,6 +1,7 @@
 """Destination-bound, single-dispatch learning client and host receipt adapter."""
 from __future__ import annotations
 
+from copy import copy
 import json
 import math
 import os
@@ -112,11 +113,9 @@ def _request(spec, kind):
 
 
 def _failed(category, field, *, usage=None, detail="", recoverable=False):
-    usage = usage or {}
+    counts, _ = learn_output.usage_counts(usage or {})
     diagnostic = ModelDecodeDiagnostic(category=category, field_path=field, detail=detail,
-                                       recoverable=recoverable,
-                                       input_tokens=usage.get("input_tokens", usage.get("prompt_tokens")),
-                                       output_tokens=usage.get("output_tokens", usage.get("completion_tokens")))
+                                       recoverable=recoverable, **counts)
     return ModelResponseEnvelope(ok=False, diagnostic=diagnostic)
 
 
@@ -144,6 +143,23 @@ class LearningModelClient:
         self.headers = MappingProxyType(headers)
         self.before_send, self.received = before_send, received
 
+    def with_receipts(self, before_send, received):
+        """Bind one turn without mutating a shared injected client."""
+        client = copy(self)
+
+        async def check(body, url, headers):
+            if self.before_send:
+                await self.before_send(body, url, headers.copy())
+            await before_send(body, url, headers)
+
+        def record(status, usage):
+            received(status, usage)
+            if self.received:
+                self.received(status, usage.copy())
+
+        client.before_send, client.received = check, record
+        return client
+
     async def invoke(self, spec: ModelCallSpec) -> ModelResponseEnvelope:
         require(spec.destination_model == self.model and spec.endpoint_url == self.base_url
                 and spec.keyless == self.keyless, "consent", _CONSENT)
@@ -156,8 +172,7 @@ class LearningModelClient:
         async def check(request):
             nonlocal dispatched
             try:
-                body = json.loads(request.content, object_pairs_hook=learn_output._unique,
-                                  parse_constant=learn_output._invalid_constant)
+                body = learn_output.strict_json(request.content)
                 matches = digest(body) == expected
             except (TypeError, ValueError, RecursionError) as exc:
                 raise Refusal("consent", _CONSENT) from exc
@@ -180,8 +195,7 @@ class LearningModelClient:
             # Nothing after the dispatch checkpoint can prove non-delivery.
             return _failed("uncertain_dispatch" if dispatched else "transport_error", "request")
         try:
-            data = json.loads(response.content, object_pairs_hook=learn_output._unique,
-                              parse_constant=learn_output._invalid_constant)
+            data = learn_output.strict_json(response.content)
         except (ValueError, TypeError, RecursionError):
             data = None
         usage = _raw_usage(data) if isinstance(data, dict) else {}
@@ -189,6 +203,8 @@ class LearningModelClient:
             self.received(response.status_code, usage)
         if not 200 <= response.status_code < 300:
             error = data.get("error") if isinstance(data, dict) else None
+            if isinstance(error, dict) and learn_output.truncated(error.get("code")):
+                return _failed("budget_exhausted", "max_tokens", usage=usage)
             param = error.get("param") if isinstance(error, dict) else None
             rejected = ("tools", "tool_choice", "parallel_tool_calls") if spec.mode in learn_output.NATIVE else (
                 "response_format",)
@@ -258,6 +274,9 @@ class Binding:
             # still binds its request to the same consent, menu and reservation.
             self.client = self.turn.client
             self.keyless = row.kind == "openai_compatible" and not row.api_key
+            if isinstance(self.client, LearningModelClient):
+                require(self.client.kind == row.kind and self.client.keyless == self.keyless, "consent", _CONSENT)
+                self.client = self.client.with_receipts(self.dispatch, self.receive)
         return self.client
 
     def verify(self, client):
@@ -285,6 +304,13 @@ class Binding:
 
     def receive(self, status, usage):
         self.turn.usage["models"][-1].update(http_status=status, raw_usage=usage, returned=True)
+
+    def diagnose(self, category, field, detail):
+        """Attach a host-side parsing error to the original response and its usage."""
+        diagnostic = self.turn.usage["models"][-1]["diagnostic"]
+        return ModelDecodeDiagnostic.model_validate({
+            **diagnostic, "category": category, "recoverable": True, "field_path": field, "detail": detail,
+        }).wire()
 
     def specification(self, messages, item):
         wire = [_wire_message(m) for m in messages]
@@ -314,24 +340,48 @@ class Binding:
     async def invoke(self, client, messages, item):
         self.verify(client)
         spec = self.specification(messages, item)
-        if self.turn.client is not None:
+        tracked = isinstance(client, LearningModelClient)
+        if not tracked:
+            # An opaque port can report success but cannot attest to an HTTP
+            # status. Charge its call conservatively and never invent a receipt.
             await self.dispatch(_request(spec, (await self.turn.check()).kind), self.url, {})
         result = await client.invoke(spec)
         self.verify(client)
-        require(item["dispatched"] is True and isinstance(result, ModelResponseEnvelope), "consent", _CONSENT)
+        require(isinstance(result, ModelResponseEnvelope), "consent", _CONSENT)
         diagnostic = result.diagnostic
+        truncated = learn_output.truncated(diagnostic.finish_reason)
         item.update(diagnostic=diagnostic.wire(), input_tokens=diagnostic.input_tokens,
                     output_tokens=diagnostic.output_tokens, model_match=result.model_id == self.name,
-                    truncated=diagnostic.finish_reason in ("length", "max_tokens", "incomplete"))
+                    truncated=truncated)
         if diagnostic.category == "uncertain_dispatch":
             raise Refusal("outcome_unknown", "模型请求状态未明，请先核对操作记录。", status=409,
                           diagnostic=diagnostic.wire())
+        if item["dispatched"] is not True:
+            # The HTTP client may fail before its request hook runs. Preserve
+            # that diagnostic without fabricating a dispatch or attempting repair.
+            if not result.ok and not diagnostic.recoverable:
+                self.reject(result, item)
+            raise Refusal("consent", _CONSENT, diagnostic=diagnostic.wire())
         item["returned"] = True
+        if truncated or (diagnostic.output_tokens or 0) > spec.max_tokens:
+            diagnostic = diagnostic.model_copy(update=dict(category="budget_exhausted", recoverable=False,
+                                                             field_path="max_tokens", detail="模型回复超限或被截断。"))
+            self.reject(result.model_copy(update=dict(ok=False, diagnostic=diagnostic)), item)
         require(item["model_match"] or (not result.ok and not result.model_id), "consent", _CONSENT)
+        if not tracked and (result.ok or diagnostic.recoverable):
+            # Parsed objects from injected clients must also be safe to serialize
+            # in a replay, including when the client asks the host for a repair.
+            try:
+                _compact([result.arguments, result.reasoning_payload])
+            except (ValueError, TypeError, RecursionError) as exc:
+                diagnostic = diagnostic.model_copy(update=dict(category="json_syntax", field_path="arguments",
+                                                                 recoverable=True, detail="仅允许有限 JSON 数值。"))
+                invalid = result.model_copy(update=dict(ok=False, diagnostic=diagnostic, arguments=None,
+                                                        reasoning_payload=None))
+                self.reject(invalid, item, cause=exc)
         if not result.ok:
             self.reject(result, item)
-        require((diagnostic.output_tokens or 0) <= spec.max_tokens, "model_budget", "模型返回用量超限。")
-        if self.native and self.turn.client is not None:
+        if self.native and not tracked:
             # Injected ports may supply already parsed arguments. Recheck
             # the exact scoped menu before merging a patch into the draft.
             menu = {t["function"]["name"]: t["function"]["parameters"] for t in spec.tools}
@@ -354,8 +404,11 @@ class Binding:
                 text = result.raw_text or _compact(result.arguments)
                 item["format_status"] = "object_checked" if self.mode == "json_object" else "prompt_checked"
         except (KeyError, ValueError, TypeError, Refusal) as exc:
-            diagnostic = diagnostic.model_copy(update=dict(category="schema_validation", recoverable=True,
-                                                             field_path="arguments", detail="请核对映射键及参数结构。"))
+            invalid_json = isinstance(exc, Refusal) and exc.code == "model_json_invalid"
+            diagnostic = diagnostic.model_copy(update=dict(
+                category="json_syntax" if invalid_json else "schema_validation", recoverable=True,
+                field_path="arguments", detail="请返回有效 JSON 对象。" if invalid_json else "请核对映射键及参数结构。",
+            ))
             self.reject(result.model_copy(update=dict(ok=False, diagnostic=diagnostic)), item, cause=exc)
         return self.message(result, text, item)
 

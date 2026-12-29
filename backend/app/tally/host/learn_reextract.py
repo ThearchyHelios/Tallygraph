@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 import re
+import unicodedata
 
 from ..contracts import Refusal, digest, require
 from ..editions import LEARNING_METHOD
@@ -33,19 +34,64 @@ _ERRORS = (KeyError, IndexError, TypeError, ValueError, AttributeError, Refusal)
 _ANSWER = {"action", "actor", "kind", "prior_head", "revision", "response", "answer_kind", "issue_id", "scope"}
 
 
+# A pasted fragment need not be a complete JSON document. Reject wire keys
+# even in a fenced, escaped, reordered or partial nested condition.
+_DRAFT_KEY = re.compile(
+    r"""["'](?:proposal|variants|grounding|claims|tool_calls|tool|mandate|trial|action_id|"""
+    r"""population|filter|where|field|op|values|left|right|fact|roster|axes|types|"""
+    r"""meaning|question|unresolved|name|basis|quote|aside|issues|all|any|not)["']\s*:""",
+    re.IGNORECASE,
+)
+
+
+def _text(value):
+    value = re.sub(r"\\u([0-9a-fA-F]{4})", lambda match: chr(int(match[1], 16)), value)
+    return unicodedata.normalize("NFKC", value.replace('\\"', '"')).casefold()
+
+
 def _raw_answer(entry):
-    # A human supplement may name a range, set or column with brackets.
-    # Exclude serialized draft/tool envelopes, not punctuation in business text.
-    if (type(entry) is not dict or entry.keys() != _ANSWER or entry["kind"] != "supplement"
-            or entry["answer_kind"] not in ("fact", "correction", "unspecified")
-            or type(entry["response"]) is not str or not entry["response"].strip()):
-        return False
-    return not re.search(r'"(?:proposal|variants|grounding|tool_calls|tool|mandate|trial|action_id)"\s*:',
-                         entry["response"])
+    # Brackets, ranges and human labels such as [A1] remain valid inputs.
+    return (type(entry) is dict and entry.keys() == _ANSWER and entry["kind"] == "supplement"
+            and entry["answer_kind"] in ("fact", "correction", "unspecified")
+            and type(entry["response"]) is str and bool(entry["response"].strip())
+            and not _DRAFT_KEY.search(_text(entry["response"])))
+
+
+def _draft_fragments(value, key=""):
+    """Find generated labels and nonempty serialized subtrees, including bare filter arrays."""
+    if isinstance(value, str):
+        if key in ("name", "meaning", "question", "unresolved", "impact", "reason") and value.strip():
+            yield _text(value.strip())
+    elif isinstance(value, (dict, list)) and value:
+        yield _text(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+        if isinstance(value, dict):
+            for field, child in value.items():
+                yield from _draft_fragments(child, field)
+        else:
+            for child in value:
+                yield from _draft_fragments(child, key)
+
+
+def _copies_draft(events, response, materials):
+    text = "".join(_text(response).split())
+    for event in events:
+        payload = event["payload"]
+        drafts = {k: payload.get(k) for k in ("proposal", "question", "notices", "grounding", "suggestions", "base")}
+        drafts["original"] = (payload.get("mandate") or {}).get("original")
+        extraction = payload.get("independent_extraction") or {}
+        for field in ("second", "grounding", "notices"):
+            drafts["independent_" + field] = extraction.get(field)
+        for key, draft in drafts.items():
+            for fragment in _draft_fragments(draft, key):
+                compact = "".join(fragment.split())
+                if compact and compact in text and compact not in materials:
+                    return True
+    return False
 
 
 def _withheld(state):
     chain = state.get("learning_events", [])
+    materials = "".join(_text(state["materials"]).split())
     withheld = []
     for i, entry in enumerate(state.get("answers", [])):
         revision = entry.get("revision") if isinstance(entry, dict) else None
@@ -53,18 +99,19 @@ def _withheld(state):
             withheld.append(i)
             continue
         prior = chain[revision - 2]
-        # Withhold a verbatim echo of a prior generated label or question,
-        # without disqualifying unrelated human facts from the same revision.
-        payload = prior["payload"]
-        proposal = payload.get("proposal") or {}
-        labels = [proposal.get("name"), payload.get("question"),
-                  *(v.get("meaning") for v in proposal.get("variants", []))]
-        copied = any(label and label not in state["materials"] and label in entry["response"]
-                     for label in labels)
+        # Only history that predates this answer can contaminate it. A later
+        # proposal may legitimately repeat a previously supplied human fact.
         if (prior["head"] != entry["prior_head"] or prior["actor_id"] != entry["actor"]
-                or prior["revision"] != revision - 1 or copied):
+                or prior["revision"] != revision - 1
+                or _copies_draft(chain[:revision - 1], entry["response"], materials)):
             withheld.append(i)
     return withheld
+
+
+def _answer_filter(state, withheld):
+    # The projected event deliberately excludes learning_events. The separate
+    # dispatch receipt commits to each decision and its exact prior chain head.
+    return digest([[entry, i in withheld] for i, entry in enumerate(state.get("answers", []))])
 
 
 def _messages(state, mode, withheld):
@@ -149,14 +196,16 @@ def check_dispatch(turn, item, payload, url, headers):
     valid &= isinstance(messages, list) and not ("messages" in payload and "input" in payload)
     if valid and "system" in payload:
         messages = [dict(role="system", content=payload["system"]), *messages]
+    omitted = _withheld(turn.state)
     require(valid and len(messages) == 2 and all(type(m) is dict and m.keys() == {"role", "content"} for m in messages)
             and messages[0]["role"] in ("system", "developer") and messages[1]["role"] == "user"
             and digest(str(url)) == turn.usage["models"][0]["endpoint"]
             and _pinned(turn.state, turn.uid)
             and digest([_wire_text(m["content"]) for m in messages]) == item["input"]
-            == digest(_messages(turn.state, item["format"], _withheld(turn.state))),
+            == digest(_messages(turn.state, item["format"], omitted)),
             "consent", "独立抽取请求与本轮原件、消息或目的地不一致。")
     item["independent_input"] = item["input"]
+    item["answer_filter"] = _answer_filter(turn.state, omitted)
 
 
 def _basis(state):
@@ -259,10 +308,17 @@ async def collect(state, turn):
     try:
         require(not message.tool_calls and not message.invalid_tool_calls and not message.additional_kwargs.get("refusal")
                 and not message.additional_kwargs.get("function_call"), "model_protocol_invalid", "独立抽取不允许工具操作。")
-        obj = json.loads(message.content)  # Binding already checked and unpacked the raw response.
+        obj = learn_output.strict_json(message.content)
         inputs = {k: state[k] for k in ("materials", "tables", "observed_only") if k in state}
         parsed = active_learning.candidate(inputs, obj)
         require(parsed.get("proposal"), "model_protocol_invalid", "缺少独立提议。")
+    except json.JSONDecodeError:
+        # An injected port can supply raw text without decoding it. The blind
+        # extraction is single-shot and must never replay a parse failure.
+        diagnostic = binding.diagnose("json_syntax", "$", "独立抽取未返回有效 JSON 对象。")
+        event.update(repair_kind="json_syntax", diagnostic={**diagnostic, "recoverable": False})
+        turn.decision("refused", event)
+        return _store(state, turn, "failed", "invalid_extraction", step=step, withheld=withheld)
     except (ValidationError, active_learning.agent.Repair, Refusal) as exc:
         event["repair_kind"] = ("source_binding" if isinstance(exc, active_learning._SourceMismatch)
                                 else "json_syntax" if getattr(exc, "code", None) == "model_json_invalid"
@@ -388,6 +444,14 @@ def review(state):
     return dict(version=version, status=status, reason=reason, pending=[dict(item, id=digest([version, reason, item]))])
 
 
+def _verified_usage(item):
+    counts, valid = learn_output.usage_counts(item["raw_usage"])
+    diagnostic = item["diagnostic"]
+    return (valid and diagnostic["category"] == "ok" and not learn_output.truncated(diagnostic["finish_reason"])
+            and item["truncated"] is False and (counts["output_tokens"] or 0) <= 3200
+            and all(counts[k] == diagnostic[k] == item[k] for k in counts))
+
+
 def verify(event, usage):
     """Check the original projected proposal event against its independently loaded saved action usage."""
     try:
@@ -422,14 +486,16 @@ def verify(event, usage):
                     and m.get("decision") == "submit"]
         if not accepted or not all(m["dispatched"] is True and m["returned"] is True and m["complete"] is True
                                    and m["model_match"] is True and m["status"] == "received"
-                                   and 200 <= m["http_status"] < 300
+                                   and 200 <= m["http_status"] < 300 and _verified_usage(m)
                                    and m["adopted"] is True and m["decision"] == "submit"
                                    and m["format"] == mode and m["endpoint"] == models[0]["endpoint"]
                                    for m in (accepted[-1], item)):
             return False
         omitted = record["withheld"]
         answers = state.get("answers", [])
-        if (omitted != sorted(set(omitted)) or any(type(i) is not int or not 0 <= i < len(answers) for i in omitted)
+        if (type(omitted) is not list or any(type(i) is not int or not 0 <= i < len(answers) for i in omitted)
+                or omitted != sorted(set(omitted)) or item["answer_filter"] != _answer_filter(state, omitted)
+                or ("learning_events" in state and omitted != _withheld(state))
                 or any(not _raw_answer(a) for i, a in enumerate(answers) if i not in omitted)):
             return False
         return bool(item["input"] == item["independent_input"] == digest(_messages(state, mode, omitted))

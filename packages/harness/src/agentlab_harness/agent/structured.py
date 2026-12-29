@@ -6,12 +6,13 @@ never recover actions from free text. The host supplies scoped tools and validat
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from pydantic import ValidationError
 
 from . import AgentProfile, _extract_msg_text
-from ..dispatch import Dispatch, Repair
+from ..dispatch import Dispatch, Repair, strict_json
 # W4 registration callers still import the no-op set/reset shim here.
 from ..dispatch import invocation_meter as invocation_meter
 
@@ -26,7 +27,7 @@ def encode(value: Any) -> str:
 def action(text: str) -> dict:
     """Accept a single complete native tagged call or JSON. No prose or embedded calls."""
     if not text.startswith("<tool_call>"):
-        return json.loads(text)
+        return strict_json(text)
     lines = text.splitlines()
     if len(lines) < 4 or lines[-2:] != ["</function>", "</tool_call>"] or lines[0] != "<tool_call>":
         raise Repair("工具请求必须是单个完整调用。")
@@ -44,7 +45,14 @@ def action(text: str) -> dict:
         if key in args or i + 2 >= len(lines) or lines[i + 2] != "</parameter>":
             raise Repair("参数必须是唯一的单行值。")
         value = lines[i + 1].strip()
-        args[key] = json.loads(value) if value.startswith(("[", "{", '"')) else value
+        if value.startswith(("[", "{", '"')):
+            args[key] = strict_json(value)
+        else:
+            # Preserve bare identifiers/numeric strings used by tagged calls.
+            # Reject non-finite numeric literals before any schema coercion.
+            if re.fullmatch(r"NaN|-?Infinity|-?\d+(?:\.\d+)?[eE][+-]?\d+", value):
+                strict_json(value)
+            args[key] = value
         i += 3
     return {"tool": name(lines[1], "function"), "args": args}
 
@@ -65,15 +73,6 @@ def _normalize_single_action(obj: dict, available: dict) -> dict:
     if not isinstance(args, dict):
         raise Repair('必须单步请求一个工具。用 {"tool":"工具名","args":{...}}。')
     return {"tool": name, "args": args}
-
-
-def _distinct_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise Repair("JSON 属性重复，请仅提交一份无歧义的对象。")
-        result[key] = value
-    return result
 
 
 async def run_structured(profile: AgentProfile, model: Any, context: dict, tools: list[BaseTool],
@@ -106,6 +105,13 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
                 HumanMessage(content=encode(context))]
     seen: set[str] = set()
     malformed: set[str] = set()
+
+    def diagnose(category, field, message, event):
+        if dispatch.diagnose:
+            return dispatch.diagnose(category, field, message)
+        return dict(category=category, recoverable=True, field_path=field, detail=message,
+                    input_tokens=event["input_tokens"], output_tokens=event["output_tokens"])
+
     repairs = 0
     for step in range(profile.max_steps):
         if sum(len(m.content) for m in messages) > max_chars:
@@ -125,12 +131,14 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
             if native and response.additional_kwargs.get("repeated"):
                 event["repeated"] = True
                 raise Repair("同一状态已处理相同请求。请只使用已有结果，或明确仍缺的依据。")
-            if dispatch.named and not text.startswith("<tool_call>"):
-                obj = json.loads(text, object_pairs_hook=_distinct_object)
-            else:
-                obj = action(text)
+            obj = action(text)
             if not isinstance(obj, dict):
                 raise Repair("回复必须是对象。")
+            # Check the explicit name before validating the surrounding shape.
+            # Missing arguments cannot turn an unknown call into an unmetered retry.
+            if "tool" in obj and (not isinstance(obj["tool"], str) or obj["tool"] not in available):
+                message = "只可调用本步提供的工具，请核对名称。"
+                raise Repair(message, diagnostic=diagnose("tool_not_found", "tool", message, event))
             if dispatch.named:
                 normalized = _normalize_single_action(obj, available)
                 if normalized is not obj:
@@ -143,8 +151,10 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
                 disposition = "submit"
                 return result
             name, args = obj.get("tool"), obj.get("args")
-            if not isinstance(name, str) or name not in available or not isinstance(args, dict):
-                raise Repair("只可调用给定工具，请核对名称和参数。")
+            if not isinstance(args, dict):
+                raise Repair("工具参数必须为 JSON 对象。")
+            if dispatch.named and step + 1 == profile.max_steps:
+                raise Repair("本步须提交候选或缺口，不能再执行工具。")
             tool = available[name]
             key = (dispatch.call_key(name, args) if dispatch.call_key
                    else json.dumps([name, args], sort_keys=True, allow_nan=False))
@@ -187,6 +197,7 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
                 # Upstream text may contain data. Never put raw excerpts in persisted traces.
                 message = (f"JSON 第 {exc.lineno} 行第 {exc.colno} 列 {exc.msg}。"
                            "请修正引号和括号，仅返回一个完整 JSON 对象。")
+                event["diagnostic"] = diagnose("json_syntax", "$", message, event)
                 if dispatch.named:
                     # A parse failure is not a tool observation. Keep the
                     # classification even for a duplicate that ends the turn.
@@ -224,7 +235,7 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
             messages.extend([AIMessage(content="", tool_calls=[call], additional_kwargs=kwargs),
                              ToolMessage(content=encode(feedback), tool_call_id=call["id"])])
         else:
-            if text and not native:
+            if text and not native and event.get("repair_kind") != "json_syntax":
                 messages.append(AIMessage(content=text[:12000], additional_kwargs=kwargs))
             messages.append(HumanMessage(content=encode(feedback)))
     raise Repair("本次工具或修正轮次已用尽，请缩小范围或补齐缺失资料。")

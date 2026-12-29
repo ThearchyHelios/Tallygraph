@@ -49,7 +49,7 @@ def dispatch(turn=None) -> Dispatch:
     ports = dict(call_key=lambda name, args: call_key(name, args, canonical=True), run_tool=run_tool)
     if turn is None:
         return Dispatch(**ports)
-    return Dispatch(**ports, meter=turn.invoke, observe=turn.decision, named=True,
+    return Dispatch(**ports, meter=turn.invoke, observe=turn.decision, diagnose=turn.binding.diagnose, named=True,
                     native=turn.binding.native is not None,
                     max_repair_attempts=turn.policy.max_repair_attempts,
                     max_feedback_chars=turn.policy.max_repair_feedback_chars)

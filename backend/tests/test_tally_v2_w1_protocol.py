@@ -6,27 +6,30 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import sqlite3
+from typing import get_args
 
 import httpx2
 import pytest
 from jsonschema import Draft202012Validator
 
-from app.tally.contracts import Refusal
+from app.tally.contracts import Refusal, digest
 from app.tally.host import (
-    active_learning, learn_guard_reads, learn_output, learn_reextract, learn_tasks, learning, learning_checks,
-    learning_turn,
+    active_learning, learn_guard_reads, learn_inventory, learn_output, learn_reextract, learn_tasks,
+    learning, learning_checks, learning_turn,
 )
 from app.tally.host.learn_guard_models import LearningModelClient
 from app.tally.v2_contracts.llm_protocol import (
-    LearningModelClient as ClientPort, ModelCallSpec, ModelDecodeDiagnostic, ModelResponseEnvelope, ProtocolPolicy,
+    LearningModelClient as ClientPort, ModelCallSpec, ModelDecodeDiagnostic, ModelResponseEnvelope,
+    ProtocolMode, ProtocolPolicy,
 )
 from app.tally.v2_contracts.tse_plan import ExecutionRequestV2
 from tests.test_tally_learning_runtime import task, turn  # noqa: F401
-from tests.test_tally_p3_model_output import configure, proposal
+from tests.test_tally_p3_model_output import configure, plain, proposal
 from tests.test_tally_p3_native_tools import call, submit
 from tests.test_tally_p4_reextract import begin, isolated, opened  # noqa: F401
-from tests.test_tally_r4_guard_models import wire  # noqa: F401
+from tests.test_tally_r4_guard_models import ask, reply, wire  # noqa: F401
 
 
 def test_structured_dispatch_has_no_backend_or_contextvar_dependency():
@@ -371,3 +374,269 @@ async def test_profile_larger_than_former_cap_is_bounded_and_never_a_full_proof(
         await profile.ainvoke(dict(table="T1", columns=["day"]))
     assert caught.value.code == "read_budget" and op.resources["used"]["queries"] == 1
     await op.abort(caught.value)
+
+
+async def _begin_bound(t, *, client=None, policy=None):
+    """Exercise a real reservation, settlement and event projection with explicit host ports."""
+    state = {k: deepcopy(t.state[k]) for k in ("materials", "zone", "tables", "object")}
+    op = learning_turn.Turn(t.s, t.p, state, None, t.body, "begin", client=client, policy=policy)
+    await op.reserve()
+    learn_inventory.pin(op.uid, state)
+    with op.model_scope():
+        await active_learning.run(t.s, t.p, state, op.consent, op)
+    await op.finish(state)
+    result = await learning.save(t.s, t.p, None, state, turn=op)
+    return await opened(t, result)
+
+
+async def test_blind_filter_checks_all_earlier_revisions_and_verifies_omission_receipts(isolated, wire):
+    t = isolated
+    variant = proposal(t)["variants"][0]
+    variant.update(meaning="PRIVATE_MEANING", population=dict(field="seq", op="eq", values=[1]))
+    wire.responses.extend([plain(t, name="PRIVATE_FIRST", variants=[variant]), plain(t, name="PRIVATE_SECOND")])
+    state, event, usage = await begin(t)
+    population = state["proposal"]["variants"][0]["population"]
+    safe = "编号 [A1] 属于 {A, B}。"
+    answers = [safe, "按 PRIVATE_FIRST 的定义", json.dumps(population),
+               '复制条件 "op":"eq","values":[1]', "PRIVATE_SECOND", "PRIVATE_MEANING"]
+    for n, answer in enumerate(answers, 1):
+        wire.responses.extend([plain(t), plain(t)])
+        req = learning.Continue(revision=n, response=answer, answer_kind="fact",
+                                issue_id=state["mandate"]["issue_id"], consent=t.body.consent)
+        result = await learning.respond(t.s, t.p, event["task_id"], req)
+        state, event, usage = await opened(t, result)
+        blind = json.loads(wire.requests[-1].content)["messages"]
+        assert len(blind) == 2 and json.loads(blind[1]["content"])["answers"] == [safe]
+        assert state["independent_extraction"]["withheld"] == list(range(1, n))
+        assert learn_reextract.verify(event, usage)
+        assert learn_reextract.verify({**event, "current": state}, usage)
+
+    # Even recomputing the public projection and the two input hashes cannot
+    # substitute a different filter for the one witnessed before dispatch.
+    for omitted in ([], list(range(len(answers))), [1, 2, 4, 5], [0, 2, 3, 4, 5]):
+        changed, receipts = deepcopy(event), deepcopy(usage)
+        current = changed["current"]
+        record = current["independent_extraction"]
+        record["withheld"] = omitted
+        record["version"] = receipts["independent_extraction"] = learn_reextract._version(current, record)
+        fingerprint = digest(learn_reextract._messages(current, record["output"]["format"], omitted))
+        receipts["models"][-1].update(input=fingerprint, independent_input=fingerprint)
+        assert not learn_reextract.verify(changed, receipts)
+
+
+@pytest.mark.parametrize(("aliases", "charged", "category"), [
+    ({"completion_tokens": 3300, "output_tokens": 0}, 3300, "budget_exhausted"),
+    ({"completion_tokens": 0, "output_tokens": 3300}, 3300, "budget_exhausted"),
+    ({"completion_tokens": 13, "output_tokens": 0}, 13, "transport_error"),
+    ({"input_tokens": 0, "prompt_tokens": 71}, 13, "transport_error"),
+    ({"completion_tokens": 13, "output_tokens": 13, "input_tokens": 71}, 13, "ok"),
+])
+async def test_token_aliases_cannot_hide_or_double_bill_a_response(task, wire, aliases, charged, category):
+    answer = reply()
+    answer["usage"].update(aliases)
+    wire.responses.extend([answer, reply()])
+    op = turn(task)
+    await op.reserve()
+    if category == "ok":
+        await ask(op)
+    else:
+        with pytest.raises(Refusal):
+            await ask(op)
+    item, = op.usage["models"]
+    assert item["diagnostic"]["category"] == category and item["adopted"] is (category == "ok")
+    assert item["input_tokens"] == 71 and item["output_tokens"] == op.resources["used"]["output_tokens"] == charged
+    assert item["raw_usage"] == answer["usage"] and len(wire.requests) == 1
+    await op.abort(RuntimeError())
+
+
+@pytest.mark.parametrize("reason", ["length", "model_context_window_exceeded", "max_tokens"])
+async def test_http_truncation_is_terminal_even_with_malformed_content(task, wire, reason):
+    wire.responses.extend([reply("{", stop=reason), reply()])
+    op = turn(task)
+    await op.reserve()
+    with pytest.raises(Refusal) as refused:
+        await ask(op)
+    item, = op.usage["models"]
+    assert refused.value.code == "model_budget" and item["diagnostic"]["finish_reason"] == reason
+    assert item["diagnostic"]["category"] == "budget_exhausted" and not item["diagnostic"]["recoverable"]
+    assert item["truncated"] and not item["adopted"] and len(wire.requests) == 1
+    await op.abort(refused.value)
+
+
+@pytest.mark.parametrize(("ok", "tokens", "stop"), [
+    (False, 3201, "stop"), (True, 3201, "stop"), (True, 13, "length"),
+    (False, 13, "model_context_window_exceeded"),
+])
+async def test_injected_caps_precede_repairs_and_adoption(task, ok, tokens, stop):
+    class Capped:
+        calls = 0
+
+        async def invoke(self, spec):
+            self.calls += 1
+            diagnostic = ModelDecodeDiagnostic(category="ok" if ok else "schema_validation", recoverable=not ok,
+                                               finish_reason=stop, output_tokens=tokens)
+            return ModelResponseEnvelope(ok=ok, diagnostic=diagnostic, model_id=spec.destination_model,
+                                         arguments={"tool": "profile", "args": {"table": "T1", "columns": ["seq"]}})
+
+    op = turn(task, share_values=True)
+    await op.reserve()
+    client = Capped()
+    with op.model_scope(client=client), pytest.raises(Refusal) as refused:
+        await active_learning.run(op.s, op.p, op.state, op.consent, op)
+    item, = op.usage["models"]
+    assert refused.value.code == "model_budget" and client.calls == 1 and not op.usage["reads"]
+    assert item["diagnostic"]["category"] == "budget_exhausted" and not item["diagnostic"]["recoverable"]
+    assert item["output_tokens"] == tokens and item["decision"] == "refused" and not item["adopted"]
+    await op.abort(refused.value)
+
+
+def _tagged_distribution(fragment):
+    return "\n".join(["<tool_call>", "<function=check_distribution>", "<parameter=table>", "T1",
+                      "</parameter>", "<parameter=columns>", '["seq"]', "</parameter>", "<parameter=where>",
+                      '{"field":"seq","op":"eq",' + fragment + '}', "</parameter>", "</function>", "</tool_call>"])
+
+
+@pytest.mark.parametrize("fragment", [
+    '"values":[NaN],"values":[1]', '"values":[2],"values":[1]', '"values":[NaN]',
+    '"values":[Infinity]', '"values":[-Infinity]', '"values":[1e999]',
+])
+async def test_tagged_parameter_json_is_strict_before_real_probe_or_replay(isolated, wire, fragment):
+    t = isolated
+    wire.responses.extend([reply(_tagged_distribution(fragment)), plain(t), plain(t)])
+    _, event, usage = await begin(t, share_values=True)
+    first, retry, _ = usage["models"]
+    assert first["diagnostic"]["category"] == "json_syntax" and first["decision"] == "repair"
+    assert retry["correction"] and learn_reextract.verify(event, usage)
+    assert [r["kind"] for r in usage["reads"]] == ["trial"]
+    assert all(m["role"] != "assistant" for m in json.loads(wire.requests[1].content)["messages"])
+
+
+@pytest.mark.parametrize("invalid", ['{"a":[1e999]}', '{"a":{"b":1,"b":2}}', '{"a":NaN}'])
+async def test_invalid_native_numbers_and_duplicate_keys_never_reach_replay(isolated, wire, invalid):
+    t = isolated
+    await setup_model(t)
+    answer = call("profile", {})
+    answer["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = invalid
+    wire.responses.extend([answer, submit(t), submit(t)])
+    _, event, usage = await begin(t, share_values=True)
+    first, retry, _ = usage["models"]
+    assert first["diagnostic"]["category"] == "json_syntax" and first["diagnostic"]["tool_name"] == "profile"
+    assert not first["adopted"] and retry["correction"] and learn_reextract.verify(event, usage)
+    assert all("tool_calls" not in m for m in json.loads(wire.requests[1].content)["messages"])
+    assert [r["kind"] for r in usage["reads"]] == ["trial"]
+
+
+@pytest.mark.parametrize("mode", ["json_object", "prompt_validated"])
+@pytest.mark.parametrize(("repairs", "payload"), [
+    (0, '{"tool":"not_in_the_menu","args":{}}'),
+    (0, '{"tool":"not_in_the_menu"}'),
+    (1, '{"tool":"not_in_the_menu","args":{}}'),
+])
+async def test_unknown_tool_has_real_diagnostic_and_obeys_repair_limit(task, wire, mode, repairs, payload):
+    await setup_model(task, mode=mode)
+    wire.responses.extend([reply(payload), plain(task)])
+    op = turn(task)
+    op.policy = ProtocolPolicy(max_repair_attempts=repairs)
+    await op.reserve()
+    with op.model_scope():
+        state = await active_learning.run(op.s, op.p, op.state, op.consent, op)
+    first = op.usage["models"][0]
+    d = ModelDecodeDiagnostic.model_validate(first["diagnostic"])
+    assert d.category == "tool_not_found" and d.field_path == "tool" and d.finish_reason == "stop"
+    assert d.input_tokens == 71 and d.output_tokens == 13 and not first["adopted"]
+    assert len(wire.requests) == repairs + 1 and first["decision"] == ("repair" if repairs else "refused")
+    assert bool(state.get("proposal")) == bool(repairs)
+    assert op.resources["used"]["step_metrics"]["counts"]["protocol"] == 1
+    await op.abort(RuntimeError())
+
+
+@pytest.mark.parametrize("mode", ["native_tools_tolerant", "prompt_validated"])
+async def test_injected_http_client_binds_actual_receipts_to_both_dispatches(isolated, wire, mode):
+    t = isolated
+    await setup_model(t, mode=mode)
+    client = LearningModelClient(t.prov)
+    answer = submit if mode == "native_tools_tolerant" else plain
+    wire.responses.extend([answer(t), answer(t)])
+    _, event, usage = await _begin_bound(t, client=client)
+    assert learn_reextract.verify(event, usage) and len(wire.requests) == 2
+    assert client.before_send is client.received is None
+    for i, item in enumerate(usage["models"]):
+        assert item["http_status"] == 200 and item["dispatched"] and item["returned"] and item["model_match"]
+        assert item["raw_usage"] == reply()["usage"] and item["output_tokens"] == 13
+        for key, value in (("http_status", 500), ("output_tokens", 0), ("truncated", True)):
+            changed = deepcopy(usage)
+            changed["models"][i][key] = value
+            assert not learn_reextract.verify(event, changed)
+        changed = deepcopy(usage)
+        changed["models"][i]["raw_usage"]["output_tokens"] = 0
+        assert not learn_reextract.verify(event, changed)
+
+
+async def test_injected_raw_blind_json_cannot_overflow_or_trigger_replay(isolated, wire):
+    t = isolated
+
+    class Raw:
+        async def invoke(self, spec):
+            content = (plain(t)["choices"][0]["message"]["content"] if spec.stage == "propose"
+                       else '{"variants":[{"population":[1e999]}]}')
+            return ModelResponseEnvelope(ok=True, model_id=spec.destination_model, raw_text=content,
+                                         diagnostic=ModelDecodeDiagnostic(category="ok", finish_reason="stop"))
+
+    state, event, usage = await _begin_bound(t, client=Raw())
+    first, blind = usage["models"]
+    assert first["adopted"] and not blind["adopted"] and blind["diagnostic"]["category"] == "json_syntax"
+    assert not blind["diagnostic"]["recoverable"] and state["independent_extraction"]["status"] == "failed"
+    assert not wire.requests and "http_status" not in blind and not learn_reextract.verify(event, usage)
+
+
+async def test_failure_before_http_hook_keeps_diagnostic_and_is_not_charged(task, wire, monkeypatch):
+    from langchain_core.messages import HumanMessage
+
+    async def fail(*args, **kwargs):
+        raise httpx2.ConnectError("private transport detail")
+
+    monkeypatch.setattr(httpx2.AsyncClient, "post", fail)
+    op = turn(task)
+    await op.reserve()
+    with op.model_scope(client=LearningModelClient(task.prov)) as binding, pytest.raises(Refusal) as refused:
+        await op.invoke(await binding.resolve(), [HumanMessage(content="test")])
+    item, = op.usage["models"]
+    assert item["diagnostic"]["category"] == "transport_error" and refused.value.code == "model_error"
+    assert refused.value.details["diagnostic"] == item["diagnostic"] and not item["dispatched"]
+    assert not wire.requests and "http_status" not in item and not item.get("returned")
+    assert op.resources["used"]["output_unknown"] == op.resources["used"]["model_dispatches"] == 0
+    await op.abort(refused.value)
+
+
+@pytest.mark.parametrize("reserve", [1, 2])
+async def test_primary_retrieval_respects_policy_and_leaves_blind_capacity(isolated, wire, reserve):
+    t = isolated
+    tools = [reply(json.dumps(dict(tool="retrieve", args=dict(offset=i)))) for i in range(5 - reserve)]
+    wire.responses.extend([*tools, plain(t), plain(t)])
+    state, event, usage = await _begin_bound(t, policy=ProtocolPolicy(reserve_reextract_steps=reserve))
+    assert len(wire.requests) == 7 - reserve and len(state["retrievals"]) == len(tools)
+    assert usage["models"][-1]["stage"] == "independent" and learn_reextract.verify(event, usage)
+    assert json.loads(wire.requests[-2].content)["messages"][-1]["role"] == "user"
+    assert len(json.loads(wire.requests[-1].content)["messages"]) == 2
+
+
+async def test_fifth_primary_retrieval_cannot_spend_the_independent_step(isolated, wire):
+    t = isolated
+    wire.responses.extend([reply(json.dumps(dict(tool="retrieve", args=dict(offset=i)))) for i in range(5)]
+                          + [plain(t), plain(t)])
+    state, _, usage = await begin(t)
+    assert len(wire.requests) == 5 and len(state["retrievals"]) == 4
+    assert state["proposal_failed"] and "proposal" not in state and not usage["models"][-1]["adopted"]
+    assert not usage["reads"] and "independent_extraction" not in state
+
+
+def test_provider_editor_exposes_every_tagged_learning_mode():
+    from app.api.settings import ProviderPatch
+
+    source = (Path(__file__).resolve().parents[2] / "frontend/src/pages/SettingsPage.tsx").read_text()
+    select = source.split('<Field label="业务学习输出协议"', 1)[1].split("</select>", 1)[0]
+    modes = set(re.findall(r'<option value="([^"]+)"', select))
+    assert modes == set(get_args(ProtocolMode))
+    for mode in modes:
+        assert ProviderPatch(tally_learning_format=mode).tally_learning_format == mode
+    assert "form.kind !== 'anthropic'" in select and select.index("prompt_validated") > select.index("</>}")

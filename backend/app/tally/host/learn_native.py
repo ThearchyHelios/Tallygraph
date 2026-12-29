@@ -106,7 +106,9 @@ class Menu:
             return [_revision(self.task, self.require_keys)]
         turn = self.turn
         left = turn.resources["remaining"]
-        follow_up = min(turn.steps_left, left["steps"], left["seconds"]) > 0 and left["output_tokens"] >= 3200
+        # This attempt is already reserved. Only offer reads if another
+        # primary step remains after the independent extraction allowance.
+        follow_up = turn.available_steps > turn.policy.reserve_reextract_steps
         probes = sum(r["kind"] == "probe" and r["status"] != "reused" for r in turn.usage["reads"])
         may_read = turn.share_values and left["reads"] and probes < 3
         tools = [tool for tool in self.tools if follow_up and (tool.name == "retrieve" or may_read)
