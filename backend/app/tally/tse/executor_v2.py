@@ -15,14 +15,14 @@ from app.db.models import DataSource
 from ..contracts import Refusal, digest, number, require
 from ..tsm.identity import execution_coordinates
 from ..v2_contracts import (
-    DefinitionGraph, DisplayProjectNode, ExecutionRequestV2, ExecutionResultV2, PhysicalPlan,
+    DefinitionGraph, DisplayProjectNode, ExecutionRequestV2, ExecutionResultV2, PhysicalPlan, RuleCompiler,
 )
 from . import aggregate, database, facts, reader, rollup
-from .assurance import check_assurance
-from .planner_v2 import Side, branches, build_logical_plan, verify_logical_plan
+from .assurance import check_assurance, join_proof, proof_material, with_lookup_proofs
+from .planner_v2 import Side, build_logical_plan, lookup_columns
 from .planning import v2_source_requirements
 from .projection import check_source
-from .pushdown import FactSQL, compile_physical_plan, lower_verified_plan
+from .pushdown import compile_physical_plan, lower_verified_plan, verified_physical_plan
 from .request import predicate_v2
 
 
@@ -30,6 +30,7 @@ async def _prepare(builder, dispatch):
     binding, branch = builder.binding, builder.branch
     batch = dispatch.batches[binding.source_id]
     required = {binding.term_columns[t] for t in branch.scan.projected_terms}
+    required.update(builder.lookup_keys)
     required.update(c for c in (binding.known_at_column, binding.revision_column, binding.cancelled_column) if c)
     for _, edge in builder.edges:
         required.update(a for a, _ in edge.join_keys)
@@ -38,12 +39,18 @@ async def _prepare(builder, dispatch):
                                         numeric=builder.graph.numeric, allow_views=binding.allow_views or effective,
                                         require_view=effective)
     database.validate_fact_types(builder, types)
+    builder.control_types.update(types)
     require(builder.fact.revision_mode != "latest" or "tg_revision_rank" not in {n.lower() for n in types},
             "revision_conflict", "来源字段与修订标记冲突。")
-    for _, edge in builder.edges:
-        columns = {b for _, b in edge.join_keys} | set(edge.exposed_terms.values())
-        joined = await database.verify_table(batch, edge.to_table, columns, numeric=builder.graph.numeric,
-                                             allow_views=binding.allow_views)
+    for join in branch.joins:
+        edge = builder.graph.binding.relations[join.edge_id]
+        columns = set(lookup_columns(edge, builder.detail_terms()))
+        dimension = dispatch.batches[edge.to_source_id]
+        joined = await database.verify_table(dimension, edge.to_table, columns, declared=edge.physical_types,
+                                             numeric=builder.graph.numeric, allow_views=binding.allow_views)
+        builder.lookup_types[edge.edge_id] = joined
+        if edge.known_at_col:
+            database.validate_knowledge_type(ro.dialect(dimension.source), joined[edge.known_at_col])
         selected = {term: edge.exposed_terms[term] for term in builder.detail_terms() if term in edge.exposed_terms}
         database.validate_term_types(builder, joined, selected)
 
@@ -54,19 +61,26 @@ def _empty(branch):
     return 0, {op.operand_id: Fraction() for op in branch.aggregate.accumulators}
 
 
-def _native_key(graph, terms, raw):
+def _group_key(graph, fid, terms, raw):
+    # SQL NULL remains unknown for predicates. Give an unassigned relation
+    # member its own conserved partition only at grouping time.
+    direct = graph.binding.facts[fid].term_columns
+    return facts.group_key(["__unknown__" if v is None and term not in direct else v
+                            for term, v in zip(terms, raw, strict=True)])
+
+
+def _native_key(graph, fid, terms, raw):
     values = []
-    for term, value in zip(terms, raw, strict=True):
+    for term, cell in zip(terms, raw, strict=True):
         kind = graph.glossary.terms[term].value_kind
-        if isinstance(value, bytes):
-            value = value.decode("utf-8")
+        value = cell.decode("utf-8") if isinstance(cell, bytes) else cell
         if value is not None:
             if kind == "number":
                 value = number(value)
             elif kind == "boolean":
                 value = facts.boolean_value(value)
         values.append(value)
-    return facts.group_key(values)
+    return _group_key(graph, fid, terms, values)
 
 
 async def _pushed(graph, branch, cursor, dialect):
@@ -77,7 +91,7 @@ async def _pushed(graph, branch, cursor, dialect):
     async for row in cursor:
         require(len(row) == width + 1 + 4 * len(node.accumulators), "invalid_shape", "聚合列数不符。")
         require(not groups or row[0] in (0, 1), "invalid_shape", "分区标记无效。")
-        key = _native_key(graph, groups, row[1:width]) if groups and row[0] else None
+        key = _native_key(graph, branch.scan.fact_id, groups, row[1:width]) if groups and row[0] else None
         require(key not in cells, "partition_gap", "重复分区。")
         values = {}
         for i, spec in enumerate(node.accumulators):
@@ -96,13 +110,18 @@ async def _pushed(graph, branch, cursor, dialect):
     return cells
 
 
-async def _reference(graph, builder, cursor):
+async def _reference(graph, builder, cursor, lookups):
     branch = builder.branch
     groups = branch.aggregate.group_terms
-    terms = [(t, graph.glossary.terms[t].value_kind) for t in builder.detail_terms()]
+    terms = [(t, graph.glossary.terms[t].value_kind) for t in builder.scan_terms()]
+    needed = set(builder.detail_terms())
+    joined = [(lookup, [(t, col, graph.glossary.terms[t].value_kind)
+                        for t, col in lookup.edge.exposed_terms.items() if t in needed])
+              for lookup in lookups]
     population = predicate_v2(branch.population.predicate if branch.population else None, graph.glossary)
     operands = [graph.operands[a.operand_id] for a in branch.aggregate.accumulators]
-    conditions = [(op, predicate_v2(op.where, graph.glossary)) for op in operands]
+    conditions = [(op, predicate_v2(acc.filter_expr, graph.glossary))
+                  for op, acc in zip(operands, branch.aggregate.accumulators, strict=True)]
     counts, states = {}, {}
 
     def create_cell(key):
@@ -112,12 +131,27 @@ async def _reference(graph, builder, cursor):
 
     create_cell(None)
     async for values in cursor:
-        row = {t: facts.normalized_value(raw, kind, graph.numeric) for (t, kind), raw in zip(terms, values)}
+        # COUNT(*) alone projects a constant. Local joins append their key
+        # columns after the fact values with a fixed, verified width.
+        require(len(values) == (len(terms) + len(builder.lookup_keys) or 1), "invalid_shape", "事实投影列数不符。")
+        row = {t: facts.normalized_value(raw, kind, graph.numeric)
+               for (t, kind), raw in zip(terms, values, strict=False)}
+        if joined:
+            keys = dict(zip(builder.lookup_keys, values[len(terms):], strict=True))
+            for lookup, fields in joined:
+                match = lookup.match(keys, row[builder.fact.day_term])
+                for term, column, kind in fields:
+                    if match is not None:
+                        row[term] = facts.normalized_value(match[column], kind, graph.numeric)
+                    elif lookup.edge.unmatched_policy == "unknown_member" and kind in {"text", "identity", "code"}:
+                        row[term] = "__unknown__"
+                    else:
+                        row[term] = None
         if not population(row):
             continue
         counts[None] += 1
         if groups:
-            key = facts.group_key([row[t] for t in groups])
+            key = _group_key(graph, builder.fact.fact_id, groups, [row[t] for t in groups])
             if key not in states:
                 create_cell(key)
             counts[key] += 1
@@ -139,10 +173,12 @@ class PlanExecutor:
     compile_physical_plan = staticmethod(compile_physical_plan)
 
     def __init__(self, sources: Mapping[str, Any], *, principal, actor_domain=None,
-                 timeout_s: int = 60, query_budget: int = 16, meter: reader.Meter | None = None):
+                 timeout_s: int = 60, query_budget: int = 16, meter: reader.Meter | None = None,
+                 rule_compiler: RuleCompiler | None = None):
         self.sources = dict(sources)
         self.principal = principal
         self.meter = meter
+        self.rule_compiler = rule_compiler
         self.timeout_s, self.query_budget = timeout_s, query_budget
         self.source_pins, self._identity = self._resolve()
         self.actor_domain = actor_domain or self._identity
@@ -191,30 +227,34 @@ class PlanExecutor:
         require(len(dialects) == 1, "mixed_dialects", "多个事实须使用同一 SQL 方言。")
         return dialects.pop()
 
+    def _source_dialects(self):
+        return {sid: ro.dialect(source) for sid, source in self.sources.items()}
+
     def preview(self, graph: DefinitionGraph, request: ExecutionRequestV2, *, release_fingerprint=None,
                 side: Side = "target", force_reference_engine=False) -> PhysicalPlan:
         """Compile both stages without opening any business connection."""
-        logical = build_logical_plan(graph, request, release_fingerprint=release_fingerprint, side=side)
+        logical = build_logical_plan(graph, request, release_fingerprint=release_fingerprint, side=side,
+                                     rule_compiler=self.rule_compiler)
         return compile_physical_plan(graph, logical, dialect=self._dialect(graph), source_pins=self.source_pins,
-                                     actor_domain=self.actor_domain, force_reference_engine=force_reference_engine)
+                                     actor_domain=self.actor_domain, force_reference_engine=force_reference_engine,
+                                     source_dialects=self._source_dialects(), rule_compiler=self.rule_compiler)
 
     async def run(self, graph: DefinitionGraph, request: ExecutionRequestV2, *, release_fingerprint=None,
                   side: Side = "target", force_reference_engine=False) -> ExecutionResultV2:
         plan = self.preview(graph, request, release_fingerprint=release_fingerprint, side=side,
                             force_reference_engine=force_reference_engine)
-        return await self._execute(graph, plan, request, min(self.timeout_s, request.timeout_s),
+        return await self._execute(graph, plan, min(self.timeout_s, request.timeout_s),
                                    min(self.query_budget, request.query_budget))
 
     async def execute(self, graph: DefinitionGraph, physical: PhysicalPlan) -> ExecutionResultV2:
-        request = verify_logical_plan(graph, physical.logical)
-        return await self._execute(graph, physical, request, self.timeout_s, self.query_budget)
+        return await self._execute(graph, physical, self.timeout_s, self.query_budget)
 
-    async def _execute(self, graph, physical, request, timeout_s, query_budget):
+    async def _execute(self, graph, physical, timeout_s, query_budget):
         require(self._resolve() == (self.source_pins, self._identity), "source_changed", "读取主体或数据源已变化。")
         # Never run a statement supplied by a caller, even with a self-consistent digest.
-        plan = compile_physical_plan(graph, physical.logical, dialect=self._dialect(graph),
-                                     source_pins=self.source_pins, actor_domain=self.actor_domain,
-                                     force_reference_engine=physical.decision.engine == "python_exact_ref")
+        plan, request, schedules, builders = verified_physical_plan(
+            graph, physical.logical, self._dialect(graph), self.source_pins, self.actor_domain,
+            physical.decision.engine == "python_exact_ref", self.rule_compiler, self._source_dialects())
         require(plan == physical, "projection_changed", "派发计划或参数已发生变化。")
         coordinates = execution_coordinates(graph, request, plan.logical.side)
         failures = {}
@@ -227,23 +267,40 @@ class PlanExecutor:
                     if ro.dialect(source) == "sqlite":
                         failures[sid] = await database.register_v2_functions(batch, graph)
                 dispatch = reader.V2Dispatch(batches, query_budget, failures, meter=self.meter)
-                builders = [FactSQL(graph, path, plan.decision.dialect) for path in branches(plan.logical)]
                 for builder in builders:
                     await _prepare(builder, dispatch)
-                if any(b.verified_types for b in builders):
+                if any(b.verified_types or b.branch.lookups or b.binding.cancelled_column or b.branch.scan.as_of
+                       for b in builders):
                     # Metadata can reveal previously undeclared decimal text or
                     # MONEY. Recompile before any business read on this snapshot.
                     plan = lower_verified_plan(graph, plan.logical, builders, self.source_pins, self.actor_domain,
-                                               plan.decision.engine == "python_exact_ref")
-                assurance = await check_assurance(graph, plan, dispatch, builders=builders)
-                reduced = {}
-                for builder, statement in zip(builders, plan.statements, strict=True):
+                                               plan.decision.engine == "python_exact_ref",
+                                               source_dialects=self._source_dialects())
+                assurance = await check_assurance(graph, plan, dispatch, builders=builders, schedules=schedules)
+                reduced, local = {}, {}
+                statements = {nid: stmt for stmt in plan.statements for nid in stmt.node_ids}
+                for builder in builders:
+                    scan, fid = builder.branch.scan, builder.fact.fact_id
+                    dispatch.fact_id = fid
+                    statement = statements[scan.node_id]
+                    lookups = []
+                    for node in builder.branch.lookups:
+                        lookup = facts.TemporalLookup(graph, node, scan.period, builder.lookup_types[node.edge_id])
+                        async with dispatch.stream(statements[node.node_id]) as cursor:
+                            await lookup.load(cursor)
+                        lookups.append(lookup)
                     async with dispatch.stream(statement) as cursor:
                         if plan.decision.engine == "sql_pushdown":
                             result = await _pushed(graph, builder.branch, cursor, plan.decision.dialect)
                         else:
-                            result = await _reference(graph, builder, cursor)
-                    reduced[builder.fact.fact_id] = result
+                            result = await _reference(graph, builder, cursor, lookups)
+                    reduced[fid] = result
+                    if lookups:
+                        local[fid] = [join_proof(
+                            lookup.edge, scan, plan.source_pins,
+                            [statement.statement_digest, statements[lookup.node.node_id].statement_digest],
+                            dispatch.raw_counts[fid], lookup.rows, lookup.unmatched) for lookup in lookups]
+                assurance = with_lookup_proofs(assurance, local)
         except TimeoutError:
             raise Refusal("read_timeout", "只读查询超时，未使用部分结果。") from None
         except engine.SnapshotTampered:
@@ -258,7 +315,9 @@ class PlanExecutor:
                   "decision": plan.decision.wire(), "release_fingerprint": plan.logical.release_fingerprint,
                   "parent_support": supports, "raw_counts": dispatch.raw_counts,
                   "queries": dispatch.reads, "partition_digest": digest(rows),
+                  **proof_material(assurance, schedules, dispatch.reads),
                   "aggregate_rows": sum(len(cells) for cells in reduced.values())}
+        replay["proof_digest"] = digest([plan.plan_id, replay, assurance.wire()])
         return ExecutionResultV2(plan_id=plan.plan_id, parent_total=total, parent_operands=operands,
                                  full_partitions=rows, displayed_rows=shown, hidden_net=hidden,
                                  assurance=assurance, replay_material=replay)

@@ -1,6 +1,7 @@
 """SQLGlot lowering. Only validated identifiers and generated bind names enter SQL text."""
 from __future__ import annotations
 
+from copy import copy
 from datetime import UTC, timedelta
 from typing import Literal
 
@@ -12,10 +13,10 @@ from app.data.guard import check
 from ..contracts import Refusal, digest, number, require
 from ..tsm.binding import Table
 from ..v2_contracts import (
-    CompiledStatement, DefinitionGraph, LogicalPlan, PhysicalPlan, PushdownDecision, TypedParam,
+    CompiledStatement, DefinitionGraph, LogicalPlan, PhysicalPlan, PushdownDecision, RuleCompiler, TypedParam,
 )
 from .calendar import cut, instant_key
-from .planner_v2 import Branch, branches, verify_logical_plan
+from .planner_v2 import Branch, branches, verified_dispatch
 from .planning import v2_source_requirements
 from .projection import boolean_encoding, integer_type, storage
 
@@ -108,6 +109,16 @@ class SQL:
         return sql.and_(day >= self.bind(period.start.isoformat(), "date"),
                         day < self.bind(period.end.isoformat(), "date"))
 
+    def visible(self, known_column, as_of, calendar, physical=""):
+        known = self.col(known_column)
+        at = as_of.astimezone(UTC)
+        if self.dialect == "sqlite":
+            return func("TG_KNOWN", known) <= self.bind(instant_key(at, calendar), "timestamp")
+        if self.dialect != "postgres" or physical and not (
+                "WITH TIME ZONE" in physical.upper() or physical.upper().startswith("TIMESTAMPTZ")):
+            at = at.replace(tzinfo=None)
+        return known <= self.bind(at.isoformat(), "timestamp")
+
     def true_only(self, expression):
         # Guard only the complete tree. Guarding leaves would turn NOT UNKNOWN into TRUE.
         return choose(expression, self.bind(1), self.bind(0)).eq(self.bind(1))
@@ -132,11 +143,16 @@ class FactSQL(SQL):
         self.binding = graph.binding.facts[branch.scan.fact_id]
         self.fact = graph.facts[branch.scan.fact_id]
         self.verified_types: dict[str, str] = {}
+        self.control_types = dict(self.binding.physical_types)
+        self.lookup_types = {}
         self.fields = {t: self.col(c) for t, c in self.binding.term_columns.items()}
         self.fields[self.fact.day_term], self.period_gate = self._clock()
-        self.edges = []
+        self.edges, self.lookup_keys = [], []
         for index, node in enumerate(branch.joins):
             edge = graph.binding.relations[node.edge_id]
+            if node.right_id:
+                self.lookup_keys.extend(left for left, _ in edge.join_keys if left not in self.lookup_keys)
+                continue
             alias = f"j{index}"
             self.edges.append((alias, edge))
             self.fields.update({t: self.col(c, alias) for t, c in edge.exposed_terms.items()})
@@ -190,21 +206,57 @@ class FactSQL(SQL):
         if term in self.verified_types:
             return self.verified_types[term]
         column = self.binding.term_columns.get(term)
-        # EntityRelation has no physical type manifest. Never borrow a fact
-        # declaration for an identically named column from a joined table.
-        return self.binding.physical_types.get(column, "") if column else ""
+        if column:
+            return self.binding.physical_types.get(column, "")
+        for node in self.branch.joins:
+            edge = self.graph.binding.relations[node.edge_id]
+            if term in edge.exposed_terms:
+                return edge.physical_types.get(edge.exposed_terms[term], "")
+        return ""
 
     def boolean_column(self, value, column):
         if self.dialect == "sqlite":
             return func("TG_BOOL", value)
-        encoding = boolean_encoding(self.binding.physical_types.get(column))
+        encoding = self.boolean_encoding(column)
         require(encoding, "boolean_type", "布尔字段缺少可核验的物理类型。")
         return self.text(func("LOWER", value)) if encoding == "text" else value
 
     def boolean_param(self, column, value):
-        encoding = "int" if self.dialect == "sqlite" else boolean_encoding(self.binding.physical_types.get(column))
+        encoding = "int" if self.dialect == "sqlite" else self.boolean_encoding(column)
         require(encoding, "boolean_type", "布尔字段缺少可核验的物理类型。")
         return self.bind({"boolean": value, "int": int(value), "text": str(value).lower()}[encoding])
+
+    def boolean_encoding(self, column):
+        if column and column == self.binding.cancelled_column:
+            # Preview may lack a declaration. Live metadata always refines this
+            # before dispatch (including native BOOLEAN and MySQL TINYINT).
+            return boolean_encoding(self.control_types.get(column, "INTEGER"))
+        return boolean_encoding(self.binding.physical_types.get(column))
+
+    def revision_keys(self):
+        day = [self.fields[self.fact.day_term]] if self.fact.moved_day_policy == "day_scoped" else []
+        return [*day, *self.grain_keys()]
+
+    def visibility(self):
+        scan = self.branch.scan
+        if not scan.as_of:
+            return []
+        known = self.binding.known_at_column
+        require(known, "unsupported_as_of", "无法还原知识时点。")
+        return [self.visible(known, scan.as_of, self.graph.binding.calendar, self.control_types.get(known, ""))]
+
+    def moved_day_query(self):
+        # Group the entire visible history by entity *without* a period
+        # restriction. Even a move across either endpoint invalidates the key.
+        day = self.fields[self.fact.day_term]
+        inside = sql.Count(this=choose(self.period_gate, day))
+        different = sql.Count(this=sql.Distinct(expressions=[day])) > self.bind(1)
+        moved = sql.or_(different, inside.neq(sql.Count(this=sql.Star())))
+        keys = sql.select(self.bind(1)).from_(self.table(self.binding.table))
+        if where := self.visibility():
+            keys = keys.where(*where)
+        keys = keys.group_by(*self.grain_keys()).having(sql.and_(inside > self.bind(0), moved))
+        return sql.select(sql.Count(this=sql.Star())).from_(keys.subquery("moved"))
 
     def group_key(self, term):
         kind = self.graph.glossary.terms[term].value_kind
@@ -241,6 +293,8 @@ class FactSQL(SQL):
         """
         numeric, flags = [], []
         for term in sorted(set(self.detail_terms()) | set(self.fact.grain_terms)):
+            if term not in self.fields:
+                continue  # Exact local lookup values are ingested before P.
             kind = self.graph.glossary.terms[term].value_kind
             raw = self.fields[term]
             if kind == "number":
@@ -263,7 +317,8 @@ class FactSQL(SQL):
                         func("SCALE", sql.cast(value, "DECIMAL")) > self.bind(120),
                     ])
             elif kind == "boolean":
-                if self.dialect != "sqlite" and not boolean_encoding(self.physical(term)):
+                if self.dialect != "sqlite" and (term not in self.binding.term_columns
+                                                 or not boolean_encoding(self.physical(term))):
                     continue  # unknown native representations use exact streaming
                 col = self.binding.term_columns.get(term)
                 allowed = [self.boolean_param(col, v) for v in (False, True)]
@@ -340,33 +395,38 @@ class FactSQL(SQL):
                 canonical = func("DATE", day, self.bind("+0 days"))
                 invalid = sql.or_(invalid, canonical.is_(sql.Null()), canonical.neq(day))
             gate = sql.or_(gate, invalid)
-        where = [gate]
-        if scan.as_of:
-            at = scan.as_of.astimezone(UTC)
-            known = self.col(binding.known_at_column)
-            if self.dialect == "sqlite":
-                known = func("TG_KNOWN", known)
-            if self.dialect in {"mysql", "oracle"}:
-                at = at.replace(tzinfo=None)
-            value = instant_key(at, self.graph.binding.calendar) if self.dialect == "sqlite" else at.isoformat()
-            where.append(known <= self.bind(value, "timestamp"))
+        where = self.visibility()
         if self.fact.revision_mode == "latest":
             # DENSE_RANK keeps every tied winner for the separate pre-cancel proof.
-            rank = sql.Window(this=sql.DenseRank(), partition_by=[
-                self.fields[self.fact.day_term], *self.grain_keys()],
-                order=sql.Order(expressions=[self.col(binding.revision_column).desc()]))
+            # Day-scoped identities are invariant under the period gate. With
+            # entity-scoped identities it must stay outside the window.
+            if self.fact.moved_day_policy == "day_scoped":
+                where.append(gate)
+            revision = self.col(binding.revision_column)
+            # Keep malformed NULL ordinals visible to the conflict check.
+            # MySQL's emulated NULLS FIRST would inject unbound 1/0 literals.
+            missing = choose(revision.is_(sql.Null()), self.bind(1), self.bind(0))
+            rank = sql.Window(this=sql.DenseRank(), partition_by=self.revision_keys(),
+                              order=sql.Order(expressions=[missing.desc(), revision.desc()]))
             projected = {binding.term_columns[t] for t in scan.projected_terms}
             projected.add(binding.revision_column)
             projected.update(k for _, edge in self.edges for k, _ in edge.join_keys)
+            projected.update(self.lookup_keys)
             if binding.cancelled_column:
                 projected.add(binding.cancelled_column)
             sub = sql.select(*(self.col(c) for c in sorted(projected)),
-                             rank.as_("tg_revision_rank", quoted=True)).from_(source).where(*where)
+                             rank.as_("tg_revision_rank", quoted=True)).from_(source)
+            if where:
+                sub = sub.where(*where)
             source = sub.subquery(sql.to_identifier("f", quoted=True))
             where = [sql.column("tg_revision_rank", table="f", quoted=True).eq(self.bind(1))]
-            if binding.cancelled_column and not before_cancellation:
-                col = binding.cancelled_column
-                where.append(self.boolean_column(self.col(col), col).eq(self.boolean_param(col, False)))
+            if self.fact.moved_day_policy == "reject_moved_day":
+                where.append(gate)
+        else:
+            where.append(gate)
+        if binding.cancelled_column and not before_cancellation:
+            col = binding.cancelled_column
+            where.append(self.boolean_column(self.col(col), col).eq(self.boolean_param(col, False)))
         query = sql.select().from_(source)
         if joins:
             for alias, edge in self.edges:
@@ -442,20 +502,42 @@ class FactSQL(SQL):
                 terms.add(self.fact.day_term)
         return sorted(terms)
 
+    def scan_terms(self):
+        terms = set(self.detail_terms()) & self.fields.keys()
+        if self.branch.lookups:
+            terms.add(self.fact.day_term)
+        return sorted(terms)
+
+    def lookup_statement(self, lookup, dialect):
+        edge = self.graph.binding.relations[lookup.edge_id]
+        b = SQL(dialect)
+        types = self.lookup_types.get(edge.edge_id, edge.physical_types)
+        fields = [sql.cast(b.col(col), "DECIMAL") if dialect == "postgres" and types.get(col, "").upper() == "MONEY"
+                  else b.col(col) for col in lookup.projected_columns]
+        query = sql.select(*fields).from_(b.table(lookup.table))
+        if lookup.as_of and edge.known_at_col:
+            query = query.where(b.visible(edge.known_at_col, lookup.as_of, self.graph.binding.calendar,
+                                          types.get(edge.known_at_col, "")))
+        return b.statement(query, lookup.source_id, [lookup.node_id])
+
     def compile(self, *, reference=False):
-        if self.fact.revision_mode in {"latest", "increments"}:
+        if self.fact.revision_mode in {"latest", "increments"} or self.fact.moved_day_policy == "reject_moved_day":
             require(not self.needs_key_stream(), "revision_grain",
                     "修订键必须能在来源端无损分组，请绑定已规范化的业务键或生效视图。")
         if reference:
-            fields = [self.source_value(t) for t in self.detail_terms()] or [self.bind(1)]
+            fields = [self.source_value(t) for t in self.scan_terms()]
+            fields.extend(self.col(c) for c in self.lookup_keys)
+            fields = fields or [self.bind(1)]
             query = self.source(joins=True).select(*fields)
-            nodes = [self.branch.scan.node_id, *(j.node_id for j in self.branch.joins)]
+            nodes = [self.branch.scan.node_id, *(j.node_id for j in self.branch.joins if not j.right_id)]
         else:
             query, nodes = self.aggregate_query(), self.branch.nodes
         return self.statement(query, self.branch.scan.source_id, nodes)
 
 
 def _streaming_reason(graph, dialect, builders):
+    if any(b.branch.lookups for b in builders):
+        return "local pinned lookups with exact temporal and multiplicity checks"
     if dialect == "sqlite" and (graph.numeric.decimal_scale or 0) >= 14:
         return "SQLite decimal scale >= 14 risks scaled integer overflow"
     if any(op.op == "latest" for op in graph.operands.values()):
@@ -466,7 +548,8 @@ def _streaming_reason(graph, dialect, builders):
     for builder in builders:
         for term in sorted(set(builder.detail_terms()) | set(builder.fact.grain_terms)):
             kind, physical = graph.glossary.terms[term].value_kind, builder.physical(term)
-            if dialect != "sqlite" and kind == "boolean" and not boolean_encoding(physical):
+            if dialect != "sqlite" and kind == "boolean" and (
+                    term not in builder.binding.term_columns or not boolean_encoding(physical)):
                 return "boolean physical encoding requires exact streaming"
             if kind == "number" and term not in builder.binding.term_columns:
                 return "joined numeric domain requires exact streaming before predicates"
@@ -479,21 +562,50 @@ def _streaming_reason(graph, dialect, builders):
 
 def compile_physical_plan(graph: DefinitionGraph, logical: LogicalPlan, *, dialect: Dialect,
                           source_pins: dict[str, str], actor_domain: str,
-                          force_reference_engine: bool = False) -> PhysicalPlan:
-    verify_logical_plan(graph, logical)
-    expected = v2_source_requirements(graph)
-    require(expected.keys() == source_pins.keys(), "source_changed", "事实或完整性依据的来源向量不符。")
-    require(all(not pin or pin == source_pins[sid] for sid, pin in expected.items()),
-            "snapshot_changed", "事实或独立清单快照不符。")
+                          force_reference_engine: bool = False, rule_compiler: RuleCompiler | None = None,
+                          source_dialects: dict[str, Dialect] | None = None) -> PhysicalPlan:
+    return verified_physical_plan(graph, logical, dialect, source_pins, actor_domain, force_reference_engine,
+                                  rule_compiler, source_dialects)[0]
+
+
+def verified_physical_plan(graph, logical, dialect, source_pins, actor_domain, force_reference_engine,
+                           rule_compiler, source_dialects):
+    request, schedules = verified_dispatch(graph, logical, rule_compiler)
+    validate_pins(graph, source_pins)
     builders = [FactSQL(graph, b, dialect) for b in branches(logical)]
-    return lower_verified_plan(graph, logical, builders, source_pins, actor_domain, force_reference_engine)
+    plan = lower_verified_plan(graph, logical, builders, source_pins, actor_domain, force_reference_engine,
+                               source_dialects=source_dialects)
+    return plan, request, schedules, builders
 
 
-def lower_verified_plan(graph, logical, builders, source_pins, actor_domain, force_reference_engine):
+def validate_pins(graph, source_pins):
+    expected = v2_source_requirements(graph)
+    require(expected.keys() == source_pins.keys() and
+            all(isinstance(v, str) and v.strip() for v in source_pins.values()),
+            "source_changed", "事实、关联或完整性依据的来源向量不符。")
+    require(all(not pin or pin == source_pins[sid] for sid, pin in expected.items()),
+            "snapshot_changed", "事实、关联或独立清单快照不符。")
+
+
+def plan_signature(graph, logical, decision, actor_domain, source_pins, statement_digests):
+    return digest([graph.wire(), logical.wire(), decision, actor_domain, source_pins, statement_digests])
+
+
+def lower_verified_plan(graph, logical, builders, source_pins, actor_domain, force_reference_engine,
+                        *, source_dialects=None):
     """Seal the actual engine, statement and parameters after any live type refinement."""
     dialect = builders[0].dialect
     reason = "explicit exact reference" if force_reference_engine else _streaming_reason(graph, dialect, builders)
-    statements = [builder.compile(reference=bool(reason)) for builder in builders]
+    statements = []
+    for builder in builders:
+        # Keep assurance parameter allocation independent of the selected engine.
+        compiler = copy(builder)
+        compiler._params = builder._params.copy()
+        statements.append(compiler.compile(reference=bool(reason)))
+        for lookup in builder.branch.lookups:
+            provider = (source_dialects or {}).get(lookup.source_id, dialect)
+            statements.append(builder.lookup_statement(lookup, provider))
+    require(len(statements) <= 24, "statement_budget", "事实与关联查询超出语句上限。")
     pushed = [nid for statement in statements for nid in statement.node_ids]
     decision = PushdownDecision(
         engine=("python_exact_ref" if force_reference_engine else "hybrid_streaming") if reason else "sql_pushdown",
@@ -501,7 +613,7 @@ def lower_verified_plan(graph, logical, builders, source_pins, actor_domain, for
         fallback_reason=reason, row_limit_mode="streaming_batched" if reason else "unbounded_pushdown",
         sql_three_valued_guard=True,
     )
-    signature = digest([graph.wire(), logical.wire(), decision.wire(), actor_domain, source_pins,
-                        [s.statement_digest for s in statements]])
+    signature = plan_signature(graph, logical, decision.wire(), actor_domain, source_pins,
+                               [s.statement_digest for s in statements])
     return PhysicalPlan(plan_id=signature, logical=logical, decision=decision, numeric_policy=graph.numeric,
                         actor_domain=actor_domain, source_pins=source_pins, statements=statements)

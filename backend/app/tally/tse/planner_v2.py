@@ -4,11 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from pydantic import ValidationError
+
 from ..contracts import Refusal, digest, require
 from ..v2_contracts import (
-    AggregateAccumulator, AggregateNode, AlignNode, AssuranceCheckNode, DefinitionGraph,
+    AggregateAccumulator, AggregateNode, AlignNode, AssuranceCheckNode, CompiledRuleSchedule, DefinitionGraph,
     DisplayProjectNode, ExecutionRequestV2, FilterNode, FormulaEvalNode, JoinNode,
-    LogicalNode, LogicalPlan, PredicateExpr, ScanNode,
+    LogicalNode, LogicalPlan, LookupNode, PredicateExpr, RuleCompiler, ScanNode,
 )
 from ..v2_contracts.tsm_ir import _validate_literal_domain
 from .calendar import resolve
@@ -22,10 +24,11 @@ class Branch:
     joins: tuple[JoinNode, ...]
     population: FilterNode | None
     aggregate: AggregateNode
+    lookups: tuple[LookupNode, ...]
 
     @property
     def nodes(self) -> list[str]:
-        return [self.scan.node_id, *(j.node_id for j in self.joins),
+        return [self.scan.node_id, *(l.node_id for l in self.lookups), *(j.node_id for j in self.joins),
                 *([self.population.node_id] if self.population else []), self.aggregate.node_id]
 
 
@@ -43,22 +46,86 @@ def branches(logical: LogicalPlan) -> list[Branch]:
             joins.append(current)
             current = logical.nodes[current.left_id]
         require(isinstance(current, ScanNode), "invalid_plan", "聚合缺少事实来源。")
-        result.append(Branch(current, tuple(reversed(joins)), population, node))
+        joins.reverse()
+        lookups = tuple(logical.nodes[j.right_id] for j in joins if j.right_id)
+        result.append(Branch(current, tuple(joins), population, node, lookups))
     return result
 
 
-def _population(graph, fact, request):
-    predicates = [p for p in (graph.evaluation_scope.population, fact.population, request.scope_filters) if p]
+def _conjunction(*conditions):
+    predicates = [p for p in conditions if p]
     if not predicates:
         return None
     if len(predicates) == 1:
         return predicates[0]
-    return PredicateExpr(op="all", children=predicates)
+    try:
+        return PredicateExpr(op="all", children=predicates)
+    except ValidationError:
+        raise Refusal("predicate_budget", "合并后的规则条件超过谓词预算。") from None
+
+
+def _schedules(graph, period, compiler):
+    schedules: dict[str, dict[str, CompiledRuleSchedule]] = {fid: {} for fid in graph.facts}
+    if not graph.rule_layers:
+        return schedules
+    if compiler is None:
+        try:
+            from ..tsm.rules import DefaultRuleCompiler
+        except ModuleNotFoundError as exc:
+            if exc.name != f"{__package__.rsplit('.', 1)[0]}.tsm.rules":
+                raise
+            raise Refusal("rule_compiler_unavailable", "尚未安装规则编译器。") from None
+        compiler = DefaultRuleCompiler()
+    for scope in sorted({layer.target_scope for layer in graph.rule_layers}):
+        targets = graph.facts if scope == "population" else [graph.operands[scope].fact_id]
+        layers = [layer for layer in graph.rule_layers if layer.target_scope == scope]
+        for fid in targets:
+            result = compiler.compile_schedule(graph, period, fact_id=fid, target_scope=scope)
+            require(isinstance(result, CompiledRuleSchedule), "invalid_schedule", "缺少类型化规则计划。")
+            try:
+                schedule = CompiledRuleSchedule.model_validate(result.wire())
+            except ValidationError:
+                raise Refusal("invalid_schedule", "规则时间切片无效。") from None
+            require(schedule.fact_id == fid and schedule.day_term == graph.facts[fid].day_term
+                    and schedule.period == period and schedule.target_scope == scope,
+                    "invalid_schedule", "规则时间切片与事实、期间或作用域不一致。")
+            for window in schedule.slices:
+                start, end = window.period.start, window.period.end
+                active = set()
+                for layer in layers:
+                    effective = layer.effective
+                    if effective and (effective.end <= start or end <= effective.start):
+                        continue
+                    require(not effective or effective.start <= start and end <= effective.end,
+                            "invalid_schedule", "时间切片跨越规则生效边界。")
+                    active.add(layer.layer_id)
+                require(set(window.active_layer_ids + window.overridden_layer_ids) == active,
+                        "invalid_schedule", "规则层标识与切片生效期间不符。")
+            schedules[fid][scope] = schedule
+    return schedules
+
+
+def _fixed_population(graph, fact, schedules):
+    schedule = schedules.get("population")
+    return [p for p in (graph.evaluation_scope.population, fact.population,
+                        schedule.lowered_predicate if schedule else None) if p]
+
+
+def schedule_digests(schedules):
+    return {scope: digest(schedule.wire()) for scope, schedule in schedules.items()}
+
+
+def lookup_columns(edge, terms):
+    columns = {right for _, right in edge.join_keys}
+    columns.update(edge.exposed_terms[t] for t in terms if t in edge.exposed_terms)
+    columns.update(c for c in (edge.valid_from_col, edge.valid_to_col, edge.known_at_col,
+                               edge.revision_col, edge.cancelled_col) if c)
+    require(len(columns) <= 64, "projection_budget", "关联投影超过列数上限。")
+    return sorted(columns)
 
 
 def _validate_request(graph, request):
     require(not graph.scalar_only, "workflow_required", "纯标量发布需由固定工作流执行。")
-    require(not graph.rule_layers, "rule_layers", "执行前须将覆盖规则解析为确定的总体和操作数条件。")
     require(not any(f.op == "metric_ref" for f in graph.formulas.values()),
             "metric_ref", "跨指标引用须先解析固定版本。")
     require(request.purpose in graph.binding.uses and
@@ -81,10 +148,20 @@ def _validate_request(graph, request):
 
 
 def build_logical_plan(graph: DefinitionGraph, request: ExecutionRequestV2, *,
-                       release_fingerprint: str | None = None, side: Side = "target") -> LogicalPlan:
+                       release_fingerprint: str | None = None, side: Side = "target",
+                       rule_compiler: RuleCompiler | None = None) -> LogicalPlan:
+    return lower_dispatch(graph, request, release_fingerprint, side, rule_compiler)[0]
+
+
+def lower_dispatch(graph, request, release_fingerprint, side, rule_compiler):
     _validate_request(graph, request)
     period = request.reference_period if side == "reference" else request.period
     require(period, "missing_period", "缺少参照期间。")
+    schedules = _schedules(graph, period, rule_compiler)
+    return _lower(graph, request, period, schedules, release_fingerprint, side), schedules
+
+
+def _lower(graph, request, period, schedules, release_fingerprint, side):
     resolve(period, graph.binding.calendar)
     target = request.requested_assurance
     if graph.lifecycle == "published":
@@ -109,7 +186,8 @@ def build_logical_plan(graph: DefinitionGraph, request: ExecutionRequestV2, *,
         require(binding.term_columns.get(fact.day_term) == binding.day_column and
                 set(fact.grain_terms) <= binding.term_columns.keys(),
                 "fact_identity", "日期和粒度键必须直接绑定事实表。")
-        population = _population(graph, fact, request)
+        rules = schedules[fid]
+        population = _conjunction(*_fixed_population(graph, fact, rules), request.scope_filters)
         terms = {fact.day_term, *fact.grain_terms, *request.groups}
         if population:
             terms.update(population.referenced_terms())
@@ -119,10 +197,11 @@ def build_logical_plan(graph: DefinitionGraph, request: ExecutionRequestV2, *,
                 continue
             if op.measure_term:
                 terms.add(op.measure_term)
-            if op.where:
-                terms.update(op.where.referenced_terms())
+            condition = _conjunction(op.where, rules[oid].lowered_predicate if oid in rules else None)
+            if condition:
+                terms.update(condition.referenced_terms())
             accumulators.append(AggregateAccumulator(operand_id=oid, op=op.op, measure_term=op.measure_term,
-                                                     filter_expr=op.where))
+                                                     filter_expr=condition))
         require(accumulators, "unused_fact", "事实未参与任何计算。")
         # LogicalPlan has no purpose field. Qualify the scan ID so a serialized
         # plan keeps its authorized purpose through compile -> execute, too.
@@ -131,20 +210,39 @@ def build_logical_plan(graph: DefinitionGraph, request: ExecutionRequestV2, *,
                                table=binding.table, snapshot_id=binding.snapshot_id, period=period,
                                as_of=request.as_of, projected_terms=sorted(terms & binding.term_columns.keys())))
         bound = set(binding.term_columns)
-        for edge in graph.binding.relations.values():
+        edges = [e for e in graph.binding.relations.values()
+                 if e.from_fact == fid and terms & e.exposed_terms.keys()]
+        # Once a lookup is local, the entire join chain uses the same per-row
+        # proof path. Preserve the single SQL statement for plain static joins.
+        local = any(e.to_source_id != binding.source_id or e.temporal_mode != "static"
+                    or e.revision_col or e.cancelled_col or e.known_at_col
+                    or e.unmatched_policy == "unknown_member" for e in edges)
+        for edge in edges:
             used = terms & edge.exposed_terms.keys()
-            if edge.from_fact != fid or not used:
-                continue
             require(not used & bound, "ambiguous_term", "同一业务字段存在多个物理来源。")
-            require(edge.cardinality in {"N:1", "1:1"} and edge.temporal_mode == "static" and
-                    edge.to_source_id == binding.source_id, "unsafe_join", "只接受同源、静态且无扇出的实体关联。")
-            current = add(JoinNode(node_id=f"join_{len(nodes)}", left_id=current, edge_id=edge.edge_id))
+            require(edge.cardinality in {"N:1", "1:1"}, "unsafe_join", "只接受无扇出的实体关联。")
+            if edge.temporal_mode == "as_of" or edge.temporal_anchor == "as_of_date":
+                require(request.as_of and edge.known_at_col and binding.known_at_column,
+                        "unsupported_as_of", "时点关系须指定知识时点及双方的知识时点列。")
+            right = None
+            if local:
+                right = add(LookupNode(node_id=f"lookup_{len(nodes)}", edge_id=edge.edge_id,
+                                       source_id=edge.to_source_id, table=edge.to_table,
+                                       snapshot_id=edge.snapshot_id, temporal_mode=edge.temporal_mode,
+                                       as_of=request.as_of, projected_columns=lookup_columns(edge, used)))
+            current = add(JoinNode(node_id=f"join_{len(nodes)}", left_id=current, right_id=right, edge_id=edge.edge_id))
             bound.update(used)
         require(terms <= bound, "unbound_term", "查询字段无法映射到全部事实。")
         if population:
             current = add(FilterNode(node_id=f"population_{index}", input_id=current,
                                      stage="population", predicate=population))
-        aggregates.append(add(AggregateNode(node_id=f"aggregate_{index}", input_id=current,
+        aggregate_id = f"aggregate_{index}"
+        if rules:
+            # LogicalPlan has no schedule field. Seal slice/layer IDs, lowered
+            # predicates, MDD proof and the separate caller scope through its ID.
+            scope = request.scope_filters.wire() if request.scope_filters else None
+            aggregate_id += "." + digest([schedule_digests(rules), scope])
+        aggregates.append(add(AggregateNode(node_id=aggregate_id, input_id=current,
                                             group_terms=request.groups, accumulators=accumulators,
                                             retain_parent_total=True)))
     if len(aggregates) > 1:
@@ -158,14 +256,20 @@ def build_logical_plan(graph: DefinitionGraph, request: ExecutionRequestV2, *,
                        side=side, nodes=nodes, root_id=current, assurance_target=target)
 
 
-def verify_logical_plan(graph: DefinitionGraph, logical: LogicalPlan) -> ExecutionRequestV2:
+def verify_logical_plan(graph: DefinitionGraph, logical: LogicalPlan, *,
+                        rule_compiler: RuleCompiler | None = None) -> ExecutionRequestV2:
+    return verified_dispatch(graph, logical, rule_compiler)[0]
+
+
+def verified_dispatch(graph, logical, rule_compiler):
     """Re-lower the dispatch. A valid DAG alone does not prove that P, U/Q or bindings survived."""
     paths = branches(logical)
     require(paths, "invalid_plan", "缺少可执行的事实分支。")
     first = paths[0]
     fact = graph.facts.get(first.scan.fact_id)
     require(fact, "invalid_plan", "计划引用了未知事实。")
-    fixed = [p for p in (graph.evaluation_scope.population, fact.population) if p]
+    schedules = _schedules(graph, first.scan.period, rule_compiler)
+    fixed = _fixed_population(graph, fact, schedules[fact.fact_id])
     predicate = first.population.predicate if first.population else None
     scope = None
     if not fixed:
@@ -181,7 +285,7 @@ def verify_logical_plan(graph: DefinitionGraph, logical: LogicalPlan) -> Executi
                                  display=root.display if isinstance(root, DisplayProjectNode) else None,
                                  purpose=purpose,
                                  requested_assurance=logical.assurance_target)
-    require(logical == build_logical_plan(graph, request, side=logical.side,
-                                          release_fingerprint=logical.release_fingerprint),
+    _validate_request(graph, request)
+    require(logical == _lower(graph, request, first.scan.period, schedules, logical.release_fingerprint, logical.side),
             "invalid_plan", "逻辑计划与当前发布定义不一致。")
-    return request
+    return request, schedules

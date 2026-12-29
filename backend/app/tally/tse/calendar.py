@@ -87,11 +87,17 @@ def locate(raw: Any, kind: str, cal: Calendar) -> tuple[date, datetime]:
     require(kind in {"local_time", "instant"} and "zone" in cal.model_fields_set,
             "clock_required", "请明确时间戳转换方式与业务日历时区。")
     t = instant(raw, cal, kind=kind)
+    return business_day(t, cal), t
+
+
+def business_day(t: datetime, cal: Calendar) -> date:
+    """Project an instant through the same cutoff (including exceptions) as fact clocks."""
+    require(t.utcoffset() is not None, "offset_required", "实际时刻列缺少时区偏移。")
     try:
         day = t.astimezone(ZoneInfo(cal.zone)).date()
-        if t < cut(day, cal).astimezone(UTC):
+        if t.astimezone(UTC) < cut(day, cal).astimezone(UTC):
             day -= timedelta(days=1)
-        return day, t
+        return day
     except (ValueError, OverflowError):
         raise Refusal("bad_instant", "发生时刻超出可核对的日历范围。") from None
 

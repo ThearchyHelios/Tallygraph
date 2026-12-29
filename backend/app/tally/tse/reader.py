@@ -277,6 +277,7 @@ class V2Dispatch:
         self.query_budget = query_budget
         self.reads = []
         self.raw_counts = {}
+        self.fact_id = None
         self.meter = meter
         self.open_cursors = 0
 
@@ -292,6 +293,8 @@ class V2Dispatch:
             await self.meter.begin(uid, queries=self.query_budget - start, request_hash=statement.statement_digest)
         receipt = {"source_id": statement.source_id, "nodes": statement.node_ids,
                    "statement_digest": statement.statement_digest, "rows": 0}
+        if self.fact_id is not None:
+            receipt["fact_id"] = self.fact_id
         self.reads.append(receipt)
         self.open_cursors += 1
         confirmed = False
@@ -303,6 +306,10 @@ class V2Dispatch:
                     # A proof can fail after receiving rows. Charge this read
                     # even though there will be no publishable result.
                     confirmed = True
+                    # AsyncConnection.stream closes the cursor on normal exit.
+                    # An early refusal must also release SQLite's read lock and
+                    # finish MySQL's unbuffered result before rollback.
+                    await cursor.close()
                     raise
             confirmed = True
         except SQLAlchemyError:

@@ -13,12 +13,13 @@ from sqlglot import exp as sql
 from app.data import tally_readonly as ro
 
 from ..contracts import Refusal, digest, number, require
-from ..v2_contracts import AssuranceReceipt
+from ..tsm.identity import execution_coordinates
+from ..v2_contracts import AssuranceReceipt, FactAssuranceProof, TemporalJoinProof
 from . import database, facts
 from .calendar import cut, instant_key
-from .planner_v2 import branches
+from .planner_v2 import branches, lower_dispatch, schedule_digests
 from .projection import boolean_encoding
-from .pushdown import FactSQL, SQL, choose, func
+from .pushdown import FactSQL, SQL, choose, func, plan_signature, validate_pins
 
 
 def trust_label(level):
@@ -63,6 +64,7 @@ class Evidence:
     controls: dict = field(default_factory=dict)
     obligated: set[date] = field(default_factory=set)
     proofs: list = field(default_factory=list)
+    joins: list[TemporalJoinProof] = field(default_factory=list)
     missing: int = 0
     extra: int = 0
     duplicates: int = 0
@@ -76,21 +78,27 @@ def _validate_inputs(numeric, boolean):
 async def _revisions(dispatch, builder, evidence):
     """Prove revision integrity on visible revisions, before cancellation or P."""
     mode = builder.fact.revision_mode
-    if mode not in {"latest", "increments"}:
+    if builder.fact.moved_day_policy == "reject_moved_day":
+        query = builder.moved_day_query()
+        async with dispatch.stream(builder.statement(query, builder.binding.source_id, ["assurance"])) as cursor:
+            moved, = await cursor.one()
+        require(not moved, "moved_day_revision", "同一事实键的可见修订跨越不同业务日。")
+    col = builder.binding.cancelled_column
+    if mode not in {"latest", "increments"} and not col:
         return
-    day = builder.fields[builder.fact.day_term]
-    revision = builder.col(builder.binding.revision_column)
     size = sql.Count(this=sql.Star())
-    invalid = [sql.Count(this=revision).neq(size)]
-    if mode == "latest":
+    invalid = []
+    if mode in {"latest", "increments"}:
+        revision = builder.col(builder.binding.revision_column)
+        invalid.append(sql.Count(this=revision).neq(size))
+    if mode in {"latest", "unique", "effective_view"}:
         invalid.append(size > builder.bind(1))
-        col = builder.binding.cancelled_column
-        if col:
-            cancelled = builder.boolean_column(builder.col(col), col)
-            flags = [builder.boolean_param(col, value) for value in (False, True)]
-            valid = sql.In(this=cancelled, expressions=flags)
-            invalid.append(sql.Count(this=choose(valid, builder.bind(1))).neq(size))
-    else:
+    if col:
+        cancelled = builder.boolean_column(builder.col(col), col)
+        flags = [builder.boolean_param(col, value) for value in (False, True)]
+        valid = sql.In(this=cancelled, expressions=flags)
+        invalid.append(sql.Count(this=choose(valid, builder.bind(1))).neq(size))
+    if mode == "increments":
         # A one-based sequence is closed iff it contains n different integer
         # ordinals with endpoints 1 and n. Neither holes nor repeats can pass.
         not_integer = (func("TYPEOF", revision).neq(builder.bind("integer")) if builder.dialect == "sqlite"
@@ -99,11 +107,11 @@ async def _revisions(dispatch, builder, evidence):
                         sql.Min(this=revision).neq(builder.bind(1)), sql.Max(this=revision).neq(size),
                         sql.Count(this=sql.Distinct(expressions=[revision])).neq(size)])
     groups = (builder.source(proof=True, before_cancellation=True).select(size.as_("n"))
-              .group_by(day, *builder.grain_keys()).having(sql.or_(*invalid)))
+              .group_by(*builder.revision_keys()).having(sql.or_(*invalid)))
     query = sql.select(size, sql.Sum(this=sql.column("n"))).from_(groups.subquery("conflicts"))
     async with dispatch.stream(builder.statement(query, builder.binding.source_id, ["assurance"])) as cursor:
         conflicts, rows = await cursor.one()
-    if mode == "latest":
+    if mode != "increments":
         evidence.duplicates += int((rows or 0) - conflicts)
         require(not conflicts, "revision_conflict", "最新修订不唯一或修订、撤销标记无效。")
     else:
@@ -369,7 +377,36 @@ async def _watermark(dispatch, builder, control, evidence):
     evidence.proofs.append([control.wire(), *(str(v) for v in best)])
 
 
-async def _verify_fact(dispatch, builder, evidence, target, policy, days):
+def join_proof(edge, scan, pins, statements, raw_rows, joined, unmatched):
+    require(joined == raw_rows, "join_fanout", "实体关联导致事实扇出或丢行。")
+    require(edge.unmatched_policy != "reject" or not unmatched, "unmatched_relation", "存在没有有效归属的事实。")
+    data = {
+        "fact_id": scan.fact_id, "edge_id": edge.edge_id, "role": edge.role, "cardinality": edge.cardinality,
+        "temporal_mode": edge.temporal_mode, "temporal_anchor": edge.temporal_anchor,
+        "unmatched_policy": edge.unmatched_policy, "to_source_id": edge.to_source_id,
+        "to_table": edge.to_table, "to_source_pin": pins[edge.to_source_id], "to_snapshot_id": edge.snapshot_id,
+        "as_of_applied": scan.wire()["as_of"] if edge.known_at_col else None, "input_fact_rows": raw_rows,
+        "joined_rows": joined, "max_matches_per_fact": int(joined > unmatched), "unmatched_rows": unmatched,
+        "overlap_violations": 0, "statement_digests": statements,
+    }
+    return TemporalJoinProof(**data, proof_digest=digest(data))
+
+
+def with_lookup_proofs(receipt, local):
+    """Complete local cardinality proofs with counts from the unfiltered scan itself."""
+    if not local:
+        return receipt
+    wire = receipt.wire()
+    for fid, joins in local.items():
+        proof = wire["fact_proofs"][fid]
+        proof["join_proofs"] = [jp.wire() for jp in joins]
+        proof["statement_digests"] = list(dict.fromkeys([
+            *proof["statement_digests"], *(d for jp in joins for d in jp.statement_digests)]))
+        require(len(proof["statement_digests"]) <= 16, "statement_budget", "事实核验语句超过上限。")
+    return AssuranceReceipt.model_validate(wire)
+
+
+async def _verify_fact(dispatch, builder, evidence, target, policy, days, pins):
     fid = builder.fact.fact_id
     roster = next((r for r in policy.effective_rosters() if r.fact_id == fid and target != "L1"), None)
     stream_keys = builder.needs_key_stream()
@@ -389,12 +426,17 @@ async def _verify_fact(dispatch, builder, evidence, target, policy, days):
     if builder.edges or roster or stream_keys:
         # Joined values require the full LEFT JOIN. Roster cursors stream only
         # identity columns, so validate the other inputs in an aggregate as well.
-        query = builder.source(joins=True).select(sql.Count(this=sql.Star()), *builder.validation_counts())
+        # A non-null equality key is present iff this LEFT JOIN matched.
+        matches = [sql.Count(this=builder.col(edge.join_keys[0][1], alias)) for alias, edge in builder.edges]
+        query = builder.source(joins=True).select(sql.Count(this=sql.Star()), *builder.validation_counts(), *matches)
         statement = builder.statement(query, builder.binding.source_id, ["assurance"])
         async with dispatch.stream(statement) as cursor:
-            n, numeric, boolean = await cursor.one()
+            n, numeric, boolean, *hits = await cursor.one()
             _validate_inputs(numeric, boolean)
             require(n == dispatch.raw_counts[fid], "join_fanout", "实体关联导致事实扇出。")
+            for (_, edge), hit in zip(builder.edges, hits, strict=True):
+                evidence.joins.append(join_proof(edge, builder.branch.scan, pins, [statement.statement_digest],
+                                                 dispatch.raw_counts[fid], int(n), int(n - hit)))
     if target != "L1":
         for control in policy.batch_controls:
             if control.fact_id != fid:
@@ -406,10 +448,10 @@ async def _verify_fact(dispatch, builder, evidence, target, policy, days):
     return "L3" if roster else "L2" if evidence.proofs else "L1"
 
 
-async def check_assurance(graph, physical, dispatch, *, builders=None) -> AssuranceReceipt:
+async def check_assurance(graph, physical, dispatch, *, builders=None, schedules=None) -> AssuranceReceipt:
     """Keep diagnostics from completed grain reads even when a later control fails."""
     target, policy = physical.logical.assurance_target, graph.assurance
-    verified, missing, proofs, levels = set(), set(), {}, []
+    verified, missing, proofs, levels = None, set(), {}, []
     missing_keys = extra_keys = duplicates = 0
     failure = None
     if builders is None:
@@ -417,23 +459,49 @@ async def check_assurance(graph, physical, dispatch, *, builders=None) -> Assura
     for builder in builders:
         branch = builder.branch
         period, fid = branch.scan.period, branch.scan.fact_id
+        dispatch.fact_id = fid
         days = {period.start + timedelta(days=i) for i in range(period.days)}
         evidence = Evidence()
+        start = len(dispatch.reads)
+        achieved = "L1"
+        current_failure = None
         try:
-            levels.append(await _verify_fact(dispatch, builder, evidence, target, policy, days))
+            achieved = await _verify_fact(dispatch, builder, evidence, target, policy, days, physical.source_pins)
         except Refusal as exc:
-            failure = exc
+            current_failure = exc
+            failure = failure or exc
+        empty, gaps = set(), set()
         if fid in dispatch.raw_counts:
             empty, gaps = classify_days(days, evidence.counts, evidence.controls,
                                         allow_empty_days=policy.allow_empty_days, obligated=evidence.obligated)
-            verified.update(empty)
+            verified = empty if verified is None else verified & empty
             missing.update(gaps)
+        if evidence.missing or evidence.extra or evidence.duplicates or gaps or current_failure:
+            achieved = "L1"
+        levels.append(achieved)
         missing_keys += evidence.missing
         extra_keys += evidence.extra
         duplicates += evidence.duplicates
-        if failure:
+        statements = [r["statement_digest"] for r in dispatch.reads[start:]]
+        if statements and fid in dispatch.raw_counts:
+            require(len(statements) <= 16, "statement_budget", "事实核验语句超过上限。")
+            # Bind each control proof to this fact and its actual proof inputs.
+            # Another branch's source changing must not alter this proof.
+            sources = {r["source_id"] for r in dispatch.reads[start:]}
+            proof = [fid, {sid: physical.source_pins[sid] for sid in sources}, evidence.proofs,
+                     sorted((d.isoformat(), n) for d, n in evidence.counts.items())]
+            proofs[fid] = FactAssuranceProof(
+                fact_id=fid, achieved_level=achieved, raw_row_count=dispatch.raw_counts[fid],
+                verified_empty_days=sorted(empty), missing_days=sorted(gaps),
+                missing_keys_count=evidence.missing, extra_keys_count=evidence.extra,
+                duplicate_keys_count=evidence.duplicates, source_pin=physical.source_pins[branch.scan.source_id],
+                control_digest=digest(proof) if achieved != "L1" else None, statement_digests=statements,
+                join_proofs=evidence.joins, rule_schedule_digests=schedule_digests((schedules or {}).get(fid, {})))
+        # A dated count mismatch leaves a complete diagnostic for this fact.
+        # Keep checking other facts so the report is independent of branch
+        # ordering. Stop immediately on failed reads or unsafe inputs.
+        if current_failure and current_failure.code != "control_mismatch":
             break
-        proofs[fid] = [evidence.proofs, sorted((d.isoformat(), n) for d, n in evidence.counts.items())]
     invalid = (failure or duplicates or missing_keys or extra_keys or (missing and target != "L1")
                or target == "L1" and not all(dispatch.raw_counts.values()))
     level = "L1" if invalid else min(levels)
@@ -445,14 +513,94 @@ async def check_assurance(graph, physical, dispatch, *, builders=None) -> Assura
     receipt = AssuranceReceipt(
         achieved_level=level, requested_level=target, claim_limits=limits,
         trust_label="L1 核验未通过 · 不可发布" if invalid else trust_label(level),
-        allow_empty_days=policy.allow_empty_days, verified_empty_days=sorted(verified - missing),
+        allow_empty_days=policy.allow_empty_days, verified_empty_days=sorted((verified or set()) - missing),
         missing_days=sorted(missing), missing_keys_count=missing_keys, extra_keys_count=extra_keys,
         duplicate_keys_count=duplicates, numeric_mode=graph.numeric.mode,
-        control_digest=digest([physical.source_pins, proofs]) if level != "L1" else None,
+        fact_proofs=proofs,
+        control_digest=digest({fid: p.control_digest for fid, p in proofs.items()}) if level != "L1" else None,
     )
     if failure:
         failure.details["assurance"] = receipt.wire()
         raise failure
     require(not invalid and level >= target, "population_gap", "无法证明所需完整度，未把缺报计为零。",
             assurance=receipt.wire())
+    return receipt
+
+
+def proof_material(receipt, schedules, reads):
+    return {
+        "statement_digests": [r["statement_digest"] for r in reads],
+        "fact_proofs": receipt.wire()["fact_proofs"],
+        "join_proofs": {fid: [p.wire() for p in fp.join_proofs] for fid, fp in receipt.fact_proofs.items()},
+        "rule_schedules": {fid: {scope: s.wire() for scope, s in compiled.items()}
+                           for fid, compiled in schedules.items()},
+        "rule_schedule_digests": {fid: schedule_digests(compiled) for fid, compiled in schedules.items()},
+    }
+
+
+def _verify_fact_replay(graph, replay, branch, fp, pins, expected_schedules):
+    scan = branch.scan
+    own = [r for r in replay["queries"] if r["fact_id"] == scan.fact_id]
+    checks = [r["statement_digest"] for r in own if r["nodes"] == ["assurance"]]
+    inputs = [r for r in own if r["nodes"] != ["assurance"]]
+    # Lookup indexes are populated before opening the scan cursor.
+    # PhysicalPlan seals each fact statement before its lookups.
+    scan_ids = (branch.nodes if replay["decision"]["engine"] == "sql_pushdown" else
+                [scan.node_id, *(j.node_id for j in branch.joins if not j.right_id)])
+    expected = [(node.source_id, [node.node_id]) for node in branch.lookups]
+    expected.append((scan.source_id, scan_ids))
+    require([(r["source_id"], r["nodes"]) for r in inputs] == expected
+            and checks and fp.source_pin == pins[scan.source_id]
+            and fp.raw_row_count == replay["raw_counts"][scan.fact_id]
+            and 0 <= replay["parent_support"][scan.fact_id] <= fp.raw_row_count
+            and fp.rule_schedule_digests == expected_schedules and len(fp.join_proofs) == len(branch.joins),
+            "replay_proof", "事实来源、读取回执或关联证明缺失。")
+    scan_digest = inputs[-1]["statement_digest"]
+    lookup_digests = {r["nodes"][0]: r["statement_digest"] for r in inputs[:-1]}
+    if lookup_digests:
+        checks = list(dict.fromkeys([*checks, scan_digest, *lookup_digests.values()]))
+    require(fp.statement_digests == checks, "replay_proof", "事实核验读取摘要不符。")
+    for join, jp in zip(branch.joins, fp.join_proofs, strict=True):
+        edge = graph.binding.relations[join.edge_id]
+        statements = [scan_digest, lookup_digests[join.right_id]] if join.right_id else jp.statement_digests
+        require(set(statements) <= set(checks) and jp == join_proof(
+            edge, scan, pins, statements, fp.raw_row_count, jp.joined_rows, jp.unmatched_rows),
+            "replay_proof", "关联证明与实际角色或读取不符。")
+    return [scan_digest, *lookup_digests.values()]
+
+
+def verify_replay_proofs(graph, request, result, *, side="target", release_fingerprint=None, rule_compiler=None):
+    """Rebind a sealed observation to its request without a live connection.
+
+    Host verifies the committed result and read receipts. Here we additionally
+    check that those receipts prove this plan, each fact and each selected role.
+    """
+    logical, schedules = lower_dispatch(graph, request, release_fingerprint, side, rule_compiler)
+    try:
+        replay = result.replay_material.copy()
+        seal = replay.pop("proof_digest")
+        receipt = AssuranceReceipt.model_validate(result.assurance.wire())
+        pins, reads = replay["source_pins"], replay["queries"]
+        validate_pins(graph, pins)
+        expected = {**execution_coordinates(graph, request, side), **proof_material(receipt, schedules, reads),
+                    "release_fingerprint": logical.release_fingerprint, "partition_digest": digest(result.full_partitions)}
+        require(seal == digest([result.plan_id, replay, receipt.wire()])
+                and digest({k: replay[k] for k in expected}) == digest(expected)
+                and receipt.fact_proofs.keys() == graph.facts.keys() == replay["raw_counts"].keys()
+                and all(r["fact_id"] in graph.facts and r["source_id"] in pins for r in reads)
+                and receipt.achieved_level >= receipt.requested_level == logical.assurance_target,
+                "replay_proof", "执行坐标、规则计划或完整性证明摘要不符。")
+        if receipt.achieved_level != "L1":
+            controls = {fid: proof.control_digest for fid, proof in receipt.fact_proofs.items()}
+            require(receipt.control_digest == digest(controls) and not receipt.missing_days,
+                    "replay_proof", "事实完整性依据与汇总回执不符。")
+        pushed = []
+        for branch in branches(logical):
+            fid = branch.scan.fact_id
+            pushed.extend(_verify_fact_replay(graph, replay, branch, receipt.fact_proofs[fid], pins,
+                                              expected["rule_schedule_digests"][fid]))
+        require(result.plan_id == plan_signature(graph, logical, replay["decision"], replay["actor_domain"],
+                                                 pins, pushed), "replay_proof", "执行计划摘要不符。")
+    except (KeyError, TypeError, IndexError, ValueError, AttributeError):
+        raise Refusal("replay_proof", "封存的核验依据缺失或无效。") from None
     return receipt

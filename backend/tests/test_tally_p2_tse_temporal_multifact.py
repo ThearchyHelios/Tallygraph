@@ -1,0 +1,892 @@
+"""Phase 2 TSE differential cases.
+
+SQLite always runs. Set TALLY_P2_POSTGRES_URL and/or TALLY_P2_MYSQL_URL
+to exercise the same fixtures against dedicated writable test databases.
+Only fixture setup uses that connection. TSE opens its own read-only batches.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sqlite3
+from datetime import date
+from importlib.util import find_spec
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from app.data import introspect, table_versions
+from app.tally.contracts import Period, Refusal, digest
+from app.tally.tse.assurance import verify_replay_proofs
+from app.tally.tse.executor_v2 import PlanExecutor
+from app.tally.tse.planner_v2 import branches, build_logical_plan, verify_logical_plan
+from app.tally.tse.planning import v2_source_requirements
+from app.tally.tse.pushdown import compile_physical_plan
+from app.tally.v2_contracts import (
+    AggregateNode,
+    AlignNode,
+    CompiledRuleSchedule,
+    DefinitionGraph,
+    ExecutionRequestV2,
+    LogicalPlan,
+    PhysicalPlan,
+    PredicateExpr,
+    RuleCompiler,
+    RuleWindowSlice,
+    TemporalJoinProof,
+)
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import create_async_engine
+
+ACTOR = SimpleNamespace(role="user", username="finance", groups=())
+PERIOD = {"start": "2026-01-01", "end": "2026-01-04"}
+BEFORE_CUT = "2026-01-04T05:59:59+08:00"
+AT_CUT = "2026-01-04T06:00:00+08:00"
+LIVE = {k: os.environ.get(f"TALLY_P2_{k.upper()}_URL") for k in ("postgres", "mysql")}
+FACT_COLUMNS = """(d DATE, k INTEGER, staff INTEGER, region VARCHAR(8), amount INTEGER,
+                rev INTEGER, cancelled INTEGER, known {clock}, channel VARCHAR(16))"""
+
+
+def leaf(term, op, *values):
+    return {"op": "leaf", "leaf": {"term_id": term, "op": op, "values": list(values)}}
+
+
+def request(**changes):
+    return ExecutionRequestV2.model_validate({"release_id": "r2", "period": PERIOD, "groups": ["region"]} | changes)
+
+
+class Database:
+    def __init__(self, dialect, url):
+        self.dialect, self.url = dialect, url
+        self.engine = create_async_engine(url)
+        prefix = "tg_" + uuid4().hex[:12] + "_"
+        self.tables = {
+            name: prefix + name
+            for name in (
+                "orders",
+                "returns",
+                "capacity",
+                "departments",
+                "current_rows",
+                "orders_n",
+                "returns_n",
+                "capacity_n",
+            )
+        }
+        self.clock = {"sqlite": "TEXT", "postgres": "TIMESTAMPTZ", "mysql": "DATETIME(6)"}[dialect]
+
+    async def execute(self, *statements):
+        async with self.engine.begin() as conn:
+            for stmt in statements:
+                await conn.exec_driver_sql(stmt.format(**self.tables, clock=self.clock))
+
+    def stamp(self, value):
+        return f"'{value}'" if self.dialect == "mysql" else f"'{value}Z'"
+
+    async def sources(self, *, cross=False):
+        cache = {}
+        if self.dialect != "sqlite":
+            async with self.engine.connect() as conn:
+                cache = await conn.run_sync(
+                    introspect.reflect_names, None, list(self.tables.values()), {self.tables["current_rows"]}
+                )
+        return {
+            sid: table_versions.SourceView(
+                id=sid,
+                name=sid,
+                origin="manual",
+                immutable=False,
+                kind=self.dialect,
+                host=self.url.host,
+                port=self.url.port,
+                username=self.url.username,
+                password=self.url.password,
+                database=self.url.database,
+                schema_cache=cache,
+            )
+            for sid in (("sales", "people") if cross else ("sales",))
+        }
+
+    async def executor(self, *, cross=False, compiler=None):
+        return PlanExecutor(await self.sources(cross=cross), principal=ACTOR, rule_compiler=compiler)
+
+
+@pytest.fixture(params=["sqlite", *(k for k, url in LIVE.items() if url)])
+async def db(request, tmp_path):
+    dialect = request.param
+    url = make_url(LIVE.get(dialect) or f"sqlite+aiosqlite:///{tmp_path}/fixture.db")
+    url = url.set(
+        drivername={"mysql": "mysql+aiomysql", "postgres": "postgresql+asyncpg", "sqlite": "sqlite+aiosqlite"}[dialect]
+    )
+    db = Database(dialect, url)
+    known = db.stamp("2026-01-03 04:00:00")
+    late = db.stamp("2026-01-04 00:00:00")
+    try:
+        await db.execute(
+            "CREATE TABLE {orders} " + FACT_COLUMNS,
+            f"""INSERT INTO {{orders}} VALUES
+               ('2026-01-01', 1, 11, 'A', 10, 1, 0, {known}, 'store'),
+               ('2026-01-02', 2, 11, 'B', 20, 1, 0, {known}, 'online'),
+               ('2026-01-03', 3, 11, 'A', 30, 1, 0, {known}, 'store')""",
+            "CREATE VIEW {current_rows} AS SELECT * FROM {orders} WHERE rev=1",
+            """CREATE TABLE {departments} (emp INTEGER, dept VARCHAR(16), since_d DATE,
+               until_d DATE, known {clock}, rev INTEGER, cancelled INTEGER)""",
+            f"""INSERT INTO {{departments}} VALUES
+               (11, 'old','2025-12-01','2026-01-02',{known},1,0),
+               (11, 'before','2026-01-02',NULL,{known},1,0),
+               (11, 'new','2026-01-02','2026-01-04',{known},2,0),
+               (11, 'corrected','2026-01-02','2026-01-04',{late},3,0),
+               (11, 'cancelled','2026-01-03',NULL,{known},1,0),
+               (11, 'deleted','2026-01-03',NULL,{known},2,1),
+               (11, 'next','2026-01-04',NULL,{known},1,0)""",
+            "CREATE TABLE {orders_n} (d DATE, n INTEGER)",
+            "INSERT INTO {orders_n} VALUES ('2026-01-01',1),('2026-01-02',1),('2026-01-03',1)",
+        )
+        yield db
+    finally:
+        try:
+            await db.execute(
+                "DROP VIEW IF EXISTS {current_rows}",
+                *("DROP TABLE IF EXISTS " + table for name, table in db.tables.items() if name != "current_rows"),
+            )
+        finally:
+            await db.engine.dispose()
+
+
+def graph(
+    db,
+    *,
+    mode="unique",
+    moved="day_scoped",
+    roles=(),
+    cross=False,
+    unmatched="allow_null",
+    n_facts=1,
+    missing="structural_zero",
+    rules=(),
+):
+    terms = {
+        "day": ("date", "date"),
+        "id": ("identity", "identity"),
+        "region": ("dimension", "code"),
+        "amount": ("measure", "number"),
+        "channel": ("attribute", "text"),
+    }
+    edges = {}
+    for role, anchor in roles:
+        terms[role] = ("dimension", "code")
+        edge_id = role + "_edge"
+        edge = {
+            "edge_id": edge_id,
+            "from_fact": "orders",
+            "to_table": db.tables["departments"],
+            "role": role,
+            "to_source_id": "people" if cross else "sales",
+            "join_keys": [("staff", "emp")],
+            "unmatched_policy": unmatched,
+            "exposed_terms": {role: "dept"},
+        }
+        if anchor != "static":
+            edge.update(known_at_col="known", revision_col="rev", cancelled_col="cancelled")
+            if anchor == "as_of":
+                edge.update(temporal_mode=anchor)
+            else:
+                edge.update(
+                    temporal_mode="scd2_interval",
+                    temporal_anchor=anchor,
+                    valid_from_col="since_d",
+                    valid_to_col="until_d",
+                )
+        edges[edge_id] = edge
+    controls, facts, bindings, operands = [], {}, {}, {}
+    for fid in ("orders", "returns", "capacity")[:n_facts]:
+        facts[fid] = {
+            "fact_id": fid,
+            "label": fid,
+            "grain_terms": ["id"],
+            "day_term": "day",
+            "revision_mode": mode,
+            "moved_day_policy": moved,
+            "missing_group": missing,
+        }
+        bindings[fid] = {
+            "fact_id": fid,
+            "source_id": "sales",
+            "table": db.tables[fid],
+            "day_column": "d",
+            "term_columns": {"day": "d", "id": "k", "region": "region", "amount": "amount", "channel": "channel"},
+            "known_at_column": "known",
+            "cancelled_column": "cancelled",
+            "revision_column": "rev" if mode in {"latest", "increments"} else None,
+        }
+        controls.append(
+            {
+                "source_id": "sales",
+                "fact_id": fid,
+                "control_table": db.tables[fid + "_n"],
+                "control_day_column": "d",
+                "control_count_column": "n",
+            }
+        )
+        operands[fid] = {"operand_id": fid, "fact_id": fid, "measure_term": "amount", "label": fid}
+    if mode == "effective_view":
+        bindings["orders"].update(table=db.tables["current_rows"], effective_view_proof="upstream latest ledger")
+    formulas, output = {}, "orders"
+    if n_facts >= 2:
+        formulas["net"] = {"node_id": "net", "op": "subtract", "label": "net", "inputs": ["orders", "returns"]}
+        output = "net"
+    if n_facts == 3:
+        formulas["total"] = {"node_id": "total", "op": "add", "label": "total", "inputs": ["net", "capacity"]}
+        output = "total"
+    return DefinitionGraph.model_validate(
+        {
+            "object_id": "result",
+            "name": "Result",
+            "owner": "finance",
+            "facts": facts,
+            "operands": operands,
+            "formulas": formulas,
+            "output": output,
+            "rule_layers": list(rules),
+            "assurance": {"batch_controls": controls},
+            "glossary": {
+                "terms": {
+                    k: {"term_id": k, "display_name": k, "kind": kind, "value_kind": value_kind}
+                    for k, (kind, value_kind) in terms.items()
+                }
+            },
+            "binding": {
+                "calendar": {"zone": "Asia/Shanghai", "cutoff": "06:00:00"},
+                "facts": bindings,
+                "relations": edges,
+            },
+        }
+    )
+
+
+async def parity(ex, definition, req, *, engine="sql_pushdown"):
+    native = await ex.run(definition, req)
+    reference = await ex.run(definition, req, force_reference_engine=True)
+    assert native.replay_material["decision"]["engine"] == engine
+    assert reference.replay_material["decision"]["engine"] == "python_exact_ref"
+    for field in ("parent_total", "parent_operands", "full_partitions", "displayed_rows", "hidden_net", "assurance"):
+        assert getattr(native, field) == getattr(reference, field)
+    for result in (native, reference):
+        replay = result.replay_material
+        assert verify_replay_proofs(definition, req, result, rule_compiler=ex.rule_compiler) == result.assurance
+        assert replay["fact_proofs"] == result.assurance.wire()["fact_proofs"]
+        assert replay["statement_digests"] == [q["statement_digest"] for q in replay["queries"]]
+        assert replay["proof_digest"] == digest(
+            [result.plan_id, {k: v for k, v in replay.items() if k != "proof_digest"}, result.assurance.wire()]
+        )
+        for fid, fp in result.assurance.fact_proofs.items():
+            assert fp.source_pin == ex.source_pins[definition.binding.facts[fid].source_id]
+            assert set(fp.statement_digests) <= set(replay["statement_digests"])
+            assert fp.raw_row_count == replay["raw_counts"][fid]
+            assert replay["join_proofs"][fid] == [p.wire() for p in fp.join_proofs]
+            for proof in fp.join_proofs:
+                wire = proof.wire()
+                assert wire.pop("proof_digest") == digest(wire)
+                assert TemporalJoinProof.model_validate(proof.wire()) == proof
+                assert set(proof.statement_digests) <= set(fp.statement_digests)
+    return native
+
+
+ROLES = (("order_dept", "fact_day"), ("current_dept", "period_end"), ("known_dept", "as_of_date"))
+
+
+@pytest.mark.parametrize("cross", [False, True])
+async def test_temporal_roles_isolate_pinned_statements_and_preserve_every_fact(db, cross):
+    ex = await db.executor(cross=cross)
+    definition = graph(db, roles=ROLES, cross=cross, mode="latest")
+    groups = [role for role, _ in ROLES]
+    req = request(groups=groups, as_of=AT_CUT)
+    for reference in (False, True):
+        plan = ex.preview(definition, req, force_reference_engine=reference)
+        assert PhysicalPlan.model_validate(plan.wire()) == plan
+        (path,) = branches(plan.logical)
+        assert [j.right_id for j in path.joins] == [n.node_id for n in path.lookups]
+        assert {j.node_id for j in path.joins} <= set(plan.decision.local_node_ids)
+        assert set(plan.decision.pushed_node_ids) == {n for s in plan.statements for n in s.node_ids}
+        assert len(plan.statements) == 4
+        for statement in plan.statements:
+            (node,) = statement.node_ids
+            assert plan.logical.nodes[node].source_id == statement.source_id
+        assert (await ex.execute(definition, plan)).parent_total == "60"
+    result = await parity(ex, definition, req, engine="hybrid_streaming")
+    assert [(r["members"], r["value"]) for r in result.full_partitions] == [
+        (["new", "new", "next"], "50"),
+        (["old", "new", "next"], "10"),
+    ]
+    proofs = result.assurance.fact_proofs["orders"].join_proofs
+    assert [p.role for p in proofs] == groups
+    for p in proofs:
+        assert p.input_fact_rows == p.joined_rows == 3
+        assert p.max_matches_per_fact == 1 and p.unmatched_rows == p.overlap_violations == 0
+        assert p.to_source_pin == ex.source_pins["people" if cross else "sales"]
+        assert p.as_of_applied == req.as_of and len(p.statement_digests) == 2
+    early = await ex.run(definition, request(groups=groups, as_of=BEFORE_CUT))
+    assert {r["known_dept"] for r in early.full_partitions} == {"new"}
+    late = await ex.run(definition, request(groups=groups, as_of="2026-01-04T00:00:00Z"))
+    assert {r["current_dept"] for r in late.full_partitions} == {"corrected"}
+    with pytest.raises(Refusal, match="知识时点"):
+        ex.preview(definition, request(groups=groups))
+
+
+@pytest.mark.parametrize("kind", ["overlap", "tied_winner", "static_fanout"])
+async def test_conflicting_lookups_fail_before_population(db, kind):
+    ex = await db.executor(cross=True)
+    anchor = "static" if kind == "static_fanout" else "fact_day"
+    definition = graph(db, roles=[("dept", anchor)], cross=True)
+    if kind == "overlap":
+        await db.execute("UPDATE {departments} SET until_d=NULL WHERE dept='old'")
+    elif kind == "tied_winner":
+        await db.execute("UPDATE {departments} SET rev=2, cancelled=1 WHERE dept='before'")
+    for ref in (False, True):
+        with pytest.raises(Refusal) as err:
+            await ex.run(
+                definition,
+                request(groups=["dept"], as_of=AT_CUT, scope_filters=leaf("region", "eq", "Z")),
+                force_reference_engine=ref,
+            )
+        assert (
+            err.value.code
+            == {"overlap": "temporal_overlap", "tied_winner": "revision_conflict", "static_fanout": "join_fanout"}[kind]
+        )
+
+
+@pytest.mark.parametrize("cross", [True, False])
+async def test_unmatched_retains_null_until_grouping_and_reject_is_before_p(db, cross):
+    ex = await db.executor(cross=cross)
+    await db.execute("UPDATE {orders} SET staff=42 WHERE k=1")
+    definition = graph(db, roles=[("dept", "fact_day")], cross=cross)
+    req = request(groups=["dept"], as_of=AT_CUT, scope_filters=leaf("dept", "is_null"))
+    result = await parity(ex, definition, req, engine="hybrid_streaming")
+    assert result.parent_total == "10" and result.full_partitions[0]["dept"] == "__unknown__"
+    (proof,) = result.assurance.fact_proofs["orders"].join_proofs
+    assert proof.unmatched_rows == 1 and proof.max_matches_per_fact == 1
+    definition.binding.relations["dept_edge"].unmatched_policy = "reject"
+    with pytest.raises(Refusal) as err:
+        await ex.run(definition, request(groups=["dept"], as_of=AT_CUT, scope_filters=leaf("dept", "present")))
+    assert err.value.code == "unmatched_relation"
+    await db.execute("UPDATE {orders} SET staff=NULL")
+    definition.binding.relations["dept_edge"].unmatched_policy = "unknown_member"
+    result = await ex.run(definition, request(groups=["dept"], as_of=AT_CUT))
+    (proof,) = result.assurance.fact_proofs["orders"].join_proofs
+    assert proof.unmatched_rows == 3 and proof.max_matches_per_fact == 0
+
+
+async def test_as_of_relation_without_revision_uses_latest_visible_instant(db):
+    ex = await db.executor()
+    definition = graph(db, roles=[("dept", "as_of")])
+    definition.binding.relations["dept_edge"].revision_col = None
+    await db.execute("DELETE FROM {departments} WHERE dept NOT IN ('new','corrected')")
+    for instant, expected in ((BEFORE_CUT, "new"), ("2026-01-04T00:00:00Z", "corrected")):
+        result = await parity(ex, definition, request(groups=["dept"], as_of=instant), engine="hybrid_streaming")
+        assert result.full_partitions[0]["dept"] == expected
+    await db.execute("UPDATE {departments} SET known=" + db.stamp("2026-01-03 04:00:00"))
+    with pytest.raises(Refusal) as err:
+        await ex.run(definition, request(groups=["dept"], as_of=AT_CUT))
+    assert err.value.code == "revision_conflict"
+
+
+async def test_latest_visible_then_cancel_and_tied_winner(db):
+    ex = await db.executor()
+    definition = graph(db, mode="latest")
+    late = db.stamp("2026-01-04 00:00:00")
+    await db.execute(
+        f"""INSERT INTO {{orders}} VALUES ('2026-01-01',1,11,'A',99,2,0,{late},'online'),
+           ('2026-01-02',2,11,'B',700,2,1,{late},'store')"""
+    )
+    early = await parity(ex, definition, request(as_of=AT_CUT))
+    assert early.parent_total == "60"
+    await db.execute("UPDATE {orders_n} SET n=0 WHERE d='2026-01-02'")
+    req = request(as_of="2026-01-04T00:00:00Z")
+    late_result = await parity(ex, definition, req)
+    assert late_result.parent_total == "129"
+    assert late_result.assurance.fact_proofs["orders"].raw_row_count == 2
+    assert late_result.assurance.verified_empty_days == [date(2026, 1, 2)]
+    await db.execute("UPDATE {orders} SET rev=2 WHERE k=2")
+    with pytest.raises(Refusal) as err:
+        await ex.run(definition, req)
+    assert err.value.code == "revision_conflict"
+
+
+@pytest.mark.parametrize("broken", [1, 4, None])
+async def test_increment_continuity_includes_cancelled_but_excludes_future(db, broken):
+    ex = await db.executor()
+    definition = graph(db, mode="increments")
+    known = db.stamp("2026-01-03 04:00:00")
+    late = db.stamp("2026-01-04 00:00:00")
+    await db.execute(
+        f"""INSERT INTO {{orders}} VALUES ('2026-01-01',1,11,'A',99,2,1,{known},'online'),
+           ('2026-01-01',1,11,'A',3,3,0,{known},'store'),
+           ('2026-01-01',1,11,'A',42,8,0,{late},'store')""",
+        "UPDATE {orders_n} SET n=2 WHERE d='2026-01-01'",
+    )
+    result = await parity(ex, definition, request(as_of=AT_CUT))
+    assert result.parent_total == "63" and result.assurance.fact_proofs["orders"].raw_row_count == 4
+    with pytest.raises(Refusal) as future:
+        await ex.run(definition, request(as_of="2026-01-04T00:00:00Z"))
+    assert future.value.code == "revision_sequence"
+    await db.execute(f"UPDATE {{orders}} SET rev={broken or 'NULL'} WHERE rev=2")
+    for ref in (False, True):
+        with pytest.raises(Refusal) as err:
+            await ex.run(
+                definition, request(as_of=AT_CUT, scope_filters=leaf("region", "eq", "B")), force_reference_engine=ref
+            )
+        assert err.value.code == "revision_sequence"
+
+
+@pytest.mark.parametrize("moved_to", ["2026-01-02", "2026-01-07"])
+async def test_moved_day_checked_before_period_revision_cancellation_and_p(db, moved_to):
+    ex = await db.executor()
+    late = db.stamp("2026-01-04 00:00:00")
+    await db.execute(f"INSERT INTO {{orders}} VALUES ('{moved_to}',1,11,'A',99,2,1,{late},'online')")
+    strict = graph(db, mode="latest", moved="reject_moved_day")
+    assert (await parity(ex, strict, request(as_of=AT_CUT))).parent_total == "60"
+    req = request(as_of="2026-01-04T00:00:00Z")
+    assert (await parity(ex, graph(db, mode="latest"), req)).parent_total == "60"
+    for ref in (False, True):
+        with pytest.raises(Refusal) as err:
+            await ex.run(strict, req, force_reference_engine=ref)
+        assert err.value.code == "moved_day_revision"
+
+
+async def test_effective_view_requires_live_view_and_applies_knowledge_and_cancellation(db):
+    ex = await db.executor()
+    definition = graph(db, mode="effective_view")
+    await db.execute(
+        "UPDATE {orders} SET cancelled=1 WHERE k=1",
+        "UPDATE {orders} SET known=" + db.stamp("2026-01-04 00:00:00") + " WHERE k=2",
+        "UPDATE {orders_n} SET n=0 WHERE d<'2026-01-03'",
+    )
+    result = await parity(ex, definition, request(as_of=AT_CUT))
+    assert result.parent_total == "30"
+    assert result.assurance.fact_proofs["orders"].verified_empty_days == [date(2026, 1, 1), date(2026, 1, 2)]
+    definition.binding.facts["orders"].table = db.tables["orders"]
+    with pytest.raises(Refusal) as err:
+        await ex.run(definition, request(as_of=AT_CUT))
+    assert err.value.code == "view_policy"
+
+
+async def test_as_of_requires_aware_clock_and_fact_knowledge_column(db):
+    ex = await db.executor()
+    definition = graph(db)
+    with pytest.raises(Refusal) as naive:
+        ex.preview(definition, request(as_of="2026-01-04T00:00:00"))
+    assert naive.value.code == "unsupported_as_of"
+    definition.binding.facts["orders"].known_at_column = None
+    with pytest.raises(Refusal) as missing:
+        ex.preview(definition, request(as_of=AT_CUT))
+    assert missing.value.code == "unsupported_as_of"
+
+
+async def add_facts(db):
+    for name in ("returns", "capacity"):
+        await db.execute(
+            "CREATE TABLE " + db.tables[name] + " " + FACT_COLUMNS,
+            "CREATE TABLE " + db.tables[name + "_n"] + " (d DATE, n INTEGER)",
+        )
+    await db.execute(
+        "INSERT INTO {returns} SELECT * FROM {orders} WHERE k IN (1,2)",
+        "UPDATE {returns} SET region='B', amount=5 WHERE k=1",
+        "UPDATE {returns} SET region='D', amount=8 WHERE k=2",
+        "INSERT INTO {returns_n} SELECT * FROM {orders_n}",
+        "UPDATE {returns_n} SET n=0 WHERE d='2026-01-03'",
+        "INSERT INTO {capacity} SELECT * FROM {orders}",
+        "UPDATE {capacity} SET region='A', amount=100 WHERE k=1",
+        "UPDATE {capacity} SET region='D', amount=3 WHERE k=2",
+        "UPDATE {capacity} SET region='C', amount=7 WHERE k=3",
+        "INSERT INTO {capacity_n} SELECT * FROM {orders_n}",
+    )
+
+
+@pytest.mark.parametrize("n_facts", [2, 3])
+async def test_multifact_outer_align_preserves_distinct_parents_and_one_sided_members(db, n_facts):
+    await add_facts(db)
+    ex = await db.executor()
+    definition = graph(db, n_facts=n_facts)
+    req = request(display={"filters": [{"dimension": "region", "members": ["A"]}]})
+    plan = ex.preview(definition, req)
+    (align,) = [n for n in plan.logical.nodes.values() if isinstance(n, AlignNode)]
+    assert align.join_mode == "outer" and len(set(align.input_ids)) == n_facts
+    assert all(
+        isinstance(plan.logical.nodes[n], AggregateNode)
+        and plan.logical.nodes[n].retain_parent_total
+        and plan.logical.nodes[n].group_terms == align.align_terms == req.groups
+        for n in align.input_ids
+    )
+    assert align.node_id in plan.decision.local_node_ids
+    assert len(plan.statements) == n_facts
+    result = await parity(ex, definition, req)
+    assert result.parent_total == ("47" if n_facts == 2 else "157")
+    assert result.parent_operands["returns"] == "13" and result.parent_operands["orders"] == "60"
+    rows = {r["region"]: r for r in result.full_partitions}
+    assert rows["A"]["support"]["returns"] == rows["D"]["support"]["orders"] == 0
+    assert rows["B"]["value"] == "15"
+    assert rows["D"]["value"] == ("-8" if n_facts == 2 else "-5")
+    if n_facts == 3:
+        assert rows["C"]["support"] == {"orders": 0, "returns": 0, "capacity": 1}
+        assert rows["C"]["value"] == "7"
+    assert len(result.displayed_rows) == 1 and result.displayed_rows[0]["region"] == "A"
+    assert int(result.hidden_net["value"]) + int(rows["A"]["value"]) == int(result.parent_total)
+    proofs = result.assurance.fact_proofs
+    assert len(proofs) == len({p.control_digest for p in proofs.values()}) == n_facts
+    assert all(p.achieved_level == "L2" and not p.missing_days for p in proofs.values())
+    assert proofs["returns"].verified_empty_days == [date(2026, 1, 3)] and proofs["returns"].raw_row_count == 2
+    assert proofs["orders"].verified_empty_days == [] and proofs["orders"].raw_row_count == 3
+    assert not result.assurance.verified_empty_days
+    definition.facts["returns"].missing_group = "unknown"
+    for ref in (False, True):
+        with pytest.raises(Refusal) as err:
+            await ex.run(definition, req, force_reference_engine=ref)
+        assert err.value.code == "missing_fact"
+
+
+@pytest.mark.parametrize("missing_first", [False, True])
+async def test_empty_returns_cannot_mask_missing_capacity_even_on_refusal(db, missing_first):
+    await add_facts(db)
+    ex = await db.executor()
+    definition = graph(db, n_facts=3)
+    await db.execute("DELETE FROM {returns}", "UPDATE {returns_n} SET n=0")
+    complete = await parity(ex, definition, request())
+    assert complete.parent_operands["returns"] == "0"
+    assert complete.replay_material["parent_support"] == {"orders": 3, "returns": 0, "capacity": 3}
+    assert len(complete.assurance.fact_proofs["returns"].verified_empty_days) == 3
+    await db.execute("DELETE FROM {capacity} WHERE k=3", "DELETE FROM {capacity_n} WHERE d='2026-01-03'")
+    if missing_first:
+        definition.facts = dict(reversed(definition.facts.items()))
+    for ref in (False, True):
+        with pytest.raises(Refusal) as err:
+            await ex.run(definition, request(), force_reference_engine=ref)
+        assert err.value.code == "control_mismatch"
+        receipt = err.value.details["assurance"]
+        assert receipt["achieved_level"] == "L1" and receipt["missing_days"] == ["2026-01-03"]
+        assert receipt["verified_empty_days"] == []
+        proofs = receipt["fact_proofs"]
+        assert proofs["capacity"]["missing_days"] == ["2026-01-03"]
+        assert proofs["capacity"]["achieved_level"] == "L1"
+        assert proofs["returns"]["verified_empty_days"][-1] == "2026-01-03"
+        assert proofs["returns"]["achieved_level"] == "L2"
+
+
+class MidPeriodCompiler:
+    """Protocol fixture for two independent require layers, one per scope."""
+
+    proof = "a" * 64
+
+    def detect_conflicts(self, graph, *, target_scope="population"):
+        return []
+
+    def compile_schedule(self, graph, period, *, fact_id, target_scope="population"):
+        (layer,) = [r for r in graph.rule_layers if r.target_scope == target_scope]
+        prefix = Period(start=period.start, end=layer.effective.start)
+        day = graph.facts[fact_id].day_term
+        return CompiledRuleSchedule(
+            fact_id=fact_id,
+            day_term=day,
+            target_scope=target_scope,
+            period=period,
+            slices=[
+                RuleWindowSlice(period=prefix),
+                RuleWindowSlice(
+                    period=layer.effective, active_layer_ids=[layer.layer_id], effective_predicate=layer.predicate
+                ),
+            ],
+            lowered_predicate=PredicateExpr(
+                op="any", children=[leaf(day, "lt", prefix.end.isoformat()), layer.predicate]
+            ),
+            mdd_proof_digest=self.proof,
+        )
+
+
+def rules_graph(db):
+    rules = [
+        {
+            "layer_id": scope + "_rule",
+            "effective": {"start": "2026-01-02", "end": PERIOD["end"]},
+            "target_scope": scope,
+            "predicate": leaf("channel", "eq", channel),
+            "provenance_ref": "terms-v2",
+        }
+        for scope, channel in (("population", "store"), ("orders", "online"))
+    ]
+    data = graph(db, rules=rules).wire()
+    data["operands"]["gross"] = dict(data["operands"]["orders"], operand_id="gross")
+    data["operands"]["orders"]["where"] = leaf("amount", "lt", 40)
+    data["formulas"]["sum_both"] = {"node_id": "sum_both", "label": "sum", "op": "add", "inputs": ["orders", "gross"]}
+    data["output"] = "sum_both"
+    return DefinitionGraph.model_validate(data)
+
+
+async def test_rule_schedule_lowering_replays_caller_scope_and_both_accumulators(db):
+    known = db.stamp("2026-01-03 04:00:00")
+    await db.execute(
+        f"""INSERT INTO {{orders}} VALUES
+                     ('2026-01-01',4,11,'C',500,1,0,{known},'store'),
+                     ('2026-01-01',5,11,'A',40,1,0,{known},'online')""",
+        "UPDATE {orders_n} SET n=3 WHERE d='2026-01-01'",
+    )
+    # Exercise the default compiler as soon as the concurrent TSM implementation is present.
+    compiler = None if find_spec("app.tally.tsm.rules") else MidPeriodCompiler()
+    ex = await db.executor(compiler=compiler)
+    definition = rules_graph(db)
+    req = request(scope_filters=leaf("region", "ne", "C"))
+    logical = build_logical_plan(definition, req, rule_compiler=compiler)
+    restored = LogicalPlan.model_validate(logical.wire())
+    assert verify_logical_plan(definition, restored, rule_compiler=compiler).scope_filters == req.scope_filters
+    (branch,) = branches(restored)
+    assert branch.population.stage == "population" and branch.population.predicate.children[-1] == req.scope_filters
+    assert branch.aggregate.accumulators[0].filter_expr.children[0] == definition.operands["orders"].where
+    assert branch.aggregate.accumulators[1].filter_expr is None
+    result = await parity(ex, definition, req)
+    assert result.parent_operands == {"orders": "10", "gross": "80"} and result.parent_total == "90"
+    replay = result.replay_material
+    assert replay["scope_filters"] == req.scope_filters.wire() and replay["parent_support"] == {"orders": 3}
+    schedules = replay["rule_schedules"]["orders"]
+    assert schedules.keys() == {"population", "orders"}
+    assert replay["rule_schedule_digests"]["orders"] == {k: digest(s) for k, s in schedules.items()}
+    assert result.assurance.fact_proofs["orders"].rule_schedule_digests == replay["rule_schedule_digests"]["orders"]
+    assert all(len(s["slices"]) == 2 for s in schedules.values())
+
+
+async def test_rule_proof_and_predicate_drift_fail_closed_before_dispatch(db):
+    compiler = MidPeriodCompiler()
+    assert isinstance(compiler, RuleCompiler)
+    ex = await db.executor(compiler=compiler)
+    definition = rules_graph(db)
+    if not find_spec("app.tally.tsm.rules"):
+        with pytest.raises(Refusal) as err:
+            build_logical_plan(definition, request())
+        assert err.value.code == "rule_compiler_unavailable"
+    plan = ex.preview(definition, request())
+    assert verify_logical_plan(definition, plan.logical, rule_compiler=compiler).scope_filters is None
+    compiler.proof = "b" * 64
+    with pytest.raises(Refusal) as changed:
+        await ex.execute(definition, plan)
+    assert changed.value.code == "invalid_plan"
+    compiler.proof = "a" * 64
+    for target in ("population", "orders"):
+        tampered = plan.logical.model_copy(deep=True)
+        (path,) = branches(tampered)
+        if target == "population":
+            path.population.predicate = PredicateExpr.model_validate(leaf("channel", "eq", "store"))
+        else:
+            path.aggregate.accumulators[0].filter_expr = definition.operands["orders"].where
+        with pytest.raises(Refusal) as exc:
+            verify_logical_plan(definition, tampered, rule_compiler=compiler)
+        assert exc.value.code == "invalid_plan"
+
+
+async def test_cross_source_dimension_upload_has_independent_pin_and_dialect(db, tmp_path):
+    sources = await db.sources()
+    path = tmp_path / "people.db"
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""
+            CREATE TABLE depts (emp INTEGER, dept TEXT, since_d DATE, until_d DATE, rev INTEGER,
+                                known TEXT, cancelled INTEGER);
+            INSERT INTO depts VALUES
+              (11,'x','2025-12-31','2026-01-02',1,'2025-12-31T03:00:00Z',0),
+              (11,'y','2026-01-02',NULL,1,'2025-12-31T03:00:00Z',0);
+        """)
+    conn.close()
+    sources["people"] = table_versions.SourceView(
+        id="people",
+        name="roles",
+        database=str(path),
+        snapshot_id="dim-01",
+        expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    definition = graph(db, roles=ROLES[:2], cross=True)
+    for edge in definition.binding.relations.values():
+        edge.to_table, edge.snapshot_id = "depts", "dim-01"
+    ex = PlanExecutor(sources, principal=ACTOR)
+    req = request(groups=["order_dept", "current_dept"], as_of=AT_CUT)
+    assert v2_source_requirements(definition) == {"sales": None, "people": "dim-01"}
+    preview = ex.preview(definition, req)
+    assert [s.dialect for s in preview.statements] == [db.dialect, "sqlite", "sqlite"]
+    result = await parity(ex, definition, req, engine="hybrid_streaming")
+    assert [r["members"] for r in result.full_partitions] == [["x", "y"], ["y", "y"]]
+    assert all(
+        p.to_source_pin == p.to_snapshot_id == "dim-01" for p in result.assurance.fact_proofs["orders"].join_proofs
+    )
+    for pins in ({"sales": "s"}, {"sales": "s", "people": "stale"}):
+        with pytest.raises(Refusal) as err:
+            compile_physical_plan(definition, preview.logical, dialect=db.dialect, source_pins=pins, actor_domain="u")
+        assert err.value.code in {"source_changed", "snapshot_changed"}
+    definition.binding.relations["current_dept_edge"].snapshot_id = "dim-02"
+    with pytest.raises(Refusal) as err:
+        v2_source_requirements(definition)
+    assert err.value.code == "version_conflict"
+
+
+async def test_instant_fact_and_timestamp_intervals_share_the_business_cut(db):
+    native = "TIMESTAMP(6)" if db.dialect == "mysql" else db.clock
+    before = db.stamp("2026-01-01 21:59:59.999999")
+    cut = db.stamp("2026-01-01 22:00:00")
+    tomorrow = db.stamp("2026-01-02 22:00:00")
+    start = db.stamp("2025-12-31 22:00:00")
+    if db.dialect == "mysql":
+        await db.execute("SET time_zone='+00:00'")
+    await db.execute(
+        f"ALTER TABLE {{orders}} ADD COLUMN occurred {native} NULL",
+        f"ALTER TABLE {{departments}} ADD COLUMN start_at {native} NULL",
+        f"ALTER TABLE {{departments}} ADD COLUMN end_at {native} NULL",
+        f"UPDATE {{orders}} SET occurred={before} WHERE k=1",
+        f"UPDATE {{orders}} SET occurred={cut} WHERE k=2",
+        f"UPDATE {{orders}} SET occurred={tomorrow} WHERE k=3",
+        "DELETE FROM {departments} WHERE dept NOT IN ('old','new')",
+        f"UPDATE {{departments}} SET start_at={start}, end_at={cut} WHERE dept='old'",
+        f"UPDATE {{departments}} SET start_at={cut} WHERE dept='new'",
+    )
+    ex = await db.executor()
+    definition = graph(db, mode="latest", roles=ROLES[:2], moved="reject_moved_day")
+    binding = definition.binding.facts["orders"]
+    binding.day_column = binding.term_columns["day"] = "occurred"
+    binding.day_kind = "instant"
+    for edge in definition.binding.relations.values():
+        edge.valid_time_kind = "timestamp"
+        edge.valid_from_col, edge.valid_to_col = "start_at", "end_at"
+    req = request(groups=["day", "order_dept", "current_dept"], as_of=AT_CUT)
+    result = await parity(ex, definition, req, engine="hybrid_streaming")
+    assert [r["members"] for r in result.full_partitions] == [
+        ["2026-01-01", "old", "new"],
+        ["2026-01-02", "new", "new"],
+        ["2026-01-03", "new", "new"],
+    ]
+
+
+@pytest.mark.parametrize("cross", [False, True])
+async def test_static_left_join_proof_in_both_engines(db, cross):
+    await db.execute("DELETE FROM {departments} WHERE dept <> 'new'", "UPDATE {orders} SET staff=NULL WHERE k=1")
+    definition = graph(db, roles=[("dept", "static")], cross=cross)
+    req = request(groups=["dept"])
+    ex = await db.executor(cross=cross)
+    result = await parity(ex, definition, req, engine="hybrid_streaming" if cross else "sql_pushdown")
+    (proof,) = result.assurance.fact_proofs["orders"].join_proofs
+    assert proof.role == "dept" and proof.input_fact_rows == proof.joined_rows == 3
+    assert proof.temporal_mode == "static" and proof.unmatched_rows == 1
+    assert [r["value"] for r in result.full_partitions] == ["10", "50"]
+    definition.binding.relations["dept_edge"].unmatched_policy = "reject"
+    with pytest.raises(Refusal) as err:
+        await ex.run(definition, req)
+    assert err.value.code == "unmatched_relation"
+
+
+async def test_effective_view_cannot_reuse_its_base_table_as_a_control(db):
+    definition = graph(db, mode="effective_view")
+    control = definition.assurance.batch_controls[0]
+    control.control_table = db.tables["orders"]
+    control.control_count_column = "rev"
+    ex = await db.executor()
+    with pytest.raises(Refusal) as err:
+        await ex.run(definition, request(as_of=AT_CUT))
+    assert err.value.code == "invalid_control"
+
+
+async def test_replay_binds_temporal_rules_pins_and_actual_query_sequence_offline(db):
+    compiler = MidPeriodCompiler()
+    original = rules_graph(db).wire()
+    roles = graph(db, roles=ROLES, cross=True).wire()
+    original["glossary"] = roles["glossary"]
+    original["binding"]["relations"] = roles["binding"]["relations"]
+    definition = DefinitionGraph.model_validate(original)
+    ex = await db.executor(compiler=compiler, cross=True)
+    req = request(groups=["order_dept", "current_dept"], as_of=AT_CUT)
+    result = await parity(ex, definition, req, engine="hybrid_streaming")
+    # The local accumulator includes both the immutable where and its rule.
+    assert result.parent_operands == {"orders": "10", "gross": "40"}
+    assert result.assurance.fact_proofs["orders"].join_proofs[0].joined_rows == 3
+
+    def verify(observation):
+        return verify_replay_proofs(definition, req, observation, rule_compiler=compiler)
+
+    # Recomputing the outer digest cannot legitimize internally inconsistent evidence.
+    for what in ("join", "pin", "as_of", "statement", "schedule", "fact"):
+        changed = result.model_copy(deep=True)
+        replay = changed.replay_material
+        fp = changed.assurance.fact_proofs["orders"]
+        if what == "join":
+            fp.join_proofs[0].unmatched_rows = 1
+            replay["join_proofs"]["orders"][0] = fp.join_proofs[0].wire()
+        elif what == "pin":
+            replay["source_pins"]["people"] = "stale"
+        elif what == "as_of":
+            replay["as_of"] = BEFORE_CUT
+        elif what == "statement":
+            replay["queries"][-1]["statement_digest"] = replay["statement_digests"][-1] = "1" * 64
+        elif what == "schedule":
+            replay["rule_schedules"]["orders"]["population"]["mdd_proof_digest"] = "0" * 64
+        else:
+            fp.raw_row_count += 1
+        replay["fact_proofs"]["orders"] = fp.wire()
+        replay.pop("proof_digest")
+        replay["proof_digest"] = digest([changed.plan_id, replay, changed.assurance.wire()])
+        with pytest.raises(Refusal) as err:
+            verify(changed)
+        assert err.value.code == "replay_proof"
+
+
+async def test_multi_branch_local_role_and_native_fact_statements_are_dispatched_once(db):
+    await add_facts(db)
+    ex = await db.executor(cross=True)
+    definition = graph(db, n_facts=3, roles=ROLES[:1], cross=True)
+    definition.facts["orders"].population = PredicateExpr.model_validate(leaf("order_dept", "eq", "new"))
+    result = await parity(ex, definition, request(as_of=AT_CUT), engine="hybrid_streaming")
+    assert result.parent_operands == {"orders": "50", "returns": "13", "capacity": "110"}
+    assert result.replay_material["parent_support"] == {"orders": 2, "returns": 2, "capacity": 3}
+    assert result.assurance.fact_proofs["orders"].join_proofs[0].joined_rows == 3
+    assert not result.assurance.fact_proofs["returns"].join_proofs
+    reads = [r for r in result.replay_material["queries"] if r["nodes"] != ["assurance"]]
+    assert [(r["fact_id"], r["source_id"]) for r in reads] == [
+        ("orders", "people"),
+        ("orders", "sales"),
+        ("returns", "sales"),
+        ("capacity", "sales"),
+    ]
+
+
+async def test_same_grain_can_repeat_by_business_day_only_when_declared(db):
+    ex = await db.executor()
+    await db.execute("UPDATE {orders} SET k=1")
+    req = request(groups=["day"], as_of=AT_CUT)
+    for mode in ("latest", "increments"):
+        assert (await parity(ex, graph(db, mode=mode), req)).parent_total == "60"
+        with pytest.raises(Refusal) as moved:
+            await ex.run(graph(db, mode=mode, moved="reject_moved_day"), req)
+        assert moved.value.code == "moved_day_revision"
+
+
+async def test_empty_fact_and_no_matching_role_emit_zero_match_proof(db):
+    await db.execute("DELETE FROM {orders}", "UPDATE {orders_n} SET n=0")
+    ex = await db.executor(cross=True)
+    definition = graph(db, mode="latest", roles=ROLES[:1], unmatched="reject", cross=True)
+    result = await parity(ex, definition, request(groups=["order_dept"], as_of=AT_CUT), engine="hybrid_streaming")
+    (proof,) = result.assurance.fact_proofs["orders"].join_proofs
+    assert proof.input_fact_rows == proof.joined_rows == proof.max_matches_per_fact == proof.unmatched_rows == 0
+    assert result.parent_total == "0" and result.full_partitions == []
+
+
+async def test_three_facts_preserve_entry_exit_coordinates_across_periods(db):
+    from app.tally.tae.contributions import contributions
+
+    await add_facts(db)
+    ex = await db.executor()
+    definition = graph(db, n_facts=3)
+    req = request(
+        period={"start": "2026-01-02", "end": "2026-01-03"},
+        reference_period={"start": "2026-01-01", "end": "2026-01-02"},
+    )
+    for reference in (False, True):
+        before = await ex.run(definition, req, side="reference", force_reference_engine=reference)
+        after = await ex.run(definition, req, side="target", force_reference_engine=reference)
+        assert verify_replay_proofs(definition, req, before, side="reference") == before.assurance
+        assert before.parent_total == "105" and after.parent_total == "15"
+        paired = contributions(definition, before, after, ratio=False)
+        assert paired["check"] == "verified" and paired["total"] == "-90"
+        rows = {row["members"][0]: row for row in paired["rows"]}
+        assert rows["A"]["net"] == "-110" and rows["A"]["coordinates"][1] is None
+        assert rows["D"]["net"] == "-5" and rows["D"]["coordinates"][0] is None
+        assert rows["B"]["net"] == "25" and all(rows["B"]["coordinates"])
