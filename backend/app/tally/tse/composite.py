@@ -380,6 +380,9 @@ def _verify_cells(graph, request, result):
         return {oid: number(raw[oid]) for oid in names}
 
     material = result.replay_material
+    require("parent_digest" in material, "replay_proof", "复合发布的局部回执缺少父值摘要。")
+    states = material.get("reduction_states", {})
+    require(isinstance(states, dict), "replay_proof", "reduction_states 格式不符。")
     reduced = {}
     for fid in graph.facts:
         operands = [name for name, op in graph.operands.items() if op.fact_id == fid]
@@ -393,7 +396,13 @@ def _verify_cells(graph, request, result):
                 cells[key] = size, values(row["operands"], operands)
         reduced[fid] = cells
     total, operands, rows, _ = rollup.align_v2(
-        graph, reduced, request.groups, material["raw_counts"], reduction_states=material.get("reduction_states", {})
+        graph,
+        reduced,
+        request.groups,
+        material["raw_counts"],
+        reduction_states=states,
+        period=request.reference_period if material["side"] == "reference" else request.period,
+        rule_schedules=material["rule_schedules"],
     )
     shown, hidden = rollup.display_v2(graph, rows, request.display)
     require(

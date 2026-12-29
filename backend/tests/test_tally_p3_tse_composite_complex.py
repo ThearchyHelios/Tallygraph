@@ -353,6 +353,16 @@ def _reseal(result):
     replay["proof_digest"] = digest([result.plan_id, replay, result.assurance.wire()])
 
 
+def _without_reductions(result, *, legacy):
+    copy = result.model_copy(deep=True)
+    copy.replay_material.pop("parent_digest")
+    copy.replay_material.pop("reduction_states", None)
+    if legacy:
+        copy.replay_material.pop("reduction_version")
+    _reseal(copy)
+    return copy
+
+
 @pytest.mark.parametrize("operation", ["min", "max", "avg", "latest", "distinct", "sum", "count"])
 @pytest.mark.parametrize("reference", [False, True])
 async def test_grouped_parent_forgery_fails_even_after_resealing(db, operation, reference, monkeypatch):
@@ -385,6 +395,22 @@ async def test_grouped_parent_forgery_fails_even_after_resealing(db, operation, 
         }
     _offline(monkeypatch)
     verify_composite_replay(composite, q)
+    leaf_request = q.model_copy(update={"release_id": "child"})
+    for legacy in (False, True):
+        stripped = _without_reductions(original, legacy=legacy)
+        if legacy:
+            # A genuine pre-state receipt remains verifiable as a standalone V2
+            # result. It can never substitute for a composite's sealed leaf.
+            verify_replay_proofs(child.definition, leaf_request, stripped, release_fingerprint=child.fingerprint)
+        else:
+            with pytest.raises(Refusal, match="parent_digest"):
+                verify_replay_proofs(child.definition, leaf_request, stripped, release_fingerprint=child.fingerprint)
+        with pytest.raises(Refusal):
+            _assemble(dag, q, "target", {"child": stripped}, ex.actor_domain)
+        stripped.parent_total = stripped.parent_operands[operation] = "999"
+        _reseal(stripped)
+        with pytest.raises(Refusal):
+            verify_replay_proofs(child.definition, leaf_request, stripped, release_fingerprint=child.fingerprint)
     # 22 is inside [20, 25] but the weighted average is 70/3.
     # 20 is a real terminal value, on the day before the winning day.
     for forged in ["999", *{"avg": ["22"], "latest": ["20"], "distinct": ["3/2"]}.get(operation, [])]:
@@ -398,7 +424,7 @@ async def test_grouped_parent_forgery_fails_even_after_resealing(db, operation, 
             with pytest.raises(Refusal, match=None if reseal else "parent_digest") as failure:
                 verify_replay_proofs(
                     child.definition,
-                    q.model_copy(update={"release_id": "child"}),
+                    leaf_request,
                     leaf_result,
                     release_fingerprint=child.fingerprint,
                 )
@@ -407,6 +433,127 @@ async def test_grouped_parent_forgery_fails_even_after_resealing(db, operation, 
                 _assemble(dag, q, "target", {"child": leaf_result}, ex.actor_domain)
             with pytest.raises(Refusal):
                 verify_composite_replay(bad, q)
+
+
+@pytest.mark.parametrize("case", ["latest", "distinct", "avg_count", "avg_sum"])
+@pytest.mark.parametrize("reference", [False, True])
+async def test_resealed_composite_must_match_visible_keys_and_sibling_operands(db, case, reference, monkeypatch):
+    groups = ["day"] if case == "latest" else ["region"]
+    if case.startswith("avg"):
+        await db.execute(
+            "UPDATE {orders} SET amount=40 WHERE k=3",
+            "INSERT INTO {orders} (d,k,region,amount) VALUES ('2026-01-02',4,'B',NULL)",
+            "UPDATE {orders_n} SET n=2 WHERE d='2026-01-02'",
+        )
+        # A = (10 + 40) / 2 and B = 20 / 1. A lowered valid count makes
+        # 45/2 appear internally consistent with the two grouped averages.
+        ops = [_op("avg", missing="skip"), _op("sum", missing="skip")]
+        if case == "avg_count":
+            ops.append(_op("count", missing="skip"))
+    else:
+        ops = [_op("latest")] if case == "latest" else [_op("distinct", "region")]
+    child = _release("child", _definition(db, *ops))
+    dag = _bundle(_parent("root", {"c": child}), child)
+    q = request(release_id="root", groups=groups)
+    ex = await db.executor()
+    composite = await execute_composite(dag, q, executor=ex, force_reference_engine=reference)
+    _offline(monkeypatch)
+    verify_composite_replay(composite, q)
+    result = composite.child_results["child"]
+    states = result.replay_material["reduction_states"]
+    if case == "latest":
+        assert result.parent_total == "30"
+        dates = states["latest"]["groups"]
+        dates[1]["at"], dates[2]["at"] = dates[2]["at"], dates[1]["at"]
+        result.parent_total = result.parent_operands["latest"] = "20"
+        reason = "最新业务日|终态日期"
+    elif case == "distinct":
+        assert result.parent_total == "2"
+        result.parent_total = result.parent_operands["distinct"] = "1"
+        reason = "可见有效分组成员去重数"
+    else:
+        assert result.parent_operands["avg"] == "70/3" and result.parent_operands["sum"] == "70"
+        states["avg"]["groups"][0]["valid"] = 1
+        states["avg"]["parent"]["valid"] = 2
+        result.parent_operands["avg"] = "45/2"
+        result.parent_total = str(sum(map(Fraction, result.parent_operands.values())))
+        reason = "valid|SUM"
+    result.replay_material["parent_digest"] = _parent_digest(result)
+    _reseal(result)
+    child_request = q.model_copy(update={"release_id": "child"})
+    with pytest.raises(Refusal, match=reason):
+        verify_replay_proofs(child.definition, child_request, result, release_fingerprint=child.fingerprint)
+    with pytest.raises(ValidationError, match=reason):
+        _assemble(dag, q, "target", {"child": result}, ex.actor_domain)
+    with pytest.raises(Refusal):
+        verify_composite_replay(composite, q)
+    legacy = _without_reductions(result, legacy=True)
+    with pytest.raises(Refusal):
+        verify_replay_proofs(child.definition, child_request, legacy, release_fingerprint=child.fingerprint)
+
+
+@pytest.mark.parametrize("filter_kind", ["where", "schedule"])
+async def test_sibling_counts_and_extrema_share_only_effective_inputs(db, filter_kind, monkeypatch):
+    await db.execute("UPDATE {orders} SET amount=NULL WHERE k=1")
+    data = _definition(
+        db,
+        _op("count", None, operand_id="star"),
+        _op("count", missing="zero", operand_id="zero"),
+        _op("count", missing="skip", operand_id="valid"),
+        *[_op(name, missing="skip") for name in ("min", "max", "avg", "latest")],
+        _op("count", None, operand_id="other", where=leaf("region", "eq", "B")),
+    ).wire()
+    for oid, op in data["operands"].items():
+        if oid == "other":
+            continue
+        predicate = leaf("channel", "present")
+        if filter_kind == "where":
+            op["where"] = predicate
+        else:
+            data["rule_layers"].append(
+                {"layer_id": f"filter_{oid}", "target_scope": oid, "provenance_ref": "policy", "predicate": predicate}
+            )
+    definition = DefinitionGraph.model_validate(data)
+    q = request()
+    original = await _parity(db, definition, q, decision="hybrid_streaming")
+    assert original.parent_operands == {
+        "star": "3",
+        "zero": "3",
+        "valid": "2",
+        "min": "20",
+        "max": "30",
+        "avg": "25",
+        "latest": "30",
+        "other": "1",
+    }
+    _offline(monkeypatch)
+    # Change the group, independent parent, formulas and both digests together.
+    # Each operand still reconciles in isolation.
+    for oid, i, group, parent in (
+        ("star", 0, "1", "2"),
+        ("zero", 0, "1", "2"),
+        ("valid", 0, "2", "3"),
+        ("min", 1, "21", "21"),
+        ("latest", 0, "31", "31"),
+        ("avg", 0, "31", "51/2"),
+    ):
+        bad = original.model_copy(deep=True)
+        bad.parent_operands[oid] = parent
+        bad.parent_total = str(sum(map(Fraction, bad.parent_operands.values())))
+        for row in (bad.full_partitions[i], bad.displayed_rows[i]):
+            row["operands"][oid] = row[oid] = group
+            row["value"] = str(sum(map(Fraction, row["operands"].values())))
+        bad.replay_material.update(parent_digest=_parent_digest(bad), partition_digest=digest(bad.full_partitions))
+        _reseal(bad)
+        with pytest.raises(Refusal, match="qualified|valid|MIN|MAX"):
+            verify_replay_proofs(definition, q, bad)
+
+
+async def test_distinct_grouped_by_measure_counts_only_unique_qualified_visible_keys(db):
+    definition = _definition(db, _op("distinct", "region", where=leaf("channel", "eq", "store")))
+    result = await _parity(db, definition, request(groups=["day", "region"]))
+    assert [r["value"] for r in result.full_partitions] == ["1", "0", "1"]
+    assert result.parent_total == "1"
 
 
 @pytest.mark.parametrize("groups", [[], ["region"]])
@@ -450,6 +597,7 @@ async def test_reduction_counts_dates_and_display_are_bound_to_the_receipt(db, g
     for mutate in (
         lambda r: r.replay_material.pop("reduction_states"),
         lambda r: r.replay_material.pop("parent_digest"),
+        lambda r: r.replay_material.update(reduction_version="invalid"),
         lambda r: r.replay_material.update(reduction_states=None),
         lambda r: r.replay_material.update(parent_digest=None),
         lambda r: r.displayed_rows.append({"value": "999"}),
@@ -476,9 +624,10 @@ async def test_live_text_zero_keeps_numeric_missing_sentinel_separate(db, operat
 
 
 @pytest.mark.parametrize(
-    "operation, total, plan_id, statement_digest, proof_digest",
+    "term, operation, total, plan_id, statement_digest, proof_digest",
     [
         (
+            "channel",
             "count",
             "3",
             "49dd534c8a7483a7f2f717a3b5d3b30d6075309e00db14aeadbb8a1f07d20569",
@@ -486,36 +635,72 @@ async def test_live_text_zero_keeps_numeric_missing_sentinel_separate(db, operat
             "b45ddb8a8b2f42fef674b261d30fc4c970a9d158c8c6028a9b41a61d53427f06",
         ),
         (
+            "channel",
             "distinct",
             "2",
             "0ed56d98894cfe35340ad66afd1519cbae5d80b4eefbbefe46e3063203f2ae4f",
             "3fb0ccbf50af37c8abb010fd0ebba9533a726a3d846bfb051951a15383e25c4e",
             "fb2d88924813c9d521a1e33a9d319c9f5a65dba8c27ffbecd0834cf740b7d745",
         ),
+        (
+            "bool_text",
+            "count",
+            "3",
+            "25e62ec672ee92c02564c6775530ab8ec3a210f7ca882ba77f8fdb904a536fca",
+            "9d3ed24fccded99aaf3d1c527a40b42d7490b189c2e0496e20d4576f4ac485b6",
+            "b9469968932bd4a7f0ed90677b5a86bd49bf4da44bca1bf159bbc62999e6e95b",
+        ),
+        (
+            "bool_text",
+            "distinct",
+            "3",
+            "79de4d4fb1cb99c8bc884fad551c56faee2e470b7668fa1d69d9a9c90dbbc6e8",
+            "b2b911900fd40e27547e53f5e2168734468042e578fdba30950bdd70d53f3f6f",
+            "15963069106e4b1a52320dbb80ddaddcec9292f2b6331ec11ed16b4d22e0e25c",
+        ),
     ],
-    ids=["count", "distinct"],
+    ids=["count", "distinct", "boolean-count", "boolean-distinct"],
 )
 def test_mysql_3951213c_text_zero_receipt_replays_offline(
-    operation, total, plan_id, statement_digest, proof_digest, monkeypatch
+    term, operation, total, plan_id, statement_digest, proof_digest, monkeypatch
 ):
-    # Captured with the original 3951213c executor on MySQL 8.0.46 using the
-    # exact three inputs above. Its COALESCE conflated '0' with NULL. Preserve
-    # the historical observation and its original seals without running SQL.
+    # Captured with 3951213c on MySQL 8.0.46. COALESCE conflated '0' with NULL
+    # on text and counted a third distinct key on ('True', 'FALSE', NULL).
+    # Preserve the historical observation and its original seals offline.
     _offline(monkeypatch)
-    tables = {"orders": "tg_c48b3c981562_orders", "orders_n": "tg_c48b3c981562_orders_n"}
-    definition = _definition(SimpleNamespace(tables=tables), _op(operation, "channel", missing="zero"))
+    if term == "bool_text":
+        prefix = "tg_7dfaacb6f58c_"
+        physical = "VARCHAR(8)"
+        options = {"terms": {term: "boolean"}, "types": {term: physical}}
+        pin = "dd97b589e22ba8b9c62c41d66cf91ce455e6e5422dfa8f939367e9bc24f4fa52"
+        actor = "918f7df806bce9b93f249878dde097acf29d7e708d473bf13d36581f6f3e7517"
+        control = "df3230b69ddf174bc50f2fd266647a746dd6f04bb81728c00356c5fb950fa645"
+        fact_control = "2205401734193eb75caac4a40a1c8eba63170a89da0161d588e821f16be7739b"
+        checks = [
+            "f38e753d691013e9714ab287d50b2303d75aaf9aa23caa5e54924580d6c4413c",
+            "08f68d3d7a4e18ee469d72808cfe31e38b3785c5ed4827d8f6acc10ff4119a51",
+        ]
+    else:
+        prefix = "tg_c48b3c981562_"
+        physical = "VARCHAR(16)"
+        options = {}
+        pin = "007f7739336dfdf6b2957dd82280b8c5ff7b29b7c227d69bd88542176c23bfde"
+        actor = "b5809ae2bf765018b8d2df6518206eb815c3625ec3e136779a1c46a8856fd687"
+        control = "102bd7a4bce9b9dd1147ba04732d99ba0016a053b87dffb118e02ef1ded18a77"
+        fact_control = "88dcc080c947ae9874cc44d89fb8be16374e92dedc26b248618e413da2ade78e"
+        checks = [
+            "d4fa56ec9c63aa0a8c9b547f35a981124e0ef98107fca37db8aa5793da9d9954",
+            "03f7a1ab1f8fa3a9a1fe9c1254184aba739041a2088106c0e8b216ad5f964ee8",
+        ]
+    tables = {key: prefix + key for key in ("orders", "orders_n")}
+    definition = _definition(SimpleNamespace(tables=tables), _op(operation, term, missing="zero"), **options)
     q = request(groups=[])
-    pin = "007f7739336dfdf6b2957dd82280b8c5ff7b29b7c227d69bd88542176c23bfde"
-    checks = [
-        "d4fa56ec9c63aa0a8c9b547f35a981124e0ef98107fca37db8aa5793da9d9954",
-        "03f7a1ab1f8fa3a9a1fe9c1254184aba739041a2088106c0e8b216ad5f964ee8",
-    ]
     receipt = AssuranceReceipt(
         requested_level="L2",
         achieved_level="L2",
         trust_label="L2 · 已核对批次，未验证逐键完整性",
         claim_limits=["批次或控制总量不能证明逐键应报身份。"],
-        control_digest="102bd7a4bce9b9dd1147ba04732d99ba0016a053b87dffb118e02ef1ded18a77",
+        control_digest=control,
         fact_proofs={
             "orders": {
                 "fact_id": "orders",
@@ -523,7 +708,7 @@ def test_mysql_3951213c_text_zero_receipt_replays_offline(
                 "raw_row_count": 3,
                 "source_pin": pin,
                 "statement_digests": checks,
-                "control_digest": "88dcc080c947ae9874cc44d89fb8be16374e92dedc26b248618e413da2ade78e",
+                "control_digest": fact_control,
             }
         },
     )
@@ -549,7 +734,7 @@ def test_mysql_3951213c_text_zero_receipt_replays_offline(
         "source_dialects": {"sales": "mysql"},
         "graph_fingerprint": digest(definition.wire()),
         "release_fingerprint": digest(definition.wire()),
-        "actor_domain": "b5809ae2bf765018b8d2df6518206eb815c3625ec3e136779a1c46a8856fd687",
+        "actor_domain": actor,
         "decision": {
             "engine": "sql_pushdown",
             "dialect": "mysql",
@@ -566,7 +751,7 @@ def test_mysql_3951213c_text_zero_receipt_replays_offline(
             "orders": {
                 "daily_counts": daily,
                 "controls": [[definition.assurance.batch_controls[0].wire(), [list(pair) for pair in daily.items()]]],
-                "fact_types": {"channel": "VARCHAR(16)", "d": "DATE", "k": "INTEGER", "known": "TIMESTAMP(6)"},
+                "fact_types": {term: physical, "d": "DATE", "k": "INTEGER", "known": "TIMESTAMP(6)"},
                 "lookup_types": {},
                 "watermark_types": [],
                 "knowledge_cutoff": None,
@@ -948,18 +1133,19 @@ async def test_wide_exact_sum_and_average_do_not_overflow_or_round(db, scale):
         assert len(result.replay_material["queries"]) == 3
 
 
-async def test_boolean_text_zero_uses_false_not_a_third_value(db):
+@pytest.mark.parametrize("operation", ["count", "distinct"])
+async def test_boolean_text_zero_uses_false_not_a_third_value(db, operation):
     physical = "VARCHAR(8)" + (" CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci" if db.dialect == "mysql" else "")
     await db.execute(
         "ALTER TABLE {orders} ADD bool_text " + physical,
         "UPDATE {orders} SET bool_text=CASE k WHEN 1 THEN 'FALSE' WHEN 2 THEN 'True' END",
     )
     definition = _definition(
-        db, _op("distinct", "bool_text", missing="zero"), terms={"bool_text": "boolean"}, types={"bool_text": physical}
+        db, _op(operation, "bool_text", missing="zero"), terms={"bool_text": "boolean"}, types={"bool_text": physical}
     )
     result = await _parity(db, definition)
-    assert result.parent_total == "2"
-    assert [r["value"] for r in result.full_partitions] == ["1", "1"]
+    assert result.parent_total == ("2" if operation == "distinct" else "3")
+    assert [r["value"] for r in result.full_partitions] == (["1", "1"] if operation == "distinct" else ["2", "1"])
 
 
 async def test_filtered_positive_hybrid_zero_and_division_undefined_only_on_that_group(db):

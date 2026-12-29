@@ -397,8 +397,10 @@ class PlanExecutor:
             assurance = with_lookup_proofs(assurance, local)
         groups = builders[0].branch.aggregate.group_terms
         states = rollup.reduction_states(graph, reduced, reductions)
+        proofs = proof_material(assurance, schedules, dispatch.reads)
         total, operands, rows, supports = rollup.align_v2(graph, reduced, groups, dispatch.raw_counts,
-                                                         reduction_states=states)
+                                                         reduction_states=states, period=builders[0].branch.scan.period,
+                                                         rule_schedules=proofs["rule_schedules"])
         root = plan.logical.nodes[plan.logical.root_id]
         shown, hidden = rollup.display_v2(graph, rows, root.display if isinstance(root, DisplayProjectNode) else None)
         replay = {**coordinates, "source_pins": plan.source_pins, "actor_domain": plan.actor_domain,
@@ -406,8 +408,8 @@ class PlanExecutor:
                   "parent_support": supports, "raw_counts": dispatch.raw_counts,
                   "proof_inputs": dispatch.proof_inputs, "source_dialects": self._source_dialects(),
                   "queries": dispatch.reads, "partition_digest": digest(rows),
-                  "parent_digest": digest([total, operands, shown, hidden]),
-                  **proof_material(assurance, schedules, dispatch.reads),
+                  "reduction_version": rollup.REDUCTION_VERSION,
+                  "parent_digest": digest([total, operands, shown, hidden]), **proofs,
                   "aggregate_rows": sum(len(cells) for cells in reduced.values())}
         if states:
             replay["reduction_states"] = states

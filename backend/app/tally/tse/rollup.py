@@ -8,6 +8,8 @@ from ..contracts import Json, digest, exact, number, require
 from ..tsm.evaluation import evaluate
 from ..tsm.model import ModelRevision
 
+REDUCTION_VERSION = "tse.reductions/1"
+
 
 def prove(model: ModelRevision, point: Json) -> Json:
     groups, cells, parent = point["groups"], point["cells"], point["parent"]
@@ -76,82 +78,242 @@ def reduction_states(graph, facts, reductions):
             for oid, cells in reductions.items()}
 
 
-def _check_states(graph, op, state, values, supports, grouped):
+def _filter_key(op, schedules):
+    # Two operands can use the same effective predicates under different layer
+    # IDs. Only the windows and active predicates affect row membership.
+    schedule = schedules.get(op.fact_id, {}).get(op.operand_id, {})
+    active = []
+    for item in schedule.get("slices", ()):
+        predicate = item["effective_predicate"]
+        if predicate is None:
+            continue
+        span, signature = item["period"], digest(predicate)
+        if active and active[-1][1:] == (span["start"], signature):
+            active[-1] = (active[-1][0], span["end"], signature)
+        else:
+            active.append((span["start"], span["end"], signature))
+    return op.fact_id, digest(op.where.wire()) if op.where else None, tuple(active)
+
+
+def _day(raw, period):
+    try:
+        day = date.fromisoformat(raw) if type(raw) is str else None
+    except ValueError:
+        day = None
+    require(day and day.isoformat() == raw and (period is None or period.start <= day < period.end),
+            "partition_gap", "终态日期或分组业务日格式无效或超出请求期间。")
+    return raw
+
+
+def _state_counts(op, state, supports, grouped, period):
     oid = op.operand_id
     require(isinstance(state, dict) and state.keys() == {"parent", "groups"}
-            and isinstance(state["groups"], list) and len(state["groups"]) == len(values) - 1,
+            and isinstance(state["groups"], list) and len(state["groups"]) == len(supports) - 1,
             "partition_gap", f"{oid} 的 reduction_states 与分区数量不符。")
     cells = [state["parent"], *state["groups"]]
     fields = {"qualified", "valid", "at"} if op.op == "latest" else {"qualified", "valid"}
-    filtered = op.where is not None or any(layer.target_scope == oid for layer in graph.rule_layers)
-    weights = []
-    for cell, value, support in zip(cells, values, supports, strict=True):
+    for cell, support in zip(cells, supports, strict=True):
         require(isinstance(cell, dict) and cell.keys() == fields,
                 "partition_gap", f"{oid} 的 reduction_states 字段不符。")
         q, v = cell["qualified"], cell["valid"]
-        require(type(q) is int and type(v) is int and type(support) is int and 0 <= v <= q <= support
-                and (filtered or q == support) and (op.missing != "reject" or q == v)
-                and (op.missing != "skip" or not q or v), "partition_gap", f"{oid} 的计入数与支持量不符。")
-        weight = v if op.missing == "skip" else q
-        weights.append(weight)
-        if op.op == "distinct":
-            require(value.denominator == 1 and int(weight > 0) <= value <= weight,
-                    "partition_gap", f"{oid} 的去重基数与有效计入行数不符。")
-        else:
-            require(weight > 0, "partition_gap", f"{oid} 缺少有效计入行。")
+        require(type(q) is int and type(v) is int and 0 <= v <= q <= support
+                and (op.missing != "reject" or q == v) and (op.missing != "skip" or not q or v),
+                "partition_gap", f"{oid} 的 qualified、valid 与支持量或缺失策略不符。")
         if op.op == "latest":
-            at = cell["at"]
-            require(isinstance(at, str) and date.fromisoformat(at).isoformat() == at,
-                    "partition_gap", f"{oid} 的最新时点日期无效。")
+            _day(cell["at"], period)
     if grouped:
         require(all(sum(g[k] for g in state["groups"]) == state["parent"][k] for k in ("qualified", "valid")),
                 "partition_gap", f"{oid} 的分组计入数与父级不守恒。")
-    return weights
+    return tuple(c["qualified"] for c in cells), tuple(c["valid"] for c in cells)
 
 
-def verify_reductions(graph, groups, parent, supports, rows, states):
-    """Reconcile the full, unmasked partition with its independently observed parent."""
+def _shared_counts(ops, values, supports, unfiltered, states, grouped, period):
+    """Resolve count vectors (parent first) independently of operand order."""
+    qualified = supports if unfiltered else None
+    valid, reject = {}, set()
+    for op in ops:
+        oid, term = op.operand_id, op.measure_term
+        q = v = None
+        if states is not None and oid in states:
+            q, v = _state_counts(op, states[oid], supports, grouped, period)
+        elif op.op == "count":
+            counts = values[oid]
+            require(all(n.denominator == 1 and 0 <= n <= sup for n, sup in zip(counts, supports, strict=True)),
+                    "partition_gap", f"{oid} 的 COUNT 与支持量不符。")
+            if not term or op.missing != "skip":
+                q = counts
+            if term and op.missing != "zero":
+                v = counts
+        if q is not None:
+            require(qualified is None or qualified == q, "partition_gap", f"{oid} 的 qualified 与同条件计数不符。")
+            qualified = q
+        if v is not None:
+            require(valid.setdefault(term, v) == v, "partition_gap", f"{oid} 的 valid 与同度量计数不符。")
+        if term and op.missing == "reject":
+            reject.add(term)
+    # A successful reject-mode reduction proves all qualified rows were valid.
+    for term in reject:
+        if term in valid:
+            require(qualified is None or qualified == valid[term], "partition_gap", "reject 的 valid 与 qualified 不符。")
+            qualified = valid[term]
+    if qualified is not None:
+        for term in reject:
+            valid[term] = qualified
+        for counts in valid.values():
+            require(all(v <= q for v, q in zip(counts, qualified, strict=True)),
+                    "partition_gap", "同过滤条件的 valid 超出 qualified。")
+    return qualified, valid
+
+
+def _check_implied_weights(averages, sums, limits):
+    """Older receipts can imply an exact count even without a COUNT column."""
+    ranges = []
+    for avg, total, limit in zip(averages, sums, limits, strict=True):
+        if not avg:
+            require(not total and limit > 0, "partition_gap", "零均值与同条件 SUM 或支持量冲突。")
+            ranges.append((1, limit))
+        else:
+            n = total / avg
+            require(n.denominator == 1 and 1 <= n <= limit, "partition_gap", "SUM 与 AVG 无法还原有效计数。")
+            ranges.append((n, n))
+    if len(ranges) > 1:
+        lo, hi = ranges[0]
+        require(sum(a for a, _ in ranges[1:]) <= hi and sum(b for _, b in ranges[1:]) >= lo,
+                "partition_gap", "分组 SUM 与 AVG 还原的计数与父级不守恒。")
+
+
+def _check_measure_values(ops, values, supports, qualified, valid):
+    sums, bounds = {}, {}
+    for op in ops:
+        term, column = op.measure_term, values[op.operand_id]
+        if op.op == "sum":
+            require(sums.setdefault(term, column) == column, "partition_gap", "同过滤同度量 SUM 不一致。")
+        elif op.op in {"min", "max"}:
+            key = term, op.missing, op.op
+            require(bounds.setdefault(key, column) == column, "partition_gap", "同过滤同度量极值不一致。")
+    for op in ops:
+        term, column = op.measure_term, values[op.operand_id]
+        if op.op == "avg" and term in sums:
+            weights = valid.get(term) if op.missing == "skip" else qualified
+            if weights is not None:
+                require(all(a * n == s for a, n, s in zip(column, weights, sums[term], strict=True)),
+                        "partition_gap", "同条件 AVG 与有效计数的乘积不等于 SUM。")
+            else:
+                _check_implied_weights(column, sums[term], qualified or supports)
+        if op.op in {"avg", "latest", "max"}:
+            lower = bounds.get((term, op.missing, "min"))
+            upper = bounds.get((term, op.missing, "max"))
+            if lower is not None:
+                require(all(lo <= x for lo, x in zip(lower, column, strict=True)),
+                        "partition_gap", f"{op.operand_id} 低于同条件 MIN。")
+            if upper is not None:
+                require(all(x <= hi for x, hi in zip(column, upper, strict=True)),
+                        "partition_gap", f"{op.operand_id} 超出同条件 MAX。")
+
+
+def _check_latest(graph, op, groups, rows, total, parts, state, period):
+    require(total in parts, "partition_gap", "父操作数不属于任何分组终态。")
+    day_term = graph.facts[op.fact_id].day_term
+    days = None
+    if day_term in groups:
+        days = [_day(row["groups"][day_term], period) for row in rows]
+        last = max(days)
+        require(all(v == total for v, d in zip(parts, days, strict=True) if d == last),
+                "partition_gap", "最新业务日的终态值与父级不一致。")
+    if state is not None:
+        dates = [cell["at"] for cell in state["groups"]]
+        require(days is None or dates == days, "partition_gap", "终态日期与分组业务日不一致。")
+        last = max(dates)
+        require(state["parent"]["at"] == last
+                and all(v == total for v, at in zip(parts, dates, strict=True) if at == last),
+                "partition_gap", "最新时点或终态值与父级不一致。")
+
+
+def _distinct_key(kind, raw):
+    from .facts import boolean_value
+
+    if kind == "number":
+        return number(0 if raw is None else raw)
+    if kind == "boolean":
+        return False if raw is None else boolean_value(raw)
+    # The missing sentinel for text is distinct from the literal string "0".
+    return type(raw), raw
+
+
+def _check_distinct(graph, op, groups, rows, column, supports, weights):
+    total, *parts = column
+    limits = weights if weights is not None else supports
+    require(all(v.denominator == 1 and 0 <= v <= n and (weights is None or bool(v) == bool(n))
+                for v, n in zip(column, limits, strict=True)), "partition_gap", "去重基数与有效计入行数不符。")
+    if not groups:
+        return
+    # The bounds coincide for a single nonempty group or an empty partition.
+    require(max(parts, default=0) <= total <= sum(parts, Fraction()),
+            "partition_gap", "父去重基数超出分组上下界。")
+    if op.measure_term in groups:
+        kind = graph.glossary.terms[op.measure_term].value_kind
+        keys = set()
+        for row, value in zip(rows, parts, strict=True):
+            raw = row["groups"][op.measure_term]
+            require(value in (0, 1) and not (value and raw is None and op.missing != "zero"),
+                    "partition_gap", "按度量分组的去重基数与分组键不符。")
+            if value:
+                keys.add(_distinct_key(kind, raw))
+        require(total == len(keys), "partition_gap", "父去重基数与可见有效分组成员去重数不一致。")
+
+
+def verify_reductions(graph, groups, parent, supports, rows, states, *, period=None, rule_schedules=None):
+    """Cross-check independent parent and unmasked cells, including pre-state receipts."""
     required = {oid for oid, op in graph.operands.items() if op.op not in {"sum", "count"}}
     if states is not None:
         require(isinstance(states, dict) and states.keys() == required,
                 "partition_gap", "reduction_states 操作数范围不符。")
     require(groups or not rows, "partition_gap", "未分组时不得有分区。")
-    for oid, op in graph.operands.items():
-        total = number(parent[oid])
-        parts = [number(row["operands"][oid]) for row in rows]
-        weights = None
-        if oid in required and states is not None:
-            sizes = [supports[op.fact_id], *(row["support"][op.fact_id] for row in rows)]
-            weights = _check_states(graph, op, states[oid], [total, *parts], sizes, bool(groups))
-        if not groups:
-            continue
-        if op.op in {"sum", "count"}:
-            require(sum(parts, Fraction()) == total, "partition_gap", f"{oid} 的分组汇总与父操作数不守恒。")
-        elif op.op in {"min", "max"}:
-            extreme = min if op.op == "min" else max
-            require(parts and extreme(parts) == total, "partition_gap", f"{oid} 的分组极值与父操作数不符。")
-        elif op.op == "avg":
-            require(parts and min(parts) <= total <= max(parts), "partition_gap", f"{oid} 的父均值超出分组值域。")
-            if weights:
-                weighted = sum((v * n for v, n in zip(parts, weights[1:], strict=True)), Fraction())
-                require(weighted == total * weights[0], "partition_gap", f"{oid} 的分组加权汇总与父操作数不守恒。")
-        elif op.op == "latest":
-            require(total in parts, "partition_gap", f"{oid} 的父操作数不属于任何分组终态。")
-            if states is not None:
-                dates = [s["at"] for s in states[oid]["groups"]]
-                last = max(dates)
-                require(states[oid]["parent"]["at"] == last
-                        and all(v == total for v, at in zip(parts, dates, strict=True) if at == last),
-                        "partition_gap", f"{oid} 的最新时点或终态值与父级不一致。")
-        elif op.op == "distinct":
-            # Cardinalities do not recover the set intersection. The bounds
-            # coincide for a single nonempty group (and for an empty partition).
-            require(all(v.denominator == 1 and v >= 0 for v in [total, *parts])
-                    and max(parts, default=0) <= total <= sum(parts, Fraction()),
-                    "partition_gap", f"{oid} 的父去重基数超出分组上下界。")
+    members = set()
+    for row in rows:
+        key = tuple((type(row["groups"][g]), row["groups"][g]) for g in groups)
+        require(key not in members and key == tuple((type(v), v) for v in row["members"]),
+                "partition_gap", "分区成员重复或 members 与 groups 类型或值不一致。")
+        members.add(key)
+    by_filter = {}
+    for op in graph.operands.values():
+        by_filter.setdefault(_filter_key(op, rule_schedules or {}), []).append(op)
+    for (fid, where, windows), ops in by_filter.items():
+        sizes = (supports[fid], *(row["support"][fid] for row in rows))
+        require(all(type(n) is int and n >= 0 for n in sizes), "partition_gap", "支持量必须为非负整数。")
+        values = {op.operand_id: (number(parent[op.operand_id]),
+                                  *(number(row["operands"][op.operand_id]) for row in rows)) for op in ops}
+        qualified, valid = _shared_counts(ops, values, sizes, not where and not windows, states, groups, period)
+        _check_measure_values(ops, values, sizes, qualified, valid)
+        for op in ops:
+            oid = op.operand_id
+            column = values[oid]
+            weights = valid.get(op.measure_term) if op.missing == "skip" else qualified
+            if op.op == "distinct":
+                # An all-null skip reduction would have been refused. If valid
+                # is unavailable, qualified still bounds the cardinality.
+                _check_distinct(graph, op, groups, rows, column, sizes, weights or qualified)
+                continue
+            if op.op in {"min", "max", "avg", "latest"} and weights is not None:
+                require(all(n > 0 for n in weights), "partition_gap", f"{oid} 缺少有效计入行。")
+            if not groups:
+                continue
+            total, *parts = column
+            if op.op in {"sum", "count"}:
+                require(sum(parts, Fraction()) == total, "partition_gap", f"{oid} 的分组汇总与父操作数不守恒。")
+            elif op.op in {"min", "max"}:
+                extreme = min if op.op == "min" else max
+                require(parts and extreme(parts) == total, "partition_gap", f"{oid} 的分组极值与父操作数不符。")
+            elif op.op == "avg":
+                require(parts and min(parts) <= total <= max(parts), "partition_gap", f"{oid} 的父均值超出分组值域。")
+                if weights is not None:
+                    weighted = sum((v * n for v, n in zip(parts, weights[1:], strict=True)), Fraction())
+                    require(weighted == total * weights[0], "partition_gap", f"{oid} 的分组加权汇总与父操作数不守恒。")
+            elif op.op == "latest":
+                _check_latest(graph, op, groups, rows, total, parts, states[oid] if states else None, period)
 
 
-def align_v2(graph, facts, groups, raw_counts, *, reduction_states=None):
+def align_v2(graph, facts, groups, raw_counts, *, reduction_states=None, period=None, rule_schedules=None):
     """Outer-align only aggregate states and prove the full partition before D."""
     from .aggregate import evaluate_v2
 
@@ -200,7 +362,8 @@ def align_v2(graph, facts, groups, raw_counts, *, reduction_states=None):
         elif additive:
             row["contribution"] = row["value"]
         rows.append(row)
-    verify_reductions(graph, groups, parent, supports, rows, reduction_states)
+    verify_reductions(graph, groups, parent, supports, rows, reduction_states,
+                      period=period, rule_schedules=rule_schedules)
     return exact(total), {k: exact(v) for k, v in parent.items()}, rows, supports
 
 

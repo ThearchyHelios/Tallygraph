@@ -605,12 +605,18 @@ class _Phase2ReplaySQL(FactSQL):
         return False
 
 
+def _legacy_reductions(replay):
+    # Phase 2 predates all three fields. Early Phase 3 receipts have the
+    # parent seal and reduction states but no explicit version.
+    return not {"reduction_version", "parent_digest", "reduction_states"}.intersection(replay)
+
+
 def _phase2_zero_candidate(graph, replay):
     decision = replay["decision"]
     return (decision["engine"] == "sql_pushdown" and decision["dialect"] != "sqlite"
-            and "parent_digest" not in replay and "reduction_states" not in replay
+            and _legacy_reductions(replay)
             and any(op.op in {"count", "distinct"} and op.missing == "zero" and op.measure_term
-                    and graph.glossary.terms[op.measure_term].value_kind not in {"number", "boolean"}
+                    and graph.glossary.terms[op.measure_term].value_kind != "number"
                     for op in graph.operands.values()))
 
 
@@ -868,26 +874,25 @@ def _verify_latest_days(op, state, daily):
         require(ends[day] <= count and remaining >= 0, "replay_proof", "最新时点与逐日实收计数不符。")
 
 
-def _verify_reductions(graph, groups, result, schedules):
+def _verify_reductions(graph, groups, result, schedules, period):
     replay = result.replay_material
-    # Phase 2 receipts predate both fields. New receipts must cover every
-    # complex operand even if there is just a single ungrouped parent.
-    if "parent_digest" not in replay and "reduction_states" not in replay:
-        return
-    require("parent_digest" in replay, "replay_proof", "含有归并状态的回执缺少 parent_digest。")
-    states = replay.get("reduction_states", {})
-    require(isinstance(states, dict), "replay_proof", "reduction_states 格式不符。")
-    mismatch = replay["parent_digest"] != digest(
+    legacy = _legacy_reductions(replay)
+    if "reduction_version" in replay:
+        require(replay["reduction_version"] == rollup.REDUCTION_VERSION, "replay_proof", "归并回执版本不符。")
+    require(legacy or "parent_digest" in replay, "replay_proof", "含有归并状态的回执缺少 parent_digest。")
+    states = None if legacy else replay.get("reduction_states", {})
+    require(legacy or isinstance(states, dict), "replay_proof", "reduction_states 格式不符。")
+    mismatch = not legacy and replay["parent_digest"] != digest(
         [result.parent_total, result.parent_operands, result.displayed_rows, result.hidden_net])
     message = "parent_digest 与父值或展示输出摘要不一致。" if mismatch else ""
     try:
         require(result.parent_operands.keys() == graph.operands.keys(), "replay_proof", "父操作数范围不符。")
         rollup.verify_reductions(graph, groups, result.parent_operands, replay["parent_support"],
-                                 result.full_partitions, states)
+                                 result.full_partitions, states, period=period, rule_schedules=replay["rule_schedules"])
         operands = {oid: number(result.parent_operands[oid]) for oid in graph.operands}
         for oid, op in graph.operands.items():
             value = operands[oid]
-            if op.op == "latest":
+            if op.op == "latest" and states is not None:
                 _verify_latest_days(op, states[oid], replay["proof_inputs"][op.fact_id]["daily_counts"])
             if op.domain == "nonnegative":
                 require(value >= 0, "replay_proof", f"非负操作数 {oid} 违反适用域。")
@@ -940,7 +945,7 @@ def verify_replay_proofs(graph, request, result, *, side="target", release_finge
             data.extend(inputs)
             aggregate_rows += rows
         read_counts = _verify_reads(reads, checks + data)
-        _verify_reductions(graph, request.groups, result, schedules)
+        _verify_reductions(graph, request.groups, result, schedules, builders[0].branch.scan.period)
         _verify_join_counts(graph, proofs, request.groups, result.full_partitions, read_counts)
         controls = {fid: proof.control_digest for fid, proof in proofs.items()}
         minimum = min(p.achieved_level for p in proofs.values())
