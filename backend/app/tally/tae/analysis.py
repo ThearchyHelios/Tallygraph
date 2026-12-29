@@ -3,29 +3,51 @@ from __future__ import annotations
 
 from typing import Callable
 
-from ..contracts import AnalysisOptions, Json, Refusal, condition, digest, exact, number, require
+from ..contracts import AnalysisOptions, Json, Period, Refusal, condition, digest, exact, number, require
 from ..tsm.capabilities import restriction
-from ..tsm.evaluation import delta_scale, delta_unit
-from ..tsm.model import ModelRevision
-from .contributions import contributions
+from ..tsm.evaluation import Model, additive, delta_scale, delta_unit, ratio_of
+from ..v2_contracts import DefinitionGraph, ExecutionRequestV2, ExecutionResultV2
+from .contributions import contributions, validate_partition
 from .formula import formula
+from .requirements import execution_endpoint, requirements, same_execution_domain
 from .search import search
+from .version import VersionEvidence, allocate_v2
 
 EDITION = "tae/1.0.0"
+EDITION_V2 = "tae.graph/2.0.0"
 LABELS = {"actual": "实际变化", "target": "目标差额", "statistical": "相对统计基线",
           "forecast": "预测偏差", "scenario": "情景差额"}
 
 
-def compare(m: ModelRevision, target: Json, reference: Json) -> Json:
+def _month(window: Json) -> bool:
+    try:
+        period = Period(start=window["start"], end=window["end"])
+    except (ValueError, KeyError):
+        return False
+    a, b = period.start, period.end
+    return (period.days == window["days"] and a.day == b.day == 1
+            and (b.year - a.year) * 12 + b.month - a.month == 1)
+
+
+def compare(m: Model, target: Json, reference: Json) -> Json:
     require(reference and reference["kind"] in LABELS and target["kind"] == "actual", "reference_required",
             "实际观测必须搭配一个明确参照。")
     require(target["scope"] == reference["scope"] and target["release"] == reference["release"],
             "different_scope", "发布、授权范围或业务总体不同，请发起重述。")
     kind = reference["kind"]
+    disclosure = {}
     if kind == "actual":
         a, b = target["window"], reference["window"]
-        require(a["days"] == b["days"] and a["start"] != b["start"], "calendar_mismatch",
-                "实际比较需要不同且等长的业务窗口。")
+        require(a["start"] != b["start"], "calendar_mismatch", "实际比较需要两个不同的业务窗口。")
+        mode = m.policy.unequal_months
+        unequal = a["days"] != b["days"]
+        if unequal or mode == "daily_rate":
+            require(mode == "daily_rate" or mode == "calendar_month" and _month(a) and _month(b),
+                    "calendar_mismatch", "不等长业务窗须获准按完整自然月或日均值比较。")
+            require(all(type(w["days"]) is int and 0 < w["days"] <= 3660 for w in (a, b)),
+                    "calendar_mismatch", "日均值需要有效的业务日数。")
+            note = "按完整自然月比较，未折算天数" if mode == "calendar_month" else "两端分别按各自业务窗天数折算日均值"
+            disclosure = {"unequal_months": mode, "note": f"{note}。参照期 {b['days']} 天，本期 {a['days']} 天。"}
         require(all(row["complete"] for ep in (target, reference) for row in ep["coverage"].values()),
                 "incomplete", "有端点缺少期间覆盖依据。")
     else:
@@ -33,13 +55,18 @@ def compare(m: ModelRevision, target: Json, reference: Json) -> Json:
             reference["approval"]["period"][k] == target["window"][k] for k in ("start", "end")),
             "mismatched_approval", "批准记录的类型或期间不一致。")
     initial, current = (number(row["parent"]["value"]) for row in (reference, target))
+    if disclosure.get("unequal_months") == "daily_rate":
+        initial /= reference["window"]["days"]
+        current /= target["window"]["days"]
     delta = (current - initial) * delta_scale(m)
     if m.policy.compare == "relative":
         require(initial > 0, "invalid_relative_base", "相对变化要求正的参照值。")
         delta = delta * 100 / initial
     identity = {"target": target["id"], "reference": reference["id"], "kind": kind,
                 "quantity": m.policy.compare, "direction": "target_minus_reference", "scope": target["scope"],
-                "release": target["release"], "unit": delta_unit(m)}
+                "release": target["release"], "unit": delta_unit(m), **disclosure}
+    if disclosure.get("unequal_months") == "daily_rate" and m.policy.compare != "relative":
+        identity["unit"] += "/天"
     sign = 1 if delta > 0 else -1 if delta < 0 else 0
     return {**identity, "id": digest(identity), "label": LABELS[kind], "base": exact(initial),
             "current": exact(current), "value": exact(delta), "change": sign,
@@ -52,9 +79,9 @@ def claim(kind: str, scope: str, basis: list[str], payload: Json, *, limit: str 
     return {"id": digest(material), **material, "status": "verified"}
 
 
-def analyze(m: ModelRevision, options: AnalysisOptions, target: Json, reference: Json | None, *,
+def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | None, *,
             disabled: tuple[str, ...] = (), reference_issue: Json | None = None,
-            needs: list[Json], receipts: Json, rollups: Json) -> Json:
+            needs: list[Json], receipts: Json, rollups: Json, version: VersionEvidence | None = None) -> Json:
     checks, views, claims, failures = [], {}, [], {}
     comparison = None
     table = None
@@ -101,6 +128,8 @@ def analyze(m: ModelRevision, options: AnalysisOptions, target: Json, reference:
                 require(comparison, "comparison_required", "比较未成立。")
                 require(reference["kind"] == "actual", "scalar_reference", "该参照只有总值，未提供可核验的构成。")
                 require(m.policy.compare != "relative", "relative_total_only", "相对变化暂只支持总差。")
+                require(comparison.get("unequal_months") != "daily_rate", "daily_rate_total_only",
+                        "日均比较不能使用未折算的月度构成。")
                 require(target["parent"].get("states") and reference["parent"].get("states"),
                         "scalar_only", "只有精确标量，不能反推基础量。")
                 if op == "C07":
@@ -108,12 +137,13 @@ def analyze(m: ModelRevision, options: AnalysisOptions, target: Json, reference:
                 else:
                     require("C02" not in failures and options.groups and target["groups"] == options.groups,
                             "groups_required", "所选分组材料不足。")
-                    ratio = op == "C06" or op == "C08" and bool(m.ratio)
-                    require(m.ratio if ratio else m.additive(m.output), "method_ineligible", "该指标不适用所选方法。")
+                    ratio = op == "C06" or op == "C08" and bool(ratio_of(m))
+                    require(ratio_of(m) if ratio else additive(m, m.output),
+                            "method_ineligible", "该指标不适用所选方法。")
                     required_op = "C06" if ratio else "C05"
                     require(required_op in m.policy.allowed, "basis_not_allowed", "贡献基准未获授权。")
                     if table is None:
-                        table = contributions(m, reference, target, ratio=ratio)
+                        table = contributions(m, reference, target, ratio=ratio, display=options.display)
                     if op == "C08":
                         result = search(m, table, options.search, base=reference, target=target)
                     else:
@@ -127,7 +157,14 @@ def analyze(m: ModelRevision, options: AnalysisOptions, target: Json, reference:
                                      "total": result.get("total"), "totals": result.get("totals"),
                                      "view": view_id}, limit="联合群体可重叠，排名不表示因果。" if op == "C08"
                                     else "仅解释本视角的会计贡献，不能推定业务原因。"))
-            if op in {"C09", "C10"}:
+            if op == "C10" and isinstance(m, DefinitionGraph) and version is not None:
+                result = allocate_v2(version.previous, m, version.cells, version.mode)
+                view_id = digest([target["id"], op, result])
+                views[op] = {"id": view_id, **result}
+                claims.append(claim(op, target["scope"], [target["id"], view_id],
+                                    {"method": result["method"], "unit": result["unit"], "view": view_id,
+                                     "total": result.get("restated", result.get("delta"))}))
+            elif op in {"C09", "C10"}:
                 raise Refusal("separate_action", "调查和跨版求值需在选定原件后独立发起。")
         except Refusal as exc:
             issue = exc
@@ -139,10 +176,71 @@ def analyze(m: ModelRevision, options: AnalysisOptions, target: Json, reference:
     if "C08" in views and not {"C06", "C05"} & views.keys():
         views["C08"]["basis_table"] = table
     required = [n["operation"] for n in needs if n["required"] and n["operation"] in failures]
-    return {"edition": EDITION, "receipts": receipts, "options": options.wire(), "comparison": comparison, "needs": needs,
+    edition = EDITION_V2 if isinstance(m, DefinitionGraph) else EDITION
+    return {"edition": edition, "receipts": receipts, "options": options.wire(), "comparison": comparison, "needs": needs,
             "views": views, "claims": claims, "checks": checks, "missing": required,
             "status": "partial" if required else "complete"}
 
 
+def analyze_v2(graph: DefinitionGraph, request: ExecutionRequestV2, target: ExecutionResultV2,
+               reference: ExecutionResultV2 | None = None, *, options: AnalysisOptions | None = None,
+               disabled: tuple[str, ...] = (), version: VersionEvidence | None = None) -> Json:
+    """Discharge the analysis requirements against the two sealed V2 outputs."""
+    options = options or AnalysisOptions()
+    require(not options.groups or options.groups == request.groups, "different_grain", "分析与执行的维度不同。")
+    require(not options.display or not request.display or options.display == request.display,
+            "different_display", "分析和执行的展示规则不同。")
+    options = options.model_copy(update={"groups": request.groups, "display": request.display or options.display})
+    if version is not None:
+        require(version.cells.get("11") == target, "diagonal_mismatch", "跨版求值的新口径本期原件不匹配。")
+    scope = digest([request.release_id, graph.space_id, graph.object_id, request.purpose,
+                    request.scope_filters.wire() if request.scope_filters else None, request.wire()["as_of"]])
+    points = {}
+    rollups = {}
+    for side, result, period in (("target", target, request.period),
+                                 ("reference", reference, request.reference_period)):
+        if result is None:
+            continue
+        require(period, "reference_required", "参照端点缺少获准业务窗。")
+        material = result.replay_material
+        require(material.get("release_id", request.release_id) == request.release_id
+                and material.get("period", period.wire()) == period.wire()
+                and material.get("side", side) == side, "different_scope", "执行回执与请求坐标不一致。")
+        require(result.assurance.achieved_level >= request.requested_assurance,
+                "insufficient_assurance", "执行完整性未达到请求门槛。")
+        point = execution_endpoint(graph, result, request.groups)
+        point.update(release=request.release_id, scope=scope, window={**period.wire(), "days": period.days})
+        points[side] = point
+    if reference:
+        same_execution_domain(reference, target)
+    needs = requirements(graph, options, request.reference_period is not None, scope=scope,
+                         actual_pair=request.reference_period is not None)
+    receipts = {}
+    for need in needs:
+        observed, issue = {}, None
+        for side in need["sides"]:
+            point = points.get(side)
+            if not point:
+                issue = Refusal("missing_side", "缺少对照端点。").wire()
+                break
+            observed[side] = {"observation": point["id"], "parent": digest(point["parent"]),
+                              "partition": digest(point["partition"]), "assurance": point["assurance"]}
+            if need["operation"] == "C03":
+                try:
+                    validate_partition(graph, point, tuple(graph.operands))
+                    rollups[point["id"]] = {"parent": digest(point["parent"]), "groups": request.groups}
+                except Refusal as exc:
+                    issue = exc.wire()
+        receipts[need["operation"]] = {"need": digest(need), "observed": observed, "issue": issue}
+    result = analyze(graph, options, points["target"], points.get("reference"), disabled=disabled,
+                     needs=needs, receipts=receipts, rollups=rollups, version=version)
+    for statement in result["claims"]:
+        evidence = receipts[statement["kind"]]["observed"]
+        statement["payload"] = {**statement["payload"],
+                                "assurance": {side: v["assurance"] for side, v in evidence.items()}}
+        statement["id"] = digest({k: v for k, v in statement.items() if k not in ("id", "status")})
+    return result
+
+
 # Replay must select the exact registered edition. Never fall back to the active method.
-METHODS: dict[str, Callable] = {EDITION: analyze}
+METHODS: dict[str, Callable] = {EDITION: analyze, EDITION_V2: analyze_v2}

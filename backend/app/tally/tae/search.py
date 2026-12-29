@@ -6,8 +6,7 @@ from itertools import combinations
 from math import comb
 
 from ..contracts import Json, Refusal, Search, digest, exact, number, require
-from ..tsm.evaluation import delta_scale, evaluate
-from ..tsm.model import ModelRevision
+from ..tsm.evaluation import Model, additive, delta_scale, evaluate, measures
 
 
 def _sum_indices(rows: list[Json], indices: set[int]) -> Fraction:
@@ -25,17 +24,17 @@ def overlap(table: Json, index_sets: list[set[int]]) -> Json:
             "unit": table["unit"], "basis": "global"}
 
 
-def _local(model: ModelRevision, rows: list[Json], cells: list[dict[tuple, Json]]) -> Json:
+def _local(model: Model, rows: list[Json], cells: list[dict[tuple, Json]]) -> Json:
     # A ratio identity can cancel an intermediate denominator. The local
     # population must still satisfy every guard in the published DAG.
     values, issues = [], []
     for side in cells:
         parts = [side[key] for r in rows if (key := tuple(r["members"])) in side]
         try:
-            require(all(model.additive(k) for k in model.measures), "nonadditive_input",
+            require(all(additive(model, k) for k in measures(model)), "nonadditive_input",
                     "局部分组缺少原公式所需的可加基础量。")
             states = {k: sum((number(c["states"][k]["value"]) for c in parts), Fraction())
-                      for k in model.measures}
+                      for k in measures(model)}
             values.append(evaluate(model, states)[model.output])
         except Refusal as exc:
             values.append(None)
@@ -47,9 +46,13 @@ def _local(model: ModelRevision, rows: list[Json], cells: list[dict[tuple, Json]
             if before is not None and after is not None else None, "issues": sorted(set(issues))}
 
 
-def search(model: ModelRevision, table: Json, options: Search, *, base: Json, target: Json) -> Json:
+def search(model: Model, table: Json, options: Search, *, base: Json, target: Json) -> Json:
     groups, rows = table["groups"], table["rows"]
     require(len(groups) >= 2, "joint_required", "需要实际联合格，不能从两张边际表推测交集。")
+    require(all(n is not None for row in rows for n in row["support"]),
+            "missing_support", "联合格缺少样本量证明。")
+    hidden = {tuple(c["members"]) for ep in (base, target) for c in ep["cells"]} - {
+        tuple(row["members"]) for row in rows}
     depth = min(options.depth, len(groups))
     possible = sum(comb(len(groups), k) for k in range(1, depth + 1))
     # Finish one entire projection before applying the candidate limit. Never rank a partial group.
@@ -57,11 +60,15 @@ def search(model: ModelRevision, table: Json, options: Search, *, base: Json, ta
     exhausted = False
     for size in range(1, depth + 1):
         for axes in combinations(range(len(groups)), size):
+            # A visible intersection does not prove an entire masked marginal.
+            incomplete = {tuple(m[a] for a in axes) for m in hidden}
             buckets: dict[tuple, list[int]] = {}
             for i, row in enumerate(rows):
                 key = tuple(row["members"][a] for a in axes)
                 buckets.setdefault(key, []).append(i)
             for key, indices in sorted(buckets.items()):
+                if key in incomplete:
+                    continue
                 if visited >= options.max_candidates:
                     exhausted = True
                     break

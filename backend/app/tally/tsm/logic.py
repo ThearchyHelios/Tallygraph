@@ -14,8 +14,9 @@ from functools import cache
 from operator import ge, gt, le, lt
 
 from ..contracts import Refusal
-from ..tsm import predicates as p
-from ..tsm.knowledge import Test
+from ..v2_contracts.tsm_ir import BusinessGlossary, PredicateExpr
+from . import predicates as p
+from .knowledge import Test
 
 _ORDER = {"lt": lt, "le": le, "gt": gt, "ge": ge}
 # Without schema, prove equality across all compatible interpretations.
@@ -86,7 +87,7 @@ def _key(atom):
     return atom["field"], atom["op"], tuple((type(v), v) for v in atom.get("values", ()))
 
 
-def _diagram(expressions, domains, *, omit=()):
+def _diagram(expressions, domains, *, omit=(), simplify=False):
     """Ordered, reduced, multi-terminal diagram. Bounds fail closed."""
     budget = 500_000
 
@@ -101,6 +102,14 @@ def _diagram(expressions, domains, *, omit=()):
     grouped = defaultdict(dict)
     trees = []
     for groups in expressions:
+        if isinstance(groups, p.PredicateTree):
+            ids = []
+            for term in groups.terms:
+                key = term.field, term.op, tuple((type(v), v) for v in term.values)
+                grouped[term.field][key] = term
+                ids.append(key)
+            trees.append((groups.logic, ids))
+            continue
         if (not isinstance(groups, list) or len(groups) > 32 or any(
                 not isinstance(group, list) or not 1 <= len(group) <= 32 for group in groups)):
             raise _Limit
@@ -153,11 +162,21 @@ def _diagram(expressions, domains, *, omit=()):
         level, edges = branches(a, b)
         return make(level, tuple(apply(op, i, j) for i, j in edges))
 
+    @cache
+    def negate(node):
+        if node < 3:
+            return 2 - node
+        level, edges = nodes[node]
+        charge(len(edges))
+        return make(level, tuple(negate(i) for i in edges))
+
     def compile_node(tree, ids):
         if tree is None:
             return 2  # unrestricted
         if type(tree) is int:
             return leaves[ids[tree]]
+        if "not" in tree:
+            return negate(compile_node(tree["not"], ids))
         op, children = next(iter(tree.items()))
         value = compile_node(children[0], ids)
         for child in children[1:]:
@@ -173,6 +192,30 @@ def _diagram(expressions, domains, *, omit=()):
         _, edges = branches(a, b)
         return frozenset().union(*(differences(i, j) for i, j in edges))
 
+    if simplify:
+        # Try dropping occurrences, not all copies of a repeated atom. Reprove
+        # after every accepted deletion under the *original* joint partition.
+        tree, ids = trees[0]
+        root = compile_node(tree, ids)
+        if root == 2:
+            return None
+
+        def without(node, index):
+            if type(node) is int:
+                return node if node != index else None
+            if "not" in node:
+                child = without(node["not"], index)
+                return {"not": child} if child is not None else None
+            op, children = next(iter(node.items()))
+            kept = [v for c in children if (v := without(c, index)) is not None]
+            return {op: kept} if len(kept) > 1 else kept[0] if kept else None
+
+        for i in reversed(range(len(ids))):
+            charge(len(ids))
+            candidate = without(tree, i)
+            if compile_node(candidate, ids) == root:
+                tree = candidate
+        return tree
     if omit:
         # Counterfactuals share the same domain partition, node table and
         # budget. Drop every duplicate of the same rewritten predicate.
@@ -194,6 +237,10 @@ def relation(left, right, domains=None):
         pairs = _diagram((left, right), domains or {})
     except (Refusal, ValueError, TypeError, KeyError, RecursionError, _Limit):
         return "unproved"
+    return _relation(pairs)
+
+
+def _relation(pairs):
     if not pairs:
         return "equal"
     gains = any(b == 2 for a, b in pairs)
@@ -203,6 +250,43 @@ def relation(left, right, domains=None):
     if gains or losses:
         return "wider" if gains else "narrower"
     return "unknown"  # TRUE sets agree but FALSE/UNKNOWN differ
+
+
+def _formal(expressions, glossary, *, simplify=False):
+    # The glossary defines logical types. A codebook is a set of labels, never
+    # an assertion that all other values are impossible.
+    kinds = {"number": "DECIMAL", "date": "DATE", "boolean": "BOOLEAN"}
+    domains = {key: p.domain(kinds.get(term.value_kind, "TEXT"), term.value_kind)
+               for key, term in glossary.terms.items()}
+    trees = tuple(p.condition_expr(expr, domains) for expr in expressions)
+    return _diagram(trees, domains, simplify=simplify)
+
+
+def relation_expr(left: PredicateExpr | None, right: PredicateExpr | None, glossary: BusinessGlossary) -> str:
+    """Prove the candidate's relation to the original, including NULL outcomes."""
+    try:
+        return _relation(_formal((left, right), glossary))
+    except (Refusal, ValueError, TypeError, KeyError, RecursionError, _Limit):
+        return "unknown"
+
+
+def eliminate_redundant_atoms(expr: PredicateExpr | None, glossary: BusinessGlossary) -> PredicateExpr | None:
+    """Return a smaller equivalent predicate, or the original on an inconclusive proof."""
+    if expr is None:
+        return None
+    atoms = expr.leaves()
+
+    def restore(node):
+        if type(node) is int:
+            return PredicateExpr(op="leaf", leaf=atoms[node])
+        op, children = next(iter(node.items()))
+        return PredicateExpr(op=op, children=[restore(v) for v in ([children] if op == "not" else children)])
+
+    try:
+        simplified = _formal((expr,), glossary, simplify=True)
+        return restore(simplified) if simplified is not None else None
+    except (Refusal, ValueError, TypeError, KeyError, RecursionError, _Limit):
+        return expr
 
 
 def equivalent(left, right):

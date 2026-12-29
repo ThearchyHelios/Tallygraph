@@ -87,6 +87,8 @@ class Hypothesis(Contract):
 class Policy(Contract):
     entry: Literal["midpoint", "entry_net"] = "midpoint"
     compare: Literal["difference", "percentage_points", "relative"] = "difference"
+    unequal_months: Literal["reject", "calendar_month", "daily_rate"] = Field(
+        default="reject", exclude_if=lambda v: v == "reject")
     direction: Literal["higher", "lower", "neutral"] = "neutral"
     # An additional additive or ratio representation must be an identity in the formula domain.
     ratio: tuple[Key, Key] | None = None
@@ -130,7 +132,10 @@ class ModelRevision(Contract):
         return None
 
     def additive(self, key: str) -> bool:
-        return key in self.measures and self.measures[key].state in ("sum", "count")
+        if key not in self.measures and key not in self.formulas:
+            return False
+        return all(self.measures[k].state in ("sum", "count") if k in self.measures
+                   else self.formulas[k].op in ("add", "subtract") for k in self.order(key))
 
     def order(self, root: str | None = None) -> list[str]:
         ordered: list[str] = []
@@ -174,18 +179,25 @@ class ModelRevision(Contract):
         for fact in self.facts.values():
             if not set(fact.population) <= self.dimensions.keys() or not all(fact.population.values()):
                 raise ValueError("事实范围只能引用已定义维度上的非空成员集合。")
-        for key, node in self.formulas.items():
+        units = {k: v.unit for k, v in self.measures.items()}
+        for key in self.order():
+            if key in self.measures:
+                continue
+            node = self.formulas[key]
+            units[key] = node.unit
             if node.op in ("add", "subtract"):
-                units = {(self.measures.get(k) or self.formulas[k]).unit for k in node.inputs}
-                if len(units) > 1 or node.unit and units != {node.unit}:
+                inputs = {units[k] for k in node.inputs}
+                if len(inputs) > 1 or node.unit and inputs != {node.unit}:
                     raise ValueError(f"公式 {key} 不能直接加减不同单位的量。")
+                units[key] = inputs.pop()
         if self.policy.ratio:
             if not all(self.additive(k) for k in self.policy.ratio):
                 raise ValueError("比率分解的分子、分母须为可加基础量。")
             # Prove a multiplicative identity, keeping every divide guard in the ordered graph.
             powers: dict[str, dict[str, int]] = {}
+            components = {node for key in self.policy.ratio for node in self.order(key)}
             for key in self.order():
-                if key in self.measures:
+                if key in self.measures or key in components:
                     powers[key] = {key: 1}
                     continue
                 op = self.formulas[key]

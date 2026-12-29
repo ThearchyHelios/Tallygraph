@@ -8,7 +8,7 @@ import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, localcontext
 from fractions import Fraction
-from typing import Annotated, Any, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -139,7 +139,22 @@ class Search(Contract):
     max_candidates: int = Field(default=2000, ge=1, le=20000)
 
 
+if TYPE_CHECKING:
+    from .v2_contracts.tsm_ir import DisplaySpec as _DisplaySpec
+else:
+    class _DisplaySpec:
+        """Resolve the frozen schema lazily. It imports Constraint and the binding models."""
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source, handler):
+            from .v2_contracts.tsm_ir import DisplaySpec
+            return handler.generate_schema(DisplaySpec)
+
+
 class AnalysisOptions(Contract):
+    model_config = ConfigDict(defer_build=True)
+    # Absent for historical requests, including in signed wire material.
+    display: _DisplaySpec | None = Field(default=None, exclude_if=lambda v: v is None)
     operations: list[Operation] = Field(default_factory=list, max_length=10)
     preferred: list[Operation] = Field(default_factory=list, max_length=10)
     groups: list[Key] = Field(default_factory=list, max_length=8)

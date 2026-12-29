@@ -5,40 +5,57 @@ from fractions import Fraction
 
 from app.analysis.decompose import ratio_effects
 
-from ..contracts import Json, Refusal, digest, exact, number, require
-from ..tsm.evaluation import delta_scale, delta_unit, evaluate
-from ..tsm.model import ModelRevision
+from ..contracts import Json, digest, exact, number, require
+from ..tsm.evaluation import Model, additive, delta_scale, delta_unit, dimensions, evaluate, measures, ratio_of
+from ..v2_contracts import DefinitionGraph, DisplaySpec, ExecutionResultV2
+from .requirements import execution_endpoint, same_execution_domain
 
 ZERO = Fraction()
 
 
 def value(cell: Json, key: str) -> Fraction:
-    return number(cell["states"][key]["value"])
+    if key in cell["states"]:
+        return number(cell["states"][key]["value"])
+    require(key in cell["formula"], "missing_measure", "缺少可核对的计算节点。")
+    return number(cell["formula"][key])
 
 
-def verify_cell(model: ModelRevision, cell: Json) -> None:
-    calculated = evaluate(model, {k: value(cell, k) for k in model.measures})
+def verify_cell(model: Model, cell: Json) -> None:
+    primitives = set(measures(model)) | {k for k, node in model.formulas.items() if node.op == "metric_ref"}
+    require(primitives == cell["states"].keys(), "missing_measure", "基础量集合与计算图不符。")
+    calculated = evaluate(model, {k: value(cell, k) for k in primitives})
     require(calculated[model.output] == number(cell["value"]) and
             all(exact(v) == cell["formula"].get(k) for k, v in calculated.items()),
             "endpoint_mismatch", "构成不能还原当期原值或中间节点。")
 
 
-def validate_partition(m: ModelRevision, ep: Json, needed: tuple[str, ...]) -> dict[tuple, Json]:
-    require(ep["groups"] and ep["cells"] and set(ep["partition"]) == set(m.facts), "no_partition",
+def validate_partition(m: Model, ep: Json, needed: tuple[str, ...]) -> dict[tuple, Json]:
+    require(ep["groups"] and ep["cells"] and set(ep["groups"]) <= dimensions(m), "no_partition",
             "缺少可追溯的联合分区。")
-    require(all(m.dimensions[g].membership == "exclusive" for g in ep["groups"]),
-            "overlapping_roles", "成员不是互斥分区。")
     parent = ep["parent"]
     verify_cell(m, parent)
-    for fact, proof in ep["partition"].items():
-        p = parent["proofs"][fact]
-        require(ep["coverage"][fact]["complete"] and proof["complete"] and proof["exclusive"]
-                and proof["members"] == p["members"] and proof["n"] == p["n"]
-                and sum(item["proofs"][fact]["n"] for item in ep["cells"]) == p["n"],
-                "membership_gap", "分组与原报计入键或期间覆盖不一致。")
-    for key in needed:
-        require(m.additive(key) and sum((value(item, key) for item in ep["cells"]), ZERO) == value(parent, key),
-                "parent_mismatch", f"分区不能还原基础量 {m.measures[key].label} 的当期父量。")
+    if isinstance(m, DefinitionGraph) and "assurance" in ep:
+        proof = ep["partition"]
+        require(proof.get("full_partition") and proof.get("assurance") == ep["assurance"] and
+                ep["coverage"]["execution"]["complete"], "membership_gap", "执行缺少全量分区或完整性证明。")
+    else:
+        require(set(ep["partition"]) == set(m.facts), "no_partition", "缺少可追溯的联合分区。")
+        if not isinstance(m, DefinitionGraph):
+            require(all(m.dimensions[g].membership == "exclusive" for g in ep["groups"]),
+                    "overlapping_roles", "成员不是互斥分区。")
+        for fact, proof in ep["partition"].items():
+            p = parent["proofs"][fact]
+            require(ep["coverage"][fact]["complete"] and proof["complete"] and proof["exclusive"]
+                    and proof["members"] == p["members"] and proof["n"] == p["n"]
+                    and sum(item["proofs"][fact]["n"] for item in ep["cells"]) == p["n"],
+                    "membership_gap", "分组与原报计入键或期间覆盖不一致。")
+    # A matched A-B delta can conceal two equal gaps. Prove every primitive
+    # independently, even for a linear numerator inside a ratio.
+    require(all(additive(m, k) for k in needed), "method_ineligible", "该节点不满足可加性。")
+    for key, measure in measures(m).items():
+        if additive(m, key):
+            require(sum((value(item, key) for item in ep["cells"]), ZERO) == value(parent, key),
+                    "parent_mismatch", f"分区不能还原基础量 {measure.label} 的当期父量。")
     rows = {}
     for row in ep["cells"]:
         k = tuple(row["members"])
@@ -47,7 +64,7 @@ def validate_partition(m: ModelRevision, ep: Json, needed: tuple[str, ...]) -> d
     return rows
 
 
-def account(model: ModelRevision, base: Json, target: Json, rows: list[Json], method: str, *,
+def account(model: Model, base: Json, target: Json, rows: list[Json], method: str, *,
             epsilon: Fraction = ZERO) -> Json:
     delta = (number(target["parent"]["value"]) - number(base["parent"]["value"])) * delta_scale(model)
     nets = [number(row["net"]) for row in rows]
@@ -61,9 +78,16 @@ def account(model: ModelRevision, base: Json, target: Json, rows: list[Json], me
             "check": "verified", "parents": [digest(base["parent"]), digest(target["parent"])]}
 
 
-def contributions(model: ModelRevision, base: Json, target: Json, *, ratio: bool) -> Json:
+def contributions(model: Model, base: Json | ExecutionResultV2, target: Json | ExecutionResultV2, *,
+                  ratio: bool, groups: list[str] | None = None, display: DisplaySpec | None = None) -> Json:
+    if isinstance(base, ExecutionResultV2) or isinstance(target, ExecutionResultV2):
+        require(isinstance(model, DefinitionGraph) and isinstance(base, ExecutionResultV2)
+                and isinstance(target, ExecutionResultV2), "different_scope", "两端须使用相同的执行契约。")
+        same_execution_domain(base, target)
+        groups = groups if groups is not None else base.replay_material.get("groups", [])
+        base, target = (execution_endpoint(model, result, groups) for result in (base, target))
     require(base["groups"] == target["groups"], "different_grain", "两端使用了不同的角色粒度。")
-    keys = model.ratio if ratio else (model.output,)
+    keys = ratio_of(model) if ratio else (model.output,)
     require(keys, "no_ratio", "该指标没有获准的比率表示。")
     left, right = (validate_partition(model, e, keys) for e in (base, target))
     scale = delta_scale(model)
@@ -89,8 +113,8 @@ def contributions(model: ModelRevision, base: Json, target: Json, *, ratio: bool
                     require(model.formulas[model.output].op == "divide"
                             and tuple(model.formulas[model.output].inputs) == keys,
                             "undefined_intermediate", "原有序公式在零暴露成员上不成立。")
-                    require(all(model.facts[model.measures[k].fact].missing_group == "structural_zero"
-                                for k in keys), "unproved_zero", "未批准零暴露的进退处理。")
+                    require(all(f.missing_group == "structural_zero" for f in model.facts.values()),
+                            "unproved_zero", "未批准零暴露的进退处理。")
             item["amounts"] = [exact(v) for v in segment]
             segments.append(segment)
         else:
@@ -105,11 +129,11 @@ def contributions(model: ModelRevision, base: Json, target: Json, *, ratio: bool
     else:
         table = _ratios(model, base, target, items, segments)
     table.update(groups=base["groups"], scope="global", partition=[base["partition"], target["partition"]])
-    return table
+    return apply_display_mask(table, display) if display is not None else table
 
 
-def _ratios(m: ModelRevision, base: Json, target: Json, items: list[Json], segments: list[tuple]) -> Json:
-    n, d = m.ratio
+def _ratios(m: Model, base: Json, target: Json, items: list[Json], segments: list[tuple]) -> Json:
+    n, d = ratio_of(m)
     db, dt = (value(endpoint["parent"], d) for endpoint in (base, target))
     require(db > 0 and dt > 0, "bad_parent", "父级暴露必须为正。")
     before, after, effects = ratio_effects(segments)
@@ -136,3 +160,35 @@ def _ratios(m: ModelRevision, base: Json, target: Json, items: list[Json], segme
     table.update(center=exact(mid), components=[n, d], totals={
         k: exact(sum((number(row[k]) for row in items), ZERO)) for k in ("rate", "mix", "entry")})
     return table
+
+
+def apply_display_mask(full_contribution_result: Json, display: DisplaySpec) -> Json:
+    """Project D after accounting. Preserve global totals, evidence and parent coordinates."""
+    table = full_contribution_result
+    groups, rows = table["groups"], table["rows"]
+    require(table.get("check") == "verified" and "display" not in table and
+            sum((number(r["net"]) for r in rows), ZERO) == number(table["total"]) == number(table["delta"]),
+            "not_conserved", "展示前须核对未经筛选的全量贡献和两期父量。")
+    require(all(f.dimension in groups for f in display.filters),
+            "display_dimension", "展示筛选须引用已分组的维度。")
+    filters = [(groups.index(f.dimension), frozenset(f.members), f.op == "in") for f in display.filters]
+    visible = [r for r in rows if all((r["members"][i] in allowed) == include for i, allowed, include in filters)]
+
+    def sort_key(row):
+        members = tuple(row["members"])
+        if display.order_by == "member_asc":
+            return members
+        if display.order_by == "contribution_abs_desc":
+            return -abs(number(row["net"])), members
+        current = row["target"]
+        sign = -1 if display.order_by == "value_desc" else 1
+        return current is None, sign * number(current) if current is not None else ZERO, members
+
+    visible = sorted(visible, key=sort_key)[:display.limit]
+    visible_net = sum((number(row["net"]) for row in visible), ZERO)
+    hidden_net = number(table["total"]) - visible_net
+    view = {**table, "rows": visible, "display": display.wire(),
+            "visible_net": exact(visible_net), "hidden_net": exact(hidden_net)}
+    if display.include_hidden_summary:
+        view["hidden_count"] = len(rows) - len(visible)
+    return view

@@ -1,0 +1,150 @@
+"""Public, deterministic descriptions. Physical bindings and authors' prose are never interpolated."""
+from __future__ import annotations
+
+from datetime import date
+
+from ..contracts import exact, number, require
+from ..v2_contracts.tsm_ir import BusinessGlossary, DefinitionGraph, GlossaryTerm, PredicateExpr
+
+_COMPARISON = {"eq": "=", "ne": "≠", "gt": ">", "ge": "≥", "lt": "<", "le": "≤",
+               "in": "属于", "not_in": "不属于", "is_null": "为空", "present": "有值"}
+_AGG = {"sum": "求和", "count": "计数", "distinct": "去重计数", "min": "最小值",
+        "max": "最大值", "latest": "末值", "avg": "平均值"}
+_ARITHMETIC = {"add": " + ", "subtract": " − ", "multiply": " × ", "divide": " ÷ "}
+_MISSING = {"reject": "缺失时拒算", "zero": "缺失计零", "skip": "跳过缺失"}
+_DOMAIN = {"signed": "允许正负值", "nonnegative": "非负", "positive": "正值"}
+
+
+def _value(term: GlossaryTerm, raw) -> str:
+    key = str(raw).lower() if isinstance(raw, bool) else str(raw)
+    label = term.codebook.get(key)
+    if label is not None:
+        return f"「{label}」"
+    if term.value_kind == "number":
+        return exact(number(raw)) + term.unit
+    if term.value_kind == "date":
+        return date.fromisoformat(raw).isoformat()
+    if term.value_kind == "boolean":
+        return "真" if raw else "假"
+    # Do not silently turn private source literals into public vocabulary.
+    return "（成员名称待核准）"
+
+
+def _assurance(graph: DefinitionGraph) -> str:
+    a = graph.assurance
+    controls = [("闭合水位" if c.watermark_column else "按日控制总数")
+                + (f"（允许迟到 {c.max_lateness_minutes} 分钟）" if c.max_lateness_minutes else "")
+                for c in a.batch_controls]
+    controls += ["独立清单" if r.independent_attested else "待核准清单" for r in a.effective_rosters()]
+    days = "允许已核实的空日" if a.allow_empty_days else "不允许空日"
+    return "，".join([f"企业底线 {a.enterprise_floor}", f"发布门槛 {a.minimum_publish_level}", days, *sorted(controls)])
+
+
+def _precision(graph: DefinitionGraph) -> str:
+    n = graph.numeric
+    if n.mode == "strict_exact":
+        return "严格精确值"
+    rounding = "四舍五入" if n.rounding == "HALF_UP" else "中点取偶"
+    return f"筛选前保留 {n.decimal_scale} 位小数（{rounding}）"
+
+
+class GlossaryRenderer:
+    def render_predicate(self, expr: PredicateExpr | None, glossary: BusinessGlossary) -> str:
+        if expr is None:
+            return "无附加限制"
+        if expr.op == "leaf":
+            leaf = expr.leaf
+            term = glossary.terms.get(leaf.term_id)
+            require(term, "unknown_term", "条件引用了未核准的词条。")
+            values = "、".join(_value(term, v) for v in leaf.values)
+            if leaf.op in ("in", "not_in"):
+                values = "{" + values + "}"
+            return f"{term.display_name} {_COMPARISON[leaf.op]} {values}".rstrip()
+        children = [self.render_predicate(child, glossary) for child in expr.children]
+        if expr.op == "not":
+            return f"非（{children[0]}）"
+        return "（" + (" 且 " if expr.op == "all" else " 或 ").join(children) + "）"
+
+    def _population(self, graph: DefinitionGraph) -> str:
+        parts = [self.render_predicate(graph.evaluation_scope.population, graph.glossary)]
+        for i, fid in enumerate(sorted(graph.facts), 1):
+            fact = graph.facts[fid]
+            if fact.population:
+                parts.append(f"事实 {i} 另须满足 " + self.render_predicate(fact.population, graph.glossary))
+        layers = sorted(graph.rule_layers, key=lambda r: (r.priority, r.layer_id))
+        positions = {layer.layer_id: i for i, layer in enumerate(layers, 1)}
+        for i, layer in enumerate(layers, 1):
+            window = f" [{layer.effective.start}, {layer.effective.end})" if layer.effective else ""
+            overrides = " 覆盖层 " + "、".join(str(positions[k]) for k in layer.overrides) if layer.overrides else ""
+            parts.append(f"规则层 {i}（优先级 {layer.priority}{window}{overrides}）"
+                         + self.render_predicate(layer.predicate, graph.glossary))
+        return "。".join(parts)
+
+    def _calculation(self, graph: DefinitionGraph) -> str:
+        if graph.scalar_only:
+            return "固定工作流输出" + (f"（{graph.unit}）" if graph.unit else "")
+        # Name nodes once, in DAG order, to avoid exponential expansion of shared subexpressions.
+        names, lines = {}, []
+        facts = sorted(graph.facts)
+        units = graph.inferred_units()
+        for i, key in enumerate(graph.topological_order(), 1):
+            names[key] = f"第{i}项"
+            if graph.policy.ratio and key in graph.policy.ratio:
+                names[key] += "（分子）" if key == graph.policy.ratio[0] else "（分母）"
+            if key in graph.operands:
+                op = graph.operands[key]
+                subject = graph.glossary.terms[op.measure_term].display_name if op.measure_term else "记录"
+                source = f"事实 {facts.index(op.fact_id) + 1} 的" if len(facts) > 1 else ""
+                text = f"{_AGG[op.op]}（{source}{subject}）"
+                if op.where:
+                    text += "，仅计入 " + self.render_predicate(op.where, graph.glossary)
+                if op.missing != "reject":
+                    text += "，" + _MISSING[op.missing]
+                if op.domain != "signed":
+                    text += "，" + _DOMAIN[op.domain]
+            else:
+                node = graph.formulas[key]
+                if node.op == "constant":
+                    text = exact(number(node.constant_value))
+                elif node.op == "metric_ref":
+                    text = f"固定引用指标（版本 {node.metric_ref.version}）"
+                else:
+                    text = _ARITHMETIC[node.op].join(names[ref] for ref in node.inputs)
+                    if node.op == "divide":
+                        text += "（分母须为正）" if node.denominator == "positive" else "（分母须非零）"
+            unit = units[key] or (graph.unit if key == graph.output else "")
+            lines.append(f"{names[key]} = {text}" + (f" [{unit}]" if unit else ""))
+        return "。".join(lines)
+
+    def render_definition(self, graph: DefinitionGraph) -> tuple[str, str]:
+        population = self._population(graph)
+        description = f"共同总体为{population}。{self._calculation(graph)}。{_precision(graph)}。{_assurance(graph)}。"
+        return description, population
+
+    def render_diff(self, before: DefinitionGraph, after: DefinitionGraph) -> str:
+        changes = []
+        for label, render, changed in (
+            ("总体", self._population, before.evaluation_scope != after.evaluation_scope or
+             before.facts != after.facts or before.rule_layers != after.rule_layers),
+            ("计算", self._calculation, before.operands != after.operands or before.formulas != after.formulas or
+             before.output != after.output),
+            ("完整性", _assurance, before.assurance != after.assurance),
+            ("精度", _precision, before.numeric != after.numeric),
+        ):
+            old, new = render(before), render(after)
+            if old != new:
+                changes.append(f"{label}由「{old}」改为「{new}」")
+            elif changed:
+                # Equal labels cannot establish identity, especially for a re-bound
+                # measure, an unlabelled code or a newly pinned assurance snapshot.
+                changes.append({"总体": "总体的条件、适用范围或日历已变更", "计算": "计算字段、操作数或限定值已变更",
+                                "完整性": "完整性控制依据已变更", "精度": "数值精度规则已变更"}[label])
+        if before.binding.facts != after.binding.facts or before.binding.relations != after.binding.relations:
+            changes.append("事实字段或关联映射已变更")
+        if before.binding.workflow != after.binding.workflow:
+            changes.append("固定工作流版本或输入已变更")
+        if (before.unit, before.display_format, before.digits) != (after.unit, after.display_format, after.digits):
+            changes.append(f"结果单位或显示精度由 {before.unit}（{before.digits} 位）改为 {after.unit}（{after.digits} 位）")
+        if before.policy != after.policy:
+            changes.append("分析或比较策略已变更")
+        return "。".join(changes) + "。" if changes else "计算口径未变更。"

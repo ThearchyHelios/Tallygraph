@@ -5,6 +5,17 @@ witnesses. Older definitions have release-local slots until reviewed.
 """
 from . import predicates
 from ..contracts import digest, exact, require
+from ..v2_contracts.tsm_ir import DefinitionGraph
+
+
+def version_domain(graph: DefinitionGraph):
+    """Stable business coordinates needed to apply two rules to the same governed inputs."""
+    def term(key):
+        item = graph.glossary.terms[key]
+        return key, item.kind, item.value_kind, item.unit
+    return (graph.object_id, graph.space_id, graph.unit, graph.display_format, graph.policy.compare,
+            graph.policy.unequal_months, graph.numeric, graph.binding.calendar,
+            {k: (term(f.day_term), [term(v) for v in f.grain_terms]) for k, f in graph.facts.items()})
 
 
 def slots(program):
@@ -34,6 +45,14 @@ def predicate(atom, domain, slot):
 
 
 def meaning(d):
+    if isinstance(d, DefinitionGraph):
+        # The graph itself is authoritative. Never substitute business wording
+        # or a storage spelling for a logical term or a predicate occurrence.
+        return d.model_dump(mode="json", exclude={
+            "name": True, "aliases": True, "owner": True, "binding": True, "provenance": True,
+            "glossary": {"terms": {"__all__": {"display_name", "business_meaning", "codebook"}}},
+            **{key: {"__all__": {"label"}} for key in ("facts", "operands", "formulas")},
+        })
     p, m = d.program, d.model
     refs = slots(p)
     if not p.domains:
@@ -56,6 +75,12 @@ def meaning(d):
 
 
 def projections(d, contracts):
+    if isinstance(d, DefinitionGraph):
+        return {"definition": meaning(d), "binding": {"mapping": d.binding.wire(), "contracts": contracts},
+                "evidence": {"provenance": digest(d.provenance)},
+                "presentation": {"name": d.name, "aliases": d.aliases,
+                                 "terms": {k: [term.display_name, term.codebook]
+                                           for k, term in d.glossary.terms.items()}}}
     p, b = d.program, d.binding
     return {"definition": meaning(d),
             "binding": {"slots": slots(p), "fact": p.fact.wire(), "control": p.roster.wire() if p.roster else None,
@@ -70,6 +95,16 @@ def projections(d, contracts):
 
 def restatement(before, after, roles):
     a, b = meaning(before), meaning(after)
+    if isinstance(before, DefinitionGraph) or isinstance(after, DefinitionGraph):
+        require(isinstance(before, DefinitionGraph) and isinstance(after, DefinitionGraph)
+                and version_domain(before) == version_domain(after),
+                "non_comparable", "统计身份、粒度、时间、单位或数值策略已经改变。")
+        for role in roles:
+            terms = [g.glossary.terms.get(role) for g in (before, after)]
+            require(all(t and t.kind == "dimension" for t in terms)
+                    and terms[0].value_kind == terms[1].value_kind and terms[0].unit == terms[1].unit,
+                    "role_drift", "原问题角色或成员域已变更。")
+        return sorted(key for key in a if a[key] != b[key])
     require("legacy" not in a and "legacy" not in b, "legacy_scope", "旧版缺少可核对的字段身份，请重新问数。")
     for key in ("object", "unit", "format", "time", "grain", "control", "compare", "output", "formula"):
         require(a[key] == b[key], "non_comparable", "统计身份、时间、单位或计算形态已经改变，请重新问数。", field=key)

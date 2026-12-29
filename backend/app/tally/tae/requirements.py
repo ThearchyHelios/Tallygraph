@@ -1,9 +1,10 @@
 """Read-only analysis side of the first handshake. No query or run dependencies."""
 from __future__ import annotations
 
-from ..contracts import AnalysisOptions, Json
+from ..contracts import AnalysisOptions, Json, Refusal, digest, exact, number, require
 from ..tsm.capabilities import dependencies
-from ..tsm.model import ModelRevision
+from ..tsm.evaluation import Model, additive, dimensions, evaluate, measures, ratio_of
+from ..v2_contracts import DefinitionGraph, ExecutionResultV2
 
 MATERIALS = {
     "C01": ["精确原值", "合法执行坐标"],
@@ -34,10 +35,10 @@ _RECIPES = {
 
 
 def contribution(model):
-    return "C06" if model.ratio else "C05" if model.additive(model.output) else None
+    return "C06" if ratio_of(model) else "C05" if additive(model, model.output) else None
 
 
-def requirements(model: ModelRevision, options: AnalysisOptions, comparing: bool, *,
+def requirements(model: Model, options: AnalysisOptions, comparing: bool, *,
                  discover=False, scope=None, actual_pair=False) -> list[Json]:
     roots = {"C01", *options.operations}
     if comparing:
@@ -64,16 +65,144 @@ def requirements(model: ModelRevision, options: AnalysisOptions, comparing: bool
             problem = "相对变化只开放总量比较。"
         if op == "C09":
             problem = "调查需要选定原件并单独授权。"
-        if op == "C10":
+        if op == "C10" and not isinstance(model, DefinitionGraph):
             problem = "跨版求值须另行选择原件。"
         needs.append({"operation": op, "required": op in required, "materials": MATERIALS[op],
                       "origin": "request" if op in options.operations + options.preferred else "prerequisite",
                       "proofs": list(shape), "scope": scope, "issue": problem,
                       "depends": sorted(dependencies(model, op) - {op}),
                       "access": op in ({"C01", "C04"} if comparing else {"C01"}),
-                      "states": list(model.measures) if "states" in shape else [],
+                      "states": list(measures(model)) if "states" in shape else [],
                       "sides": ["target", "reference"] if paired or grouped and actual_pair else ["target"],
                       "groups": options.groups if grouped else [],
-                      "alternatives": sorted(model.dimensions) if alternatives else [],
+                      "alternatives": sorted(dimensions(model)) if alternatives else [],
                       "rank": bool(alternatives and op == basis)})
     return needs
+
+
+def _verified_values(graph: DefinitionGraph, raw: Json, *, parent=False) -> Json:
+    """Aggregates are exact wire values. Never round them a second time in TAE."""
+    states, values = {}, {}
+    for key, op in graph.operands.items():
+        v = raw.get(key)
+        if isinstance(v, dict):
+            require(v.get("operation", op.op) == op.op, "no_state", "聚合方式与口径不符。")
+            v = v.get("value")
+        require(type(v) in (int, str), "no_state", "缺少精确的操作数原值。")
+        values[key] = number(v)
+        states[key] = {"value": exact(values[key]), "operation": op.op}
+    for key, node in graph.formulas.items():
+        if node.op == "metric_ref":
+            require(type(raw.get(key)) in (int, str), "missing_metric", "缺少引用指标原值。")
+            values[key] = number(raw[key])
+            states[key] = {"value": exact(values[key]), "operation": node.op}
+    try:
+        formula = {k: exact(v) for k, v in evaluate(graph, values).items()}
+    except Refusal as exc:
+        if parent or exc.code != "denominator_domain":
+            raise
+        return {"value": None, "states": states, "formula": {}, "undefined": exc.code}
+    return {"value": formula[graph.output], "states": states, "formula": formula}
+
+
+def execution_parent(graph: DefinitionGraph, result: ExecutionResultV2) -> Json:
+    receipt = result.assurance
+    level = receipt.achieved_level
+    require(receipt.numeric_mode == graph.numeric.mode, "numeric_policy", "回执数值精度与口径不同。")
+    require(level >= receipt.requested_level and (
+        graph.lifecycle != "published" or level >= graph.assurance.minimum_publish_level),
+        "insufficient_assurance", "执行回执未达到要求的完整性门槛。")
+    require(not (receipt.missing_days or receipt.missing_keys_count or receipt.extra_keys_count
+                 or receipt.duplicate_keys_count) and (not receipt.verified_empty_days or
+                 graph.assurance.allow_empty_days and receipt.allow_empty_days),
+            "incomplete", "实收回执存在未获准的空日、缺日、缺键、多键或重键。")
+    require(result.parent_total is not None, "no_value", "缺少独立父级原值。")
+    parent = {"value": exact(number(result.parent_total))}
+    if graph.scalar_only:
+        require(not result.full_partitions and not result.parent_operands, "scalar_only", "固定标量没有分区或操作数。")
+        return parent
+    parents = result.replay_material.get("parent_support")
+    require(parents is not None or graph.policy.min_group_size == 1,
+            "small_population", "缺少父级最小样本量依据。")
+    if parents is not None:
+        require(isinstance(parents, dict) and parents.keys() == graph.facts.keys() and all(
+            type(n) is int and (n >= graph.policy.min_group_size or n == 0 and receipt.verified_empty_days)
+            for n in parents.values()), "small_population", "父级支持度未达到批准的最小样本量。")
+    parent = _verified_values(graph, result.parent_operands, parent=True)
+    require(number(parent["value"]) == number(result.parent_total), "endpoint_mismatch",
+            "独立父级操作数不能还原原值。")
+    return parent
+
+
+def same_execution_domain(base: ExecutionResultV2, target: ExecutionResultV2) -> None:
+    for key in ("actor_domain", "release_id", "release_fingerprint", "scope_filters", "source_pins", "as_of"):
+        require(target.replay_material.get(key) == base.replay_material.get(key),
+                "different_scope", "两端执行的授权、发布或筛选范围不同。")
+
+
+def execution_endpoint(graph: DefinitionGraph, result: ExecutionResultV2, groups: list[str]) -> Json:
+    """Adapt *only* independent parent aggregates and the full partition.
+
+    The frozen wire supports flat logical columns or separate members/operands.
+    Keep the actual assurance receipt and full-partition digest. Group totals
+    alone are never represented as a key-level L3 membership proof.
+    """
+    parent = execution_parent(graph, result)
+    require(len(groups) == len(set(groups)) and set(groups) <= dimensions(graph),
+            "different_grain", "执行维度须为不重复的已核准角色。")
+    require(len(result.full_partitions) <= graph.policy.max_groups, "too_many_groups", "实收分区超过批准上限。")
+    replay = result.replay_material
+    require(replay.get("groups", groups) == groups and (groups or not result.full_partitions),
+            "different_grain", "实收分区与请求维度不同。")
+    partition_digest = digest(result.full_partitions)
+    require(replay.get("partition_digest", partition_digest) == partition_digest,
+            "membership_gap", "分区摘要与原始完整分区不同。")
+    parents = replay.get("parent_support")
+    counts = dict.fromkeys(graph.facts, 0)
+    cells = []
+    seen = set()
+    for row in result.full_partitions:
+        raw = row.get("members", row)
+        members = [raw.get(g) for g in groups] if isinstance(raw, dict) else raw
+        require(isinstance(members, list) and len(members) == len(groups)
+                and all(type(v) in (str, int, bool) for v in members), "missing_role", "分区缺少业务成员。")
+        key = tuple(str(v) if type(v) is not bool else str(v).lower() for v in members)
+        require(key not in seen, "duplicate_cell", "分区成员不唯一。")
+        seen.add(key)
+        if "groups" in row and isinstance(row["groups"], dict):
+            require(row["groups"] == dict(zip(groups, members, strict=True)),
+                    "membership_gap", "分区成员与维度坐标不一致。")
+        values = row.get("operands", row.get("states", row))
+        require(isinstance(values, dict), "no_state", "执行分区缺少操作数。")
+        cell = _verified_values(graph, values)
+        if "value" in row and ("value" not in graph.operands or values is not row):
+            supplied = row["value"]
+            require((supplied is None and cell["value"] is None) or
+                    (type(supplied) in (int, str) and cell["value"] is not None
+                     and number(supplied) == number(cell["value"])), "endpoint_mismatch", "分区原值与操作数不符。")
+        support = row.get("support")
+        if isinstance(support, dict):
+            require(support.keys() == counts.keys() and all(
+                type(n) is int and (n >= graph.policy.min_group_size or
+                                    n == 0 and graph.facts[fid].missing_group == "structural_zero")
+                for fid, n in support.items()), "small_group", "事实分区样本量不足或缺少样本量证明。")
+            for fid, n in support.items():
+                counts[fid] += n
+            support = min(support.values())
+        else:
+            require((support is None and graph.policy.min_group_size == 1)
+                    or type(support) is int and support >= graph.policy.min_group_size,
+                    "small_group", "分区样本量不足或缺少样本量证明。")
+            if parents is not None:
+                require(len(counts) == 1 and type(support) is int, "membership_gap", "缺少事实级分区计数。")
+                counts[next(iter(counts))] += support
+        labels = [graph.glossary.value_label(g, v) for g, v in zip(groups, key, strict=True)]
+        cells.append({**cell, "members": list(key), "labels": labels, "support": support})
+    require(not groups or parents is None or parents == counts,
+            "membership_gap", "全量分区计数与独立父级计数不符。")
+    receipt = result.assurance
+    proof = {"plan_id": result.plan_id, "assurance": receipt.wire(), "full_partition": partition_digest,
+             "parent_support": parents}
+    return {"id": result.plan_id, "kind": "actual", "parent": parent, "groups": groups, "cells": cells,
+            "partition": proof, "coverage": {"execution": {"complete": receipt.achieved_level != "L1"}},
+            "assurance": receipt.wire(), "parent_origin": "independent_reduction"}

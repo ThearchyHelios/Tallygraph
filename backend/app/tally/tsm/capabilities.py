@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from .model import ModelRevision
+from .evaluation import Model, ratio_of
 
 
-def dependencies(model: ModelRevision, operation: str) -> set[str]:
+def dependencies(model: Model, operation: str) -> set[str]:
     result = {operation, "C01"}
     if operation in {"C03", "C05", "C06", "C08"}:
         result.add("C02")
@@ -15,11 +15,11 @@ def dependencies(model: ModelRevision, operation: str) -> set[str]:
     if operation == "C08":
         # This edition ranks exact global contributions. A future discovery-only
         # method would have a different contract.
-        result.add("C06" if model.ratio else "C05")
+        result.add("C06" if ratio_of(model) else "C05")
     return result
 
 
-def restriction(model: ModelRevision, operation: str, disabled: Iterable[str] = ()) -> str:
+def restriction(model: Model, operation: str, disabled: Iterable[str] = ()) -> str:
     required = dependencies(model, operation)
     if denied := sorted(required.difference(model.policy.allowed)):
         return "发布策略未开放所需操作 " + "、".join(denied) + "。"
