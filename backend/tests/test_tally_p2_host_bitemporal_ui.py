@@ -410,6 +410,28 @@ class PhaseTwo(unittest.IsolatedAsyncioTestCase):
         assert any("unmatched_relation" in item for item in result["uncertain_items"])
         assert result["data_revision_delta"] is result["qualification_and_rule_delta"] is None
 
+    async def test_missing_dimension_at_same_utc_instant_across_releases_and_modes(self):
+        await self.setup_sources(immutable=True, late_dimension=True)
+        permissive = proposal()
+        for relation in permissive["relations"]:
+            relation["unmatched_policy"] = "allow_null"
+        original = await self.publish(permissive)
+        current = await self.publish(proposal(), original)
+        assert original.row.id != current.row.id
+        _, client = await self.api_client(self.actor)
+        request = dict(original_release_id=original.row.id, current_release_id=current.row.id,
+                       period=WINDOW.wire(), groups=["ordered"], as_of_before="2026-01-03T12:00:00+00:00")
+        for mode in ("ordered_data_first", "ordered_rule_first", "symmetric"):
+            for instant in (request["as_of_before"], "2026-01-03T20:00:00+08:00"):
+                with self.subTest(mode=mode, as_of_after=instant):
+                    response = await client.post("v2/restate", json=dict(request, mode=mode, as_of_after=instant))
+                    assert response.status_code == 200, response.text
+                    result = response.json()
+                    assert result["status"] == "insufficient_evidence"
+                    assert any("unmatched_relation" in item for item in result["uncertain_items"])
+                    assert result["total_delta"] is None
+                    assert result["data_revision_delta"] is result["qualification_and_rule_delta"] is None
+
     async def test_unrepresentable_utc_at_every_ingress(self):
         _, client = await self.api_client(self.actor)
         for extreme in ("0001-01-01T00:00:00+08:00", "9999-12-31T23:59:59-08:00"):

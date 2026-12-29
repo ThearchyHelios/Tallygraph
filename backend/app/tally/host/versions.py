@@ -298,7 +298,8 @@ async def restate_bitemporal(s, p, q: BiTemporalRequest, *, key=None, anchor_id=
                 try:
                     results[slot] = await executor.run(graph, request, release_fingerprint=release.fingerprint)
                 except Refusal as exc:
-                    if exc.code == "unmatched_relation" and slot[1] == "0":
+                    if (exc.code == "unmatched_relation" and request.as_of is not None
+                            and request.as_of.astimezone(UTC) == q.as_of_before.astimezone(UTC)):
                         raise Refusal("missing_history", "unmatched_relation（原报知识时点缺少有效的维度归属。）") from exc
                     raise
                 if not repeatable:
