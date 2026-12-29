@@ -15,6 +15,7 @@ import httpx2
 
 
 from ..contracts import Refusal, digest, require
+from . import learn_output
 
 _DEFAULTS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com"}
 _CONSENT = "模型实例或实际请求目的地与授权不符，请重新核对接入。"
@@ -94,6 +95,24 @@ class Binding:
     def __init__(self, turn):
         self.turn = turn
         self.model = self.client = self.item = self.blocked = None
+        self.output = dict(turn.usage["learning_output"])
+        self.stage = self.contract = self.expected = self.returned = None
+
+    def prepare(self, stage, prompt, tools=()):
+        """Only the host can select a stage and enumerate its permitted actions."""
+        self.stage = stage
+        if self.output["format"] != "json_schema":
+            return prompt
+        self.contract = learn_output.schema(stage, tools)
+        if stage == "inquiry":
+            return prompt
+        return prompt + (
+            "\n本轮采用原生 JSON Schema，传输层以指定结构为准。仅返回 action 对象。"
+            "完整提议置于 action.proposal，材料缺口用 action.question 和 action.issues。"
+            "工具用 action 下的对应工具名，其值为参数。axes、types、basis 字典按 key 和 value 的对象数组传输，"
+            "无项填 []。未指定日期类型用 business_date。条件仍按原子或 all、any、not 的结构传输。"
+            "下方工具目录仅说明用途和参数。若示例或目录的格式不同，最终以本轮 JSON Schema 为准。"
+        )
 
     async def resolve(self, session, spec):
         from app.providers import factory
@@ -106,8 +125,6 @@ class Binding:
                 "consent", _CONSENT)
         self.name, self.base_url = row.default_model, endpoint(row)
         self.anthropic = row.kind == "anthropic"
-        self.force_json = bool(row.kind == "openai_compatible"
-                               and getattr(getattr(turn, "body", None), "retry_format", False))
         self.client = httpx2.AsyncClient(
             trust_env=False, follow_redirects=False,
             event_hooks={"request": [self.dispatch], "response": [self.receive]})
@@ -120,7 +137,8 @@ class Binding:
     def verify(self, model):
         from app.providers import factory
 
-        require(model is self.model and self.model is not None and factory.model_resolver.get() == self.resolve,
+        require(model is self.model and self.model is not None and factory.model_resolver.get() == self.resolve
+                and self.output == self.turn.usage["learning_output"],
                 "consent", _CONSENT)
         root = self.root
         if self.anthropic:
@@ -151,10 +169,18 @@ class Binding:
             require(request.method == "POST" and str(request.url) in [self.base_url + p for p in paths]
                     and request.headers.get("host") == request.url.netloc.decode("ascii")
                     and isinstance(payload, dict)
-                    and (not self.force_json or payload.get("response_format") == {"type": "json_object"})
+                    and digest(payload.get("response_format")) == self.expected
+                    and (payload.get("response_format") is None or str(request.url) == self.base_url + "/chat/completions")
+                    and not {"tools", "tool_choice", "functions", "function_call"}.intersection(payload)
                     and payload.get("model") == self.name and not payload.get("stream") and payload.get("n", 1) == 1
                     and [payload[k] for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")
                          if k in payload] == [3200], "consent", _CONSENT)
+            if self.output["status"] in ("declared", "syntax_only"):
+                messages = payload.get("messages")
+                require(isinstance(messages, list) and messages
+                        and all(type(m) is dict and m.keys() == {"role", "content"} for m in messages)
+                        and digest([m["content"] for m in messages]) == item["input"],
+                        "consent", _CONSENT)
             # At this checkpoint an interruption cannot establish delivery.
             item.update(endpoint=digest(str(request.url)), dispatched=None)
             try:
@@ -185,26 +211,73 @@ class Binding:
         item["input_tokens"] = raw.get("input_tokens", raw.get("prompt_tokens"))
         item["output_tokens"] = raw.get("output_tokens", raw.get("completion_tokens"))
         item["model_match"] = data["model"] == self.name if data.get("model") else None
+        if self.output["status"] in ("declared", "syntax_only"):
+            choices = data.get("choices")
+            choice = choices[0] if isinstance(choices, list) and len(choices) == 1 else None
+            message = choice.get("message") if isinstance(choice, dict) else None
+            if response.status_code >= 300:
+                error = data.get("error")
+                param = error.get("param") if isinstance(error, dict) else None
+                item["format_status"] = ("format_rejected" if param == "response_format" else "http_error")
+            elif isinstance(message, dict) and message.get("refusal"):
+                item["format_status"] = "refused"
+            elif (isinstance(message, dict) and message.get("role") == "assistant"
+                  and isinstance(message.get("content"), str) and not message.get("tool_calls")
+                  and not message.get("function_call") and choice.get("finish_reason") == "stop"):
+                self.returned = message["content"]
+            else:
+                item["format_status"] = "invalid_envelope"
         await self.turn.persist()
 
     async def invoke(self, model, messages, item):
         self.verify(model)
-        self.item, self.blocked = item, None
+        self.item, self.blocked, self.returned = item, None, None
         try:
-            # Constrain syntax on an explicitly authorized repair, not business semantics.
-            # A provider that declines JSON mode is never retried outside the original meter.
-            options = {"response_format": {"type": "json_object"}} if self.force_json else {}
-            if self.force_json:
-                item["format"] = "json_object"
+            mode = self.output["format"]
+            item.update(format=mode, stage=self.stage)
+            options = {}
+            if mode == "json_schema":
+                require(self.contract and self.stage, "model_protocol_missing", "缺少本轮输出协议。")
+                spec = dict(name="learning_" + self.stage, strict=True, schema=self.contract)
+                options["response_format"] = dict(type=mode, json_schema=spec)
+                item["schema"] = digest(self.contract)
+                size = len(json.dumps(options, ensure_ascii=False, separators=(",", ":")))
+                require(size + sum(len(m.content) for m in messages) <= 42000,
+                        "agent_incomplete", "材料和输出协议超过上下文预算，请缩小本次材料范围。")
+            elif mode == "json_object":
+                options["response_format"] = dict(type=mode)
+            self.expected = digest(options.get("response_format"))
             response = await model.ainvoke(messages, **options)
             require(item["dispatched"] and item.get("returned") and item["model_match"], "consent", _CONSENT)
             self.verify(model)
             return response
+        except Exception:
+            if item.get("format_status") == "format_rejected":
+                raise Refusal("model_format_rejected", "接入拒绝所声明的输出协议，未改用其他格式。") from None
+            raise
         finally:
             self.item = None
             if self.blocked:
                 raise self.blocked from None
 
+    def decode(self, message, item):
+        if self.output["status"] not in ("declared", "syntax_only"):
+            return message
+        if item.get("format_status") == "refused":
+            raise Refusal("model_output_refused", "模型拒绝提供结构化结果。")
+        if self.returned is None or self.returned != message.content:
+            raise Refusal("model_protocol_invalid", "接入未返回单一结构化回复。")
+        try:
+            result = learn_output.decode(self.returned, self.contract, self.stage)
+        except Refusal as exc:
+            item["format_status"] = exc.code
+            raise
+        finally:
+            self.returned = None
+        item["format_status"] = "schema_checked" if self.contract else "object_checked"
+        return message.model_copy(update={"content": json.dumps(result, ensure_ascii=False, separators=(",", ":"))})
+
     async def close(self):
+        self.returned = None
         if self.client:
             await self.client.aclose()

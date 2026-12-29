@@ -118,6 +118,7 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
         if text.startswith("```") and text.endswith("```"):
             text = text.split("\n", 1)[-1][:-3].strip()
         disposition = "refused"
+        phase = "protocol"
         try:
             if accept_named_calls.get() and not text.startswith("<tool_call>"):
                 obj = json.loads(text, object_pairs_hook=_distinct_object)
@@ -131,6 +132,7 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
                     event["envelope"] = "named"
                     obj = normalized
             if "tool" not in obj:
+                phase = "candidate"
                 result = await finish(obj)
                 event["action"] = "submit"
                 disposition = "submit"
@@ -147,11 +149,14 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
                 raise Repair("工具参数不在声明范围内。")
             parsed = schema.model_validate(args)
             event.update(action=name, args=parsed.model_dump(mode="json"))
+            phase = "tool"
             value = await run_bounded(tool.ainvoke(parsed.model_dump()), limit_of(tool, name, args), name)
             seen.add(key)
             feedback = {"tool": name, "result": value}
             disposition = "tool"
         except (ValidationError, Repair, json.JSONDecodeError) as exc:
+            if accept_named_calls.get():
+                event.setdefault("repair_kind", phase)
             if isinstance(exc, ValidationError):
                 message = " | ".join(str(x["loc"]) + " " + x["msg"] for x in exc.errors()[:6])
             elif isinstance(exc, json.JSONDecodeError):

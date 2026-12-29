@@ -21,13 +21,19 @@ class Consent(Contract):
 
 
 def destination(row: Provider) -> str:
-    return digest([row.id, row.kind, row.base_url, row.default_model, str(row.updated_at)])
+    from .learn_output import SETTING, VERSION
+    identity = [row.id, row.kind, row.base_url, row.default_model, str(row.updated_at)]
+    if SETTING in (getattr(row, "extra", None) or {}):
+        identity.extend([VERSION, row.extra[SETTING]])
+    return digest(identity)
 
 
 async def choices(s) -> list[dict]:
     from urllib.parse import urlsplit
+    from .learn_output import profile
     return [{"id": r.id, "name": r.name, "model": r.default_model,
-             "host": urlsplit(r.base_url or "").hostname or r.kind, "destination": destination(r)}
+             "host": urlsplit(r.base_url or "").hostname or r.kind, "destination": destination(r),
+             "learning_output": profile(r)}
             for r in await s.scalars(select(Provider).where(Provider.enabled.is_(True)))
             if r.kind != "mock" and r.default_model]
 

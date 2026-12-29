@@ -254,7 +254,7 @@ async def _investigate(state, turn, context, tools, finish, audit):
     """Spend only this turn's remaining allowance and use its verified model and transport."""
     from agentlab_harness.dispatch import invocation_meter
 
-    async def next_step(prompt, data, validate):
+    async def next_step(stage, prompt, data, validate):
         await turn.check()
         require(invocation_meter.get() == turn.invoke and turn.binding and turn.binding.model,
                 "consent", "查证未绑定原派发。")
@@ -262,7 +262,7 @@ async def _investigate(state, turn, context, tools, finish, audit):
         from agentlab_harness.agent import AgentProfile
         from agentlab_harness.agent.structured import run_structured
 
-        profile = AgentProfile("semantic", system_prompt=prompt, max_steps=1)
+        profile = AgentProfile("semantic", system_prompt=turn.binding.prepare(stage, prompt), max_steps=1)
         return await run_structured(profile, turn.binding.model, data, [], validate, audit["steps"])
 
     report = await learn_inquiry.inspect(state, turn)
@@ -273,7 +273,7 @@ async def _investigate(state, turn, context, tools, finish, audit):
         async def choose(choice):
             return await learn_inquiry.select(state, turn, choice)
 
-        action = await next_step(
+        action = await next_step("inquiry",
             '从查证菜单选择一项最能区分解释的取证动作。只返回所选的 action_id 和本轮 fingerprint。',
             {"menu": visible, "proposal": state.get("proposal")}, choose)
         if action["kind"] == "trial":
@@ -285,7 +285,7 @@ async def _investigate(state, turn, context, tools, finish, audit):
         trace = dict(action_id=action["action_id"], purpose=action["binding"]["purpose"],
                      before=digest(state.get("proposal")), evidence=digest(response))
         state.setdefault("investigations", []).append(trace)
-        amended = await next_step(PROMPT, {**context, "先前解释": state.get("proposal"),
+        amended = await next_step("amend", PROMPT, {**context, "先前解释": state.get("proposal"),
                                           "本次查证": response}, finish)
         trace["after"] = digest(amended.get("proposal"))
         if trace["before"] == trace["after"] or not amended.get("proposal"):
@@ -393,8 +393,11 @@ async def run(s, p, state, consent, turn):
     try:
         if steps <= 0:
             raise Refusal("agent_incomplete", "本任务模型步骤已用尽。")
-        answer, audit = await agent.ask(s, p, consent, PROMPT, context, finish,
-                                        tools=[tool(book.retrieve), *tools], steps=steps)
+        available = [tool(book.retrieve), *tools]
+        if turn.binding.output["format"] == "json_schema" and not turn.share_values:
+            available = available[:1]
+        prompt = turn.binding.prepare("proposal", PROMPT, available)
+        answer, audit = await agent.ask(s, p, consent, prompt, context, finish, tools=available, steps=steps)
         state.update(answer, audit=audit)
         if state.get("proposal", {}).get("roster") and turn.resources["remaining"]["reads"]:
             state["trial"] = await trials.evaluate(s, p, state, turn)

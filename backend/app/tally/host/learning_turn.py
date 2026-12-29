@@ -24,7 +24,7 @@ from app.db.models_tally import TallyLearningAction as Action, TallyStudy
 
 from ..contracts import Refusal, digest, require
 from ..editions import LEARNING_METHOD
-from . import agent
+from . import agent, learn_output, learn_step_metrics
 from .access import identity, manager, validate_actor
 from .learn_guard_models import Binding, account, endpoint, known_cost, token_count
 from .learn_guard_reads import ReadMeter, current_read
@@ -112,6 +112,7 @@ def _usage(history):
         "retries": sum(u.get("attempt", 1) > 1 for u in history),
         "interviews": sum(u["interview"] for u in history),
         "reads": len(reads), "steps": len(models),
+        "step_metrics": learn_step_metrics.summarize(history),
         "probes": sum(r["kind"] == "probe" for r in reads),
         "trials": sum(r["kind"] == "trial" for r in reads),
         "retrievals": sum(u.get("retrievals", 0) for u in history),
@@ -219,7 +220,9 @@ class Turn:
         row = await check_destination(self.s, self.consent)
         if row:
             require(agent.destination(row) == self.usage["destination"] and row.id == self.usage["provider"]
-                    and digest(endpoint(row)) == self.usage["base"], "consent", "模型授权已经变化。")
+                    and digest(endpoint(row)) == self.usage["base"]
+                    and learn_output.profile(row, retry=getattr(self.body, "retry_format", False))
+                    == self.usage["learning_output"], "consent", "模型授权已经变化。")
         if self.record is not None:
             active = await self.s.scalar(select(Action.id).where(
                 Action.id == self.action_id, Action.actor_id == self.actor, Action.slot == self.slot,
@@ -253,8 +256,11 @@ class Turn:
             model_resolver.reset(token)
 
     def decision(self, action):
+        from agentlab_harness.dispatch import invocation_trace
+
         item = self.usage["models"][-1]
-        item.update(decision=action, adopted=action in ("submit", "tool"))
+        trace = invocation_trace.get()
+        learn_step_metrics.decision(item, action, trace[-1] if trace else {})
 
     @property
     def resources(self):
@@ -264,6 +270,7 @@ class Turn:
         left["output_tokens"] = max(0, left["output_tokens"] - used["output_unknown"] * 3200)
         return dict(action=self.action_id, method=implementation(), limits=self.caps, used=used, remaining=left,
                     since=self.since, history=self.history, scope=self.vector,
+                    learning_output=deepcopy(self.usage.get("learning_output")),
                     destination=self.usage["destination"], share_values=self.share_values,
                     share_trial=self.share_trial)
 
@@ -275,7 +282,11 @@ class Turn:
         require(self.record is None, "already_dispatched", "操作已登记，请勿重复派发。", status=409)
         self.vector, self.pinned = await scope(s, self.p, self.state)
         if row := await check_destination(s, self.consent):
-            self.usage.update(provider=row.id, base=digest(endpoint(row)), model=row.default_model)
+            output = learn_output.profile(row, retry=getattr(self.body, "retry_format", False))
+            require(output["status"] != "unsupported", "model_format_unsupported",
+                    "声明的学习输出协议不适用于当前模型、地址或版本，未派发。", learning_output=output)
+            self.usage.update(provider=row.id, base=digest(endpoint(row)), model=row.default_model,
+                              learning_output=output)
         uid = None if self.fresh else self.uid
         body = self.body.wire()
         for name in ("request_id", "acknowledge_action"):
@@ -415,7 +426,10 @@ class Turn:
         require(self.steps_left and remaining["steps"] and remaining["output_tokens"] >= 3200,
                 "step_budget", "学习模型预算耗尽。")
         self.steps_left -= 1
+        prior = self.usage["models"]
+        correction = prior[-1].get("decision") == "repair" if prior else getattr(self.body, "retry_format", False)
         item = {"status": "reserved", "at": utcnow().isoformat(), "dispatched": False,
+                "metrics": learn_step_metrics.VERSION, "correction": correction,
                 "adopted": False, "input": digest([m.content for m in messages])}
         self.usage["models"].append(item)
         await self.persist()
@@ -438,6 +452,8 @@ class Turn:
                     value = await model.ainvoke(messages)
             item["returned"] = True
             account(item, value)
+            if self.binding:
+                value = self.binding.decode(value, item)
             item.update(complete=True, status="received")
             await self.check()
         except BaseException as exc:
@@ -453,6 +469,8 @@ class Turn:
 
     @_exclusive
     async def denied(self, name, args, code):
+        if self.binding and self.usage["models"] and "decision" not in self.usage["models"][-1]:
+            self.usage["models"][-1]["denied"] = True
         self.usage.setdefault("denied", []).append(dict(tool=name, key=digest(args), code=code,
                                                          dispatched=False, at=utcnow().isoformat()))
         await self.persist()
@@ -473,6 +491,10 @@ class Turn:
         tag = tag_for(key)
         item = dict(kind=kind, key=tag, status="reserved", at=utcnow().isoformat(),
                     adopted=False, dispatched=False)
+        models = self.usage["models"]
+        if self.binding and models and models[-1]["status"] == "received":
+            automatic = kind == "trial" and models[-1].get("stage") in ("proposal", "amend")
+            item.update(model_step=len(models), origin="automatic" if automatic else "requested")
         evidence_tag, selected = tag, None
         if kind == "trial":
             # Default trials prove their resolved period, never the reverse.
