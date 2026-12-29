@@ -502,9 +502,11 @@ class ExecutionResultV2(Contract):
     @model_validator(mode="after")
     def preserve_parents_with_partitions(self) -> Self:
         if self.full_partitions and not self.parent_operands:
+            fact_backed_keys = {"queries", "proof_inputs", "raw_counts", "parent_support", "fact_proofs", "decision"}
+            is_pure_receipt = not self.assurance.fact_proofs and not (fact_backed_keys & set(self.replay_material))
             ref_vals = self.replay_material.get("metric_ref_values")
             valid_pure_composite = False
-            if self.parent_total is not None and isinstance(ref_vals, dict) and ref_vals:
+            if is_pure_receipt and self.parent_total is not None and isinstance(ref_vals, dict) and ref_vals:
                 try:
                     number(self.parent_total)
                     valid_pure_composite = all(

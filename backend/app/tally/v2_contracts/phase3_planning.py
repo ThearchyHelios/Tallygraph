@@ -763,11 +763,21 @@ class CompositeExecutionResultV3(Contract):
         boundary_utc = _calendar_cut_utc(closure.period.end, closure.calendar)
         as_of_utc = closure.as_of.astimezone(UTC) if closure.as_of is not None else None
         verified_totals: dict[str, Fraction] = {}
+        verified_group_values: dict[str, dict[tuple[tuple[str, Any], ...], Fraction | None]] = {}
         verified_pins: dict[str, dict[str, str]] = {}
         verified_watermarks: dict[str, datetime | None] = {}
         expected_hybrid_rids: set[str] = set()
         fact_backed_rids: set[str] = set()
         tse_assurance = None
+
+        def _group_sig(gmap: dict[str, Any], label: str) -> tuple[tuple[str, Any], ...]:
+            sig_parts: list[tuple[str, Any]] = []
+            for t in p_groups:
+                v = gmap[t]
+                if v is not None and type(v) not in (str, int, bool):
+                    raise ValueError(f"{label} 的分组成员值类型非法（{type(v).__name__}）。")
+                sig_parts.append((type(v).__name__, v))
+            return tuple(sig_parts)
 
         def _verify_fact_backed_tse(
             target_rid: str,
@@ -778,6 +788,8 @@ class CompositeExecutionResultV3(Contract):
         ) -> None:
             nonlocal tse_assurance
             tmat = target_res.replay_material
+            if "metric_ref_values" in tmat:
+                raise ValueError(f"事实型执行回执 {target_rid} 不得携带 replay_material.metric_ref_values。")
             if not target_res.assurance.fact_proofs:
                 raise ValueError(f"发布 {target_rid} 的事实型执行结果必须保留完整的逐事实 fact_proofs（含 L1）。")
             if "proof_digest" not in tmat or type(tmat["proof_digest"]) is not str or not _SHA256_HEX_RE.fullmatch(tmat["proof_digest"]):
@@ -1047,7 +1059,9 @@ class CompositeExecutionResultV3(Contract):
                     raise ValueError(f"发布 {rid} 的 parent_total 与其操作数及子发布精确公式重算结果不一致。")
             if not has_metric_ref and "metric_ref_values" in mat:
                 raise ValueError(f"非跨指标发布 {rid} 不得携带 replay_material.metric_ref_values。")
-            if has_metric_ref and ("metric_ref_values" in mat or (not g.facts and res.full_partitions)):
+            if not p_groups and res.full_partitions:
+                raise ValueError(f"发布 {rid} 未请求分组（groups=[]），不得返回非空 full_partitions。")
+            if has_metric_ref and ("metric_ref_values" in mat or res.full_partitions):
                 expected_ref_vals = {
                     nid: exact(verified_totals[fn.metric_ref.release_id])
                     for nid, fn in g.formulas.items()
@@ -1058,11 +1072,96 @@ class CompositeExecutionResultV3(Contract):
                     raise ValueError(
                         f"复合发布 {rid} 的 replay_material.metric_ref_values 与已证子指标父值不一致。"
                     )
-            if not g.facts and not g.scalar_only and p_groups and res.full_partitions:
+
+            # Build & verify per-group values for bottom-up grouped composite reconciliation!
+            rel_group_vals: dict[tuple[tuple[str, Any], ...], Fraction | None] = {}
+            if p_groups and not g.scalar_only:
                 expected_gkeys = set(p_groups)
-                for prow in res.full_partitions:
-                    if not isinstance(prow, dict) or not isinstance(prow.get("groups"), dict) or set(prow["groups"]) != expected_gkeys:
-                        raise ValueError(f"纯复合发布 {rid} 的分区行缺少完整的 groups 键集。")
+                if not has_metric_ref:
+                    for prow in res.full_partitions:
+                        if not isinstance(prow, dict) or not isinstance(prow.get("groups"), dict) or set(prow["groups"]) != expected_gkeys:
+                            raise ValueError(f"发布 {rid} 的分区行缺少完整的 groups 键集。")
+                        gsig = _group_sig(prow["groups"], f"发布 {rid}")
+                        if gsig in rel_group_vals:
+                            raise ValueError(f"发布 {rid} 的分区行存在重复的分组成员键。")
+                        if "members" in prow and prow["members"] != [prow["groups"][t] for t in p_groups]:
+                            raise ValueError(f"发布 {rid} 的分区行 members 与 groups 不一致。")
+                        pval = prow.get("value")
+                        rel_group_vals[gsig] = None if pval is None else _safe_number(pval, f"{rid}.part.value")
+                elif res.full_partitions:
+                    local_part_ops: dict[tuple[tuple[str, Any], ...], dict[str, Fraction]] = {}
+                    if g.facts:
+                        for lrow in self.hybrid_local_results[rid].full_partitions:
+                            if not isinstance(lrow, dict) or not isinstance(lrow.get("groups"), dict) or set(lrow["groups"]) != expected_gkeys:
+                                raise ValueError(f"混合复合发布 {rid} 的局部回执分区行缺少完整 groups 键集。")
+                            lsig = _group_sig(lrow["groups"], f"混合发布 {rid} 局部回执")
+                            if lsig in local_part_ops:
+                                raise ValueError(f"混合复合发布 {rid} 的局部回执分区行存在重复成员键。")
+                            local_part_ops[lsig] = {
+                                oid: _safe_number(lrow["operands"][oid], f"{rid}.local.part.{oid}")
+                                for oid in sorted(g.operands)
+                            }
+                    child_gkey_sets = [set(verified_group_values[c_rid]) for c_rid in sorted(direct_children[rid])]
+                    if g.facts:
+                        child_gkey_sets.append(set(local_part_ops))
+                    expected_common_gsigs = set.intersection(*child_gkey_sets) if child_gkey_sets else set()
+                    for prow in res.full_partitions:
+                        if not isinstance(prow, dict) or not isinstance(prow.get("groups"), dict) or set(prow["groups"]) != expected_gkeys:
+                            raise ValueError(f"复合发布 {rid} 的分区行缺少完整的 groups 键集。")
+                        gsig = _group_sig(prow["groups"], f"复合发布 {rid}")
+                        if gsig in rel_group_vals:
+                            raise ValueError(f"复合发布 {rid} 的分区行存在重复的分组成员键。")
+                        if "members" in prow and prow["members"] != [prow["groups"][t] for t in p_groups]:
+                            raise ValueError(f"复合发布 {rid} 的分区行 members 与 groups 不一致。")
+                        if gsig not in expected_common_gsigs:
+                            raise ValueError(f"复合发布 {rid} 的分区行引用了不存在于全部依赖子分区中的幽灵成员。")
+                        row_vals: dict[str, Fraction | None] = {}
+                        if g.facts:
+                            for oid, op in g.operands.items():
+                                ov = local_part_ops[gsig][oid]
+                                if (op.domain == "nonnegative" and ov < 0) or (op.domain == "positive" and ov <= 0):
+                                    row_vals[oid] = None
+                                else:
+                                    row_vals[oid] = ov
+                        for nid in g.topological_order():
+                            if nid in row_vals:
+                                continue
+                            fn = g.formulas[nid]
+                            if fn.op == "metric_ref":
+                                assert fn.metric_ref is not None
+                                row_vals[nid] = verified_group_values[fn.metric_ref.release_id][gsig]
+                            elif fn.op == "constant":
+                                row_vals[nid] = _safe_number(fn.constant_value, f"{rid}.part.{nid}")
+                            else:
+                                terms_opt = [row_vals[c] for c in fn.inputs]
+                                if any(tv is None for tv in terms_opt):
+                                    row_vals[nid] = None
+                                else:
+                                    terms = [tv for tv in terms_opt if tv is not None]
+                                    if fn.op == "add":
+                                        out = sum(terms, Fraction())
+                                    elif fn.op == "subtract":
+                                        out = terms[0] - terms[1]
+                                    elif fn.op == "multiply":
+                                        out = prod(terms, start=Fraction(1))
+                                    elif fn.op == "divide":
+                                        legal = terms[1] > 0 if fn.denominator == "positive" else terms[1] != 0
+                                        out = (terms[0] / terms[1]) if legal else None
+                                    else:
+                                        raise ValueError(f"未知公式算子 {fn.op}。")
+                                    row_vals[nid] = None if out is None else _safe_number(out, f"{rid}.part.{nid}")
+                        exp_row_val = row_vals[g.output]
+                        got_raw_val = prow.get("value")
+                        if exp_row_val is None:
+                            if got_raw_val is not None:
+                                raise ValueError(f"复合发布 {rid} 分区行无合法求值结果但给出了非空 value。")
+                        else:
+                            if got_raw_val is None or exact(_safe_number(got_raw_val, f"{rid}.part.value")) != exact(exp_row_val):
+                                raise ValueError(f"复合发布 {rid} 的分区行 value 与子分区精确公式重算结果不一致。")
+                        rel_group_vals[gsig] = exp_row_val
+                    if set(rel_group_vals) != expected_common_gsigs:
+                        raise ValueError(f"复合发布 {rid} 的 full_partitions 必须精确覆盖全部对齐子分组成员，不得遗漏。")
+            verified_group_values[rid] = rel_group_vals
             verified_totals[rid] = res_total
 
             # Verify watermark provenance matching tse/assurance.py:_verify_watermark exactly!

@@ -1316,6 +1316,41 @@ async def test_phase3_0_17_authoritative_tse_parity_conflicts_budget_sametable_a
             assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
             replay_material={},
         )
+    # Fact-backed ExecutionResultV2 CANNOT bypass preserve_parents_with_partitions via fabricated metric_ref_values!
+    with pytest.raises(ValidationError, match="parent_operands"):
+        ExecutionResultV2(
+            plan_id=res_child_grp.plan_id, parent_total="120", parent_operands={},
+            full_partitions=res_child_grp.full_partitions,
+            assurance=res_child_grp.assurance,
+            replay_material={**res_child_grp.replay_material, "metric_ref_values": {"c": "120"}},
+        )
+    # Swapping pure composite partition values 40/80 -> 80/40 MUST FAIL!
+    swapped_pg = pr_pg.model_copy(update={"full_partitions": [
+        {"eid": "a1", "groups": {"eid": "a1"}, "members": ["a1"], "value": "80"},
+        {"eid": "a2", "groups": {"eid": "a2"}, "members": ["a2"], "value": "40"},
+    ]})
+    with pytest.raises(ValidationError, match="精确公式重算结果不一致"):
+        CompositeExecutionResultV3(dag=dag_pg, parent_result=swapped_pg, child_results={rel_same.release_id: res_child_grp}, watermark_closure=cl_pg)
+    # Duplicate or ghost partition members MUST FAIL!
+    dup_pg = pr_pg.model_copy(update={"full_partitions": [
+        {"eid": "a1", "groups": {"eid": "a1"}, "members": ["a1"], "value": "40"},
+        {"eid": "a1", "groups": {"eid": "a1"}, "members": ["a1"], "value": "40"},
+    ]})
+    with pytest.raises(ValidationError, match="重复的分组成员键"):
+        CompositeExecutionResultV3(dag=dag_pg, parent_result=dup_pg, child_results={rel_same.release_id: res_child_grp}, watermark_closure=cl_pg)
+    ghost_pg = pr_pg.model_copy(update={"full_partitions": [
+        {"eid": "a1", "groups": {"eid": "a1"}, "members": ["a1"], "value": "40"},
+        {"eid": "ghost", "groups": {"eid": "ghost"}, "members": ["ghost"], "value": "80"},
+    ]})
+    with pytest.raises(ValidationError, match="幽灵成员"):
+        CompositeExecutionResultV3(dag=dag_pg, parent_result=ghost_pg, child_results={rel_same.release_id: res_child_grp}, watermark_closure=cl_pg)
+    # Non-empty full_partitions when groups=[] MUST FAIL!
+    bad_ungrped = pr_same.model_copy(update={
+        "full_partitions": [{"groups": {}, "members": [], "value": "120"}],
+        "replay_material": {**pr_same.replay_material, "metric_ref_values": {"c": "120"}},
+    })
+    with pytest.raises(ValidationError, match="未请求分组"):
+        CompositeExecutionResultV3(dag=dag_same, parent_result=bad_ungrped, child_results={rel_same.release_id: res_same}, watermark_closure=cl_same)
 
 
 def test_multidim_whitespace_truncation_duplicates_and_coverage():
