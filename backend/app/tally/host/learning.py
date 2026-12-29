@@ -414,19 +414,32 @@ async def save(s, p, row, state, *, turn=None, reuse_id=None):
         require(row.revision + 1 == turn.revision and row.learning_head == row.state.get("review_basis"),
                 "stale_study", "任务已有更新，请刷新。", status=409)
         state["review_basis"] = row.learning_head
-        last = await learn_signing.seal(s, p, state, row.id, row.revision + 1, turn)
         with s.no_autoflush:
+            if turn.kind == "trial":
+                await learn_registration.stage_trial(s, row, state, turn)
+            last = await learn_signing.seal(s, p, state, row.id, row.revision + 1, turn)
             res = await s.execute(update(TallyStudy).where(
                 TallyStudy.id == row.id, TallyStudy.actor_id == identity(p), TallyStudy.revision == row.revision,
                 json_eq(TallyStudy.state, "review_basis", row.learning_head),
             ).values(state=state, revision=row.revision+1).execution_options(synchronize_session=False))
         require(res.rowcount == 1, "stale_study", "任务已有更新，请刷新。", status=409)
-        await learn_registration.persist(s, row, state, last)
+        if last["kind"] != "trial":
+            await learn_registration.persist(s, row, state, last)
         s.add(event(p, row.id, "study_revision", delta=prior_delta(row.state, state), revision=row.revision))
     await s.commit()
     await s.refresh(row)
     await _refresh(s, row, p)
     return view(row)
+
+
+def _trial_response(result):
+    # The observation and its revocation have committed. Do not send a completed
+    # turn back through abort(), which rolls back and releases failed requests.
+    failure = (result.get("trial") or {}).get("review_failure")
+    if failure and failure["code"] not in ("exception_coverage", "exception_limit"):
+        raise Refusal(**failure, revision=result["revision"], action=result["resources"]["action"],
+                      re_review_required=True)
+    return result
 
 
 async def _advance(s, p, row, state, request, *, evaluate=None):
@@ -444,7 +457,7 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
     async with learn_eligibility.reservation(row.id if row is not None else None):
         replay = await turn.reserve()
     if replay:
-        return replay
+        return _trial_response(replay) if evaluate else replay
     token = invocation_meter.set(turn.invoke)
     try:
         if row is not None:
@@ -527,12 +540,13 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
             from .learn_omissions import discrepancy
             state["reconciliation"] = discrepancy(state["reported"], state["trial"], state["proposal"]["unit"])
         state = await turn.finish(state)
-        return await save(s, p, row, state, turn=turn)
+        result = await save(s, p, row, state, turn=turn)
     except BaseException as exc:
         await turn.abort(exc)
         raise
     finally:
         invocation_meter.reset(token)
+    return _trial_response(result) if evaluate else result
 
 
 async def begin_manual(s, p, request: ManualStudy):

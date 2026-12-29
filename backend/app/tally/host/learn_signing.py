@@ -249,7 +249,9 @@ async def _decision(session, task, signed):
     if (task.state.get("independent_extraction") or {}).get("status") == "compared":
         await _independent_receipt(session, task, task.state)
     task.registration = row
-    require(not row.re_review_required, "exception_coverage", "试算出现新的差异，请重新生成审核包。")
+    if row.re_review_required:
+        failure = (task.state.get("trial") or {}).get("review_failure", {})
+        raise Refusal(failure.get("code", "exception_coverage"), "登记后的试算未通过，请重新生成审核包。")
 
 
 async def check_original(session, task, source_id, expected, dispatch):

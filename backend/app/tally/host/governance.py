@@ -383,7 +383,7 @@ async def activate(s: AsyncSession, p: Principal, release_id: str, *, generation
         head = await s.get(TallyHead, row.family, populate_existing=True)
         require(head and head.generation == generation, "stale_head", "启用配置已变化，请刷新。", status=409)
         if not paused:
-            require_publishable(row)
+            await require_publishable(s, row)
             require(await validate_bindings(s, d, p, publishing=False) == row.manifest["contracts"],
                     "binding_changed", "原始来源已改变，不能直接恢复该发布。", status=409)
         s.add(event(p, row.id, "paused" if paused else "activated", reason, previous=head.release_id,

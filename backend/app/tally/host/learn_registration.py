@@ -305,6 +305,11 @@ async def _packet(s, p, task, request, packet_id):
                             source_id=table["source_id"], table=table["table"], snapshot_id=table["snapshot_id"],
                             row_count=proof["expected"], content_digest=proof["assurance"]["control_digest"],
                             allow_empty_days=request.allow_empty_days)
+    if control["level"] == "L3":
+        # The independent pinned projection passed the full pre-filter comparison.
+        # Human confirmation on the recommended binding is still an explicit step.
+        control["roster_digest"] = binding.content_digest
+        definition.program.evidence["control"] = control
     base = state["tables"][proposal["fact"]["table"]]
     glossary = access.vocabulary(definition, base.get("labels"))
     for term, text in request.glossary_overrides.items():
@@ -638,21 +643,29 @@ async def _obligations(s, key):
         TallyObligation.registration_id == key).execution_options(populate_existing=True))}
 
 
+def _check_obligations(task, signed, rows, *, active):
+    if active:
+        expected = _proofs(task.state, signed)
+    else:
+        expected = {c["id"]: (claim_kind(c["purpose"]), []) for c in policy(task.state, signed)["controls"]}
+    status = "satisfied" if active else "pending"
+    require(rows.keys() == expected.keys() and all(
+        o.study_id == task.id and o.revision == task.revision and o.status == status
+        and (o.claim_kind, o.evidence_refs) == expected[k] for k, o in rows.items()),
+        "obligation_changed", "登记义务与本次试算凭据不一致。", status=409)
+
+
 async def verify_obligations(s, task, signed):
     check_trial_exceptions(task.state, signed)
     rows = await _obligations(s, signed["registration_id"])
-    expected = _proofs(task.state, signed)
-    require(rows.keys() == expected.keys() and all(
-        o.study_id == task.id and o.revision == task.revision and o.status == "satisfied"
-        and (o.claim_kind, o.evidence_refs) == expected[k] for k, o in rows.items()),
-        "obligation_changed", "登记义务与本次试算凭据不一致。")
+    _check_obligations(task, signed, rows, active=True)
 
 
 async def persist(s, task, state, last):
-    """Participate in the same transaction as the action, event and study revision CAS."""
+    """Persist a new decision, supersession or withdrawal in the study CAS transaction."""
     kind = last["kind"]
     old = confirmed(task.state)
-    if old and kind != "trial":
+    if old:
         row = await s.get(TallyRegistration, old["registration_id"], populate_existing=True)
         require(row and matches(row, task, old, allow_pending_review=True), "registration_missing", "原登记已不可用。")
         row.status = "withdrawn" if kind == "withdraw" else "superseded"
@@ -681,38 +694,51 @@ async def persist(s, task, state, last):
                                   status="pending", evidence_refs=[], detail=item["purpose"]))
             edge(s, "registration", key, "obligation", obligation, "attests")
         return
-    require(kind == "trial" and last["revision"] > signed["revision"], "trial_missing", "请重新试算。")
+
+
+async def stage_trial(s, task, state, turn):
+    """Stage the verdict with the action and CAS. A rejected observation is still a saved trial."""
+    signed = confirmed(state)
+    if not signed:
+        return
+    key = signed["registration_id"]
+    require(turn.revision > signed["revision"], "trial_missing", "请重新试算。")
     row = await s.get(TallyRegistration, key, populate_existing=True)
     require(row and matches(row, task, signed), "registration_missing", "登记无效。")
     trial = state["trial"]
-    require(trial["receipts"] and all(r["execution_id"] == last["action_id"] for r in trial["receipts"]),
+    require(trial["receipts"] and all(r["execution_id"] == turn.action_id for r in trial["receipts"]),
             "trial_missing", "登记后必须重新读取并封存试算。")
-    results = trial["feedback"]["results"]
+    obligations = await _obligations(s, key)
+    try:
+        # Never repair missing or altered evidence by overwriting it on retrial.
+        _check_obligations(task, signed, obligations, active=row.status == "active")
+        proofs = _trial_proofs(task.id, state, signed)
+        require(obligations.keys() == proofs.keys(), "obligation_changed", "登记义务已变化。", status=409)
+    except Refusal as exc:
+        # Persist the refusal inside the authenticated trial so an idempotent
+        # replay returns the same decision without another read or a new seal.
+        trial["review_failure"] = dict(code=exc.code, message=exc.message, status=exc.status)
+        row.status, row.sealed_trial_id, row.re_review_required = "pending_trial", None, True
+        for obligation in obligations.values():
+            obligation.status, obligation.evidence_refs, obligation.revision = "pending", [], turn.revision
+        return
+    for k, obligation in obligations.items():
+        obligation.status, obligation.revision = "satisfied", turn.revision
+        obligation.claim_kind, obligation.evidence_refs = proofs[k]
+    row.status, row.sealed_trial_id = "active", turn.action_id
+
+
+def _trial_proofs(uid, state, signed):
+    from .learn_inventory import audit
+    results = state["trial"]["feedback"]["results"]
     require(len(results) == 1 and signed["consequence"] == _selected_digest(results[0]),
             "consequence_changed", "审核后所选解释的实收对象或计算结果已变动，请重新核对。", status=409)
-    try:
-        check_trial_exceptions(state, signed)
-    except Refusal as exc:
-        if exc.code not in ("exception_coverage", "exception_limit"):
-            raise
-        # Retain the fresh observation and discrepancy. A retry or restoring
-        # the old agreement cannot silently erase a newly reported difference.
-        row.status, row.sealed_trial_id, row.re_review_required = "pending_trial", None, True
-        for obligation in (await _obligations(s, key)).values():
-            obligation.status, obligation.evidence_refs, obligation.revision = "pending", [], last["revision"]
-        return
-    from .learn_inventory import audit
-    inventory = audit(task.id, state, signed)
+    check_trial_exceptions(state, signed)
+    inventory = audit(uid, state, signed)
     require(not inventory["rejected"] and not inventory["unproved_columns"]
             and inventory["disposed"] == inventory["paragraphs"],
             "unbound_evidence", "登记依据未覆盖全部执行字段。")
-    proofs = _proofs(state, signed)
-    obligations_by_key = await _obligations(s, key)
-    require(obligations_by_key.keys() == proofs.keys(), "obligation_changed", "登记义务已变化。")
-    for k, obligation in obligations_by_key.items():
-        obligation.status, obligation.revision = "satisfied", last["revision"]
-        obligation.claim_kind, obligation.evidence_refs = proofs[k]
-    row.status, row.sealed_trial_id = "active", last["action_id"]
+    return _proofs(state, signed)
 
 
 def claim_kind(path):

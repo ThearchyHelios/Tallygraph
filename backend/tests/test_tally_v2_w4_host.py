@@ -11,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import delete, event, insert, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.api import tally as api
 from app.api.deps import Principal
@@ -20,7 +21,8 @@ from app.db.base import new_id
 from app.db.models import DataSource, SourceSnapshot, User
 from app.db.models_identity import AuditEvent, Group, GroupMember
 from app.db.models_tally import (
-    TallyDependencyEdge, TallyLearningEvent, TallyObligation, TallyRegistration, TallyRelease, TallyStudy,
+    TallyDependencyEdge, TallyLearningAction, TallyLearningEvent, TallyObligation, TallyRegistration,
+    TallyRelease, TallyStudy,
 )
 from app.tally.contracts import Period, Refusal, digest
 from app.tally.host import (
@@ -102,8 +104,9 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
     async def approved(self, study, level, batch=None, continuity=None, *, reviewer=None, readers=None):
         uid = study["id"]
         period = Period(start="2026-01-01", end="2026-01-03" if level == "L2" else "2026-01-02")
-        packet = await registry.build_review_packet(self.s, self.actor, uid,
-                         registry.PacketRequest(variant_index=0, revision=study["revision"], period=period, batch=batch))
+        allow_empty_days = study.get("authorship") != "manual"
+        packet = await registry.build_review_packet(self.s, self.actor, uid, registry.PacketRequest(
+            variant_index=0, revision=study["revision"], period=period, batch=batch, allow_empty_days=allow_empty_days))
         self.assertEqual(packet.achieved_assurance, level)
         self.assertTrue(packet.contrasts[0].sample_witnesses)
         self.assertNotIn("members", packet.recommended_roster.wire())
@@ -140,6 +143,30 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
         approved = await api.draft_view(self.s, draft)
         self.assertTrue(approved["trust_label"].startswith(level))
         self.assertEqual(approved["rendered_definition"], packet.rendered_definition)
+        definition = access.decode(draft.definition)
+        preview = access.business_graph(definition, published=False)
+        published = access.business_graph(definition, published=True)
+        self.assertEqual(preview.assurance, published.assurance)
+        self.assertEqual(preview.assurance, DefinitionGraph.model_validate(draft.definition).assurance)
+        self.assertEqual(access.describe(definition)[0], packet.rendered_definition)
+        policy = preview.assurance
+        self.assertEqual((policy.minimum_publish_level, policy.enterprise_floor, policy.allow_empty_days),
+                         (level, learn_signing.floor(), allow_empty_days))
+        self.assertIn("发布门槛 " + level, packet.rendered_definition)
+        self.assertIn("企业底线 " + policy.enterprise_floor, packet.rendered_definition)
+        self.assertIn("允许已核实的空日" if allow_empty_days else "不允许空日", packet.rendered_definition)
+        if level == "L3":
+            self.assertFalse(policy.batch_controls)
+            self.assertTrue(policy.roster.independent_attested)
+            self.assertFalse(packet.recommended_roster.independent_attested)
+            self.assertEqual(policy.roster.content_digest, packet.recommended_roster.content_digest)
+            self.assertEqual(policy.roster.snapshot_id, packet.recommended_roster.snapshot_id)
+            self.assertIn("独立清单", packet.rendered_definition)
+        else:
+            self.assertIsNone(policy.roster)
+            control, = policy.batch_controls
+            self.assertEqual(control.control_table, packet.recommended_roster.table)
+            self.assertIn("按日控制总数", packet.rendered_definition)
         for step in ("model", "binding"):
             await governance.review(self.s, reviewer or self.actor, draft.id, step=step, reason="Confirmed",
                                     fingerprint=draft.fingerprint)
@@ -157,6 +184,10 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rel.row.manifest["trust_label"], access.publication_label(draft.definition))
         q = service.Request(release_id=rel.row.id, period=period, operations=["C01"])
         plan = await service.prepare(self.s, self.actor, q)
+        public = records.public_plan(plan.plan, builder=False, definition=rel.d)["context"]["obligations"]
+        self.assertEqual(public["rendered_definition"], (await api.draft_view(self.s, draft))["rendered_definition"])
+        self.assertEqual(public["rendered_definition"], access.describe(v2)[0])
+        self.assertEqual(public["trust_label"], rel.row.manifest["trust_label"])
         rid = await service.execute(self.s, self.actor, q, plan_id=plan.plan["plan_id"], key=new_id())
         result = await records.present(self.s, self.actor, rid)
         self.assertTrue(result["trust_label"].startswith(level))
@@ -340,9 +371,146 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
             await trials.trial(self.s, self.actor, study["id"], trials.Trial(revision=2, request_id=new_id()))
         self.assertEqual(changed.exception.code, "consequence_changed")
         row = await self.s.get(TallyStudy, study["id"], populate_existing=True)
-        self.assertEqual(row.revision, 2)
-        self.assertEqual((await self.s.scalar(select(TallyRegistration).where(
-            TallyRegistration.study_id == study["id"]))).status, "pending_trial")
+        self.assertEqual(row.revision, 3)
+        await self.assert_revoked(self.s, study["id"], 3, "consequence_changed")
+
+    async def assert_revoked(self, s, uid, revision, reason):
+        task = await learning.study(s, self.actor, uid, revision)
+        current = learning.view(task)
+        self.assertFalse(task.in_flight)
+        self.assertIsNone(task.live_signature)
+        self.assertEqual(task.learning_gap, reason)
+        self.assertFalse(current["progress"]["can_submit"])
+        self.assertTrue(current["progress"]["registration"]["re_review_required"])
+        reg = task.registration
+        self.assertEqual((reg.status, reg.sealed_trial_id, reg.re_review_required), ("pending_trial", None, True))
+        obligations = list(await s.scalars(select(TallyObligation).where(TallyObligation.registration_id == reg.id)))
+        self.assertTrue(obligations)
+        self.assertTrue(all(o.status == "pending" and o.evidence_refs == [] and o.revision == revision
+                            for o in obligations))
+        action = await s.get(TallyLearningAction, current["resources"]["action"], populate_existing=True)
+        self.assertEqual((action.status, action.revision, action.kind), ("saved", revision, "trial"))
+        journal = list(await s.scalars(select(TallyLearningEvent).where(
+            TallyLearningEvent.study_id == uid).order_by(TallyLearningEvent.revision)))
+        self.assertEqual([e.revision for e in journal], list(range(1, revision + 1)))
+        self.assertEqual(journal[-1].action_id, action.id)
+        return current
+
+    async def test_changed_active_retrial_commits_revocation_before_409(self):
+        first, batch = await self.live()
+        original, baseline, rid = await self.publish(first, "L2", batch)
+        self.assertEqual(baseline["trial"]["feedback"]["results"][0]["value"], "7")
+        with self.transport(self.live_proposal):
+            study = await learning.begin(self.s, self.actor, self.request())
+        uid = study["id"]
+        draft, checked, period = await self.approved(study, "L2", batch)
+        self.assertEqual(checked["trial"]["feedback"]["results"][0]["value"], "7")
+        old_id = checked["progress"]["registration"]["receipt"]["registration_id"]
+
+        def decision(revision):
+            return trials.Decision(revision=revision, request_id=new_id(), basis="Q", independent=False, index=0)
+
+        waiting = await trials.decide(self.s, self.actor, uid, decision(3))
+        pending_id, fingerprint, approved_id = waiting.id, waiting.fingerprint, draft.id
+        request = service.Request(release_id=original.row.id, period=period, operations=["C01"])
+        before = await service.prepare(self.s, self.actor, request)
+        with closing(sqlite3.connect(settings.data_dir / "events.sqlite")) as conn, conn:
+            conn.execute("UPDATE sales SET revenue=42 WHERE d='2026-01-01' AND k='a'")
+        retry = trials.Trial(revision=3, request_id=new_id())
+        for target, body in ((uid, retry), (first["id"], trials.Trial(revision=3, request_id=new_id()))):
+            with self.assertRaises(Refusal) as changed:
+                await trials.trial(self.s, self.actor, target, body)
+            self.assertEqual((changed.exception.code, changed.exception.status), ("consequence_changed", 409))
+            self.assertEqual(changed.exception.details["revision"], 4)
+            await self.s.rollback()  # Simulate the outer HTTP exception handler.
+
+        async with async_sessionmaker(self.s.bind, expire_on_commit=False)() as fresh:
+            for target in (uid, first["id"]):
+                revoked = await self.assert_revoked(fresh, target, 4, "consequence_changed")
+                self.assertEqual(revoked["trial"]["feedback"]["results"][0]["value"], "42")
+            with self.assertRaises(Refusal) as repeated:
+                await trials.trial(fresh, self.actor, uid, retry)
+            self.assertEqual(repeated.exception.code, "consequence_changed")
+            with self.assertRaises(Refusal) as refused:
+                await trials.decide(fresh, self.actor, uid, decision(4))
+            self.assertEqual(refused.exception.code, "pending_knowledge")
+            for step in ("model", "binding"):
+                with self.assertRaises(Refusal) as stale:
+                    await governance.review(fresh, self.actor, pending_id, step=step, reason="Q",
+                                            fingerprint=fingerprint)
+                self.assertEqual(stale.exception.code, "stale_learning")
+            with self.assertRaises(Refusal) as stale:
+                await governance.publish(fresh, self.actor, approved_id)
+            self.assertEqual(stale.exception.code, "stale_learning")
+            with self.assertRaises(Refusal) as blocked:
+                await service.prepare(fresh, self.actor, request)
+            self.assertEqual(blocked.exception.code, "registration_revoked")
+            with self.assertRaises(Refusal) as stale_plan:
+                await service.execute(fresh, self.actor, request, plan_id=before.plan["plan_id"], key=new_id())
+            self.assertEqual(stale_plan.exception.code, "registration_revoked")
+            self.assertTrue((await service.verify(fresh, self.actor, rid))["verified"])
+            packet = await registry.build_review_packet(fresh, self.actor, uid, registry.PacketRequest(
+                revision=4, variant_index=0, batch=batch, period=period))
+            renewed = await registry.register_v2(fresh, self.actor, command(packet))
+            self.assertFalse(renewed["progress"]["can_submit"])
+            sealed = await trials.trial(fresh, self.actor, uid, trials.Trial(revision=5, request_id=new_id()))
+            self.assertTrue(sealed["progress"]["can_submit"])
+            self.assertEqual(sealed["trial"]["feedback"]["results"][0]["value"], "42")
+            self.assertNotEqual(sealed["progress"]["registration"]["receipt"]["registration_id"], old_id)
+            new = await trials.decide(fresh, self.actor, uid, decision(6))
+            for step in ("model", "binding"):
+                await governance.review(fresh, self.actor, new.id, step=step, reason="Q", fingerprint=new.fingerprint)
+            release = await governance.publish(fresh, self.actor, new.id)
+            query = service.Request(release_id=release.row.id, period=period, operations=["C01"])
+            plan = await service.prepare(fresh, self.actor, query)
+            record = await service.execute(fresh, self.actor, query, plan_id=plan.plan["plan_id"], key=new_id())
+            observation, = (await records.present(fresh, self.actor, record))["observations"].values()
+            self.assertEqual(observation["parent"]["value"], "42")
+
+    async def test_unbound_inventory_revokes_prior_seal(self):
+        from app.tally.host import learn_inventory
+
+        study = await self.start()
+        await self.publish(study, "L3")
+        audit = learn_inventory.audit
+
+        def missing_column(uid, state, signed):
+            return dict(audit(uid, state, signed), unproved_columns=1)
+
+        with patch.object(learn_inventory, "audit", missing_column):
+            with self.assertRaises(Refusal) as error:
+                await trials.trial(self.s, self.actor, study["id"], trials.Trial(revision=3, request_id=new_id()))
+        self.assertEqual(error.exception.code, "unbound_evidence")
+        await self.s.rollback()
+        async with async_sessionmaker(self.s.bind, expire_on_commit=False)() as fresh:
+            await self.assert_revoked(fresh, study["id"], 4, "unbound_evidence")
+
+    async def test_changed_obligation_evidence_is_not_repaired_by_retrial(self):
+        study = await self.start()
+        await self.publish(study, "L3")
+        row = await self.s.scalar(select(TallyObligation).where(TallyObligation.claim_kind == "derived"))
+        row.evidence_refs = ["unrelated-receipt"]
+        await self.s.commit()
+        with self.assertRaises(Refusal) as error:
+            await trials.trial(self.s, self.actor, study["id"], trials.Trial(revision=3, request_id=new_id()))
+        self.assertEqual(error.exception.code, "obligation_changed")
+        await self.s.rollback()
+        async with async_sessionmaker(self.s.bind, expire_on_commit=False)() as fresh:
+            await self.assert_revoked(fresh, study["id"], 4, "obligation_changed")
+
+    async def test_new_discrepancy_exceeding_packet_limit_revokes_active_seal(self):
+        materials = "\n\n".join(["αβ"] + [f"补充事项 {i}" for i in range(32)])
+        typed = learning.validate_proposal(fixtures.proposed(), self.state["tables"], materials)
+        study = await api.start_manual_study(self.s, self.actor, learning.ManualStudy(
+            sources=self.choices, zone="UTC", materials=materials, proposal=typed["proposal"]))
+        _, checked, _ = await self.publish(study, "L3")
+        report = dict(source="ledger", version="v1", position="A1", period=checked["trial"]["feedback"]["period"],
+                      unit="u", value="999")
+        await trials.trial(self.s, self.actor, study["id"], trials.Trial(
+            revision=3, request_id=new_id(), reported=report))
+        await self.s.rollback()
+        async with async_sessionmaker(self.s.bind, expire_on_commit=False)() as fresh:
+            await self.assert_revoked(fresh, study["id"], 4, "exception_limit")
 
     async def test_scoped_approval_and_d3(self):
         with self.transport(fixtures.proposed()):
@@ -491,6 +659,7 @@ class SignedHost(unittest.IsolatedAsyncioTestCase):
             revision=5, request_id=new_id(), reported=dict(reported, value="998")))
         self.assertFalse(changed["progress"]["can_submit"])
         self.assertTrue(changed["progress"]["registration"]["re_review_required"])
+        await self.assert_revoked(self.s, uid, 6, "exception_coverage")
         decision = changed["progress"]["registration"]
         withdrawn = await learning.respond(self.s, self.actor, uid, learning.Continue(
             revision=changed["revision"], request_id=new_id(), issue_id=decision["issue_id"],

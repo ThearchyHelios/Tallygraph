@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import Principal
 from app.auth import current_mode
 from app.db.models import DataSource
-from app.db.models_tally import TallyEvent, TallyHead, TallyRelease
+from app.db.models_tally import TallyEvent, TallyHead, TallyRegistration, TallyRelease
 
 from ..contracts import Json, Refusal, digest, require
 from ..tse.reader import domain
@@ -58,7 +58,13 @@ class _LocalRenderer:
         population = [render(g.evaluation_scope.population)] if g.evaluation_scope.population else []
         population.extend(f.label + "：" + render(f.population) for f in g.facts.values() if f.population)
         summary = " 且 ".join(population) or render(None)
-        return values[g.output] + "。总体" + summary + "。", summary
+        text = values[g.output] + "。总体" + summary + "。"
+        policy = g.assurance
+        if policy.batch_controls or policy.effective_rosters():
+            control = "按日控制总数" if policy.batch_controls else "独立清单"
+            days = "允许已核实的空日" if policy.allow_empty_days else "不允许空日"
+            text += f"企业底线 {policy.enterprise_floor}，发布门槛 {policy.minimum_publish_level}，{days}，{control}。"
+        return text, summary
 
     def render_diff(self, before, after):
         return " → ".join(self.render_definition(g)[0] for g in (before, after))
@@ -136,17 +142,22 @@ def business_graph(d, *, published=False, glossary=None):
                 term_columns={logical_id(k): k for k in p.domains},
                 physical_types={k: v.physical for k, v in p.domains.items()})
     assurance = {}
-    if published:
-        ctl, reg = p.evidence["control"], p.evidence["registration"]
+    if ctl := p.evidence.get("control"):
         assurance = dict(minimum_publish_level=ctl["level"], enterprise_floor=ctl["floor"],
                          allow_empty_days=ctl["allow_empty_days"])
         if ctl.get("batch"):
             assurance["batch_controls"] = [ctl["batch"]]
         else:
             r = p.roster
+            # Packets have a verified projection but no signed registration yet.
+            # Previously encoded releases store the digest on the registration alone.
+            registered = (p.evidence.get("registration") or {}).get("keys")
+            roster_digest = ctl.get("roster_digest") or registered
+            require(roster_digest and (not registered or roster_digest == registered),
+                    "roster_drift", "独立清单缺少核对摘要或与登记不一致。")
             assurance["roster"] = dict(fact_id="base", **p.sources[r.table].wire(), day_column=r.day,
                                        day_kind=r.date_kind, key_columns=r.keys,
-                                       content_digest=reg["keys"], independent_attested=True)
+                                       content_digest=roster_digest, independent_attested=True)
     return DefinitionGraph(lifecycle="published" if published else "draft_explore", object_id=m.object_id,
                            owner=m.owner, name=m.name, unit=m.unit, digits=m.digits, display_format=m.format,
                            glossary=book, evaluation_scope=dict(population=predicate(p.rule.population),
@@ -226,10 +237,15 @@ def publication_label(data):
     return label
 
 
-def require_publishable(row):
+async def require_publishable(s, row):
     label = publication_label(row.manifest["definition"])
     require(row.manifest.get("format") == "tallygraph/2" and row.manifest.get("trust_label") == label,
             "trust_label", "发布缺少有效的保障标识。", status=409)
+    # A rejected retrial invalidates just the decision that backed this release.
+    # Historical verification continues to use the original immutable receipts.
+    signature = row.manifest["definition"]["provenance"]["evidence"]["registration"]["id"]
+    revoked = await s.scalar(select(TallyRegistration.re_review_required).where(TallyRegistration.id == signature))
+    require(revoked is False, "registration_revoked", "原登记已失效，请重新登记、试算并发布。", status=409)
 
 
 def decode(data):
@@ -368,7 +384,7 @@ async def authorize(s: AsyncSession, p: Principal, release_id: str, *, purpose: 
         require(not head.paused, "paused", "此绑定已暂停新执行。", status=409)
     if purpose:
         if not historical:
-            require_publishable(row)
+            await require_publishable(s, row)
         require(purpose in d.binding.uses, "use_denied", "此发布未批准指定用途。", status=403)
     return Release(row, head, d)
 
