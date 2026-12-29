@@ -72,24 +72,31 @@ _TOLERANT = ('无问题时用 "question":"" 或省略 question，禁止填 null�
 _NATIVE_FIELDS = """映射用 key、value 对象数组，空映射一律用 "axes":[],"types":[],"basis":[]。默认日期类型 business_date。
 grounding 参考结构（按原文替换占位符，仅列实际涉及的声明）：
 {"version":1,"claims":[{"kind":"source","slot":"fact","table":"T1","quote":"事实表原文"},{"kind":"identity","slot":"time","table":"T1","field":"日期列","quote":"日期原文"},{"kind":"identity","slot":"identity","table":"T1","field":"键列","quote":"键原文"},{"kind":"measure","slot":"left","op":"sum","field":"金额列","quote":"计量原文"},{"kind":"requirement","slot":"scope","quote":"范围原文"}]}"""
-_WIRE = """只输出一个纯 JSON 对象，不要前后说明或代码块标记。fact 在 date_kind 后闭合，roster、axes、types、variants、question、unresolved、grounding 都与 fact 同级。
+_WIRE_V1 = """只输出一个纯 JSON 对象，不要前后说明或代码块标记。fact 在 date_kind 后闭合，roster、axes、types、variants、question、unresolved、grounding 都与 fact 同级。
 keys 数组只用于 fact 或 roster。grounding.claims 中每个唯一键单独一条 identity 声明，用 field 写一个列名，禁止写 keys。
 按下列结构提交，不加字段。axes、types 为空时写 {}。这是单项求和示例，请按原文替换占位符、运算、条件、候选和声明，每条 quote 逐字复制连续原文。
 {"name":"指标名","unit":"单位","fact":{"table":"T1","keys":["键列"],"day":"日期列","date_kind":"business_date"},"roster":null,"axes":{},"types":{},"variants":[{"meaning":"业务口径","quote":"连续原文","population":null,"left":{"op":"sum","field":"金额列","where":null},"right":null}],"question":"","unresolved":[],"grounding":{"version":1,"claims":[{"kind":"source","slot":"fact","table":"T1","quote":"事实原文"},{"kind":"identity","slot":"time","table":"T1","field":"日期列","quote":"日期原文"},{"kind":"identity","slot":"identity","table":"T1","field":"键列","quote":"键原文"},{"kind":"measure","slot":"left","op":"sum","field":"金额列","quote":"计量原文"}]}}"""
+_WIRE = """只输出一个纯 JSON 对象，不要前后说明或代码块标记。roster、axes、types、variants、question、unresolved、grounding 都与 fact 同级。
+fact、extra_facts 各项和 roster 才能用 keys 数组。每个唯一键单独一条 identity 声明，field 写一个列名。
+下面是无修订、关联或分层规则的单项求和示例。有相应原文时按扩展结构补充字段。axes、types、exposed_terms 都用 JSON 对象。
+按原文替换占位符、运算、条件、候选和声明，每条 quote 逐字复制连续原文。\n""" + _WIRE_V1.splitlines()[-1]
 _SCHEMA_LINKS = ('\n提交前检查 grounding.claims。若 roster=null，source 只能有一条，slot 必须为 fact。'
                  '控制总数表不是名册；提及它只能写 {"kind":"requirement","slot":"scope","quote":"逐字原文",'
                  '"variant":null,"start":null,"branch":null,"op":null,"values":null,"field":null,"table":null}。')
 
 # Keep _LINK, _RULE, _SOURCE and the previous blind prompt fragments byte-identical for replay.
-PHASE2 = """多事实用 extra_facts（同 fact，给 fact_id），计算项以 fact_id 引用，主表默认 base。
-有修订时给 revision_mode、revision_col、cancelled_col、known_at_col、moved_day_policy。按日身份用 day_scoped，跨日移键应拒绝用 reject_moved_day。
-relations 列出角色边，给 role、dimension_table、join_keys（每项 fact_col 与 dim_col）、exposed_field 和 unmatched_policy。多角色分别命名。
+PHASE2 = """扩展结构：多事实用 extra_facts 数组（同 fact，给 fact_id），计算项以 fact_id 引用，主表默认 base。缺组 missing_group 用 unknown 或有依据的 structural_zero。
+每个事实的 revision_mode 可为 unique、latest、increments、rows、effective_view。按原文给 revision_col、cancelled_col、known_at_col。moved_day_policy 用 day_scoped 或 reject_moved_day。
+relations 数组逐项给 edge_id、from_fact（事实标识）、role、dimension_table（T 编号）、join_keys（每项 fact_col 与 dim_col）、exposed_field 或 exposed_terms（逻辑词条到维度列的映射）。多角色分别命名。自关联须 allow_self_join=true。
+cardinality 为 1:1 或 N:1，unmatched_policy 用 allow_null、reject 或 unknown_member。temporal_mode 为 static、scd2_interval 或 as_of，维表独立给 known_at_col、revision_col、cancelled_col。
 scd2_interval 用 valid_from_col、valid_to_col 左闭右开，temporal_anchor 区分 fact_day、period_end（止日之前一天）、as_of_date（需双方 known_at_col）。
-rule_layers 逐层给 layer_id、target_scope、applies_to、effect、overrides、effective、predicate、provenance_ref，叶条件用 op=leaf 和 leaf={term_id,op,values}。include 必须显式覆盖祖先。
+rule_layers 数组逐层给 layer_id、target_scope（population 或实际 left/right）、applies_to、effect（require/include/exclude）、overrides（同域父层标识数组，不得成环）、effective（start 含、end 不含）、predicate、provenance_ref。include 必须显式覆盖祖先。
+applies_to 和 predicate 的叶条件用 {"op":"leaf","leaf":{"term_id":"已绑定的词条","op":"eq","values":["原值"]}}，组合用 op=all/any/not 和 children 数组。总体条件词条须在每个事实可用。
 共同 relations、rule_layers 放顶层，解释特有项放对应 variants 内。无依据不补造，缺省数组为空，缺省可空列用 null。
 grounding 仍用规定 slot。维度、修订、规则等原文限定用 requirement 的 scope，table、field 留空，禁止另造 slot。"""
 _PROBES = """获准查证且涉及历史角色时，先用 check_relation_cardinality 核对归属差异。
 table 与 dimension_table 用目录 T 编号，join_keys 用对象数组，给 exposed_field、fact_day_col，并按材料给 period（start 含、end 不含）或带时区的 as_of。
+按事实给 fact_key_cols、fact_revision_mode、fact_revision_col、fact_cancelled_col，按维度给 dim_revision_col、dim_cancelled_col。历史还原须同时给 fact_known_at_col 和维表 known_at_col。raw_only 仅是原始行数，不可用于历史归属判断。
 修订、撤销与增量连续性用 check_temporal_coverage（table、day_col、key_cols、revision_mode 等）。不得用统计现象替人选择规则。"""
 
 
@@ -243,6 +250,28 @@ def _multiple_facts(raw, tables, text):
                               if raw.get(name) and raw[name]["day"] in raw[name]["keys"]])
 
 
+def _check_layer_terms(proposal, variant, tables):
+    """Resolve direct columns and exposed role terms in each affected fact's own scope."""
+    from .agent import Repair
+
+    layers = proposal.rule_layers + variant.rule_layers
+    if not layers:
+        return
+    main = proposal.fact.fact_id or "base"
+    bound = {fid: set(tables[fact.table]["columns"]) for fid, fact in proposal.facts().items()}
+    for edge in proposal.relations + variant.relations:
+        bound[edge.from_fact or main].update(edge.terms())
+    operands = variant.inputs()
+    for i, layer in enumerate(layers):
+        targets = bound if layer.target_scope == "population" else [operands[layer.target_scope].fact_id or main]
+        for name in ("applies_to", "predicate"):
+            expr = getattr(layer, name)
+            if expr is not None:
+                terms = expr.referenced_terms()
+                if any(not terms <= bound[fid] for fid in targets):
+                    raise Repair(f"rule_layers[{i}].{name} 的 term_id 须绑定作用域内每个事实的可见列或已暴露角色词条。")
+
+
 def validate_candidate(raw, tables, text):
     from . import learning
 
@@ -251,6 +280,7 @@ def validate_candidate(raw, tables, text):
     proposal = Proposal.model_validate(answer["proposal"])
     for variant in proposal.variants:
         _check_edges(proposal.relations + variant.relations, proposal.facts(), proposal.fact, tables)
+        _check_layer_terms(proposal, variant, tables)
     return answer
 
 

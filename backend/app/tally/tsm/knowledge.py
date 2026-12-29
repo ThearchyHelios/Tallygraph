@@ -1,6 +1,7 @@
 """Bounded, typed, declarative input to the semantic compiler. No source SQL."""
 from __future__ import annotations
 
+from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, StrictBool, StrictInt, StringConstraints, model_validator
@@ -81,11 +82,18 @@ class RelationCandidate(Contract):
 
     def probe(self, fact: Fact, **window) -> RelationProbeSpec:
         exposed = self.exposed_field or min(self.exposed_terms.values(), default=None)
+        mode = fact.revision_mode or "unique"
+        # rows/effective_view need evidence this diagnostic cannot express.
+        # Carry the grain but leave mode absent, which forces raw_only.
+        supported = mode in ("unique", "latest", "increments")
         return RelationProbeSpec(
             table=fact.table, dimension_table=self.dimension_table, role=self.role, join_keys=self.join_keys,
             allow_self_join=self.allow_self_join, exposed_field=exposed,
             temporal_mode=self.temporal_mode, temporal_anchor=self.temporal_anchor, fact_day_col=fact.day,
             valid_from_col=self.valid_from_col, valid_to_col=self.valid_to_col, known_at_col=self.known_at_col,
+            dim_revision_col=self.revision_col, dim_cancelled_col=self.cancelled_col,
+            fact_key_cols=fact.keys, fact_known_at_col=fact.known_at_col, fact_cancelled_col=fact.cancelled_col,
+            fact_revision_mode=mode if supported else None, fact_revision_col=fact.revision_col if supported else None,
             **window,
         )
 
@@ -186,6 +194,28 @@ class Proposal(Contract):
                     or any(v.relations or v.rule_layers or any(t.fact_id for t in v.inputs().values())
                            for v in self.variants))
 
+    def _check_layers(self, variant: Interpretation):
+        # Each alternative inherits the common layers, never a sibling's.
+        layers = self.rule_layers + variant.rule_layers
+        by_id = {r.layer_id: r for r in layers}
+        if len(layers) > 64 or len(by_id) != len(layers):
+            raise ValueError("规则层标识不得重复，最多 64 层。")
+        if not layers:
+            return
+        scopes = {"population", *variant.inputs()}
+        for layer in layers:
+            if layer.target_scope not in scopes:
+                raise ValueError("规则层 target_scope 须为 population 或本候选已声明的计算项。")
+            for parent in layer.overrides:
+                if parent not in by_id:
+                    raise ValueError("规则层 overrides 必须指向本候选已有的规则层。")
+                if by_id[parent].target_scope != layer.target_scope:
+                    raise ValueError("规则层 overrides 不得跨作用域。")
+        try:
+            TopologicalSorter({r.layer_id: r.overrides for r in layers}).prepare()
+        except CycleError:
+            raise ValueError("规则层 overrides 不得形成循环。") from None
+
     @model_validator(mode="after")
     def typed(self) -> Self:
         if len(set(self.axes.values())) != len(self.axes) or len(self.axes) > 24:
@@ -206,11 +236,10 @@ class Proposal(Contract):
             v.columns()
             if any(part.fact_id and part.fact_id not in facts for part in v.inputs().values()):
                 raise ValueError("计算项引用了未知事实。")
-            edges, layers = self.relations + v.relations, self.rule_layers + v.rule_layers
+            edges = self.relations + v.relations
             if len(edges) > 32 or len({e.edge_id or e.role for e in edges}) != len(edges):
                 raise ValueError("关系边标识不得重复，最多 32 条。")
-            if len(layers) > 64 or len({r.layer_id for r in layers}) != len(layers):
-                raise ValueError("规则层标识不得重复，最多 64 层。")
+            self._check_layers(v)
             roles, exposed = set(), set()
             for edge in edges:
                 parent = facts.get(edge.from_fact) if edge.from_fact else self.fact
