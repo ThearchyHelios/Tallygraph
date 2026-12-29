@@ -8,7 +8,7 @@ from ..tsm.capabilities import restriction
 from ..tsm.evaluation import Model, additive, checked_unit, comparable_windows, delta_scale, delta_unit, ratio_of
 from ..v2_contracts import DefinitionGraph, ExecutionRequestV2, ExecutionResultV2, ReleaseWrapperV2
 from .contributions import apply_display_mask, contributions, validate_partition
-from .formula import formula
+from .formula import formula, member_drilldown
 from .requirements import execution_domain, execution_endpoint, requirements, same_execution_domain
 from .search import search
 from .version import VersionEvidence, allocate_v2
@@ -128,6 +128,16 @@ def analyze(m: Model, options: AnalysisOptions, target: Json, reference: Json | 
                         "scalar_only", "只有精确标量，不能反推基础量。")
                 if op == "C07":
                     result = formula(m, reference, target, options)
+                    if (isinstance(m, DefinitionGraph) and options.groups and "C02" not in failures
+                            and all(additive(m, k) for k in m.operands)
+                            and all(node.op != "metric_ref" for node in m.formulas.values())):
+                        # D selects members, never formula players. Both views
+                        # independently reconcile to the same unmasked parents.
+                        drilldown = member_drilldown(m, reference, target, options)
+                        result["drilldown"] = drilldown
+                        for key in ("visible_net", "hidden_net", "hidden_count"):
+                            if key in drilldown:
+                                result[key] = drilldown[key]
                 else:
                     require("C02" not in failures and options.groups and target["groups"] == options.groups,
                             "groups_required", "所选分组材料不足。")

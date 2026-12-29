@@ -6,7 +6,7 @@ witnesses. Older definitions have release-local slots until reviewed.
 from . import predicates
 from ..contracts import digest, exact, require
 from ..v2_contracts.tse_plan import ExecutionRequestV2
-from ..v2_contracts.tsm_ir import DefinitionGraph
+from ..v2_contracts.tsm_ir import DefinitionGraph, RuleLayer
 
 
 def execution_coordinates(graph: DefinitionGraph, request: ExecutionRequestV2, side: str) -> dict:
@@ -18,6 +18,12 @@ def execution_coordinates(graph: DefinitionGraph, request: ExecutionRequestV2, s
             "side": side, "period": period, "graph_fingerprint": digest(graph.wire())}
 
 
+def layer_semantics(layer: RuleLayer) -> dict:
+    """Only explicit override edges affect precedence. Their order is immaterial."""
+    return {**layer.model_dump(mode="json", exclude={"provenance_ref", "priority"}),
+            "overrides": sorted(layer.overrides)}
+
+
 def executable_identity(graph: DefinitionGraph) -> str:
     """C10 rule identity. The full graph seal above still authenticates each release.
 
@@ -27,11 +33,16 @@ def executable_identity(graph: DefinitionGraph) -> str:
     logical = meaning(graph)
     rule = {k: logical[k] for k in ("facts", "operands", "formulas", "output", "unit", "evaluation_scope", "numeric")}
     rule["terms"] = logical["glossary"]["terms"]
-    rule["rule_layers"] = [layer.model_dump(mode="json", exclude={"provenance_ref"}) for layer in graph.rule_layers]
+    rule["rule_layers"] = [layer_semantics(layer) for layer in sorted(graph.rule_layers, key=lambda r: r.layer_id)]
     rule["binding"] = graph.binding.model_dump(
         mode="json", include={"calendar", "facts", "relations", "workflow"},
-        exclude={"facts": {"__all__": {"snapshot_id", "effective_view_proof", "allow_views"}}},
+        exclude={"facts": {"__all__": {"snapshot_id", "effective_view_proof", "allow_views"}},
+                 "relations": {"__all__": {"snapshot_id"}}},
     )
+    # digest sorts mapping keys (including edge IDs). A composite equality
+    # is a conjunction of matched pairs, not two independently sorted lists.
+    for relation in rule["binding"]["relations"].values():
+        relation["join_keys"].sort()
     return digest(rule)
 
 

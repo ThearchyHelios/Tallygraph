@@ -7,13 +7,14 @@ from math import comb, prod
 
 from ..contracts import AnalysisOptions, Json, digest, exact, number, require
 from ..tsm.evaluation import Model, delta_scale, evaluate, measures, order
-from .contributions import ZERO, account, verify_cell
+from ..v2_contracts import DefinitionGraph
+from .contributions import ZERO, account, apply_display_mask, paired_cells, value, verify_cell
 
 
-def product_integral(before: list[Fraction], after: list[Fraction]) -> list[Fraction]:
-    """Adapted from the business branch's plan_math, here over exact rationals."""
-    changes = []
-    for i, (a, b) in enumerate(zip(before, after, strict=True)):
+def _product_weights(before: list[Fraction], after: list[Fraction]) -> list[Fraction]:
+    """Integrate the other factors even when this factor's member changes net to zero."""
+    weights = []
+    for i in range(len(before)):
         coefficients = [Fraction(1)]
         for j, (x, y) in enumerate(zip(before, after, strict=True)):
             if i == j:
@@ -23,8 +24,13 @@ def product_integral(before: list[Fraction], after: list[Fraction]) -> list[Frac
             for k, c in enumerate(old):
                 coefficients[k] += c * x
                 coefficients[k + 1] += c * (y - x)
-        changes.append((b - a) * sum(c / (k + 1) for k, c in enumerate(coefficients)))
-    return changes
+        weights.append(sum(c / (k + 1) for k, c in enumerate(coefficients)))
+    return weights
+
+
+def product_integral(before: list[Fraction], after: list[Fraction]) -> list[Fraction]:
+    """Adapted from the business branch's plan_math, here over exact rationals."""
+    return [(b-a) * weight for a, b, weight in zip(before, after, _product_weights(before, after), strict=True)]
 
 
 def lmdi(before: list[Fraction], after: list[Fraction]) -> list[Fraction]:
@@ -109,3 +115,47 @@ def formula(m: Model, base: Json, target: Json, options: AnalysisOptions) -> Jso
                 "numeric_residual", "对数平均法运算误差超出核验范围。")
     table = account(m, base, target, rows, f"formula.{method}/1", epsilon=error if method == "lmdi" else ZERO)
     return {**table, **details, "players": options.players, "positions": top.inputs, "order": order(m)}
+
+
+def member_drilldown(m: DefinitionGraph, base: Json, target: Json, options: AnalysisOptions) -> Json:
+    """An independent member view of C07, never a sum of member ratios.
+
+    At each arithmetic node, apply the direct marginal weights of the two
+    *parents* to each member's signed input changes. Linearity in those changes
+    proves conservation through shared DAG nodes and preserves cancelling moves.
+    The parent player table retains its own requested method and identities.
+    """
+    b, t = ({k: number(v) for k, v in ep["parent"]["formula"].items()} for ep in (base, target))
+    steps = []
+    for key in m.topological_order():
+        if key in m.operands:
+            continue
+        node = m.formulas[key]
+        inputs = node.inputs
+        if node.op == "multiply":
+            weights = _product_weights([b[k] for k in inputs], [t[k] for k in inputs])
+        elif node.op == "divide":
+            # Exact two-player Shapley weights for n/d, including zero net change of n or d.
+            n, d = inputs
+            weights = [(1 / b[d] + 1 / t[d]) / 2, -(b[n] + t[n]) / (2 * b[d] * t[d])]
+        elif node.op == "subtract":
+            weights = [1, -1]
+        else:
+            require(node.op in ("add", "constant"), "method_ineligible", "引用指标缺少可加分区。")
+            weights = [1] * len(inputs)
+        terms = list(zip(inputs, weights, strict=True))
+        require(sum((w * (t[k] - b[k]) for k, w in terms), ZERO) == t[key] - b[key],
+                "not_conserved", "分组贡献未能还原公式节点。")
+        steps.append((key, terms))
+    rows = []
+    for left, right, row in paired_cells(m, base, target, tuple(m.operands)):
+        changes = {k: (value(right, k) if right else ZERO) - (value(left, k) if left else ZERO)
+                   for k in m.operands}
+        for key, terms in steps:
+            changes[key] = sum((w * changes[k] for k, w in terms), ZERO)
+            exact(changes[key])
+        rows.append({**row, "base": left["value"] if left else None, "target": right["value"] if right else None,
+                     "net": exact(changes[m.output] * delta_scale(m))})
+    table = account(m, base, target, rows, "formula.direct_by_member/1")
+    table.update(groups=base["groups"], scope="global", partition=[base["partition"], target["partition"]])
+    return apply_display_mask(table, options.display) if options.display else table

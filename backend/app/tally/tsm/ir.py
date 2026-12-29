@@ -105,7 +105,10 @@ def compile_proposal(
     columns = {ids[c]: c for c in domains}
     require(len(columns) == len(domains), "term_collision", "同一事实的不同列不能覆盖同一逻辑词条。")
     for layer in rule_layers:
-        for key in layer.predicate.referenced_terms():
+        required = layer.predicate.referenced_terms()
+        if layer.applies_to:
+            required.update(layer.applies_to.referenced_terms())
+        for key in sorted(required):
             if key in columns or any(key in edge.exposed_terms for edge in (relations or {}).values()):
                 continue
             matches = [col for col, term_id in ids.items() if term_id == key and col in asset["columns"]]

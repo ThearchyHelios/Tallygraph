@@ -1,0 +1,666 @@
+"""Phase 2 seams on frozen V2 graphs, typed predicates and independent aggregate observations."""
+from __future__ import annotations
+
+from datetime import timedelta, timezone
+from fractions import Fraction
+from itertools import product
+
+import pytest
+
+from app.tally.contracts import AnalysisOptions, Period, Refusal, digest, number
+from app.tally.tae.analysis import analyze_v2
+from app.tally.tae.requirements import execution_parent
+from app.tally.tae.version import DefaultBiTemporalRestater, restate_bitemporal
+from app.tally.tse.request import predicate_v2
+from app.tally.tse.rollup import align_v2, display_v2
+from app.tally.tsm import predicates
+from app.tally.tsm.glossary import GlossaryRenderer
+from app.tally.tsm.identity import executable_identity, execution_coordinates
+from app.tally.tsm.rules import DefaultRuleCompiler, compile_schedule, detect_conflicts, verify_schedule
+from app.tally.v2_contracts import (
+    AssuranceReceipt, BiTemporalEvidence, BiTemporalRestater, CompiledRuleSchedule, DefinitionGraph,
+    DisplaySpec, ExecutionRequestV2, ExecutionResultV2, FactAssuranceProof, NumericPolicy,
+    PredicateExpr, PredicateLeaf, ReleaseWrapperV2, RuleCompiler, RuleLayer,
+)
+from tests.test_tally_v2_phase2_contracts import JAN, T0, T1, _phase2_multirole_graph
+
+MID = Period(start="2026-01-12", end="2026-01-18")
+GROUPS = ["order_dept", "current_dept"]
+
+
+def leaf(term, op, *values):
+    return PredicateExpr(op="leaf", leaf=PredicateLeaf(term_id=term, op=op, values=list(values)))
+
+
+def rule(key, predicate, **options):
+    return RuleLayer(layer_id=key, predicate=predicate, provenance_ref="private_document", **options)
+
+
+def graph_for(*rules, numeric=None):
+    return _phase2_multirole_graph(rule_layers=list(rules), numeric=numeric)
+
+
+PAID = leaf("status", "eq", "PAID")
+WEST = leaf("region", "eq", "WEST")
+SETTLED = leaf("status", "eq", "SETTLED")
+
+
+def test_compiler_protocol_empty_identity_and_operand_isolation():
+    compiler = DefaultRuleCompiler()
+    assert isinstance(compiler, RuleCompiler)
+    graph = graph_for(rule("only_amt", PAID, target_scope="amt", effective=MID))
+    s = compiler.compile_schedule(graph, JAN, fact_id="orders")
+    assert s.day_term == "biz_day" and len(s.slices) == 1 and s.slices[0].period == JAN
+    assert not s.slices[0].active_layer_ids and s.lowered_predicate is s.slices[0].effective_predicate is None
+    assert verify_schedule(graph, CompiledRuleSchedule.model_validate(s.wire())) == s
+    assert s == compile_schedule(graph_for(), JAN, fact_id="orders")
+    operand = compile_schedule(graph, JAN, fact_id="orders", target_scope="amt")
+    assert [x.active_layer_ids for x in operand.slices] == [[], ["only_amt"], []]
+    assert operand.slices[1].period == MID and operand.mdd_proof_digest != s.mdd_proof_digest
+    matches = predicate_v2(operand.lowered_predicate, graph.glossary)
+    for day, passed in [("2025-12-31", False), ("2026-01-01", True), ("2026-01-12", False),
+                        ("2026-01-17", False), ("2026-01-18", True), ("2026-02-01", False)]:
+        assert matches(dict(biz_day=day, status=None)) is passed
+    for scope, fid in (("missing", "orders"), ("amt", "missing")):
+        with pytest.raises(Refusal):
+            compile_schedule(graph, JAN, fact_id=fid, target_scope=scope)
+
+
+@pytest.mark.parametrize("effect", ["include", "require", "exclude"])
+def test_three_valued_overrides_against_independent_truth_table(effect):
+    # Both guard and decision contain nested NOT. Negating a totalized leaf
+    # before evaluating the original guard would silently admit NULLs.
+    guard = PredicateExpr(op="not", children=[PredicateExpr(
+        op="any", children=[leaf("region", "eq", "EAST"), leaf("amount", "lt", 1)])])
+    decision = PredicateExpr(op="not", children=[PredicateExpr(
+        op="all", children=[leaf("status", "ne", "SETTLED"), leaf("current_dept", "ne", "R")])])
+    graph = graph_for(rule("parent", PAID, priority=999), rule(
+        "child", decision, priority=-999, effect=effect, applies_to=guard, overrides=["parent"], effective=MID))
+    assert detect_conflicts(graph) == []
+    schedule = compile_schedule(graph, JAN, fact_id="orders")
+    assert [s.active_layer_ids for s in schedule.slices] == [["parent"], ["child", "parent"], ["parent"]]
+    assert not any(s.overridden_layer_ids for s in schedule.slices)
+    context = {k: predicates.domain("DECIMAL" if k == "amount" else "DATE" if k == "biz_day" else "TEXT")
+               for k in ("biz_day", "amount", "status", "current_dept", "region")}
+    tree = predicates.condition_expr(schedule.lowered_predicate, context)
+    for day, region, amount, status, dept in product(("2026-01-11", "2026-01-12", "2026-01-18"),
+            ("EAST", "WEST", None), (0, 1, None), ("PAID", "SETTLED", None), ("R", "S", None)):
+        row = dict(biz_day=day, region=region, amount=amount, status=status, current_dept=dept)
+        applies = day == "2026-01-12" and region == "WEST" and amount == 1
+        child_pass = (status == "SETTLED" or dept == "R") != (effect == "exclude")
+        assert tree.truth(row) is (child_pass if applies else status == "PAID")
+
+
+def test_fully_overridden_ancestors_and_semantic_proof_reverification():
+    graph = graph_for(rule("a", PAID), rule("b", SETTLED, overrides=["a"]),
+                      rule("c", WEST, overrides=["b"], effective=MID, effect="include"))
+    schedule = compile_schedule(graph, JAN, fact_id="orders")
+    assert schedule.slices[1].active_layer_ids == ["c"]
+    assert schedule.slices[1].overridden_layer_ids == ["a", "b"]
+    graph.rule_layers.reverse()
+    graph.rule_layers[1].priority = 120
+    assert verify_schedule(graph, schedule) == schedule
+    for field, value in [("day_term", "other"), ("lowered_predicate", PAID), ("mdd_proof_digest", "0"*64)]:
+        with pytest.raises(Refusal):
+            verify_schedule(graph, schedule.model_copy(update={field: value}))
+    for field, value in [("active_layer_ids", ["b"]), ("overridden_layer_ids", ["a"]),
+                         ("effective_predicate", SETTLED), ("period", JAN)]:
+        tampered = schedule.model_copy(deep=True)
+        setattr(tampered.slices[1], field, value)
+        with pytest.raises(Refusal):
+            verify_schedule(graph, tampered)
+    graph.rule_layers[0].effect = "exclude"
+    with pytest.raises(Refusal):
+        verify_schedule(graph, schedule)
+
+
+def test_zero_data_conflict_on_the_only_distinguishing_null_and_mdd_equivalence():
+    # x = A and NOT(x != A IS TRUE) differ only at NULL.
+    graph = graph_for(rule("a", PAID, priority=900, effective=MID),
+                      rule("b", leaf("status", "ne", "PAID"), effect="exclude", applies_to=WEST))
+    conflict, = detect_conflicts(graph)
+    assert conflict.proof_status == "counterexample_proved" and conflict.relation == "wider"
+    assert conflict.typed_witness["status"] is None and conflict.typed_witness["region"] == "WEST"
+    assert conflict.overlap_window == MID and "2026-01-12" <= conflict.typed_witness["biz_day"] < "2026-01-18"
+    with pytest.raises(Refusal) as exc:
+        compile_schedule(graph, JAN, fact_id="orders")
+    assert exc.value.code == "rule_conflict" and exc.value.details["conflicts"] == [conflict.wire()]
+    graph.rule_layers[0].applies_to = leaf("status", "present")
+    assert not detect_conflicts(graph)
+    compile_schedule(graph, JAN, fact_id="orders")
+
+
+def test_mdd_proves_disjointness_by_time_guard_or_joint_domain_and_respects_effective_overrides():
+    graph = graph_for(rule("a", PAID, applies_to=leaf("amount", "gt", 10)),
+                      rule("b", SETTLED, applies_to=leaf("amount", "le", 10)),
+                      rule("local", SETTLED, target_scope="amt"))
+    assert not detect_conflicts(graph) and not detect_conflicts(graph, target_scope="amt")
+    graph.rule_layers[0].applies_to = leaf("biz_day", "ge", "2026-01-18")
+    graph.rule_layers[1].effective = MID
+    assert not detect_conflicts(graph)
+    graph.rule_layers[0].applies_to = WEST
+    graph.rule_layers[1].applies_to = PAID
+    conflict, = detect_conflicts(graph)
+    assert conflict.typed_witness["region"] == "WEST" and conflict.typed_witness["status"] == "PAID"
+    assert conflict.relation == "narrower"
+    compile_schedule(graph, Period(start="2026-01-18", end="2026-01-30"), fact_id="orders")
+    graph.rule_layers.append(rule("resolution", PAID, applies_to=WEST, overrides=["a", "b"]))
+    assert not detect_conflicts(graph)
+    graph.rule_layers[-1].effective = Period(start="2026-01-13", end="2026-01-18")
+    assert detect_conflicts(graph)[0].typed_witness["biz_day"] == "2026-01-12"
+
+
+def test_joint_numeric_partition_witness_is_replayable_and_respects_ingest_rounding():
+    a = rule("a", PAID, applies_to=leaf("amount", "gt", "1/3"))
+    b = rule("b", SETTLED, applies_to=leaf("amount", "lt", "2/5"))
+    graph = graph_for(a, b)
+    witness = detect_conflicts(graph)[0].typed_witness
+    assert Fraction(1, 3) < number(witness["amount"]) < Fraction(2, 5)
+    assert witness["status"] in {"PAID", "SETTLED"}
+    assert not detect_conflicts(graph_for(a, b, numeric=NumericPolicy(mode="bounded_decimal", decimal_scale=1)))
+    assert detect_conflicts(graph_for(a, b, numeric=NumericPolicy(mode="bounded_decimal", decimal_scale=2)))
+
+
+def test_real_mdd_partition_budget_exhaustion_never_silently_allows():
+    large = PredicateExpr(op="any", children=[
+        leaf("region", "in", *(f"code{i}_{j}" for j in range(500))) for i in range(33)])
+    graph = graph_for(rule("a", PAID, applies_to=large), rule("b", SETTLED))
+    witness, = detect_conflicts(graph)
+    assert (witness.proof_status, witness.relation, witness.typed_witness) == ("mdd_unknown_fail_closed", "unknown", None)
+    with pytest.raises(Refusal) as exc:
+        compile_schedule(graph, JAN, fact_id="orders")
+    assert exc.value.code == "rule_conflict"
+
+
+def test_64_simultaneous_guards_fit_the_frozen_tree_without_losing_provenance():
+    graph = graph_for(*(rule(f"r{i}", PAID, applies_to=leaf("region", "eq", f"area{i}")) for i in range(64)))
+    schedule = compile_schedule(graph, JAN, fact_id="orders")
+    assert len(schedule.slices[0].active_layer_ids) == 64
+    matches = predicate_v2(schedule.lowered_predicate, graph.glossary)
+    for region in [None, "outside", "area0", "area63"]:
+        for status in ["PAID", "SETTLED", None]:
+            assert matches(dict(biz_day="2026-01-15", region=region, status=status)) is (
+                region in (None, "outside") or status == "PAID")
+
+
+def test_129_half_open_slices_roundtrip_and_overflow():
+    def one(i):
+        start = JAN.start + timedelta(days=2*i+1)
+        return rule(f"day_{i}", PAID, effective=Period(start=start, end=start + timedelta(days=1)))
+
+    graph = graph_for(*(one(i) for i in range(64)))
+    period = Period(start=JAN.start, end=JAN.start + timedelta(days=132))
+    schedule = compile_schedule(graph, period, fact_id="orders")
+    assert len(schedule.slices) == 129 and CompiledRuleSchedule.model_validate(schedule.wire()) == schedule
+    matches = predicate_v2(schedule.lowered_predicate, graph.glossary)
+    for i in range(133):
+        assert matches(dict(biz_day=(period.start + timedelta(days=i)).isoformat(), status=None)) == (
+            i < period.days and (i % 2 == 0 or i > 127))
+    graph.rule_layers.append(one(64))  # simulate an unvalidated mutable edit after graph construction
+    with pytest.raises(Refusal) as exc:
+        compile_schedule(graph, period, fact_id="orders")
+    assert exc.value.code == "rule_schedule_overflow"
+
+
+def test_identity_and_public_glossary_preserve_role_and_rule_semantics_only():
+    graph = graph_for(rule("base", PAID, target_scope="amt"), rule("copy", PAID, target_scope="amt"),
+                      rule("private_layer", SETTLED, effect="include", applies_to=WEST, effective=MID,
+                           target_scope="amt", overrides=["base", "copy"]))
+    graph.glossary.terms["status"].codebook = {"PAID": "已付", "SETTLED": "已结算"}
+    graph.glossary.terms["region"].codebook = {"WEST": "西区"}
+    role = graph.binding.relations["emp_at_order"]
+    role.join_keys.append(("private_key", "private_dim"))
+    role.role = "private_role"
+    renderer = GlossaryRenderer()
+    description, population = renderer.render_definition(graph)
+    assert all(x in population for x in ("已结算", "西区", "金额", "仅第1项", "纳入", "2026-01-12", "覆盖层"))
+    assert all(x in description for x in ("下单归属部门", "当前所属部门", "事实业务日", "知识截止时点所在业务日"))
+    altered = graph.model_copy(deep=True)
+    altered.binding.relations["emp_at_order"].snapshot_id = "private_snapshot"
+    altered.binding.relations["emp_at_order"].join_keys.reverse()
+    altered.binding.relations = dict(reversed(altered.binding.relations.items()))
+    altered.rule_layers[2].overrides.reverse()
+    altered.rule_layers[2].priority = 511
+    altered.rule_layers.reverse()
+    assert executable_identity(graph) == executable_identity(altered)
+    assert renderer.render_definition(altered) == (description, population)
+    altered.rule_layers[0].effect = "exclude"
+    assert executable_identity(altered) != executable_identity(graph)
+    assert "排除" in renderer.render_definition(altered)[1]
+    altered.binding.relations["emp_at_order"].temporal_anchor = "period_end"
+    diff = renderer.render_diff(graph, altered)
+    assert all(x in diff for x in ("纳入", "排除", "期间最后一个业务日", "西区", "下单归属部门"))
+    assert not any(x in description + population + diff for x in (
+        "private_", "erp_pg", "public.", "emp_id", "dept_code", "status_cd", "SETTLED", "order_day", "known_at"))
+
+
+@pytest.mark.parametrize(("owner", "field", "value"), [
+    ("role", "temporal_anchor", "period_end"), ("role", "valid_time_kind", "timestamp"),
+    ("role", "unmatched_policy", "reject"), ("fact", "moved_day_policy", "day_scoped"),
+    ("layer", "effect", "exclude"), ("layer", "target_scope", "amt"), ("layer", "applies_to", WEST),
+    ("layer", "predicate", SETTLED), ("layer", "effective", MID),
+])
+def test_each_executable_change_alone_changes_identity(owner, field, value):
+    graph = graph_for(rule("base", PAID))
+    identity = executable_identity(graph)
+    obj = {"role": graph.binding.relations["emp_at_order"], "fact": graph.facts["orders"],
+           "layer": graph.rule_layers[0]}[owner]
+    setattr(obj, field, value)
+    assert executable_identity(DefinitionGraph.model_validate(graph.wire())) != identity
+
+
+def _release(graph, i):
+    return ReleaseWrapperV2(release_id=f"sales_{i}", space_id=graph.space_id, version=i,
+                            definition=graph, fingerprint=digest(["approved", i, graph.wire()]))
+
+
+def _receipt(proofs):
+    return AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 daily",
+                            control_digest="sealed", fact_proofs=proofs)
+
+
+def _proof(fid, pin, count):
+    return FactAssuranceProof(fact_id=fid, source_pin=pin, raw_row_count=count, achieved_level="L2",
+                              statement_digests=[digest(fid)], control_digest=digest([fid, pin, count]))
+
+
+def _bitemporal(mode="symmetric", *, same_release=False, same_instant=False, daily=False, pp=False,
+                unsupported=False, incompatible=False, forbidden=False):
+    old = graph_for(rule("paid", PAID))
+    if daily:
+        old.policy.unequal_months = "daily_rate"
+    if pp:
+        old.policy.compare = "percentage_points"
+        old.display_format = "percent"
+        old.unit = old.operands["amt"].unit = old.glossary.terms["amount"].unit = "%"
+    if unsupported:
+        old.binding.relations["emp_at_as_of"].temporal_anchor = "period_end"
+        old.binding.facts["orders"].known_at_column = None
+    if forbidden:
+        old.policy.allowed.remove("C10")
+    new = old.model_copy(deep=True)
+    new.rule_layers[0].predicate = SETTLED
+    if incompatible:
+        new.object_id = "other_metric"
+    original = _release(DefinitionGraph.model_validate(old.wire()), 1)
+    current = original if same_release else _release(DefinitionGraph.model_validate(new.wire()), 2)
+    after = T0.astimezone(timezone(timedelta(hours=8))) if same_instant else T1
+    cells = {}
+    for key in ("00", "01", "10", "11"):
+        if mode == "ordered_data_first" and key == "10" or mode == "ordered_rule_first" and key == "01":
+            continue
+        rel = original if key[0] == "0" else current
+        instant = T0 if key[1] == "0" else after
+        pin = "batch_1" if instant == T0 else "batch_2"
+        data = int(instant != T0)
+        rules = int(rel != original)
+        amount = str(100 + 15 * data + 20 * rules + 5 * data * rules)
+        query = ExecutionRequestV2(release_id=rel.release_id, purpose="restate", period=JAN,
+                                   reference_period=JAN, as_of=instant, groups=GROUPS, scope_filters=WEST)
+        # Independent evaluations can all be target-side. References are valid too.
+        material = execution_coordinates(rel.definition, query, "reference" if key == "10" else "target")
+        material.update(assurance="L2", release_fingerprint=rel.fingerprint, parent_support={"orders": 3},
+                        source_pins={"dim_pg": "dim_snap_1", "erp_pg": pin}, actor_domain="ledger")
+        material["as_of"] = instant.isoformat()
+        cells["cell_" + key] = ExecutionResultV2(
+            plan_id="tse_plan_" + key, parent_total=amount, parent_operands={"amt": amount},
+            replay_material=material, assurance=_receipt({"orders": _proof("orders", pin, 5)}))
+    return BiTemporalEvidence(original_release=original, current_release=current, period=JAN,
+                              as_of_before=T0, as_of_after=after, mode=mode, **cells)
+
+
+@pytest.mark.parametrize(("mode", "data", "rule_change"), [
+    ("ordered_data_first", "15", "25"), ("ordered_rule_first", "20", "20"), ("symmetric", "35/2", "45/2")])
+def test_bitemporal_exact_decomposition(mode, data, rule_change):
+    evidence = _bitemporal(mode)
+    original = evidence.wire()
+    restater = DefaultBiTemporalRestater()
+    assert isinstance(restater, BiTemporalRestater)
+    result = restater.restate_bitemporal(evidence)
+    assert evidence.wire() == original
+    assert result.method == f"bitemporal.{mode}/1" and result.status == "verified"
+    assert (result.original_reported, result.current_restated, result.total_delta) == ("100", "140", "40")
+    assert (result.data_revision_delta, result.qualification_and_rule_delta) == (data, rule_change)
+    assert result.unit == "CNY" and result.coordinates["00"]["release_fingerprint"] == evidence.original_release.fingerprint
+    assert len(result.coordinates) == (4 if mode == "symmetric" else 3)
+    assert restate_bitemporal(BiTemporalEvidence.model_validate(original)) == result
+
+
+@pytest.mark.parametrize("daily,pp", list(product([False, True], repeat=2)))
+def test_exact_units_normalize_once_and_only_scale_percentage_points(daily, pp):
+    result = restate_bitemporal(_bitemporal(daily=daily, pp=pp))
+    scale = Fraction(100 if pp else 1, JAN.days if daily else 1)
+    assert result.unit == ("个百分点" if pp else "CNY") + ("/天" if daily else "")
+    assert number(result.original_reported) == 100 * scale
+    assert number(result.current_restated) == 140 * scale
+    assert number(result.data_revision_delta) == Fraction(35, 2) * scale
+    assert number(result.qualification_and_rule_delta) == Fraction(45, 2) * scale
+
+
+@pytest.mark.parametrize("mode", ["ordered_data_first", "ordered_rule_first", "symmetric"])
+@pytest.mark.parametrize("same_release,same_instant", [(True, False), (False, True), (True, True)])
+def test_pure_revision_or_qualification_accepts_equal_instants_across_time_zones(mode, same_release, same_instant):
+    evidence = _bitemporal(mode, same_release=same_release, same_instant=same_instant)
+    evidence.cell_00.replay_material["as_of"] = T0.astimezone(timezone(timedelta(hours=-3)))
+    result = restate_bitemporal(evidence)
+    assert result.data_revision_delta == ("0" if same_instant else "15")
+    assert result.qualification_and_rule_delta == ("0" if same_release else "20")
+    assert result.status == "verified"
+
+
+@pytest.mark.parametrize("problem", ["incompatible", "unsupported", "L1", "no_value", "missing_cell"])
+def test_inadequate_history_never_issues_deltas_or_hides_another_bad_seal(problem):
+    evidence = _bitemporal(incompatible=problem == "incompatible", unsupported=problem == "unsupported")
+    # The frozen input rejects these on initial parse. Mutations of an already
+    # parsed object must also be handled when a crossed observation is unavailable.
+    if problem == "L1":
+        evidence.cell_01.assurance = AssuranceReceipt(achieved_level="L1", requested_level="L1", trust_label="L1")
+    if problem == "missing_cell":
+        evidence.cell_10 = None
+    if problem == "no_value":
+        evidence.cell_00.parent_total = None
+    result = restate_bitemporal(evidence)
+    assert result.status == "insufficient_evidence" and result.uncertain_items
+    assert result.total_delta is result.data_revision_delta is result.qualification_and_rule_delta is None
+    evidence.cell_11.replay_material["release_fingerprint"] = "wrong"
+    with pytest.raises(Refusal):
+        restate_bitemporal(evidence)
+
+
+@pytest.mark.parametrize(("key", "bad"), [
+    ("graph_fingerprint", "changed"), ("release_fingerprint", "changed"), ("release_id", "other"),
+    ("period", MID.wire()), ("as_of", T0.isoformat()), ("side", "trial"), ("actor_domain", "other"),
+    ("groups", GROUPS[::-1]), ("scope_filters", None), ("purpose", "explore"),
+    ("source_pins", {"erp_pg": "batch_2", "dim_pg": "wrong"}),
+])
+def test_recheck_crossed_coordinates_even_for_an_optional_fourth_cell(key, bad):
+    evidence = _bitemporal()
+    evidence.mode = "ordered_rule_first"  # 01 is optional but was supplied
+    evidence.cell_01.replay_material[key] = bad
+    with pytest.raises(Refusal):
+        restate_bitemporal(evidence)
+
+
+def test_restatement_rejects_relative_unauthorized_pin_changes_and_inconsistent_observations():
+    relative = _bitemporal()
+    relative.original_release.definition.policy.compare = "relative"
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(relative)
+    assert error.value.code == "version_quantity"
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(_bitemporal(forbidden=True))
+    assert error.value.code == "not_approved"
+    evidence = _bitemporal(same_instant=True)
+    for cell in (evidence.cell_01, evidence.cell_11):
+        cell.replay_material["source_pins"]["erp_pg"] = cell.assurance.fact_proofs["orders"].source_pin = "changed"
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(evidence)
+    assert error.value.code == "different_scope"
+    evidence = _bitemporal(same_release=True)
+    evidence.cell_11.parent_total = evidence.cell_11.parent_operands["amt"] = "123"
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(evidence)
+    assert error.value.code == "inconsistent_observation"
+    evidence = _bitemporal()
+    evidence.cell_10.parent_operands["amt"] = "999"
+    with pytest.raises(Refusal) as error:
+        restate_bitemporal(evidence)
+    assert error.value.code == "endpoint_mismatch"
+
+
+def test_same_executable_rule_cannot_claim_qualification_effect_from_priority_or_renaming():
+    evidence = _bitemporal()
+    current = evidence.current_release
+    current.definition.rule_layers[0].predicate = PAID
+    current.definition.rule_layers[0].priority = 70
+    current.definition.name = "新的显示名称"
+    current.fingerprint = digest(["renamed", current.definition.wire()])
+    for cell in (evidence.cell_10, evidence.cell_11):
+        cell.replay_material.update(graph_fingerprint=digest(current.definition.wire()),
+                                    release_fingerprint=current.fingerprint)
+    with pytest.raises(Refusal) as exc:
+        restate_bitemporal(BiTemporalEvidence.model_validate(evidence.wire()))
+    assert exc.value.code == "inconsistent_observation"
+    current.definition.object_id = "other_metric"
+    current.fingerprint = digest(["another", current.definition.wire()])
+    for cell in (evidence.cell_10, evidence.cell_11):
+        cell.replay_material.update(graph_fingerprint=digest(current.definition.wire()),
+                                    release_fingerprint=current.fingerprint)
+    assert restate_bitemporal(evidence).status == "insufficient_evidence"
+
+
+def _multifact(shape):
+    """Two-role fact branches with distinct sources. Plan occurs twice in the three-fact DAG."""
+    graph = graph_for().wire()
+    fields = ("actual", "plan", "capacity") if shape == "product" else ("actual", "plan")
+    fact = graph["facts"].pop("orders")
+    source = graph["binding"]["facts"].pop("orders")
+    edges = graph["binding"]["relations"]
+    graph["binding"]["relations"] = {}
+    control = graph["assurance"]["batch_controls"].pop()
+    operand = graph["operands"].pop("amt")
+    for name in fields:
+        sid = "source_" + name
+        graph["facts"][name] = dict(fact, fact_id=name, missing_group="structural_zero")
+        graph["binding"]["facts"][name] = dict(source, fact_id=name, source_id=sid)
+        graph["assurance"]["batch_controls"].append(dict(control, fact_id=name, source_id=sid))
+        for eid, edge in edges.items():
+            key = f"{name}_{eid}"
+            graph["binding"]["relations"][key] = dict(edge, edge_id=key, from_fact=name,
+                                                       to_source_id="dim_pg", snapshot_id="dim_snap_1")
+        graph["operands"][name] = dict(operand, fact_id=name, operand_id=name, label=name)
+    graph["output"] = "result"
+    if shape == "net":
+        graph["formulas"]["result"] = dict(node_id="result", label="净额", op="subtract", inputs=list(fields))
+    else:
+        graph.update(display_format="percent", unit="%")
+        graph["policy"].update(compare="percentage_points", ratio=["actual", fields[-1]])
+        graph["formulas"]["result"] = dict(node_id="result", label="比率", op="divide", inputs=["actual", "plan"])
+        if shape == "product":
+            graph["formulas"] = {
+                "fill": dict(node_id="fill", label="达成率", op="divide", inputs=["actual", "plan"]),
+                "load": dict(node_id="load", label="计划利用率", op="divide", inputs=["plan", "capacity"]),
+                "result": dict(node_id="result", label="利用率", op="multiply", inputs=["fill", "load"], unit="%"),
+            }
+    return DefinitionGraph.model_validate(graph)
+
+
+def _aligned(shape="net", *, summary=True, sparse=False):
+    graph = _multifact(shape)
+    mask = DisplaySpec(filters=[dict(dimension="current_dept", members=["X"])], limit=1,
+                       order_by="contribution_abs_desc", include_hidden_summary=summary)
+    query = ExecutionRequestV2(release_id="release", groups=GROUPS, reference_period=JAN.previous(),
+                               period=JAN, display=mask)
+
+    def endpoint(side, rows):
+        reduced, proofs, pins = {}, {}, {"dim_pg": "dim_snap_1"}
+        for i, fid in enumerate(graph.facts):
+            source = graph.binding.facts[fid].source_id
+            pins[source] = "pin_" + fid
+            groups = {key: (2, {fid: Fraction(values[i])}) for key, values in rows.items()
+                      if not (sparse and fid == "plan" and key == ("A", "Y"))}
+            count = 2 * len(groups)
+            total = sum(part[fid] for _, part in groups.values())
+            reduced[fid] = {None: (count, {fid: total}), **groups}
+            proofs[fid] = _proof(fid, pins[source], count)
+        total, operands, partition, support = align_v2(graph, reduced, query.groups,
+                                                      {fid: proof.raw_row_count for fid, proof in proofs.items()})
+        shown, hidden = display_v2(graph, partition, query.display)
+        return ExecutionResultV2(
+            plan_id="actual_plan_" + side, parent_operands=operands, parent_total=total,
+            full_partitions=partition, displayed_rows=shown, hidden_net=hidden, assurance=_receipt(proofs),
+            replay_material={**execution_coordinates(graph, query, side), "actor_domain": "ledger",
+                             "release_fingerprint": digest(graph.wire()), "parent_support": support,
+                             "source_pins": pins, "partition_digest": digest(partition)})
+
+    reference = endpoint("reference", {("A", "X"): (40, 80, 100), ("A", "Y"): (60, 120, 150), ("C", "Z"): (20, 40, 50)})
+    target = endpoint("target", {("A", "X"): (65, 100, 120), ("A", "Y"): (35, 100, 130), ("D", "Z"): (60, 40, 50)})
+    return graph, query, target, reference
+
+
+@pytest.mark.parametrize(("shape", "operation", "delta"), [("net", "C05", "40"), ("share", "C06", "50/3")])
+@pytest.mark.parametrize("summary", [True, False])
+def test_multifact_two_role_pairing_keeps_hidden_exits_and_entries_and_independent_parents(shape, operation, delta, summary):
+    graph, query, target, reference = _aligned(shape, summary=summary)
+    before = (target.wire(), reference.wire())
+    analysis = analyze_v2(graph, query, target, reference,
+                          options=AnalysisOptions(operations=[operation, "C07"]))
+    assert analysis["status"] == "complete" and analysis["comparison"]["value"] == delta
+    views = analysis["views"]
+    assert views[operation]["parents"] == views["C07"]["parents"]
+    for view in views[operation], views["C07"]["drilldown"]:
+        assert view["total"] == view["delta"] == delta and view["groups"] == GROUPS
+        assert len(view["rows"]) == 1 and view["rows"][0]["members"] == ["A", "X"]
+        assert view["visible_net"] == view["rows"][0]["net"]
+        if summary:
+            assert view["hidden_count"] == 3
+            assert number(view["visible_net"]) + number(view["hidden_net"]) == number(delta)
+        else:
+            assert "hidden_net" not in str(analysis) and "hidden_count" not in str(analysis)
+    assert views["C07"]["total"] == delta
+    assert len(views["C07"]["rows"]) == 2
+    assert (target.wire(), reference.wire()) == before
+
+
+@pytest.mark.parametrize(("players", "method"), [("direct", "integral"), ("underlying", "shapley")])
+def test_three_fact_c07_preserves_shared_input_and_cancelling_group_offsets(players, method):
+    graph, query, target, reference = _aligned("product")
+    # The execution display and its one-period summary are not evidence for the change.
+    target.displayed_rows, target.hidden_net = [], {"value": "99999"}
+    analysis = analyze_v2(graph, query, target, reference, options=AnalysisOptions(operations=["C07"], players=players))
+    assert analysis["status"] == "complete"
+    formula = analysis["views"]["C07"]
+    assert formula["method"] == f"formula.{method}/1" and formula["total"] == "40/3"
+    assert sum(number(row["net"]) for row in formula["rows"]) == Fraction(40, 3)
+    assert number(formula["visible_net"]) + number(formula["hidden_net"]) == Fraction(40, 3)
+    assert formula["hidden_count"] == 3 and len(formula["drilldown"]["rows"]) == 1
+    assert formula["drilldown"]["parents"] == formula["parents"]
+    if players == "underlying":
+        assert {r["key"]: r["net"] for r in formula["rows"]} == {"actual": "40/3", "plan": "0", "capacity": "0"}
+    else:
+        assert {row["key"] for row in formula["rows"]} == {"load", "fill"}
+    # Even re-sealing a modified hidden member cannot replace independent parent proof.
+    target.full_partitions[-1]["operands"]["actual"] = "61"
+    target.full_partitions[-1]["value"] = "61/50"
+    target.replay_material["partition_digest"] = digest(target.full_partitions)
+    bad = analyze_v2(graph, query, target, reference, options=AnalysisOptions(operations=["C07"], players=players))
+    assert "C07" in bad["missing"] and "C07" not in bad["views"]
+
+
+def test_sparse_alignment_only_permits_approved_structural_zeros():
+    graph, query, target, reference = _aligned(sparse=True)
+    result = analyze_v2(graph, query, target, reference, options=AnalysisOptions(operations=["C05", "C07"]))
+    assert result["status"] == "complete"
+    assert result["views"]["C05"]["delta"] == "20"  # 160 - 140 minus 120 - 120
+    assert result["views"]["C05"]["visible_net"] == "5" and result["views"]["C05"]["hidden_net"] == "15"
+    graph.facts["plan"].missing_group = "unknown"
+    for cell in (target, reference):
+        cell.replay_material.update(release_fingerprint=digest(graph.wire()), graph_fingerprint=digest(graph.wire()))
+    with pytest.raises(Refusal) as exc:
+        analyze_v2(graph, query, target, reference, options=AnalysisOptions(operations=["C05", "C07"]))
+    assert exc.value.code == "small_group"
+
+
+@pytest.mark.parametrize("defect", ["missing_days", "missing_keys_count", "extra_keys_count", "duplicate_keys_count",
+                                     "missing_proof", "wrong_fact", "under_level", "wrong_pin", "wrong_dimension_pin"])
+def test_one_facts_receipt_never_hides_another_facts_defect(defect):
+    graph, _, target, _ = _aligned()
+    receipt = target.assurance
+    other, proof = receipt.fact_proofs["actual"], receipt.fact_proofs["plan"]
+    receipt.verified_empty_days = other.verified_empty_days = [JAN.start]
+    if defect == "missing_days":
+        proof.missing_days = [JAN.start]
+    elif defect == "missing_proof":
+        del receipt.fact_proofs["plan"]
+    elif defect == "under_level":
+        proof.achieved_level = "L1"
+    elif defect == "wrong_fact":
+        proof.fact_id = "actual"
+    elif defect == "wrong_pin":
+        proof.source_pin = "wrong"
+    elif defect == "wrong_dimension_pin":
+        target.replay_material["source_pins"]["dim_pg"] = "wrong"
+    else:
+        setattr(proof, defect, 1)
+    with pytest.raises(Refusal):
+        execution_parent(graph, target)
+
+
+def test_compiler_revalidates_override_edges_and_isolates_approved_predicates():
+    graph = graph_for(rule("a", PAID), rule("b", SETTLED, overrides=["a"], effect="include"))
+    schedule = compile_schedule(graph, JAN, fact_id="orders")
+    leaf_ref = next(atom for atom in schedule.lowered_predicate.leaves() if atom.op == "eq")
+    leaf_ref.values[0] = "changed"
+    assert graph.rule_layers[1].predicate.leaf.values == ["SETTLED"]
+    with pytest.raises(Refusal):
+        verify_schedule(graph, schedule)
+    graph.rule_layers[0].overrides.append("b")
+    with pytest.raises(Refusal) as exc:
+        compile_schedule(graph, JAN, fact_id="orders")
+    assert exc.value.code == "invalid_rule_graph"
+
+
+def test_boolean_false_is_a_legal_typed_witness():
+    graph = graph_for(rule("a", leaf("region", "present")), rule("b", leaf("region", "present")))
+    graph.glossary.terms["region"].value_kind = "boolean"
+    graph.rule_layers[0].predicate = leaf("region", "eq", True)
+    witness, = detect_conflicts(graph)
+    assert witness.typed_witness["region"] is False and witness.relation == "wider"
+
+
+def test_proposal_binds_terms_used_only_by_rule_applicability():
+    from tests.test_tally_v2_tsm_tae import flagship
+
+    graph = flagship(rule_layers=[rule("threshold", leaf("order", "present"), applies_to=leaf("cost", "ge", 5))])
+    assert graph.binding.facts["base"].term_columns["cost"] == "priv_cost"
+    schedule = compile_schedule(graph, JAN, fact_id="base")
+    assert "cost" in schedule.lowered_predicate.referenced_terms()
+
+
+def test_entire_proof_map_cannot_be_erased_in_place():
+    graph, _, target, _ = _aligned()
+    target.assurance.fact_proofs.clear()
+    with pytest.raises(Refusal) as exc:
+        execution_parent(graph, target)
+    assert exc.value.code == "membership_gap"
+
+
+def test_crossed_cells_pin_dimension_snapshot_to_the_input_axis():
+    evidence = _bitemporal()
+    new = evidence.current_release
+    new.definition.binding.relations["emp_at_as_of"].snapshot_id = "dim_snap_2"
+    new.fingerprint = digest(["approved", 2, new.definition.wire()])
+    for cell in (evidence.cell_10, evidence.cell_11):
+        cell.replay_material.update(graph_fingerprint=digest(new.definition.wire()), release_fingerprint=new.fingerprint)
+    for cell in (evidence.cell_01, evidence.cell_11):
+        cell.replay_material["source_pins"]["dim_pg"] = "dim_snap_2"
+    assert restate_bitemporal(BiTemporalEvidence.model_validate(evidence.wire())).status == "verified"
+    for cell in (evidence.cell_00, evidence.cell_10):
+        cell.replay_material["source_pins"]["dim_pg"] = "dim_snap_2"
+    with pytest.raises(Refusal) as exc:
+        restate_bitemporal(evidence)
+    assert exc.value.code == "different_scope"
+
+
+def test_zero_parent_requires_the_same_facts_verified_empty_period():
+    graph, _, target, _ = _aligned()
+    receipt = target.assurance
+    target.replay_material["parent_support"]["plan"] = 0
+    target.parent_operands["plan"] = "0"
+    target.parent_total = target.parent_operands["actual"]
+    proof = receipt.fact_proofs["plan"]
+    proof.raw_row_count = 0
+    days = [JAN.start + timedelta(days=i) for i in range(JAN.days)]
+    receipt.fact_proofs["actual"].verified_empty_days = receipt.verified_empty_days = days
+    with pytest.raises(Refusal) as exc:
+        execution_parent(graph, target)
+    assert exc.value.code == "small_population"
+    receipt.fact_proofs["actual"].verified_empty_days = []
+    proof.verified_empty_days = days[:1]
+    with pytest.raises(Refusal):
+        execution_parent(graph, target)
+    proof.verified_empty_days = days
+    assert execution_parent(graph, target)["value"] == "160"
+    receipt.fact_proofs.clear()
+    with pytest.raises(Refusal):
+        execution_parent(graph, target)
