@@ -778,7 +778,11 @@ def _verify_fact_replay(builder, plan, result, statements, expected_schedules):
     scan = branch.scan
     fp = result.assurance.fact_proofs[scan.fact_id]
     checks, validation = _replay_checks(builder, result.replay_material, fp, plan.logical.assurance_target)
-    require(fp.source_pin == plan.source_pins[scan.source_id] and fp.rule_schedule_digests == expected_schedules
+    # Hash the complete received schedule, including the piecewise mode and
+    # every identity gap. A null lowered predicate alone is not an identity.
+    received = result.replay_material["rule_schedules"][scan.fact_id]
+    require(fp.source_pin == plan.source_pins[scan.source_id]
+            and fp.rule_schedule_digests == expected_schedules == {scope: digest(s) for scope, s in received.items()}
             and len(fp.join_proofs) == len(branch.joins), "replay_proof", "事实来源、规则或关联证明缺失。")
     groups = _verify_support(builder, result, fp)
     fact = statements[scan.node_id]

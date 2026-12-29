@@ -11,7 +11,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 from importlib.util import find_spec
 from types import SimpleNamespace
 from uuid import uuid4
@@ -577,6 +577,255 @@ async def test_empty_returns_cannot_mask_missing_capacity_even_on_refusal(db, mi
         assert proofs["returns"]["achieved_level"] == "L2"
 
 
+def dated_rule_graph(db, count, scope):
+    start = date(2026, 1, 1)
+    layers = []
+    for i in range(count):
+        day = start + timedelta(days=2 * i + 1)
+        tag = f"rule_{i}"
+        layers.append(dict(layer_id=tag, target_scope=scope, provenance_ref="policy",
+                           effective=dict(start=day, end=day + timedelta(days=1)),
+                           predicate=leaf("channel", "eq", tag)))
+    data = graph(db, rules=layers).wire()
+    data["operands"]["gross"] = dict(data["operands"]["orders"], operand_id="gross")
+    data["operands"]["orders"]["where"] = leaf("amount", "lt", 40)
+    data["formulas"]["total"] = dict(node_id="total", label="total", op="add", inputs=["orders", "gross"])
+    data["output"] = "total"
+    return DefinitionGraph.model_validate(data), Period(start=start, end=start + timedelta(days=2 * count + 1))
+
+
+async def dated_rules(db, count, scope):
+    definition, period = dated_rule_graph(db, count, scope)
+    rows, controls = [], []
+    known = db.stamp("2026-01-01 00:00:00")
+    for offset in range(period.days):
+        day = period.start + timedelta(days=offset)
+        tag = f"rule_{offset // 2}"
+        # Both NULL and a non-matching channel pass on identity days only.
+        for j, channel in enumerate((f"'{tag}'", "'other'", "NULL", f"'{tag}'")):
+            region = "AB"[j % 2]
+            rows.append(f"('{day}',{4*offset+j},11,'{region}',{10*(j+1)},1,0,{known},{channel})")
+        controls.append(f"('{day}',4)")
+    await db.execute(
+        "DELETE FROM {orders}", "DELETE FROM {orders_n}",
+        "INSERT INTO {orders} VALUES " + ",".join(rows),
+        "INSERT INTO {orders_n} VALUES " + ",".join(controls),
+        "CREATE TABLE {returns} (k INTEGER, start_d DATE, end_d DATE, channel VARCHAR(16))",
+        "INSERT INTO {returns} SELECT k,d,NULL,channel FROM {orders}",
+    )
+    return definition, period
+
+
+@pytest.mark.parametrize("count,scope,restrict", [
+    (31, "population", True), (31, "orders", False),
+    (39, "population", True), (39, "orders", False),
+    (64, "population", False), (64, "population", True), (64, "orders", True),
+])
+async def test_distinct_dated_rules_across_all_engines_and_offline_replay(db, count, scope, restrict):
+    definition, period = await dated_rules(db, count, scope)
+    caller = leaf("amount", "ne", 20) if restrict else None
+    if count == 39:
+        # The schedule takes 126 nodes. A three-node filter fits on its own
+        # but cannot share the same PredicateExpr with the schedule.
+        if scope == "population":
+            caller = {"op": "all", "children": [leaf("amount", "gt", 0), caller]}
+        else:
+            definition.operands["orders"].where = PredicateExpr(
+                op="all", children=[leaf("amount", "gt", 0), leaf("amount", "lt", 40)])
+    req = request(period=period, scope_filters=caller)
+    ex = await db.executor()
+    plan = ex.preview(definition, req)
+    assert plan.decision.engine == "sql_pushdown"
+    restored = PhysicalPlan.model_validate_json(json.dumps(plan.wire()))
+    assert restored == plan
+    assert verify_logical_plan(definition, restored.logical).scope_filters == req.scope_filters
+    branch, = branches(plan.logical)
+    assert branch.aggregate.retain_parent_total and "channel" in branch.scan.projected_terms
+    accumulator = next(a for a in branch.aggregate.accumulators if a.operand_id == "orders")
+    node = branch.population if scope == "population" else accumulator
+    assert bool(node.rule_schedule) == (count in (39, 64))
+    if node.rule_schedule and scope == "population":
+        assert branch.population.predicate == req.scope_filters
+    if node.rule_schedule and scope == "orders":
+        assert accumulator.filter_expr == definition.operands["orders"].where
+    statement, = plan.statements
+    assert len(statement.params) <= 1000 and len(statement.sql) <= 65536
+    assert "rule_0" not in statement.sql and "2026-01-01" not in statement.sql
+    assert any(p.value == f"rule_{count-1}" for p in statement.params)
+    native = await parity(ex, definition, req)
+    material = native.replay_material
+    schedule = material["rule_schedules"]["orders"][scope]
+    assert len(schedule["slices"]) == 2 * count + 1
+    assert schedule.get("lowered_mode", "single_predicate") == (
+        "piecewise_slices" if count == 64 else "single_predicate")
+    if node.rule_schedule:
+        assert digest(node.rule_schedule.wire()) == digest(schedule)
+    assert material["rule_schedule_digests"]["orders"] == {scope: digest(schedule)}
+    assert native.assurance.fact_proofs["orders"].rule_schedule_digests == {scope: digest(schedule)}
+    gaps, all_days = count + 1, 2 * count + 1
+    gross, support = (80, 3) if restrict else (100, 4)
+    expected = (gross - 40) * gaps + 10 * count
+    baseline = gross * gaps + 50 * count if scope == "population" else gross * all_days
+    assert native.parent_operands == {"orders": str(expected), "gross": str(baseline)}
+    assert native.parent_total == str(expected + baseline)
+    assert material["parent_support"]["orders"] == (
+        support * gaps + 2 * count if scope == "population" else support * all_days)
+
+    # Supply the same term through an SCD-2 edge instead. Only the schedule
+    # references channel, so omitting any slice terms loses the lookup.
+    data = definition.wire()
+    del data["binding"]["facts"]["orders"]["term_columns"]["channel"]
+    data["binding"]["relations"]["history"] = dict(
+        edge_id="history", role="channel", from_fact="orders", join_keys=[("k", "k")],
+        to_source_id="sales", to_table=db.tables["returns"], temporal_mode="scd2_interval",
+        valid_from_col="start_d", valid_to_col="end_d", exposed_terms={"channel": "channel"})
+    temporal = DefinitionGraph.model_validate(data)
+    hybrid = await parity(ex, temporal, req, engine="hybrid_streaming")
+    assert hybrid.parent_total == native.parent_total and hybrid.parent_operands == native.parent_operands
+    assert hybrid.full_partitions == native.full_partitions
+    if node.rule_schedule:
+        node.rule_schedule.slices[1].effective_predicate = PredicateExpr.model_validate(leaf("channel", "present"))
+        with pytest.raises(Refusal, match="规则计划"):
+            verify_logical_plan(definition, plan.logical)
+        # Reseal the receipt and its inner schedule digests after altering a
+        # slice. Replay must still derive the schedule from the approved graph.
+        schedule["slices"][1]["effective_predicate"] = leaf("channel", "present")
+        proof = native.assurance.fact_proofs["orders"]
+        proof.rule_schedule_digests[scope] = material["rule_schedule_digests"]["orders"][scope] = digest(schedule)
+        material["fact_proofs"]["orders"] = proof.wire()
+        material.pop("proof_digest")
+        material["proof_digest"] = digest([native.plan_id, material, native.assurance.wire()])
+        with pytest.raises(Refusal) as replay:
+            verify_replay_proofs(definition, req, native)
+        assert replay.value.code == "replay_proof"
+
+
+@pytest.mark.parametrize("count,scope,value", [
+    (31, "population", 1), (31, "orders", 1), (39, "population", 1), (39, "orders", 1),
+    (39, "orders", 0), (64, "population", 1), (64, "orders", 1), (64, "caller", 1),
+])
+async def test_boolean_substitution_in_numeric_plan_rejected_before_dispatch(db, count, scope, value, monkeypatch):
+    definition, period = dated_rule_graph(db, count, "population" if scope == "caller" else scope)
+    literal = PredicateExpr.model_validate(leaf("amount", "eq", value))
+    if count < 64:
+        for i, layer in enumerate(definition.rule_layers):
+            layer.predicate = PredicateExpr.model_validate(leaf("amount", "eq", i))
+    elif scope == "population":
+        definition.facts["orders"].population = literal
+    elif scope == "orders":
+        definition.operands["orders"].where = literal
+    req = request(period=period, scope_filters=literal if scope == "caller" else leaf("region", "ne", "C"))
+    ex = await db.executor()
+    monkeypatch.setattr("app.data.tally_readonly.batch", lambda *_: pytest.fail("opened connection"))
+    for exact in (False, True):
+        plan = ex.preview(definition, req, force_reference_engine=exact).model_copy(deep=True)
+        path, = branches(plan.logical)
+        node = path.population if scope != "orders" else path.aggregate.accumulators[0]
+        assert bool(node.rule_schedule) == (count == 64)
+        expr = node.filter_expr if scope == "orders" else node.predicate
+        # Mutate the plan copy only. The authoritative graph must retain its
+        # integer literal even when the planner reused a fixed predicate.
+        atom, = [a for a in expr.leaves() if a.term_id == "amount" and a.values == [value]]
+        atom.values[0] = bool(value)
+        changed = PhysicalPlan.model_validate_json(json.dumps(plan.wire()))
+        with pytest.raises(Refusal) as verification:
+            verify_logical_plan(definition, changed.logical)
+        assert verification.value.code == "invalid_plan"
+        with pytest.raises(Refusal) as compilation:
+            compile_physical_plan(definition, changed.logical, dialect=db.dialect, source_pins=ex.source_pins,
+                                  actor_domain=ex.actor_domain, force_reference_engine=exact)
+        assert compilation.value.code == "invalid_plan"
+        with pytest.raises(Refusal) as execution:
+            await ex.execute(definition, changed)
+        assert execution.value.code == "invalid_plan"
+
+
+@pytest.mark.parametrize("count", [39, 64])
+def test_separate_schedule_recovers_only_caller_and_preserves_filter_budget(count):
+    db = SimpleNamespace(tables={"orders": "orders", "orders_n": "orders_n"})
+    definition, period = dated_rule_graph(db, count, "population")
+    fixed = PredicateExpr(op="all", children=[leaf("amount", "gt", 0), leaf("amount", "lt", 40)])
+    for owner in (definition.facts["orders"], definition.evaluation_scope):
+        owner.population = fixed
+        for caller in (None, leaf("amount", "ne", 20), fixed):
+            req = request(period=period, scope_filters=caller)
+            logical = build_logical_plan(definition, req)
+            path, = branches(logical)
+            assert path.population.rule_schedule is not None
+            restored = LogicalPlan.model_validate_json(json.dumps(logical.wire()))
+            assert verify_logical_plan(definition, restored).scope_filters == req.scope_filters
+        owner.population = None
+
+    # Two valid 65-node filters cannot share the fixed predicate slot.
+    large = PredicateExpr(op="all", children=[leaf("amount", "ne", i) for i in range(64)])
+    definition.facts["orders"].population = large
+    with pytest.raises(Refusal) as err:
+        build_logical_plan(definition, request(period=period, scope_filters=large))
+    assert err.value.code == "predicate_budget"
+
+
+@pytest.mark.parametrize("scope,logical_digest,plan_id", [
+    ("population", "53ee1e43ddf127e483c12f63d862568d57db7802b897c675b09d498b6b4fafa4",
+     "c87d402f07ed75e3bccc1859eda95b02c4fe8660d6a446a843fa86dea4af26a1"),
+    ("orders", "87ead4ca8d098b36b63defe0060f64f3b4917143d12baf3913010a141876d89b",
+     "d6b358d8b2a738b232a2d09ef74bdc749b52315d0476b654f6c85b3640317b7a"),
+])
+def test_128_node_inline_plan_keeps_existing_fingerprints(scope, logical_digest, plan_id):
+    # Captured on 6c8331b5 with one 126-node schedule, a leaf and the enclosing AND.
+    db = SimpleNamespace(tables={"orders": "orders", "orders_n": "orders_n"})
+    definition, period = dated_rule_graph(db, 39, scope)
+    logical = build_logical_plan(definition, request(period=period, scope_filters=leaf("amount", "ne", 20)))
+    assert digest(logical.wire()) == logical_digest
+    physical = compile_physical_plan(definition, logical, dialect="sqlite", source_pins={"sales": "pin"},
+                                     actor_domain="finance")
+    assert physical.plan_id == plan_id
+
+
+@pytest.mark.parametrize("count,scope", [(31, "population"), (64, "orders")])
+async def test_large_rule_schedule_on_native_business_clock(db, count, scope):
+    definition, period = await dated_rules(db, count, scope)
+    wall, local_cut = {
+        "sqlite": ("DATETIME", "d || ' 06:00:00'"),
+        "postgres": ("TIMESTAMP WITHOUT TIME ZONE", "d + INTERVAL '6 hours'"),
+        "mysql": ("DATETIME(6)", "DATE_ADD(d, INTERVAL 6 HOUR)"),
+    }[db.dialect]
+    await db.execute("ALTER TABLE {orders} ADD COLUMN occurred " + wall,
+                     "UPDATE {orders} SET occurred = " + local_cut)
+    data = definition.wire()
+    binding = data["binding"]["facts"]["orders"]
+    binding["term_columns"]["day"] = binding["day_column"] = "occurred"
+    binding["day_kind"] = "local_time"
+    if count == 64:
+        # A two-day exclusion tests the half-open range path and NOT UNKNOWN.
+        # The row with a NULL channel and amount 30 qualifies on both days.
+        first = data["rule_layers"][0]
+        first["effective"]["start"] = period.start.isoformat()
+        first.update(effect="exclude", predicate={"op": "not", "children": [first["predicate"]]})
+    definition = DefinitionGraph.model_validate(data)
+    result = await parity(await db.executor(), definition, request(period=period))
+    expected = 60 * (count + 1) + 10 * count
+    if count == 64:
+        expected += 2 * 40 - (60 + 10)
+    assert result.parent_operands["orders"] == str(expected)
+
+
+@pytest.mark.parametrize("width", [16, 32])
+async def test_oversized_rule_literals_stream_without_relaxing_sql_limits(db, width):
+    definition, period = await dated_rules(db, 64, "orders")
+    # Each predicate is still one legal leaf. Together they exceed the bind
+    # budget, and the larger case also exceeds the statement length budget.
+    for i, layer in enumerate(definition.rule_layers):
+        choices = [f"rule_{i}", *(f"unused_{i}_{j}" for j in range(width - 1))]
+        layer.predicate = PredicateExpr.model_validate(leaf("channel", "in", *choices))
+    ex = await db.executor()
+    req = request(period=period)
+    plan = ex.preview(definition, req)
+    assert "rule schedule" in plan.decision.fallback_reason
+    assert all(len(s.params) <= 1000 and len(s.sql) <= 65536 for s in plan.statements)
+    result = await parity(ex, definition, req, engine="hybrid_streaming")
+    assert result.parent_operands == {"orders": str(65 * 60 + 64 * 10), "gross": str(129 * 100)}
+
+
 class MidPeriodCompiler:
     """Protocol fixture for two independent require layers, one per scope."""
 
@@ -624,6 +873,27 @@ def rules_graph(db):
     data["formulas"]["sum_both"] = {"node_id": "sum_both", "label": "sum", "op": "add", "inputs": ["orders", "gross"]}
     data["output"] = "sum_both"
     return DefinitionGraph.model_validate(data)
+
+
+def test_legacy_logical_digests_and_invalid_slice_from_custom_compiler():
+    db = SimpleNamespace(tables={"orders": "orders", "orders_n": "orders_n"})
+    req = request(scope_filters=leaf("region", "ne", "C"))
+    # Sealed logical fingerprints from 584f7156, before piecewise execution.
+    assert digest(build_logical_plan(graph(db), req).wire()) == (
+        "5556dcf80b3f2af768df5fa5630a6ec21dbcd4f887e17c07d19fea57e4004cf1")
+    definition = rules_graph(db)
+    assert digest(build_logical_plan(definition, req).wire()) == (
+        "a9905da888902d1bb7c8a84761fcf55f2bc819fe06820f3ab3e251297c5f0744")
+
+    class InvalidSlice(MidPeriodCompiler):
+        def compile_schedule(self, *args, **kwargs):
+            schedule = super().compile_schedule(*args, **kwargs)
+            schedule.slices[-1].effective_predicate = PredicateExpr.model_validate(leaf("channel", "eq", 1))
+            return schedule
+
+    with pytest.raises(Refusal) as error:
+        build_logical_plan(definition, req, rule_compiler=InvalidSlice())
+    assert error.value.code == "predicate_type"
 
 
 async def test_rule_schedule_lowering_replays_caller_scope_and_both_accumulators(db):

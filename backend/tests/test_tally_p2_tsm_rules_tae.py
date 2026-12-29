@@ -11,6 +11,7 @@ from app.tally.contracts import AnalysisOptions, Period, Refusal, digest, number
 from app.tally.tae.analysis import EDITION_V2, EDITION_V2_2, METHODS, analyze_v2, analyze_v2_2
 from app.tally.tae.requirements import execution_endpoint, execution_parent
 from app.tally.tae.version import DefaultBiTemporalRestater, restate_bitemporal
+from app.tally.tse.executor_v2 import _filter
 from app.tally.tse.request import predicate_v2
 from app.tally.tse.rollup import align_v2, display_v2
 from app.tally.tsm import predicates
@@ -256,6 +257,101 @@ def test_129_half_open_slices_roundtrip_and_overflow():
     with pytest.raises(Refusal) as exc:
         compile_schedule(graph, period, fact_id="orders")
     assert exc.value.code == "rule_schedule_overflow"
+
+
+def _dated_layer(index, expr, **options):
+    start = JAN.start + timedelta(days=2 * index + 1)
+    return rule(f"r{index}", expr, effective=Period(start=start, end=start + timedelta(days=1)), **options)
+
+
+def _size(expr):
+    return 1 + sum(_size(child) for child in expr.children)
+
+
+@pytest.mark.parametrize("scope", ["population", "amt"])
+@pytest.mark.parametrize("count", [31, 39, 40, 64])
+def test_distinct_one_day_decisions_keep_every_gap_and_null(scope, count):
+    period = Period(start=JAN.start, end=JAN.start + timedelta(days=2 * count + 1))
+    labels = [f"paid_{i}" for i in range(count)]
+    graph = graph_for(*(_dated_layer(i, leaf("status", "eq", label), target_scope=scope)
+                        for i, label in enumerate(labels)))
+    schedule = compile_schedule(graph, period, fact_id="orders", target_scope=scope)
+    assert len(schedule.slices) == 2 * count + 1
+    assert verify_schedule(graph, CompiledRuleSchedule.model_validate(schedule.wire())) == schedule
+    if count <= 39:
+        assert schedule.lowered_mode == "single_predicate" and "lowered_mode" not in schedule.wire()
+        assert _size(schedule.lowered_predicate) <= 128
+        assert sum(a.term_id == "biz_day" and a.op == "eq" for a in schedule.lowered_predicate.leaves()) == count
+        domains = {"biz_day": predicates.domain("DATE"), "status": predicates.domain("TEXT")}
+        matches = predicates.condition_expr(schedule.lowered_predicate, domains).truth
+    else:
+        assert schedule.wire()["lowered_mode"] == "piecewise_slices" and schedule.lowered_predicate is None
+        matches = _filter(None, schedule, graph.glossary)
+        for field, value in (("effective_predicate", PAID), ("active_layer_ids", ["wrong"])):
+            changed = schedule.model_copy(deep=True)
+            setattr(changed.slices[1], field, value)
+            with pytest.raises(Refusal, match="规则计划"):
+                verify_schedule(graph, changed)
+        with pytest.raises(Refusal, match="规则计划"):
+            verify_schedule(graph, schedule.model_copy(update={"mdd_proof_digest": "a" * 64}))
+    for offset, status in product([None, *range(-1, period.days + 1)], [None, "other", *labels]):
+        day = (period.start + timedelta(days=offset)).isoformat() if offset is not None else None
+        expected = offset is not None and 0 <= offset < period.days and (
+            offset % 2 == 0 or status == labels[offset // 2])
+        assert matches(dict(biz_day=day, status=status)) is expected
+    if count == 64:
+        graph.rule_layers.append(_dated_layer(64, PAID, target_scope=scope))
+        with pytest.raises(Refusal) as exc:
+            compile_schedule(graph, Period(start=period.start, end=period.end + timedelta(days=2)),
+                             fact_id="orders", target_scope=scope)
+        assert exc.value.code == "rule_schedule_overflow"
+
+
+@pytest.mark.parametrize("effect", ["require", "exclude"])
+def test_compaction_preserves_three_valued_comparisons_and_negation(effect):
+    import operator
+
+    tests = {"eq": operator.eq, "ne": operator.ne, "in": operator.eq, "not_in": operator.ne,
+             "lt": operator.lt, "gt": operator.gt, "le": operator.le, "ge": operator.ge}
+    layers, evaluations = [], []
+    for i in range(39):
+        op = tuple(tests)[i % len(tests)]
+        expr = leaf("amount", op, i)
+        negate = i % 3 == 1
+        if negate:
+            expr = PredicateExpr(op="not", children=[expr])
+        if i < 2:
+            expr = leaf("amount", "is_null" if i == 0 else "present")
+        layers.append(_dated_layer(i, expr, effect=effect))
+        evaluations.append((tests[op], negate))
+    graph = graph_for(*layers)
+    period = Period(start=JAN.start, end=JAN.start + timedelta(days=79))
+    schedule = compile_schedule(graph, period, fact_id="orders")
+    assert schedule.lowered_mode == "single_predicate" and _size(schedule.lowered_predicate) <= 128
+    tree = predicates.condition_expr(schedule.lowered_predicate, {
+        "biz_day": predicates.domain("DATE"), "amount": predicates.domain("DECIMAL")})
+    for i, amount in product(range(39), [None, *range(-1, 41)]):
+        compare, negate = evaluations[i]
+        # NOT UNKNOWN stays UNKNOWN. Exclude rejects only a positive TRUE.
+        positive = amount is not None and (compare(amount, i) != negate)
+        if i < 2:
+            positive = (amount is None) == (i == 0)
+        day = layers[i].effective.start
+        assert tree.truth(dict(biz_day=day.isoformat(), amount=amount)) is (positive != (effect == "exclude"))
+        assert tree.truth(dict(biz_day=(day - timedelta(days=1)).isoformat(), amount=amount)) is True
+        assert tree.truth(dict(biz_day=None, amount=amount)) is False
+
+
+@pytest.mark.parametrize("slices", [1, 2])
+def test_reject_forged_piecewise_mode_on_small_schedule(slices):
+    effective = JAN if slices == 1 else Period(start=MID.start, end=JAN.end)
+    graph = graph_for(rule("paid", PAID, effective=effective))
+    schedule = compile_schedule(graph, JAN, fact_id="orders")
+    assert len(schedule.slices) == slices and schedule.lowered_mode == "single_predicate"
+    forged = schedule.model_copy(update={"lowered_predicate": None, "lowered_mode": "piecewise_slices"})
+    with pytest.raises(Refusal) as error:
+        verify_schedule(graph, forged)
+    assert error.value.code == "rule_schedule_mismatch"
 
 
 def test_identity_and_public_glossary_preserve_role_and_rule_semantics_only():

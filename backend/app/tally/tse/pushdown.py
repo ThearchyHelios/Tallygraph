@@ -17,13 +17,18 @@ from ..v2_contracts import (
 )
 from .calendar import cut, instant_key, native_boundary
 from .facts import UNKNOWN_MEMBER
-from .planner_v2 import Branch, branches, validate_grain, verified_dispatch
+from .planner_v2 import Branch, branches, filter_terms, validate_grain, verified_dispatch
 from .planning import v2_source_requirements
 from .projection import boolean_encoding, fixed_width_text, integer_type, storage
 
 Dialect = Literal["sqlite", "postgres", "mysql", "oracle"]
 _TABLE = TypeAdapter(Table)
 _COMPARE = {"eq": sql.EQ, "ne": sql.NEQ, "gt": sql.GT, "ge": sql.GTE, "lt": sql.LT, "le": sql.LTE}
+_SQL_LIMIT = 65536
+
+
+class _ScheduleBudget(Exception):
+    """The schedule fits the IR but needs local evaluation for this statement."""
 
 
 def split_table(table: str) -> tuple[str | None, str]:
@@ -71,14 +76,19 @@ class SQL:
         # SQLAlchemy owns final driver placeholder rendering (including asyncpg's $n).
         return sql.Var(this=":" + self._params[key].name)
 
-    def statement(self, query, source_id, nodes):
-        rendered = check(query.sql(dialect=self.dialect), readonly=True, dialect=self.dialect)
+    def statement(self, query, source_id, nodes, *, scheduled=False):
+        rendered = query.sql(dialect=self.dialect)
+        if scheduled and len(rendered) > _SQL_LIMIT:
+            raise _ScheduleBudget
+        rendered = check(rendered, readonly=True, dialect=self.dialect)
         trees = parse(rendered, read=self.dialect)
         require(len(trees) == 1 and isinstance(trees[0], sql.Select) and not trees[0].find(sql.Literal),
                 "unsafe_sql", "读取计划必须是单个无内联值的查询。")
         names = {p.name for p in trees[0].find_all(sql.Placeholder)}
         params = [p for p in self._params.values() if p.name in names]
         require(len(params) == len(names), "parameter_mismatch", "SQL 参数未经编译。")
+        if scheduled and len(params) > 1000:
+            raise _ScheduleBudget
         signature = digest([source_id, self.dialect, nodes, rendered, [p.wire() for p in params]])
         return CompiledStatement(source_id=source_id, dialect=self.dialect, sql=rendered, params=params,
                                  statement_digest=signature, node_ids=nodes)
@@ -471,10 +481,26 @@ class FactSQL(SQL):
                 query = query.join(self.table(edge.to_table, alias), on=condition, join_type="LEFT")
         return query.where(*where) if where else query
 
+    def filter_gate(self, predicate, schedule):
+        gate = self.predicate(predicate) if predicate else None
+        if schedule is None:
+            return gate
+        day = self.term(schedule.day_term)
+        case = sql.case()
+        for item in schedule.slices:
+            period, expr = item.period, item.effective_predicate
+            inside = (day.eq(self.bind(period.start.isoformat(), "date")) if period.days == 1
+                      else self.window(day, period))
+            case = case.when(inside, self.predicate(expr) if expr else self.bind(True), copy=False)
+        # Only the complete gate is tested for TRUE, never an inner NOT operand.
+        selected = sql.and_(negate(day.is_(sql.Null())), self.window(day, schedule.period),
+                            case.else_(self.bind(False), copy=False))
+        return sql.and_(gate, selected) if gate is not None else selected
+
     def accumulator(self, spec):
         """Return value, qualified support, non-null support and invalid-domain count."""
         op = self.graph.operands[spec.operand_id]
-        gate = self.predicate(spec.filter_expr) if spec.filter_expr else None
+        gate = self.filter_gate(spec.filter_expr, spec.rule_schedule)
         one, zero = self.bind(1), self.bind(0)
         qualified = sql.Count(this=choose(gate, one)) if gate is not None else sql.Count(this=sql.Star())
         if spec.op == "count" and not spec.measure_term:
@@ -501,10 +527,28 @@ class FactSQL(SQL):
         return [result, qualified, valid, bad]
 
     def aggregate_query(self):
-        node = self.branch.aggregate
         query = self.source(joins=True)
+        # Native timestamp calendars have a CASE per day. Repeating that CASE
+        # for each rule boundary is quadratic. Project it once, without changing
+        # any existing statement that already fits the contract.
+        if self.graph.rule_layers and isinstance(self.fields[self.fact.day_term], sql.Case):
+            branch = self.branch
+            if not any(n and n.rule_schedule for n in (branch.population, *branch.aggregate.accumulators)):
+                original = self._aggregate(query)
+                if len(original.sql(dialect=self.dialect)) <= _SQL_LIMIT:
+                    return original
+            outer = copy(self)
+            aliases = {t: f"v{i}" for i, t in enumerate(self.detail_terms())}
+            inner = query.select(*(self.fields[t].as_(alias, quoted=True) for t, alias in aliases.items()))
+            outer.fields = {t: self.col(alias) for t, alias in aliases.items()}
+            return outer._aggregate(sql.select().from_(inner.subquery(sql.to_identifier("f", quoted=True))))
+        return self._aggregate(query)
+
+    def _aggregate(self, query):
+        node = self.branch.aggregate
         if self.branch.population:
-            query = query.where(self.true_only(self.predicate(self.branch.population.predicate)))
+            population = self.branch.population
+            query = query.where(self.true_only(self.filter_gate(population.predicate, population.rule_schedule)))
         keys = []
         if node.group_terms:
             # Portable GROUPING SETS ((), (groups)). CROSS JOIN after the fact keeps
@@ -528,13 +572,12 @@ class FactSQL(SQL):
     def detail_terms(self, *, include_groups=True):
         node = self.branch.aggregate
         terms = set(node.group_terms) if include_groups else set()
-        if self.branch.population:
-            terms.update(self.branch.population.predicate.referenced_terms())
+        if population := self.branch.population:
+            terms.update(filter_terms(population.predicate, population.rule_schedule))
         for op in node.accumulators:
             if op.measure_term:
                 terms.add(op.measure_term)
-            if op.filter_expr:
-                terms.update(op.filter_expr.referenced_terms())
+            terms.update(filter_terms(op.filter_expr, op.rule_schedule))
             if op.op == "latest":
                 terms.add(self.fact.day_term)
         return sorted(terms)
@@ -569,7 +612,8 @@ class FactSQL(SQL):
             nodes = [self.branch.scan.node_id, *(j.node_id for j in self.branch.joins if not j.right_id)]
         else:
             query, nodes = self.aggregate_query(), self.branch.nodes
-        return self.statement(query, self.branch.scan.source_id, nodes)
+        return self.statement(query, self.branch.scan.source_id, nodes,
+                              scheduled=not reference and bool(self.graph.rule_layers))
 
 
 def _streaming_reason(graph, dialect, builders):
@@ -633,15 +677,26 @@ def lower_verified_plan(graph, logical, builders, source_pins, actor_domain, for
     """Seal the actual engine, statement and parameters after any live type refinement."""
     dialect = builders[0].dialect
     reason = "explicit exact reference" if force_reference_engine else _streaming_reason(graph, dialect, builders)
-    statements = []
-    for builder in builders:
-        # Keep assurance parameter allocation independent of the selected engine.
-        compiler = copy(builder)
-        compiler._params = builder._params.copy()
-        statements.append(compiler.compile(reference=bool(reason)))
-        for lookup in builder.branch.lookups:
-            provider = (source_dialects or {}).get(lookup.source_id, dialect)
-            statements.append(builder.lookup_statement(lookup, provider))
+
+    def compile_statements(reference):
+        statements = []
+        for builder in builders:
+            # Keep assurance parameter allocation independent of the selected engine.
+            compiler = copy(builder)
+            compiler._params = builder._params.copy()
+            statements.append(compiler.compile(reference=reference))
+            for lookup in builder.branch.lookups:
+                provider = (source_dialects or {}).get(lookup.source_id, dialect)
+                statements.append(builder.lookup_statement(lookup, provider))
+        return statements
+
+    try:
+        statements = compile_statements(bool(reason))
+    except _ScheduleBudget:
+        # No dispatch yet. All facts must use the same decision, including
+        # branches compiled before a large IN list exhausted the bind budget.
+        reason = "rule schedule exceeds SQL length or parameter budget"
+        statements = compile_statements(True)
     require(len(statements) <= 24, "statement_budget", "事实与关联查询超出语句上限。")
     pushed = [nid for statement in statements for nid in statement.node_ids]
     decision = PushdownDecision(

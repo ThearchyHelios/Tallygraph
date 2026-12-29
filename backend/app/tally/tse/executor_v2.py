@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 from contextlib import AsyncExitStack
 from fractions import Fraction
 from typing import Any, Mapping
@@ -110,6 +111,24 @@ async def _pushed(graph, branch, cursor, dialect):
     return cells
 
 
+def _filter(predicate, schedule, glossary):
+    """Bind each slice once. Normalized business days are canonical ISO dates."""
+    base = predicate_v2(predicate, glossary)
+    if schedule is None:
+        return base
+    starts = [s.period.start.isoformat() for s in schedule.slices]
+    tests = [predicate_v2(s.effective_predicate, glossary) for s in schedule.slices]
+    end = schedule.period.end.isoformat()
+
+    def matches(row):
+        day = row[schedule.day_term]
+        if day is None or not starts[0] <= day < end:
+            return False
+        return base(row) and tests[bisect_right(starts, day) - 1](row)
+
+    return matches
+
+
 async def _reference(graph, builder, cursor, lookups):
     branch = builder.branch
     groups = branch.aggregate.group_terms
@@ -118,9 +137,10 @@ async def _reference(graph, builder, cursor, lookups):
     joined = [(lookup, [(t, col, graph.glossary.terms[t].value_kind)
                         for t, col in sorted(lookup.edge.exposed_terms.items()) if t in needed])
               for lookup in lookups]
-    population = predicate_v2(branch.population.predicate if branch.population else None, graph.glossary)
+    population = _filter(branch.population.predicate if branch.population else None,
+                         branch.population.rule_schedule if branch.population else None, graph.glossary)
     operands = [graph.operands[a.operand_id] for a in branch.aggregate.accumulators]
-    conditions = [(op, predicate_v2(acc.filter_expr, graph.glossary))
+    conditions = [(op, _filter(acc.filter_expr, acc.rule_schedule, graph.glossary))
                   for op, acc in zip(operands, branch.aggregate.accumulators, strict=True)]
     counts, states = {}, {}
 
