@@ -9,12 +9,14 @@ dependencies between occurrences, including inequalities and negations.
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
+from decimal import Decimal
 from functools import cache
+from math import ceil, floor
 from operator import ge, gt, le, lt
 
-from ..contracts import Refusal
-from ..v2_contracts.tsm_ir import BusinessGlossary, PredicateExpr
+from ..contracts import Json, Refusal
+from ..v2_contracts.tsm_ir import BusinessGlossary, NumericPolicy, PredicateExpr
 from . import predicates as p
 from .knowledge import Test
 
@@ -31,7 +33,54 @@ class _Limit(Exception):
     pass
 
 
-def _partition(tests, spec, charge):
+def _numeric_sample(points, rank, places):
+    """Find a finite decimal in a point or open interval, on the ingest grid if bounded."""
+    index = rank // 2
+    for digits in range((places if places is not None else 120) + 1):
+        scale = 10 ** digits
+        if rank % 2:
+            scaled = points[index] * scale
+            if scaled.denominator != 1:
+                continue
+            units = int(scaled)
+        elif index:
+            units = floor(points[index-1] * scale) + 1
+            if index < len(points) and units >= points[index] * scale:
+                continue
+        else:
+            units = ceil(points[0] * scale) - 1 if points else 0
+        return format(Decimal(f"{units}e-{digits}"), "f") if digits else units
+    raise _Limit  # An abstract rational is not necessarily a legal ingest value.
+
+
+def _sample(spec, points, cells, index):
+    """Realize one path of the joint partition, including its explicit NULL branch."""
+    if index == 0:
+        return None
+    rank = cells[index-1]
+    if spec.kind == "number":
+        return _numeric_sample(points, rank, spec.numeric.decimal_scale if spec.numeric else None)
+    if spec.kind == "date":
+        if rank % 2:
+            return points[rank // 2].isoformat()
+        return (points[rank // 2 - 1] + timedelta(days=1) if rank else date.min).isoformat()
+    if rank % 2:
+        return points[rank // 2]
+    if spec.kind == "boolean":
+        return next(v for v in (False, True) if v not in points)
+    members = set(points)
+    return next(x for x in (f"other_{i}" for i in range(len(points)+1)) if x not in members)
+
+
+def _on_grid(points, rank, scale):
+    """Singletons must be representable. Open intervals must contain a grid point."""
+    i = rank // 2
+    if rank % 2:
+        return (points[i] * scale).denominator == 1
+    return i in (0, len(points)) or floor(points[i-1] * scale) + 1 < points[i] * scale
+
+
+def _partition(tests, spec, charge, samples=None):
     """Rows of an atom x cell matrix for one field, with no representative values.
 
     Odd ranks are singleton points, even ranks are the open intervals.
@@ -56,6 +105,12 @@ def _partition(tests, spec, charge):
     else:
         cells.append(0)
     charge(len(tests)*(len(cells)+1))
+    if samples is not None:
+        if spec.kind == "number" and spec.numeric and spec.numeric.mode == "bounded_decimal":
+            # There is no ingest value strictly between two adjacent rounded numbers.
+            scale = 10 ** spec.numeric.decimal_scale
+            cells = [i for i in cells if _on_grid(points, i, scale)]
+        samples.append((spec, points, cells))
     for t, row in zip(tests, literals):
         if t.op in _ORDER:
             compare, bound = _ORDER[t.op], ranks[row[0]]
@@ -69,11 +124,11 @@ def _partition(tests, spec, charge):
         yield [p.compare(t, None, spec), *results]
 
 
-def _signatures(tests, spec, charge):
+def _signatures(tests, spec, charge, samples=None):
     rows = [[] for _ in tests]
     for kind in [spec] if spec else _TYPES:
         try:
-            matrix = list(_partition(tests, kind, charge))
+            matrix = list(_partition(tests, kind, charge, samples))
         except Refusal:
             continue
         for dest, row in zip(rows, matrix):
@@ -87,7 +142,7 @@ def _key(atom):
     return atom["field"], atom["op"], tuple((type(v), v) for v in atom.get("values", ()))
 
 
-def _diagram(expressions, domains, *, omit=(), simplify=False):
+def _diagram(expressions, domains, *, omit=(), simplify=False, adjudicate=None, variables=None):
     """Ordered, reduced, multi-terminal diagram. Bounds fail closed."""
     budget = 500_000
 
@@ -105,8 +160,11 @@ def _diagram(expressions, domains, *, omit=(), simplify=False):
         if isinstance(groups, p.PredicateTree):
             ids = []
             for term in groups.terms:
-                key = term.field, term.op, tuple((type(v), v) for v in term.values)
-                grouped[term.field][key] = term
+                # Aliases share one partition of all their literals, including
+                # the NULL branch. Keep the original terms for witness replay.
+                field = variables.get(term.field, term.field) if variables else term.field
+                key = field, term.op, tuple((type(v), v) for v in term.values)
+                grouped[field][key] = term
                 ids.append(key)
             trees.append((groups.logic, ids))
             continue
@@ -140,9 +198,11 @@ def _diagram(expressions, domains, *, omit=(), simplify=False):
         return unique[key]
 
     leaves = {}
-    for level, name in enumerate(sorted(grouped)):
+    samples = [] if adjudicate is not None else None
+    names = sorted(grouped)
+    for level, name in enumerate(names):
         column = grouped[name]
-        rows = _signatures(list(column.values()), domains.get(name), charge)
+        rows = _signatures(list(column.values()), domains.get(name), charge, samples)
         for key, row in zip(column, rows):
             leaves[key] = make(level, tuple(_TERMINALS.index(v) for v in row))
 
@@ -191,6 +251,51 @@ def _diagram(expressions, domains, *, omit=(), simplify=False):
             return frozenset([(a, b)])
         _, edges = branches(a, b)
         return frozenset().union(*(differences(i, j) for i, j in edges))
+
+    if adjudicate is not None:
+        # Compare the two decisions *only* where both layers govern. IS TRUE
+        # totalizes a whole expression, including nested negations, before
+        # applying an exclusion or subtracting an overriding child domain.
+        @cache
+        def is_true(node):
+            if node < 3:
+                return 2 if node == 2 else 0
+            level, edges = nodes[node]
+            charge(len(edges))
+            return make(level, tuple(is_true(i) for i in edges))
+
+        invert_left, invert_right, required_count = adjudicate
+        a, b, *guards = [is_true(compile_node(*tree)) for tree in trees]
+        domain = 2
+        for guard in guards[:required_count]:
+            domain = apply("all", domain, guard)
+        for i in range(required_count, len(guards), 2):
+            domain = apply("all", domain, negate(apply("all", guards[i], guards[i+1])))
+        a = apply("all", domain, negate(a) if invert_left else a)
+        b = apply("all", domain, negate(b) if invert_right else b)
+        pairs = differences(a, b)
+        if not pairs:
+            return "equal", None
+        path = {}
+        while a >= 3 or b >= 3:
+            level, edges = branches(a, b)
+            # Prefer a concrete non-null member when both routes work.
+            choices = list(edges)
+            for index in [*range(1, len(choices)), 0]:
+                i, j = choices[index]
+                if differences(i, j):
+                    path[level], a, b = index, i, j
+                    break
+        row = {name: _sample(*samples[level], path.get(level, 0)) for level, name in enumerate(names)}
+        if variables:
+            row.update({name: row[field] for name, field in variables.items()})
+        # Re-evaluate before calling the path a counterexample. In particular,
+        # numeric literals can describe a larger domain than legal input rows.
+        x, y, *tests = [tree.truth(row) is True for tree in expressions]
+        if (not all(tests[:required_count]) or (x != invert_left) == (y != invert_right)
+                or any(tests[i] and tests[i+1] for i in range(required_count, len(tests), 2))):
+            raise _Limit
+        return _relation(pairs), row
 
     if simplify:
         # Try dropping occurrences, not all copies of a repeated atom. Reprove
@@ -252,14 +357,38 @@ def _relation(pairs):
     return "unknown"  # TRUE sets agree but FALSE/UNKNOWN differ
 
 
-def _formal(expressions, glossary, *, simplify=False):
+def _formal(expressions, glossary, *, simplify=False, adjudicate=None, numeric=None, aliases=()):
     # The glossary defines logical types. A codebook is a set of labels, never
     # an assertion that all other values are impossible.
     kinds = {"number": "DECIMAL", "date": "DATE", "boolean": "BOOLEAN"}
-    domains = {key: p.domain(kinds.get(term.value_kind, "TEXT"), term.value_kind)
-               for key, term in glossary.terms.items()}
+    needed = {k for expr in expressions if expr for k in expr.referenced_terms()}
+    variables = {}
+    for group in aliases:
+        if needed.isdisjoint(group):
+            continue
+        if (any(k not in glossary.terms for k in group)
+                or len({glossary.terms[k].value_kind for k in group}) != 1):
+            return "unknown", {}  # No proved lossless conversion between these aliases.
+        needed.update(group)
+        variables.update(dict.fromkeys(group, group[0]))
+    domains = {key: p.domain(kinds.get(term.value_kind, "TEXT"), term.value_kind, numeric=numeric)
+               for key, term in glossary.terms.items() if key in needed}
     trees = tuple(p.condition_expr(expr, domains) for expr in expressions)
-    return _diagram(trees, domains, simplify=simplify)
+    return _diagram(trees, domains, simplify=simplify, adjudicate=adjudicate, variables=variables)
+
+
+def rule_relation(left: PredicateExpr, right: PredicateExpr, glossary: BusinessGlossary, *,
+                  exclude_left: bool, exclude_right: bool, numeric: NumericPolicy,
+                  required: list[PredicateExpr | None],
+                  overrides: list[tuple[PredicateExpr | None, PredicateExpr | None]],
+                  aliases: tuple[tuple[str, ...], ...] = ()) -> tuple[str, Json | None]:
+    """Compare TRUE-only pass sets subject to applicability and explicit override guards."""
+    expressions = (left, right, *required, *(expr for pair in overrides for expr in pair))
+    try:
+        return _formal(expressions, glossary, numeric=numeric, aliases=aliases,
+                       adjudicate=(exclude_left, exclude_right, len(required)))
+    except (Refusal, ValueError, TypeError, KeyError, RecursionError, _Limit):
+        return "unknown", {} if aliases else None
 
 
 def relation_expr(left: PredicateExpr | None, right: PredicateExpr | None, glossary: BusinessGlossary) -> str:

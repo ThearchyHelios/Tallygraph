@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from fractions import Fraction
 
-from ..contracts import Json, Period, digest, exact, number, require
+from ..contracts import Json, Period, Refusal, digest, exact, number, require
 from ..tsm.capabilities import restriction
-from ..tsm.evaluation import Model, delta_scale, delta_unit
+from ..tsm.evaluation import Model, delta_scale, delta_unit, dimensions
 from ..tsm.identity import executable_identity, version_domain
-from ..v2_contracts import DefinitionGraph, ExecutionRequestV2, ExecutionResultV2, ReleaseWrapperV2
-from .requirements import execution_parent
+from ..v2_contracts import (
+    BiTemporalAttributionResult, BiTemporalEvidence, DefinitionGraph, ExecutionRequestV2,
+    ExecutionResultV2, ReleaseWrapperV2,
+)
+from ..v2_contracts.tsm_ir import _validate_literal_domain
+from .requirements import _required_sources, execution_parent
 
 _AXES = {"restate": ("10", "11"), "ordered": ("00", "01", "11"),
          "symmetric": ("00", "01", "10", "11")}
@@ -122,3 +128,157 @@ def allocate_v2(before: ReleaseWrapperV2, after: ReleaseWrapperV2,
     if daily_rate:
         result["unit"] += "/天"
     return result
+
+
+_BITEMPORAL = {"ordered_data_first": ("00", "01", "11"), "ordered_rule_first": ("00", "10", "11"),
+               "symmetric": ("00", "01", "10", "11")}
+
+
+def _cell_request(evidence: BiTemporalEvidence, release: ReleaseWrapperV2, instant: datetime,
+                  material: Json) -> ExecutionRequestV2:
+    """A single-period replay may use a fresh target or the saved reference side."""
+    graph = release.definition
+    require(material.get("side") in ("target", "reference") and material.get("purpose") == "restate",
+            "not_approved", "重述仅接受获准的正式执行端点。")
+    try:
+        request = ExecutionRequestV2(release_id=release.release_id, purpose="restate", period=evidence.period,
+                                     reference_period=evidence.period if material["side"] == "reference" else None,
+                                     groups=material["groups"], scope_filters=material["scope_filters"], as_of=instant)
+        require(len(set(request.groups)) == len(request.groups) and set(request.groups) <= dimensions(graph),
+                "different_scope", "重述维度与口径不符。")
+        selected = set(request.groups)
+        if request.scope_filters:
+            for leaf in request.scope_filters.leaves():
+                _validate_literal_domain(leaf, graph.glossary.terms[leaf.term_id])
+                selected.add(leaf.term_id)
+        for fid in graph.facts:
+            available = set(graph.binding.facts[fid].term_columns)
+            for rel in graph.binding.relations.values():
+                if rel.from_fact == fid:
+                    available.update(rel.exposed_terms)
+            require(selected <= available, "different_scope", "重述维度或限定条件未绑定至该事实。")
+    except (ValueError, KeyError, TypeError):
+        raise Refusal("different_scope", "重述缺少有效的维度或限定条件。") from None
+    return request
+
+
+def restate_bitemporal(evidence: BiTemporalEvidence) -> BiTemporalAttributionResult:
+    """Recheck each sealed observation, even for a duplicate or an unused fourth cell.
+
+    The first index selects the rule. The second selects an input snapshot and
+    UTC knowledge instant. Neither an endpoint label nor a plan ID defines an axis.
+    """
+    releases = evidence.original_release, evidence.current_release
+    before, after = (r.definition for r in releases)
+    instants = evidence.as_of_before, evidence.as_of_after
+    mode = evidence.mode
+    require(mode in _BITEMPORAL and all(t.utcoffset() is not None for t in instants)
+            and instants[0].astimezone(UTC) <= instants[1].astimezone(UTC),
+            "version_material", "双时间重述需要已登记的方法及有序且带时区的知识时点。")
+    require(all(g.policy.compare != "relative" for g in (before, after)),
+            "version_quantity", "双时间重述仅支持绝对量或百分点。")
+    require(all(not g.scalar_only and "restate" in g.binding.uses and not restriction(g, "C10")
+                for g in (before, after)), "not_approved", "两套口径均须具备跨版求值授权。")
+    require((releases[0].release_id != releases[1].release_id or releases[0] == releases[1])
+            and (releases[0].fingerprint != releases[1].fingerprint or before == after),
+            "release_mismatch", "同一发布身份或指纹不能指向不同口径。")
+    gaps = []
+    comparable = version_domain(before) == version_domain(after) and delta_unit(before) == delta_unit(after)
+    if not comparable:
+        gaps.append("no_common_domain（指标、粒度、单位、日历或精度不可比）")
+    for i, graph in enumerate((before, after)):
+        if any(not graph.binding.facts[fid].known_at_column for fid in graph.facts):
+            gaps.append(f"unsupported_as_of（口径 {i} 缺少事实知识时点列）")
+
+    # Identical arithmetic in two incompatible business domains does not
+    # authorize a cross-domain equality claim. Duplicate cells within each
+    # sealed graph must still agree even if attribution is unavailable.
+    rules = [executable_identity(g) if comparable else digest(g.wire()) for g in (before, after)]
+    sources = [_required_sources(g) for g in (before, after)]
+    values, coordinates, observations, pins_at = {}, {}, {}, {}
+    shared = None
+    for key in ("00", "01", "10", "11"):
+        cell = getattr(evidence, "cell_" + key, None)
+        if cell is None:
+            if key in _BITEMPORAL[mode]:
+                gaps.append(f"missing_history（缺少 cell_{key}）")
+            continue
+        rule, side = map(int, key)
+        release, instant = releases[rule], instants[side]
+        material = cell.replay_material
+        request = _cell_request(evidence, release, instant, material)
+        utc = instant.astimezone(UTC).isoformat()
+        pins = material.get("source_pins")
+        require(isinstance(pins, dict) and sources[rule].keys() <= pins.keys()
+                and all(sources[side].get(sid) in (None, pin) for sid, pin in pins.items()),
+                "different_scope", "重述端点未固定执行规则所需的全部来源或输入快照不一致。")
+        # Serialized evidence can carry the common vector for both rules.
+        # A per-rule vector must independently cover its own sources. Never
+        # borrow a missing pin from another cell at the same instant.
+        seen = pins_at.setdefault(utc, {})
+        for sid, pin in pins.items():
+            require(seen.setdefault(sid, pin) == pin,
+                    "different_scope", "同一知识时点的来源快照不一致。")
+        peer = releases[1 - rule].definition if pins.keys() - sources[rule].keys() else None
+        # Validate all coordinates before interpreting absence of history. An
+        # invalid seal in another cell must still refuse the entire request.
+        try:
+            parent = execution_parent(release.definition, cell, release=release, request=request, inputs=peer)
+        except Refusal as exc:
+            if exc.code in ("no_value", "unsupported_as_of") or (
+                    exc.code == "insufficient_assurance" and cell.assurance.achieved_level == "L1"):
+                gaps.append(f"cell_{key} {exc.code}（{cell.assurance.achieved_level}）")
+                parent = None
+            else:
+                raise
+        scope = digest([material["actor_domain"], material["groups"], material["scope_filters"]])
+        if shared is None:
+            shared = scope
+            selected = set(request.groups)
+            if request.scope_filters:
+                selected.update(request.scope_filters.referenced_terms())
+            for term_id in sorted(selected):
+                terms = [g.glossary.terms.get(term_id) for g in (before, after)]
+                if not all(terms) or len({(t.kind, t.value_kind, t.unit) for t in terms}) != 1:
+                    gaps.append("no_common_domain（维度或限定词条含义已变更）")
+                    break
+        require(scope == shared, "different_scope", "重述各端点的授权、维度或筛选不一致。")
+        if parent is None:
+            continue
+        observed = _observation(cell)
+        require(observations.setdefault((rules[rule], utc), observed) == observed,
+                "inconsistent_observation", "相同执行口径和知识时点下的基础量或支持度不同。")
+        values[key] = number(parent["value"])
+        coordinates[key] = {"plan_id": cell.plan_id, "release_id": release.release_id,
+                            "release_fingerprint": release.fingerprint, "graph_fingerprint": material["graph_fingerprint"],
+                            "observation": observed, "assurance": cell.assurance.achieved_level}
+    # Both rules identify the same input axis even when they read different
+    # dimensions. Seal the union only after checking every individual vector.
+    for key, coordinate in coordinates.items():
+        utc = instants[int(key[1])].astimezone(UTC).isoformat()
+        coordinate["input"] = digest([shared, evidence.period.wire(), utc, digest(pins_at[utc])])
+    common = dict(method=f"bitemporal.{mode}/1", period=evidence.period, as_of_before=instants[0],
+                  as_of_after=instants[1], coordinates=coordinates)
+    if gaps:
+        return BiTemporalAttributionResult(**common, status="insufficient_evidence", uncertain_items=gaps)
+
+    daily = after.policy.unequal_months == "daily_rate"
+    unit = delta_unit(after) + ("/天" if daily else "")
+    require(len(unit) <= 40, "invalid_unit", "重述计量单位（含日均后缀）超过 40 个字符。")
+    scale = Fraction(delta_scale(after), evidence.period.days if daily else 1)
+    v = {key: value * scale for key, value in values.items()}
+    delta = v["11"] - v["00"]
+    if mode == "ordered_data_first":
+        data = v["01"] - v["00"]
+    elif mode == "ordered_rule_first":
+        data = v["11"] - v["10"]
+    else:
+        data = ((v["01"] - v["00"]) + (v["11"] - v["10"])) / 2
+    return BiTemporalAttributionResult(
+        **common, unit=unit,
+        original_reported=exact(v["00"]), current_restated=exact(v["11"]), total_delta=exact(delta),
+        data_revision_delta=exact(data), qualification_and_rule_delta=exact(delta - data))
+
+
+class DefaultBiTemporalRestater:
+    restate_bitemporal = staticmethod(restate_bitemporal)

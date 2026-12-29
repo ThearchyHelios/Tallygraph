@@ -82,6 +82,25 @@ def account(model: Model, base: Json, target: Json, rows: list[Json], method: st
             "check": "verified", "parents": [digest(base["parent"]), digest(target["parent"])]}
 
 
+def paired_cells(model: Model, base: Json, target: Json, keys: tuple[str, ...]):
+    """Prove both complete partitions and outer-pair the entire joint member identity."""
+    require(base["groups"] == target["groups"], "different_grain", "两端使用了不同的角色粒度。")
+    left, right = (validate_partition(model, e, keys) for e in (base, target))
+    if isinstance(model, DefinitionGraph):
+        b, t = base["partition"], target["partition"]
+        require(b.get("domain") and b["domain"] == t.get("domain")
+                and (b.get("side"), t.get("side")) == ("reference", "target"),
+                "different_scope", "两端分区的执行范围或方向不一致。")
+    for key in sorted(set(left) | set(right)):
+        b, t = left.get(key), right.get(key)
+        if not (b and t):
+            require(all(f.missing_group == "structural_zero" for f in model.facts.values()),
+                    "unproved_absence", "单侧缺行，未获准将缺失成员认作真实进入或退出。")
+        yield b, t, {"members": list(key), "labels": (t or b)["labels"],
+                     "support": [r["support"] if r else 0 for r in (b, t)],
+                     "coordinates": [digest(r) if r else None for r in (b, t)]}
+
+
 def contributions(model: Model, base: Json | ExecutionResultV2, target: Json | ExecutionResultV2, *,
                   ratio: bool, groups: list[str] | None = None, display: DisplaySpec | None = None) -> Json:
     if isinstance(base, ExecutionResultV2) or isinstance(target, ExecutionResultV2):
@@ -91,25 +110,11 @@ def contributions(model: Model, base: Json | ExecutionResultV2, target: Json | E
         groups = groups if groups is not None else base.replay_material["groups"]
         base = execution_endpoint(model, base, groups, side="reference")
         target = execution_endpoint(model, target, groups, side="target")
-    require(base["groups"] == target["groups"], "different_grain", "两端使用了不同的角色粒度。")
     keys = ratio_of(model) if ratio else (model.output,)
     require(keys, "no_ratio", "该指标没有获准的比率表示。")
-    left, right = (validate_partition(model, e, keys) for e in (base, target))
-    if isinstance(model, DefinitionGraph):
-        b, t = base["partition"], target["partition"]
-        require(b.get("domain") and b["domain"] == t.get("domain")
-                and (b.get("side"), t.get("side")) == ("reference", "target"),
-                "different_scope", "两端分区的执行范围或方向不一致。")
     scale = delta_scale(model)
     items, segments = [], []
-    for key in sorted(set(left) | set(right)):
-        b, t = left.get(key), right.get(key)
-        if not (b and t):
-            require(all(f.missing_group == "structural_zero" for f in model.facts.values()),
-                    "unproved_absence", "单侧缺行，未获准将缺失成员认作真实进入或退出。")
-        item = {"members": list(key), "labels": (t or b)["labels"],
-                "support": [r["support"] if r else 0 for r in (b, t)],
-                "coordinates": [digest(r) if r else None for r in (b, t)]}
+    for b, t, item in paired_cells(model, base, target, keys):
         if ratio:
             segment = tuple(value(row, k) if row else ZERO for row in (b, t) for k in keys)
             for row, n, d in ((b, *segment[:2]), (t, *segment[2:])):

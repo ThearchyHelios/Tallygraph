@@ -5,6 +5,7 @@ from datetime import date
 
 from ..contracts import digest, exact, number, require
 from ..v2_contracts.tsm_ir import BusinessGlossary, DefinitionGraph, GlossaryTerm, PredicateExpr
+from .identity import layer_semantics
 
 _COMPARISON = {"eq": "=", "ne": "≠", "gt": ">", "ge": "≥", "lt": "<", "le": "≤",
                "in": "属于", "not_in": "不属于", "is_null": "为空", "present": "有值"}
@@ -13,6 +14,25 @@ _AGG = {"sum": "求和", "count": "计数", "distinct": "去重计数", "min": "
 _ARITHMETIC = {"add": " + ", "subtract": " − ", "multiply": " × ", "divide": " ÷ "}
 _MISSING = {"reject": "缺失时拒算", "zero": "缺失计零", "skip": "跳过缺失"}
 _DOMAIN = {"signed": "允许正负值", "nonnegative": "非负", "positive": "正值"}
+_EFFECT = {"require": "必须满足", "include": "替代父层，仅纳入满足以下条件的记录",
+           "exclude": "排除满足以下条件的记录"}
+_MODE = {"static": "静态关联", "scd2_interval": "按有效区间关联", "as_of": "按知识截止时点关联"}
+_ANCHOR = {"fact_day": "事实业务日", "period_end": "期间最后一个业务日", "as_of_date": "知识截止时点所在业务日"}
+_UNMATCHED = {"allow_null": "未匹配时留空", "reject": "未匹配时拒算", "unknown_member": "未匹配时归入未知成员"}
+
+
+def _relations(graph: DefinitionGraph) -> str:
+    facts, terms = sorted(graph.facts), graph.glossary.terms
+    lines = []
+    for _, rel in sorted(graph.binding.relations.items()):
+        # Role keys need not themselves be glossary terms. A stable neutral
+        # reference distinguishes such roles without publishing their raw IDs.
+        role = terms[rel.role].display_name if rel.role in terms else "#" + digest(rel.role)[:12]
+        fields = "、".join(terms[key].display_name for key in sorted(rel.exposed_terms))
+        lines.append(f"事实 {facts.index(rel.from_fact)+1} 的角色 {role}（{_MODE[rel.temporal_mode]}，"
+                     f"以{_ANCHOR[rel.temporal_anchor]}为准，{_UNMATCHED[rel.unmatched_policy]}）"
+                     + (f"提供{fields}" if fields else "无公开词条"))
+    return "。".join(lines)
 
 
 def _unit(graph: DefinitionGraph, unit: str) -> str:
@@ -91,12 +111,21 @@ class GlossaryRenderer:
             fact = graph.facts[fid]
             if fact.population:
                 parts.append(f"事实 {i} 另须满足 " + self.render_predicate(fact.population, graph.glossary))
-        layers = sorted(graph.rule_layers, key=lambda r: (r.priority, r.layer_id))
+        layers = sorted(graph.rule_layers, key=lambda r: r.layer_id)
         positions = {layer.layer_id: i for i, layer in enumerate(layers, 1)}
+        order = graph.topological_order()
         for i, layer in enumerate(layers, 1):
-            window = f" [{layer.effective.start}, {layer.effective.end})" if layer.effective else ""
-            overrides = " 覆盖层 " + "、".join(str(positions[k]) for k in layer.overrides) if layer.overrides else ""
-            parts.append(f"规则层 {i}（优先级 {layer.priority}{window}{overrides}）"
+            scope = "共同总体"
+            if layer.target_scope != "population":
+                op = graph.operands[layer.target_scope]
+                label = graph.glossary.terms[op.measure_term].display_name if op.measure_term else "记录"
+                scope = f"仅第{order.index(layer.target_scope)+1}项（{label}）"
+            window = f"[{layer.effective.start}, {layer.effective.end})" if layer.effective else "全期间"
+            guard = ("仅在 " + self.render_predicate(layer.applies_to, graph.glossary) + " 为真时"
+                     if layer.applies_to else "全部记录")
+            overrides = ("，覆盖层 " + "、".join(str(j) for j in sorted(positions[k] for k in layer.overrides))
+                         if layer.overrides else "")
+            parts.append(f"规则层 {i}（{scope}，{window}，{guard}{overrides}）{_EFFECT[layer.effect]} "
                          + self.render_predicate(layer.predicate, graph.glossary))
         return "。".join(parts)
 
@@ -138,13 +167,16 @@ class GlossaryRenderer:
 
     def render_definition(self, graph: DefinitionGraph) -> tuple[str, str]:
         population = self._population(graph)
-        description = (f"共同总体为{population}。{self._calculation(graph)}。{_calendar(graph)}。"
+        roles = _relations(graph)
+        description = (f"共同总体为{population}。{roles + '。' if roles else ''}{self._calculation(graph)}。{_calendar(graph)}。"
                        f"{_precision(graph)}。{_assurance(graph)}。")
         return description, population
 
     def render_diff(self, before: DefinitionGraph, after: DefinitionGraph) -> str:
         changes = []
         left, right = before.wire(), after.wire()
+        for wire, graph in ((left, before), (right, after)):
+            wire["rule_layers"] = [layer_semantics(r) for r in sorted(graph.rule_layers, key=lambda r: r.layer_id)]
 
         def identify(label, old, new):
             if old != new:
@@ -154,6 +186,7 @@ class GlossaryRenderer:
 
         for label, render, keys in (
             ("总体", self._population, ("evaluation_scope", "facts", "rule_layers")),
+            ("关联角色", _relations, ()),
             ("计算", self._calculation, ("operands", "formulas", "output")),
             ("业务日历", _calendar, ()),
             ("完整性", _assurance, ("assurance",)),
