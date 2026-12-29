@@ -1130,6 +1130,18 @@ class CompositeExecutionResultV3(Contract):
             group_q_maps: list[dict[str, int]] = [{} for _ in parts]
             group_v_maps: list[dict[str, int]] = [{} for _ in parts]
             group_val_maps: list[dict[str, Fraction]] = [{} for _ in parts]
+            # Reserved "__unknown__" cannot appear on any group term directly bound on a positive-support fact.
+            for idx, row in enumerate(parts):
+                row_groups = row.get("groups") if isinstance(row.get("groups"), dict) else {}
+                row_sup = row.get("support") if isinstance(row.get("support"), dict) else {}
+                for gt in p_groups:
+                    if row_groups.get(gt) == "__unknown__":
+                        for fid, fb in target_g.binding.facts.items():
+                            f_sup = row_sup.get(fid)
+                            if gt in fb.term_columns and (f_sup is None or (type(f_sup) is int and f_sup > 0)):
+                                raise ValueError(
+                                    f"{label} 分区[{idx}] 直连事实 {fid} 的分组键 {gt} 存在保留缺失标记 '__unknown__'。"
+                                )
             for oid, op in target_g.operands.items():
                 parent_val = parent_vals[oid]
                 part_vals = [_safe_number(row["operands"][oid], f"{label}.part.{oid}") for row in parts]
@@ -1271,13 +1283,28 @@ class CompositeExecutionResultV3(Contract):
                             if is_lookup_term and not supplied_unknown_literal and gval == "__unknown__":
                                 gval = None
                             if g_qs is not None and g_vs is not None:
+                                if gval is None and g_vs[idx] != 0:
+                                    raise ValueError(
+                                        f"{label} 按度量键 {op.measure_term} 分组的缺失分组[{idx}] valid 计数必须为 0。"
+                                    )
+                                if gval is not None and g_vs[idx] != g_qs[idx]:
+                                    raise ValueError(
+                                        f"{label} 按度量键 {op.measure_term} 分组的非空分组[{idx}] valid 计数必须等于 qualified。"
+                                    )
                                 g_denom = g_vs[idx] if op.missing == "skip" else g_qs[idx]
                                 if (g_denom > 0 and pv != 1) or (g_denom == 0 and pv != 0):
                                     raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 distinct 分组[{idx}] 基数与有效行数冲突。")
+                            row_f_sup = part_sups[idx]
+                            norm_key = (
+                                _distinct_group_key(gval, m_kind, f"{label}.part[{idx}].{op.measure_term}")
+                                if (pv == 1 or row_f_sup is None or (type(row_f_sup) is int and row_f_sup > 0))
+                                else None
+                            )
                             if pv == 1:
                                 if gval is None and op.missing == "skip":
                                     raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 distinct(skip) 空值分组不得计入基数 1。")
-                                active_keys.add(_distinct_group_key(gval, m_kind, f"{label}.part[{idx}].{op.measure_term}"))
+                                assert norm_key is not None
+                                active_keys.add(norm_key)
                         if int(parent_val) != len(active_keys):
                             raise ValueError(
                                 f"{label} 按度量键 {op.measure_term} 分组的 distinct 父基数（{int(parent_val)}）"

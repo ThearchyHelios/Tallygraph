@@ -2628,3 +2628,110 @@ async def test_phase3_hybrid_root_closure_and_complex_grouped_reconciliation(tmp
     )
     with pytest.raises(ValidationError):
         CompositeExecutionResultV3(dag=dag_dir, parent_result=pr_dir, child_results={rel_dir_num.release_id: bad_dir_child}, watermark_closure=cl_dir)
+
+    # 8. R1b Phase 3.0.29 regressions:
+    # (a) Fully matched lookup (0/1 or false/true) with valid=1 relabeled to "__unknown__" (DISTINCT 2->1) MUST FAIL!
+    con5 = sqlite3.connect(db)
+    con5.execute("INSERT INTO dim_staff VALUES ('s12', 1, 1)")
+    con5.commit()
+    con5.close()
+    res_lk_full = await exe.run(
+        g_lk,  # boolean flag_b (0 -> False, 1 -> True)
+        ExecutionRequestV2(release_id=rel_lk.release_id, purpose="explore", period=period, groups=["dept"], requested_assurance="L2"),
+        release_fingerprint=rel_lk.fingerprint,
+    )
+    assert res_lk_full.parent_total == "2"
+    relabeled_parts = [
+        res_lk_full.full_partitions[0],
+        {**res_lk_full.full_partitions[1], "groups": {"dept": "__unknown__"}, "members": ["__unknown__"]},
+    ]
+    mat_relabel = {
+        **res_lk_full.replay_material,
+        "partition_digest": digest(relabeled_parts),
+        "reduction_states": {
+            "oc": {
+                "parent": {"qualified": 2, "valid": 2},
+                "groups": [{"qualified": 1, "valid": 1}, {"qualified": 1, "valid": 1}],
+            }
+        },
+    }
+    mat_relabel.pop("proof_digest", None)
+    mat_relabel["proof_digest"] = digest([res_lk_full.plan_id, mat_relabel, res_lk_full.assurance.wire()])
+    bad_lk_relabel = res_lk_full.model_copy(update={"parent_total": "1", "parent_operands": {"oc": "1"}, "full_partitions": relabeled_parts, "replay_material": mat_relabel})
+    pr_lk_relabel = ExecutionResultV2(
+        plan_id="p" * 32, parent_total="1",
+        full_partitions=[{"groups": r["groups"], "members": r["members"], "value": r["value"]} for r in relabeled_parts],
+        assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+        replay_material={
+            "release_id": rel_p_lk.release_id, "release_fingerprint": rel_p_lk.fingerprint,
+            "graph_fingerprint": digest(pg_lk.wire()), "period": period.wire(),
+            "actor_domain": res_lk_full.replay_material["actor_domain"], "groups": ["dept"],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": res_lk_full.replay_material["source_pins"], "metric_ref_values": {"c": "1"},
+        },
+    )
+    dep_lk_relabel = dep_lk.model_copy(update={"parent_total": "1", "source_pins": res_lk_full.replay_material["source_pins"]})
+    cl_lk_relabel = cl_lk.model_copy(update={"dependencies": [dep_lk_relabel]})
+    with pytest.raises(ValidationError, match="valid 计数必须为 0"):
+        CompositeExecutionResultV3(dag=dag_lk, parent_result=pr_lk_relabel, child_results={rel_lk.release_id: bad_lk_relabel}, watermark_closure=cl_lk_relabel)
+
+    # (b) Direct numeric column with filtered zero-DISTINCT group plus unfiltered SUM relabeled as "__unknown__" MUST FAIL!
+    g_dir_mix = DefinitionGraph(
+        lifecycle="published", object_id="c_dir_mix", name="直连过滤去重", owner="o", unit="",
+        glossary=glossary,
+        facts={"fc": FactSpec(fact_id="fc", label="子事实", day_term="day", grain_terms=["eid"])},
+        operands={
+            "od": OperandSpec(
+                operand_id="od", label="过滤去重", fact_id="fc", op="distinct", measure_term="val", missing="zero",
+                where=PredicateExpr(op="leaf", leaf=PredicateLeaf(term_id="eid", op="eq", values=["a1"])),
+            ),
+            "os": OperandSpec(operand_id="os", label="总和", fact_id="fc", op="sum", measure_term="val", unit="CNY"),
+        },
+        formulas={"out": FormulaNode(node_id="out", label="积", op="multiply", inputs=["od", "os"])},
+        output="out",
+        assurance=AssurancePolicy(batch_controls=[BatchControlRef(source_id="src1", fact_id="fc", table="f_child", watermark_column="wm")]),
+        binding=PhysicalBindingV2(calendar=cal, facts={"fc": FactBindingV2(fact_id="fc", source_id="src1", table="f_child", day_column="d", term_columns={"day": "d", "eid": "eid", "val": "val"})}),
+    )
+    rel_dm = ReleaseWrapperV2(release_id="rel_dm", space_id="workspace", version=1, definition=g_dir_mix, fingerprint=digest(g_dir_mix.wire()))
+    pg_dm = DefinitionGraph(
+        lifecycle="published", object_id="p_dm", name="父直连过滤", owner="o", unit="",
+        glossary=glossary, facts={}, operands={},
+        formulas={"c": FormulaNode(node_id="c", label="c", op="metric_ref", metric_ref=MetricRef(release_id=rel_dm.release_id, object_id="c_dir_mix", version=1, fingerprint=rel_dm.fingerprint))},
+        output="c", binding=PhysicalBindingV2(calendar=cal),
+    )
+    rel_p_dm = ReleaseWrapperV2(release_id="rel_p_dm", space_id="workspace", version=1, definition=pg_dm, fingerprint=digest(pg_dm.wire()))
+    dag_dm = MetricDagBundle(parent_release=rel_p_dm, resolved_releases={rel_dm.release_id: rel_dm}, topological_releases=[rel_dm.release_id], dependency_digest=_metric_dag_digest(rel_p_dm, {rel_dm.release_id: rel_dm}, [rel_dm.release_id]))
+    res_dm = await exe.run(g_dir_mix, ExecutionRequestV2(release_id=rel_dm.release_id, purpose="explore", period=period, groups=["val"], requested_assurance="L2"), release_fingerprint=rel_dm.fingerprint)
+    # Relabel one zero-DISTINCT positive-support group (val=30, od=0, os=30) to "__unknown__" -> MUST FAIL!
+    bad_dm_parts = [
+        ({**r, "groups": {"val": "__unknown__"}, "members": ["__unknown__"]} if r["operands"]["od"] == "0" and r["groups"]["val"] == "30" else r)
+        for r in res_dm.full_partitions
+    ]
+    mat_dm = {**res_dm.replay_material, "partition_digest": digest(bad_dm_parts)}
+    mat_dm.pop("proof_digest", None)
+    mat_dm["proof_digest"] = digest([res_dm.plan_id, mat_dm, res_dm.assurance.wire()])
+    bad_dm_child = res_dm.model_copy(update={"full_partitions": bad_dm_parts, "replay_material": mat_dm})
+    dep_dm = MetricDependencyPin(
+        release_id=rel_dm.release_id, object_id="c_dir_mix", version=1,
+        release_fingerprint=rel_dm.fingerprint, graph_fingerprint=digest(g_dir_mix.wire()),
+        referenced_nodes=[f"{rel_p_dm.release_id}:c"], unit="", achieved_level="L2",
+        source_pins=res_dm.replay_material["source_pins"], latest_closed_watermark=wm_child, parent_total=res_dm.parent_total,
+    )
+    cl_dm = CommonWatermarkClosure(
+        parent_release_id=rel_p_dm.release_id, parent_fingerprint=rel_p_dm.fingerprint, period=period, calendar=cal,
+        dependencies=[dep_dm], common_watermark=wm_child, minimum_achieved_level="L2",
+    )
+    pr_dm = ExecutionResultV2(
+        plan_id="p" * 32, parent_total=res_dm.parent_total,
+        full_partitions=[{"groups": r["groups"], "members": r["members"], "value": r["value"]} for r in bad_dm_parts],
+        assurance=AssuranceReceipt(requested_level="L2", achieved_level="L2", trust_label="L2 ok", control_digest="c" * 32),
+        replay_material={
+            "release_id": rel_p_dm.release_id, "release_fingerprint": rel_p_dm.fingerprint,
+            "graph_fingerprint": digest(pg_dm.wire()), "period": period.wire(),
+            "actor_domain": res_dm.replay_material["actor_domain"], "groups": ["val"],
+            "side": "target", "purpose": "explore", "scope_filters": None,
+            "source_pins": res_dm.replay_material["source_pins"], "metric_ref_values": {"c": res_dm.parent_total},
+        },
+    )
+    with pytest.raises(ValidationError, match="保留缺失标记"):
+        CompositeExecutionResultV3(dag=dag_dm, parent_result=pr_dm, child_results={rel_dm.release_id: bad_dm_child}, watermark_closure=cl_dm)
