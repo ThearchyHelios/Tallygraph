@@ -22,7 +22,7 @@ from app.tally.tse.composite import (
 )
 from app.tally.tse.executor_v2 import PlanExecutor
 from app.tally.tse.planning import composite_source_requirements, v2_source_requirements
-from app.tally.tse.rollup import rollup_composite
+from app.tally.tse.rollup import rollup_composite, verify_reductions
 from app.tally.v2_contracts import (
     AssuranceReceipt,
     CompositeExecutionResultV3,
@@ -817,6 +817,7 @@ async def test_legacy_mixed_lookup_combines_skip_counts_per_group(db):
         ("avg_skip", "128", "127"),
         ("avg_reject", "128", "127"),
         ("zero_group", "131/2", "129/2"),
+        ("two_zero_groups", "39", "38"),
     ],
 )
 async def test_legacy_lookup_reconciles_sibling_evidence(db, case, expected, forged, reference, monkeypatch):
@@ -831,10 +832,17 @@ async def test_legacy_lookup_reconciles_sibling_evidence(db, case, expected, for
         ops["amounts"] = _op("distinct", operand_id="amounts", missing="skip", where=where)
     else:
         missing = case.removeprefix("avg_")
-        if case == "zero_group":
-            # The HQ sum and average are both zero. Its two rows follow from 4 - 1 - 1.
+        if case in {"zero_group", "two_zero_groups"}:
+            # A single hidden denominator follows from 4 - 1 - 1.
             await db.execute("UPDATE {orders} SET amount=-10 WHERE k=4")
             missing = "zero"
+        if case == "two_zero_groups":
+            # Both denominators are hidden, but SUM / AVG still proves all five rows qualified.
+            await db.execute(
+                "INSERT INTO {departments} (emp, dept) VALUES (15, NULL)",
+                "INSERT INTO {orders} (d,k,staff,region,amount) VALUES ('2026-01-02',5,15,'A',-20)",
+                "UPDATE {orders_n} SET n=2 WHERE d='2026-01-02'",
+            )
         for name in ("sum", "avg"):
             ops[name] = _op(name, missing=missing, where=where)
     data.update(formulas={"total": _formula("total", "add", *ops)}, output="total")
@@ -849,6 +857,9 @@ async def test_legacy_lookup_reconciles_sibling_evidence(db, case, expected, for
         assert [r["amounts"] for r in result.full_partitions] == ["2", "1", "1"]
     elif case == "zero_group":
         assert result.full_partitions[0]["sum"] == result.full_partitions[0]["avg"] == "0"
+    elif case == "two_zero_groups":
+        assert result.parent_operands == {"distinct": "3", "sum": "30", "avg": "6"}
+        assert [r["avg"] for r in result.full_partitions] == ["0", "0", "30"]
     else:
         assert result.parent_operands == {"distinct": "3", "sum": "100", "avg": "25"}
 
@@ -860,6 +871,148 @@ async def test_legacy_lookup_reconciles_sibling_evidence(db, case, expected, for
     legacy.parent_total = forged
     with pytest.raises(Refusal, match="关联证明可行范围"):
         verify_replay_proofs(definition, q, legacy)
+
+
+@pytest.mark.parametrize("reference", [False, True], ids=["native", "reference"])
+@pytest.mark.parametrize("missing", ["zero", "skip"])
+async def test_legacy_lookup_binds_sibling_distinct_membership(db, missing, reference, monkeypatch):
+    data = await _filtered_mixed_lookup(db, 4)
+    # Both unknown groups are literal singletons. The fourth row is outside the shared filter.
+    await db.execute("UPDATE {orders} SET staff=16 WHERE k=2", "UPDATE {orders} SET region=NULL WHERE k=4")
+    data["operands"]["other"] = _op(
+        "distinct", "dept", operand_id="other", missing=missing, where=data["operands"]["distinct"]["where"]
+    )
+    data.update(formulas={"total": _formula("total", "add", "distinct", "other")}, output="total")
+    definition = DefinitionGraph.model_validate(data)
+    q = request(groups=["day", "dept"])
+    ex = await db.executor()
+    result = await ex.run(definition, q, force_reference_engine=reference)
+    assert result.parent_total == "4" and result.parent_operands == {"distinct": "2", "other": "2"}
+    assert [(r["distinct"], r["other"]) for r in result.full_partitions] == [("1", "1")] * 3
+    _offline(monkeypatch)
+    verify_replay_proofs(definition, q, result)
+    legacy = _without_reductions(result, legacy=True)
+    verify_replay_proofs(definition, q, legacy)
+
+    # Keep both parent counts equal but violate the policy relation in one group.
+    bad = legacy.model_copy(deep=True)
+    for row in (bad.full_partitions[1], bad.displayed_rows[1]):
+        row["operands"]["distinct"] = row["distinct"] = "0"
+        row["value"] = "1"
+    bad.replay_material["partition_digest"] = digest(bad.full_partitions)
+    _reseal(bad)
+    with pytest.raises(Refusal, match="DISTINCT"):
+        verify_replay_proofs(definition, q, bad)
+
+    legacy.parent_operands["distinct"] = "3"
+    legacy.parent_total = "5"
+    with pytest.raises(Refusal, match="DISTINCT|关联证明可行范围"):
+        verify_replay_proofs(definition, q, legacy)
+
+
+async def test_legacy_lookup_zero_and_skip_share_a_mixed_group(db):
+    data = (await _mixed_lookup(db, False, "code")).wire()
+    data["operands"]["other"] = _op("distinct", "dept", operand_id="other", missing="skip")
+    data.update(formulas={"total": _formula("total", "add", "distinct", "other")}, output="total")
+    definition = DefinitionGraph.model_validate(data)
+    q = request(groups=["dept"])
+    result = await _parity(db, definition, q, decision="hybrid_streaming")
+    assert result.parent_operands == {"distinct": "3", "other": "2"}
+    unknown = next(r for r in result.full_partitions if r["dept"] == "__unknown__")
+    assert unknown["operands"] == {"distinct": "2", "other": "1"}
+    verify_replay_proofs(definition, q, _without_reductions(result, legacy=True))
+
+
+@pytest.mark.parametrize("reference", [False, True], ids=["native", "reference"])
+@pytest.mark.parametrize("a, b, total", [("min", "max", 53), ("min", "avg", 38), ("avg", "max", 68)])
+async def test_legacy_lookup_unequal_reductions_need_two_rows(db, a, b, total, reference, monkeypatch):
+    data = await _filtered_mixed_lookup(db, 4)
+    for name in (a, b):
+        data["operands"][name] = _op(name, missing="zero", where=data["operands"]["distinct"]["where"])
+    data.update(formulas={"total": _formula("total", "add", "distinct", a, b)}, output="total")
+    definition = DefinitionGraph.model_validate(data)
+    q = request(groups=["day", "dept"])
+    ex = await db.executor()
+    result = await ex.run(definition, q, force_reference_engine=reference)
+    assert result.parent_total == str(total) and result.parent_operands["distinct"] == "3"
+    hq = result.full_partitions[0]
+    assert hq["dept"] == "HQ" and hq[a] != hq[b]
+    _offline(monkeypatch)
+    verify_replay_proofs(definition, q, result)
+    legacy = _without_reductions(result, legacy=True)
+    verify_replay_proofs(definition, q, legacy)
+    legacy.parent_operands["distinct"] = "2"
+    legacy.parent_total = str(total - 1)
+    with pytest.raises(Refusal, match="关联证明可行范围"):
+        verify_replay_proofs(definition, q, legacy)
+
+
+@pytest.mark.parametrize("reference", [False, True], ids=["native", "reference"])
+async def test_legacy_lookup_indivisible_unknown_groups(db, reference, monkeypatch):
+    data = await _filtered_mixed_lookup(db, 4)
+    await db.execute(
+        "INSERT INTO {departments} (emp, dept) VALUES (15, NULL)",
+        "UPDATE {orders} SET staff=12 WHERE k=3",
+        "UPDATE {orders} SET staff=13, d='2026-01-02', region=NULL WHERE k=4",
+        "INSERT INTO {orders} (d,k,staff,region,amount) VALUES ('2026-01-02',5,15,'A',50), ('2026-01-03',6,15,'B',60)",
+        "UPDATE {orders_n} SET n=CASE d WHEN '2026-01-01' THEN 1 WHEN '2026-01-02' THEN 3 ELSE 2 END",
+    )
+    data["operands"]["count"] = _op("count", None, where=data["operands"]["distinct"]["where"])
+    data.update(formulas={"total": _formula("total", "add", "distinct", "count")}, output="total")
+    definition = DefinitionGraph.model_validate(data)
+    q = request(groups=["day", "dept"])
+    ex = await db.executor()
+    result = await ex.run(definition, q, force_reference_engine=reference)
+    proof = result.assurance.fact_proofs["orders"].join_proofs[0]
+    assert (proof.input_fact_rows, proof.unmatched_rows) == (6, 1)
+    assert [(r["support"]["orders"], r["count"], r["distinct"]) for r in result.full_partitions] == [
+        (1, "1", "1"),
+        (3, "2", "1"),
+        (2, "2", "1"),
+    ]
+    assert result.parent_total == "7" and result.parent_operands == {"distinct": "2", "count": "5"}
+    _offline(monkeypatch)
+    verify_replay_proofs(definition, q, result)
+    legacy = _without_reductions(result, legacy=True)
+    verify_replay_proofs(definition, q, legacy)
+    # Each unknown group needs either zero or two unmatched rows. Only one is available.
+    legacy.parent_operands["distinct"] = "3"
+    legacy.parent_total = "8"
+    with pytest.raises(Refusal, match="关联证明可行范围"):
+        verify_replay_proofs(definition, q, legacy)
+
+
+def test_legacy_lookup_exact_membership_across_bitset_limit():
+    db = SimpleNamespace(tables={name: name for name in ("orders", "orders_n", "departments")})
+    definition = _definition(
+        db, _op("distinct", "dept", missing="zero"), roles=[("dept", "static")], unmatched="unknown_member"
+    )
+    sizes = [21_000, 29_001, 50_000]
+    rows = []
+    for i, n in enumerate(sizes, 1):
+        keys = {"day": f"2026-01-0{i}", "dept": "__unknown__"}
+        rows.append(
+            {"groups": keys, "members": list(keys.values()), "operands": {"distinct": "1"}, "support": {"orders": n}}
+        )
+
+    def check(unmatched):
+        join = SimpleNamespace(edge_id="dept_edge", input_fact_rows=sum(sizes), unmatched_rows=unmatched)
+        verify_reductions(
+            definition,
+            ["day", "dept"],
+            {"distinct": "2"},
+            {"orders": sum(sizes)},
+            rows,
+            None,
+            fact_proofs={"orders": SimpleNamespace(join_proofs=[join])},
+        )
+
+    # The third group or the first two can supply all literals, with no partial assignments.
+    check(50_000)
+    check(50_001)
+    for unmatched in (49_999, 50_002):
+        with pytest.raises(Refusal, match="关联证明可行范围"):
+            check(unmatched)
 
 
 @pytest.mark.parametrize(

@@ -194,7 +194,7 @@ def _check_implied_weights(averages, sums, limits):
 
 
 def _check_measure_values(ops, values, supports, qualified, valid):
-    sums, bounds = {}, {}
+    sums, bounds, distinct = {}, {}, {}
     implied = []
     for op in ops:
         term, column = op.measure_term, values[op.operand_id]
@@ -203,6 +203,14 @@ def _check_measure_values(ops, values, supports, qualified, valid):
         elif op.op in {"min", "max"}:
             key = term, op.missing, op.op
             require(bounds.setdefault(key, column) == column, "partition_gap", "同过滤同度量极值不一致。")
+        elif op.op == "distinct":
+            policies = distinct.setdefault(term, {})
+            require(policies.setdefault(op.missing, column) == column,
+                    "partition_gap", "同过滤同度量同缺失策略的 DISTINCT 不一致。")
+    for policies in distinct.values():
+        if "skip" in policies and "zero" in policies:
+            require(all(z - s in (0, 1) for z, s in zip(policies["zero"], policies["skip"], strict=True)),
+                    "partition_gap", "同过滤同度量 DISTINCT(zero) 与 DISTINCT(skip) 的基数差必须为 0 或 1。")
     for op in ops:
         term, column = op.measure_term, values[op.operand_id]
         if op.op == "avg" and term in sums:
@@ -221,7 +229,7 @@ def _check_measure_values(ops, values, supports, qualified, valid):
             if upper is not None:
                 require(all(x <= hi for x, hi in zip(column, upper, strict=True)),
                         "partition_gap", f"{op.operand_id} 超出同条件 MAX。")
-    return implied
+    return implied, distinct
 
 
 @dataclass(frozen=True)
@@ -230,6 +238,7 @@ class _LegacyCounts:
     lower: tuple[int, ...]
     upper: tuple[int, ...]
     valid: dict[str, tuple[int | None, ...]]
+    distinct: dict[str, dict[str, tuple[Fraction, ...]]]
 
 
 def _merge_counts(left, right):
@@ -240,7 +249,7 @@ def _merge_counts(left, right):
     return tuple(a if a is not None else b for a, b in zip(left, right, strict=True))
 
 
-def _legacy_counts(ops, values, supports, qualified, valid, implied):
+def _legacy_counts(ops, values, supports, qualified, valid, implied, distinct):
     """Retain partial denominators without treating an unknown count as zero."""
     valid = valid.copy()
     for avg, counts in implied:
@@ -257,17 +266,24 @@ def _legacy_counts(ops, values, supports, qualified, valid, implied):
         for term in reject:
             valid[term] = qualified
 
-    # Nonempty reductions need a row, and each distinct key needs its own row.
-    floor = int(any(op.op in {"min", "max", "avg", "latest"} for op in ops))
-    bounds = [*valid.values(), *(values[op.operand_id] for op in ops if op.op == "distinct")]
+    # A single input yields identical MIN, MAX, AVG and LATEST values.
+    first = {}
+    floor = [0] * len(supports)
+    for op in ops:
+        if op.op in {"min", "max", "avg", "latest"}:
+            column = values[op.operand_id]
+            baseline = first.setdefault((op.measure_term, op.missing), column)
+            for i, (a, b) in enumerate(zip(baseline, column, strict=True)):
+                floor[i] = max(floor[i], 1 if a == b else 2)
+    bounds = [*valid.values(), *(column for policies in distinct.values() for column in policies.values())]
     lower, upper = [], []
     for i, support in enumerate(supports):
         q = qualified[i] if qualified is not None else None
         lo = max((int(vec[i]) for vec in bounds if vec[i] is not None), default=0)
-        lower.append(max(floor, lo, q or 0))
+        lower.append(max(floor[i], lo, q or 0))
         upper.append(support if q is None else q)
         require(lower[-1] <= upper[-1] <= support, "partition_gap", "同条件操作数超出可计入行数。")
-    return _LegacyCounts(tuple(lower), tuple(upper), valid)
+    return _LegacyCounts(tuple(lower), tuple(upper), valid, distinct)
 
 
 def _check_latest(graph, op, groups, rows, total, parts, state, period):
@@ -319,74 +335,154 @@ def _unknown_distinct_keys(parts, unknown, missing, state, joins):
     return keys
 
 
-def _legacy_unknown_union(delta, parts, unknown, op, counts, joins):
-    """Check the union without assigning a literal or a matched NULL to each singleton."""
-    zero = op.missing == "zero"
-    lower, upper = counts.lower[1:], counts.upper[1:]
-    active = [i for i in unknown if parts[i]]
-    if any(parts[i] > (2 if zero else 1) or parts[i] > upper[i] for i in active):
+def _unknown_memberships(columns, index, known=0):
+    """The skip count sees a literal, the zero count can also see one NULL key."""
+    for literal in (False, True):
+        nonnull = known + int(literal)
+        if "skip" in columns and columns["skip"][index] != nonnull:
+            continue
+        for null in (False, True):
+            if "zero" in columns and columns["zero"][index] != nonnull + int(null):
+                continue
+            if "reject" in columns and (null or columns["reject"][index] != nonnull):
+                continue
+            yield literal, null
+
+
+@dataclass(frozen=True, slots=True)
+class _UnknownMode:
+    """Minimum row costs and upper bounds for one choice of group keys."""
+    literals: int
+    nulls: int
+    capacity: int
+    max_literals: int
+
+    def include(self, seen):
+        return seen[0] or self.literals > 0, seen[1] or self.nulls > 0
+
+
+def _unknown_modes(columns, index, lo, hi, valid):
+    for literal, null in _unknown_memberships(columns, index):
+        if valid is not None and bool(valid) != literal:
+            continue
+        # In an unknown group the valid count is exactly the literal count.
+        literals = int(literal) if valid is None else valid
+        if not null:
+            # All qualifying rows must supply the literal, or this group is empty.
+            capacity = hi if literal and valid is None else literals
+            if max(lo, literals) <= capacity:
+                yield _UnknownMode(max(lo, literals), 0, capacity, capacity)
+        else:
+            # With both keys present the remaining rows may be of either kind,
+            # unless a sibling fixes the number of non-null rows.
+            nulls = max(1, lo - literals) if not literal or valid is not None else 1
+            if literals + nulls <= hi:
+                max_literals = hi - nulls if literal and valid is None else literals
+                yield _UnknownMode(literals, nulls, hi, max_literals)
+
+
+def _reachable_bitset(groups, seen, target, literal_cap, null_cap):
+    """Bit L is reachable if these groups can consume L unmatched rows."""
+    total = sum(modes[0].literals + modes[0].nulls for modes in groups)
+    low = max(0, total - null_cap)
+    if low > literal_cap:
         return False
-    pairs = sum(parts[i] == 2 for i in active)
-    if bool(active) != bool(delta) or (pairs and delta != 2):
+    mask = (1 << (literal_cap + 1)) - 1
+    reachable = {seen: 1}
+    for modes in groups:
+        following = {}
+        for flags, bits in reachable.items():
+            for mode in modes:
+                if mode.literals <= literal_cap:
+                    shifted = (bits << mode.literals) & mask
+                    if shifted:
+                        key = mode.include(flags)
+                        following[key] = following.get(key, 0) | shifted
+        if not following:
+            return False
+        reachable = following
+    return bool(reachable.get(target, 0) >> low)
+
+
+def _reachable_pareto(groups, seen, target, literal_cap, null_cap):
+    """For each union and literal count retain only the least costly NULL count."""
+    reachable = {(seen, 0): 0}
+    for modes in groups:
+        following = {}
+        for (flags, literals), nulls in reachable.items():
+            for mode in modes:
+                new_l, new_m = literals + mode.literals, nulls + mode.nulls
+                if new_l <= literal_cap and new_m <= null_cap:
+                    key = mode.include(flags), new_l
+                    following[key] = min(following.get(key, new_m), new_m)
+        if not following:
+            return False
+        reachable = following
+    return any(flags == target for flags, _ in reachable)
+
+
+def _fits_unknown_groups(target, groups, joins, known_min, known_max, qualified_min):
+    # Consume unambiguous groups once. Only the remaining choices need a search.
+    fixed_l = fixed_m = max_literals = 0
+    capacity = max_matched = known_max
+    ambiguous = []
+    for modes in groups:
+        allowed = [m for m in modes if m.include(target) == target]
+        if not allowed:
+            return False
+        capacity += max(m.capacity for m in allowed)
+        max_literals += max(m.max_literals for m in allowed)
+        max_matched += max(m.capacity - m.literals if m.nulls else 0 for m in allowed)
+        if len(allowed) == 1:
+            fixed_l += allowed[0].literals
+            fixed_m += allowed[0].nulls
+        else:
+            ambiguous.append(allowed)
+    if capacity < qualified_min:
         return False
-    if delta == 2 and not pairs and len(active) < 2:
-        return False
+    seen = (fixed_l > 0, fixed_m > 0)
+    if not joins:
+        flags = {seen}
+        for modes in ambiguous:
+            flags = {m.include(f) for f in flags for m in modes}
+        return target in flags
 
-    # In this display group, each valid row is an unmatched literal. An
-    # exact count for the same measure can also decide whether a NULL fits.
-    valid = counts.valid.get(op.measure_term)
-    literal_lo = literal_hi = 0
-    must_null = can_null = False
-    for i in unknown:
-        v = valid[i + 1] if valid is not None else None
-        if v is not None:
-            literal_lo += v
-            literal_hi += v
-            null_key = parts[i] - int(v > 0)
-            if null_key not in (0, 1) or (null_key and (not zero or v >= upper[i])):
-                return False
-            if zero and not null_key and v < lower[i]:
-                return False
-            if null_key:
-                must_null = can_null = True
-        elif parts[i] == 2:
-            must_null = can_null = True
-            literal_lo += 1
-            literal_hi += upper[i] - 1
-        elif parts[i] == 1:
-            can_null |= zero
-            literal_lo += int(not zero)
-            literal_hi += upper[i]
-
-    qualified_min = max(counts.lower[0], sum(lower))
-    unknown_min = sum(lower[i] for i in unknown)
-    known_min = sum(lower) - unknown_min
-    active_support = sum(upper[i] for i in active)
-    # Each two-key group needs its own matched NULL and its own unmatched
-    # row. Any other key present in the union needs at least one witness.
-    required = max(1, pairs)
-
-    def feasible(literal, null_zero):
-        if int(literal) + int(null_zero) != delta:
+    constant = all(len({m.literals + m.nulls for m in modes}) == 1 for modes in ambiguous)
+    for join in joins:
+        # A parent SUM/AVG can prove more rows qualified than the sum of the
+        # group minima. Both sides of the join must still accommodate them.
+        matched = join.input_fact_rows - join.unmatched_rows
+        if min(max_matched, matched) + min(max_literals, join.unmatched_rows) < qualified_min:
             return False
-        if (literal and not literal_hi) or (not literal and literal_lo):
+        literal_cap = join.unmatched_rows - fixed_l
+        null_cap = matched - known_min - fixed_m
+        if min(literal_cap, null_cap) < 0:
             return False
-        if (null_zero and not can_null) or (not null_zero and must_null):
+        if not ambiguous:
+            if seen != target:
+                return False
+            continue
+        reachable = _reachable_bitset if constant and literal_cap <= 50_000 else _reachable_pareto
+        if not reachable(ambiguous, seen, target, literal_cap, null_cap):
             return False
-        for join in joins:
-            matched = join.input_fact_rows - join.unmatched_rows
-            lo = max(literal_lo, qualified_min - matched)
-            hi = min(literal_hi, join.unmatched_rows)
-            if lo > hi or (not literal and lo > 0) or (literal and hi < required):
-                return False
-            if zero and not null_zero and unknown_min > hi:
-                return False
-            if null_zero and (matched - known_min < required or active_support - lo < required):
-                return False
-        return True
+    return True
 
-    return any(feasible(literal, null_zero) for literal in (False, True)
-               for null_zero in ((False, True) if zero else (False,)))
+
+def _legacy_unknown_union(known_keys, unknown, term, counts, joins):
+    """Reconcile every DISTINCT policy with one choice of keys per display group."""
+    columns = counts.distinct[term]
+    valid = counts.valid.get(term)
+    lower, upper = counts.lower, counts.upper
+    # Count vectors start with the parent. Partition indexes are zero-based.
+    indices = [i + 1 for i in unknown]
+    groups = [tuple(_unknown_modes(columns, i, lower[i], upper[i], valid[i] if valid is not None else None))
+              for i in indices]
+    group_min = sum(lower[1:])
+    known_min = group_min - sum(lower[i] for i in indices)
+    known_max = sum(upper[1:]) - sum(upper[i] for i in indices)
+    qualified_min = max(lower[0], group_min)
+    return any(_fits_unknown_groups(target, groups, joins, known_min, known_max, qualified_min)
+               for target in _unknown_memberships(columns, 0, known_keys))
 
 
 def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *, legacy_counts, join_proofs=None):
@@ -433,7 +529,7 @@ def _check_distinct(graph, op, groups, rows, column, supports, weights, state, *
         if unknown_member_edges:
             joins = [jp for jp in join_proofs or () if jp.edge_id in unknown_member_edges]
             if state is None:
-                feasible = _legacy_unknown_union(total - len(keys), parts, unknown, op, legacy_counts, joins)
+                feasible = _legacy_unknown_union(len(keys), unknown, op.measure_term, legacy_counts, joins)
             else:
                 keys.update(_unknown_distinct_keys(parts, unknown, op.missing, state, joins))
                 feasible = total == len(keys)
@@ -471,10 +567,10 @@ def verify_reductions(graph, groups, parent, supports, rows, states, *, period=N
                                   *(number(row["operands"][op.operand_id]) for row in rows)) for op in ops}
         unfiltered = not where and not windows
         qualified, valid = _shared_counts(ops, values, sizes, unfiltered, states, groups, period)
-        implied = _check_measure_values(ops, values, sizes, qualified, valid)
+        implied, distinct = _check_measure_values(ops, values, sizes, qualified, valid)
         legacy_counts = None
-        if states is None and any(op.op == "distinct" and op.measure_term in groups for op in ops):
-            legacy_counts = _legacy_counts(ops, values, sizes, qualified, valid, implied)
+        if states is None and any(term in groups for term in distinct):
+            legacy_counts = _legacy_counts(ops, values, sizes, qualified, valid, implied, distinct)
         for op in ops:
             oid = op.operand_id
             column = values[oid]
