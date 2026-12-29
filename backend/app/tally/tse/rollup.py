@@ -139,3 +139,101 @@ def display_v2(graph, rows, display):
         if graph.policy.compare == "percentage_points":
             summary["contribution_pp"] = exact(100 * net)
     return shown, summary
+
+
+def composite_additive(graph, children):
+    """Only linear combinations of independently additive leaves conserve a sum of cells."""
+    additive = {}
+    for nid in graph.topological_order():
+        if nid in graph.operands:
+            op = graph.operands[nid]
+            additive[nid] = op.op in {"sum", "count"} and op.merge_axes == "all"
+        else:
+            node = graph.formulas[nid]
+            if node.metric_ref:
+                additive[nid] = children[node.metric_ref.release_id]
+            else:
+                additive[nid] = node.op in {"add", "subtract"} and all(additive[c] for c in node.inputs)
+    return additive[graph.output]
+
+
+def rollup_composite(composite) -> str:
+    """C03 for a full, verified composite partition. Display rows are never an input."""
+    additive = {}
+    for rid in composite.dag.topological_releases:
+        additive[rid] = composite_additive(composite.dag.resolved_releases[rid].definition, additive)
+    graph, result = composite.dag.parent_release.definition, composite.parent_result
+    require(composite_additive(graph, additive), "non_additive", "复合指标包含不可加状态，不能按分组值求和。")
+    require(result.full_partitions, "no_rollup", "缺少独立父量或完整分区。")
+    require(result.replay_material.get("partition_complete"), "partition_gap", "复合分区未完整覆盖所有依赖分区。")
+    total = sum((number(row["value"]) for row in result.full_partitions), Fraction())
+    require(exact(total) == result.parent_total, "partition_gap", "分区无法还原复合指标独立父量。")
+    return exact(total)
+
+
+def _composite_value(graph, operands, refs, *, parent=False):
+    from .aggregate import evaluate_v2
+
+    if any(v is None for v in refs.values()):
+        return None
+    # Domains are enforced on the local inputs. A filtered positive SUM can
+    # legitimately be zero when no detail row qualifies for that operand.
+    inputs = {key: number(value) for key, value in {**operands, **refs}.items()}
+    _, value = evaluate_v2(graph, inputs, parent=parent)
+    return exact(value) if value is not None else None
+
+
+def align_composite(graph, groups, local, children, additive):
+    """Evaluate on independent totals and on the intersection of *unmasked* member tuples."""
+    edges = {nid: node.metric_ref.release_id for nid, node in graph.formulas.items() if node.metric_ref}
+    operands = local.parent_operands if local else {}
+    refs = {nid: children[rid].parent_total for nid, rid in edges.items()}
+    total = _composite_value(graph, operands, refs, parent=True)
+    if not groups:
+        return total, refs, [], False
+
+    def index(result):
+        cells = {tuple(row["members"]): row for row in result.full_partitions}
+        require(len(cells) == len(result.full_partitions) and all(
+            len(key) == len(groups) and dict(zip(groups, key, strict=True)) == row["groups"]
+            for key, row in cells.items()
+        ), "partition_gap", "复合指标的分区成员身份不一致。")
+        return cells
+
+    own = index(local) if local else {}
+    parts = {rid: index(child) for rid, child in children.items()}
+    # Structural zeros are proven within a fact-backed release by align_v2.
+    # Across releases, a missing member has no child cell and cannot be synthesized.
+    sets = [set(cells) for cells in parts.values()]
+    if local:
+        sets.append(set(own))
+    keys = set.intersection(*sets)
+    complete = all(keys == members for members in sets) and all(
+        child.replay_material.get("partition_complete", True) for child in children.values()
+    )
+    require(len(keys) <= graph.policy.max_groups, "too_many_groups", "复合指标超过分组上限。")
+    rows = []
+    for key in sorted(keys):
+        values = own[key]["operands"] if local else {}
+        support = own[key]["support"].copy() if local else {}
+        child_values = {}
+        for rid, cells in parts.items():
+            row = cells[key]
+            child_values[rid] = row["value"]
+            for fid, size in row["support"].items():
+                # A shared grandchild appears once, even in a diamond-shaped dependency graph.
+                support[fid if ":" in fid else f"{rid}:{fid}"] = size
+        require(all(not n or n >= graph.policy.min_group_size for n in support.values()),
+                "small_group", "复合指标存在低于展示下限的分组。")
+        members = dict(zip(groups, key, strict=True))
+        group_refs = {nid: child_values[rid] for nid, rid in edges.items()}
+        value = _composite_value(graph, values, group_refs)
+        row = {**members, **values, "groups": members, "members": list(key), "support": support,
+               "operands": values, "metric_ref_values": group_refs, "value": value}
+        if additive and complete and value is not None:
+            row["contribution"] = value
+        rows.append(row)
+    if additive and complete and all(row["value"] is not None for row in rows):
+        require(sum((number(row["value"]) for row in rows), Fraction()) == number(total),
+                "partition_gap", "分区无法还原可加复合指标的独立父量。")
+    return total, refs, rows, complete

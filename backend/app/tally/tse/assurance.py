@@ -613,6 +613,12 @@ def _replay_plan(graph, logical, replay):
         builder = FactSQL(graph, branch, decision["dialect"])
         builder.control_types = evidence["fact_types"]
         builder.lookup_types = evidence["lookup_types"]
+        if "sqlite_scaled_bits" in evidence:
+            bound = database.SQLiteNumericRange(evidence["sqlite_scaled_bits"])
+            require(builder.dialect == "sqlite" and decision["engine"] == "hybrid_streaming"
+                    and bound.needs_stream(replay["raw_counts"][scan.fact_id]),
+                    "replay_proof", "SQLite 精确归并范围与下推决策不一致。")
+            builder.sqlite_range_guard = True
         database.validate_fact_types(builder, builder.control_types)
         for join in branch.joins:
             edge = graph.binding.relations[join.edge_id]
@@ -625,22 +631,45 @@ def _replay_plan(graph, logical, replay):
     return plan, builders
 
 
+def _control_instant(value, calendar, dialect, physical):
+    # A native date certifies closure at the next business cut. SQLite
+    # TG_CLOSURE has already converted it to an absolute UTC timestamp.
+    if dialect != "sqlite" and database.storage(physical) == "date":
+        value = cut(_day(value) + timedelta(days=1), calendar)
+    elif dialect != "sqlite":
+        return native_key(datetime.fromisoformat(value), calendar, dialect, physical)
+    return instant_key(value, calendar, offset=True)
+
+
+def latest_closed_watermark(graph, result):
+    """Earliest proven local closure. Neither as_of nor a dated count is a watermark."""
+    if result.assurance.requested_level == "L1":
+        return None
+    material = result.replay_material
+    closed = []
+    for fid in graph.facts:
+        inputs = material["proof_inputs"][fid]
+        marks = [entry for entry in inputs["controls"]
+                 if len(entry) == 3 and isinstance(entry[0], dict) and entry[0].get("watermark_column")]
+        if not marks:
+            return None
+        for (control, _, value), types in zip(marks, inputs["watermark_types"], strict=True):
+            column = control["watermark_closed_at_col"] or control["watermark_column"]
+            dialect = material["source_dialects"][control["source_id"]]
+            closed.append(_control_instant(value, graph.binding.calendar, dialect, types[column]))
+    # Compare all nine fractional digits before flooring to the UTC datetime wire precision.
+    return datetime.fromisoformat(min(closed)) if closed else None
+
+
 def _verify_watermark(builder, control, types, dialect, cutoff, values):
     scan, calendar = builder.branch.scan, builder.graph.binding.calendar
-
-    def instant(value):
-        # A native date certifies closure at the next business cut. SQLite
-        # TG_CLOSURE has already converted it to an absolute UTC timestamp.
-        if dialect != "sqlite" and database.storage(types[control.watermark_column]) == "date":
-            value = cut(_day(value) + timedelta(days=1), calendar)
-        elif dialect != "sqlite":
-            return native_key(datetime.fromisoformat(value), calendar, dialect, types[control.watermark_column])
-        return instant_key(value, calendar, offset=True)
 
     boundary = cut(scan.period.end, calendar).astimezone(UTC)
     deadline = boundary + timedelta(minutes=control.max_lateness_minutes)
     cutoff = _knowledge_cutoff(cutoff, scan)
-    mark, closed = map(instant, values)
+    columns = (control.watermark_column, control.watermark_closed_at_col or control.watermark_column)
+    mark, closed = (_control_instant(value, calendar, dialect, types[column])
+                    for value, column in zip(values, columns, strict=True))
     require(instant_key(boundary, calendar) <= mark <= closed <= instant_key(cutoff, calendar)
             and closed >= instant_key(deadline, calendar), "replay_proof", "水位未证明批次已闭合。")
 

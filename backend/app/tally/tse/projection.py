@@ -31,6 +31,12 @@ def storage(physical):
     """Driver aliases absent from older semantic declarations. TIME is never a date."""
     if isinstance(physical, str):
         spec = " ".join(physical.upper().split())
+        # MySQL reflection includes a non-default collation in the column type.
+        # Preserve the entire spelling for schema checks. Text comparisons use
+        # the explicit binary key regardless of the declared collation.
+        if re.fullmatch(r"(?:(?:VAR)?CHAR\(\d+\)|(?:TINY|MEDIUM|LONG)?TEXT)"
+                        r"(?: CHARACTER SET [A-Z0-9_]+)? COLLATE [A-Z0-9_]+", spec):
+            return "text"
         if spec == "MONEY" or re.fullmatch(
             r"INT[248](?:\(\d+\))?(?: UNSIGNED)?|(?:DEC|FIXED)(?:\(\d+(?:, *-?\d+)?\))?(?: UNSIGNED)?", spec
         ):

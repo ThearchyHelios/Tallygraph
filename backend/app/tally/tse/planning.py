@@ -8,18 +8,31 @@ from ..contracts import Constraint, Json, Period, condition, digest, require
 from .request import Request, tree
 from ..tsm.binding import Definition, Tables, Workflow
 from ..tsm.predicates import conjunction, literals, member_filter
-from ..v2_contracts.tsm_ir import DefinitionGraph
+from ..v2_contracts import DefinitionGraph, MetricDagBundle
 from .materials import negotiate
 from .calendar import resolve
 
 
-def v2_source_requirements(graph: DefinitionGraph) -> dict[str, str | None]:
+def v2_source_requirements(graph: DefinitionGraph | MetricDagBundle) -> dict[str, str | None]:
     """The host must authorize and pin proof sources as well as the facts they attest."""
-    pins = {}
+    if isinstance(graph, MetricDagBundle):
+        return composite_source_requirements(graph)
     bindings = [graph.binding.facts[fid] for fid in sorted(graph.facts)]
     sources = [(ref.source_id, ref.snapshot_id) for ref in [*bindings, *graph.assurance.effective_rosters()]]
     sources.extend((ctrl.source_id, None) for ctrl in graph.assurance.batch_controls)
     sources.extend((edge.to_source_id, edge.snapshot_id) for _, edge in sorted(graph.binding.relations.items()))
+    return _unify_sources(sources)
+
+
+def composite_source_requirements(bundle: MetricDagBundle) -> dict[str, str | None]:
+    """Resolve one snapshot per source before opening any dependency's read transaction."""
+    releases = [bundle.resolved_releases[rid] for rid in bundle.topological_releases]
+    releases.append(bundle.parent_release)
+    return _unify_sources(pair for rel in releases for pair in v2_source_requirements(rel.definition).items())
+
+
+def _unify_sources(sources):
+    pins = {}
     for sid, fixed in sources:
         if fixed and pins.get(sid):
             require(pins[sid] == fixed, "version_conflict", "同一来源不能混用不同快照。")
