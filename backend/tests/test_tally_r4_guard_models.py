@@ -1,4 +1,4 @@
-"""Disposable providers, real SDK serialization, no network or external service."""
+"""Disposable providers and the real learning client on an offline HTTP transport."""
 import asyncio
 from contextlib import contextmanager
 from copy import deepcopy
@@ -13,7 +13,6 @@ from app.db.models import Provider
 from app.providers import factory
 from app.tally.contracts import Refusal, digest
 from app.tally.host import agent, learning_turn
-from agentlab_harness.agent.structured import invocation_meter
 from tests.test_tally_learning_runtime import task, turn
 
 
@@ -47,19 +46,12 @@ def reply(text='{"ok":true}', model="unused", stop="stop", outgoing=13):
 
 @contextmanager
 def scope(op):
-    token = invocation_meter.set(op.invoke)
-    try:
-        with op.model_scope():
-            yield
-    finally:
-        invocation_meter.reset(token)
+    with op.model_scope():
+        yield
 
 
 async def get_model(op):
-    spec = factory.ModelSpec(provider=op.consent.provider, model=op.usage["model"], max_tokens=3200,
-                             thinking="off", temperature=0, max_retries=0, timeout=100)
-    model, _ = await factory.get_chat_model(op.s, spec)
-    return model
+    return await op.binding.resolve()
 
 
 async def ask(op):
@@ -67,7 +59,7 @@ async def ask(op):
         return obj
 
     with scope(op):
-        return await agent.ask(op.s, op.p, op.consent, "controlled", {"test": "synthetic"}, validate, steps=2)
+        return await agent.ask(op.s, op.p, op.consent, "controlled", {"test": "synthetic"}, validate, steps=2, turn=op)
 
 
 async def test_exact_id_ignores_earlier_name_collision_and_global_cache(task, wire, monkeypatch):
@@ -101,10 +93,10 @@ async def test_exact_id_ignores_earlier_name_collision_and_global_cache(task, wi
     counts = op.resources["used"]
     assert counts["model_adopted"] == 1 and counts["model_dispatches"] == counts["model_returns"] == 2
     assert counts["output_tokens"] == 26 and counts["input_tokens"] == 142
-    assert not factory.model_resolver.get() and not factory.single_dispatch.get()
+    assert not hasattr(factory, "model_resolver") and not hasattr(factory, "single_dispatch")
     state = await op.finish({**op.state, "progress": {"status": "review"}})
     assert state["resources"]["used"]["model_adopted"] == 1
-    assert op.binding.client.is_closed
+    assert op.binding.closed and op.binding.client is None
 
 
 @pytest.mark.parametrize("kind", ["anthropic", "openai"])
@@ -156,31 +148,27 @@ async def test_ambiguous_endpoint_is_never_used(task, wire, url):
     assert not wire.requests
 
 
-@pytest.mark.parametrize("change", ["model", "base", "wrapper", "client", "sdk", "cache", "hook", "max_retries",
-                                    "transport"])
+@pytest.mark.parametrize("change", ["model", "base", "wrapper", "keyless", "mode", "output", "closed"])
 async def test_rejects_substituted_instance_even_after_construction(task, wire, change):
     op = turn(task)
     await op.reserve()
     with scope(op):
         model = await get_model(op)
         if change == "model":
-            model.model_name = "other"
+            model.model = "other"
         elif change == "base":
-            model.root_async_client.base_url = "https://other.invalid"
+            model.base_url = "https://other.invalid"
         elif change == "wrapper":
-            model = model.model_copy()
-        elif change == "client":
-            model.async_client = object()
-        elif change == "sdk":
-            model.root_async_client._client = object()
-        elif change == "cache":
-            model.cache = True
-        elif change == "hook":
-            op.binding.client.event_hooks["request"].clear()
-        elif change == "transport":
-            model.http_async_client = object()
+            from app.tally.host.learn_guard_models import LearningModelClient
+            model = LearningModelClient(task.prov)
+        elif change == "keyless":
+            model.keyless = False
+        elif change == "mode":
+            op.binding.mode = "native_tools_tolerant"
+        elif change == "output":
+            op.binding.output["format"] = "json_schema"
         else:
-            model.root_async_client.max_retries = 1
+            op.binding.close()
         with pytest.raises(Refusal) as exc:
             await op.invoke(model, [HumanMessage(content="synthetic")])
         assert exc.value.code == "consent" and not wire.requests
@@ -347,7 +335,7 @@ async def test_data_free_meter_cannot_reach_sdk_transport(task, wire):
     local = factory.build_chat_model(task.prov, factory.ModelSpec())
     with pytest.raises(Refusal):
         await op.invoke(external, [])
-    with pytest.raises(ValueError):
+    with pytest.raises(Refusal):
         await op.invoke(local, [])
     assert not wire.requests
     await op.abort(RuntimeError())
@@ -362,7 +350,7 @@ async def test_cannot_resolve_another_model_in_the_same_loop(task, wire):
         with pytest.raises(Refusal):
             await get_model(approved)
         assert (await approved.invoke(model, [HumanMessage(content="ok")])).content
-    assert not factory.model_resolver.get()
+    assert not hasattr(factory, "model_resolver")
     assert len(wire.requests) == 1
     await approved.abort(ValueError())
 
@@ -389,7 +377,11 @@ async def test_concurrent_hosts_cannot_swap_instances_or_accounting(task, wire):
                 assert op.resources["used"]["output_tokens"] == 13
 
         await asyncio.gather(run(one, two), run(two, one))
-        assert one.binding.client is not two.binding.client
+        assert models[one] is not models[two]
+        assert one.binding.client is two.binding.client is None
+        with pytest.raises(Refusal) as expired:
+            await one.invoke(models[one], [HumanMessage(content="expired")])
+        assert expired.value.code == "consent" and len(wire.requests) == 2
         assert {json.loads(r.content)["messages"][0]["content"] for r in wire.requests} == {one.uid, two.uid}
         await one.abort(ValueError())
         await two.abort(ValueError())

@@ -281,6 +281,13 @@ def _interview(turn, decisions, study, period):
     return "", "already_asked"
 
 
+def exploratory(state, turn):
+    request = turn.execution_request
+    return bool(state.get("observed_only") or state.get("assurance_level") in ("L1", "L2")
+                or state.get("requested_assurance") in ("L1", "L2")
+                or request and request.requested_assurance in ("L1", "L2"))
+
+
 async def inspect(state, turn):
     """Return a Host report for this live Turn. Do not put it into model messages."""
     require(state is turn.state and turn.record is not None and turn.input_hash == digest(state["materials"])
@@ -364,6 +371,18 @@ async def inspect(state, turn):
         question, stop = _interview(turn, decisions, [scope, method], feedback["period"])
     if not need and not tag and not probe and stop != "awaiting_dispatch":
         stop = "evidence_required" if reason else "no_necessary_question"
+    # Exploratory studies may need a clarification before a roster or a
+    # contrast exists. A question alone never discharges an evidence gap.
+    can_clarify = exploratory(state, turn) or (variants and not prop.get("roster"))
+    clarification = state.get("question") or prop.get("question")
+    if (not question and can_clarify and clarification and turn.consent and turn.kind != "trial"
+            and turn.interviews_left and stop not in ("already_asked", "awaiting_dispatch")):
+        key = digest([scope, "clarification", clarification])
+        if not any(u.get("inquiry_question") == key for u in turn.past if u["interview"]):
+            question = clarification
+            if not actions or turn.available_steps < turn.policy.reserve_reextract_steps + 3:
+                turn.usage["inquiry_question"] = key
+                stop = "clarification"
     checks = []
     if feedback:
         # Only diagnostic completeness for the measured projections. Never

@@ -4,8 +4,8 @@ import json
 import httpx2
 import pytest
 
-from app.tally.contracts import Refusal, digest
-from app.tally.host import learn_reextract, learn_tasks, learning, learning_turn
+from app.tally.contracts import digest
+from app.tally.host import learn_reextract, learn_tasks, learning
 from tests.test_tally_learning_runtime import task
 from tests.test_tally_p3_model_output import proposal
 from tests.test_tally_p3_native_tools import call, configured, menu, submit
@@ -77,12 +77,15 @@ async def test_only_the_failed_scope_can_be_replaced(configured, wire, name):
 async def test_narrow_retry_cannot_change_verified_siblings(configured, wire, change):
     t = configured
     answer = call("revise_fields", dict(axes=[], types=[], name="other")) if change == "extra" else submit(t)
-    wire.responses.extend([call("submit_proposal", invalid(t, "fields")), answer, submit(t)])
-    with pytest.raises(Refusal) as caught:
-        await begin(t)
-    assert caught.value.code == "model_protocol_invalid" and len(wire.requests) == 2
-    action, = await learning_turn.actions(t.s, t.p)
-    assert not action["usage"]["reads"] and action["counts"]["model_adopted"] == 0
+    corrected = call("revise_fields", dict(axes=[], types=[]))
+    wire.responses.extend([call("submit_proposal", invalid(t, "fields")), answer, corrected, submit(t)])
+    state, event, usage = await begin(t)
+    assert len(wire.requests) == 4 and learn_reextract.verify(event, usage)
+    assert not any(m["adopted"] for m in usage["models"][:2])
+    assert usage["models"][1]["decision"] == "repair"
+    assert [list(menu(r)) for r in wire.requests[1:3]] == [["revise_fields"], ["revise_fields"]]
+    assert state["proposal"]["name"] == proposal(t)["name"]
+    assert [r["model_step"] for r in usage["reads"]] == [3]
 
 
 async def test_catalog_changes_and_amended_links_invalidate_dependent_checks(configured, wire):
@@ -149,6 +152,7 @@ async def test_new_answer_rebinds_rule_and_descendants_without_granting_new_auth
     assert {k for k in before if before[k]["fingerprint"] != after[k]["fingerprint"]} == {
         "rules", "evidence", "draft"}
     assert prior["learning_tasks"]["version"] != state["learning_tasks"]["version"]
-    assert state["learning_tasks"]["draft"]["pending"] and "signed" not in state["mandate"]
-    assert "补充待核实的依据" not in wire.requests[-1].content.decode()
+    assert not state["learning_tasks"]["draft"]["pending"] and "signed" not in state["mandate"]
+    context = json.loads(json.loads(wire.requests[-1].content)["messages"][1]["content"])
+    assert context["answers"] == [answer.response] and "proposal" not in context
     assert len(wire.requests) == 4

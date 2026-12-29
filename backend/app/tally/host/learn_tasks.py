@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from ..contracts import digest, require
 from ..tsm.knowledge import Proposal, Relation
@@ -22,9 +22,11 @@ DEPENDENCIES = {
 FIELDS = {
     "relations": ("fact", "roster"),
     "fields": ("axes", "types"),
-    "rules": ("name", "unit", "variants", "question", "unresolved"),
+    "rules": ("name", "unit", "variants", "question", "unresolved", "grounding"),
     "draft": ("grounding", "issues", "basis", "aside"),
 }
+SCOPES = {"relations": "relation_keys", "fields": "fields_and_types",
+          "rules": "rules_with_grounding", "draft": "draft_only"}
 PROMPTS = {
     "metadata": "只核对本次授权目录与材料位置。未展示部分可分段读取。只有实际记载方式不明才剖析对应列。",
     "relations": "只核对明细和独立清单。用目录标识、业务日和有序业务键逐一对应。无独立清单时 roster 为空。",
@@ -33,7 +35,7 @@ PROMPTS = {
 各解释单独保留共同总体、局部限定、否定和例外。计数按身份，求和按列，比率保留分母。执行期间由试算指定。
 严格使用原值和连续引文。示例、历史和数据现象不能决定业务意图。缺报不能作零，不能为通过试算删除条件。
 只给真正不同的解释，多项须问一项能区分其后果的具体问题。已答或可查的事实不重复问。未决限制单列。
-修正时只改有依据的部分，其他字段不变。不能确认登记、批准或发布。""",
+修正规则时同步核对并更新 grounding 中的原文、分支及候选引用，其他字段不变。不能确认登记、批准或发布。""",
     "evidence": "只从本次查证菜单选一项能区分解释的动作。仅提供动作的 action_id 和原 fingerprint。",
     "draft": "只整理原文主张、必要未决项和待核对的位置。逐项核对声明与执行条件的来源、变体和分支。不得替人选择或确认。",
 }
@@ -202,13 +204,27 @@ class Flow:
                          lambda: _fields(raw, columns))
 
     def compile(self, raw):
+        from .agent import Repair
         from .learning import validate_proposal
 
+        def validate():
+            return validate_proposal(raw, self.state["tables"], self.state["materials"])
+
         self.metadata()
-        self.relations(raw)
-        self.fields(raw)
-        result = self._run("rules", [raw, self.turn.input_hash, self.turn.answers_hash],
-                           lambda: validate_proposal(raw, self.state["tables"], self.state["materials"]))
+        try:
+            self.relations(raw)
+            self.fields(raw)
+        except ValidationError as component:
+            # Component validators lose the parent key (e.g. "axes"). Reuse
+            # the full validator to recover paths without accepting any rule.
+            try:
+                validate()
+            except ValidationError as full:
+                raise full from component
+            except Repair:
+                pass
+            raise
+        result = self._run("rules", [raw, self.turn.input_hash, self.turn.answers_hash], validate)
         self.current = "draft"
         return result
 
@@ -231,7 +247,9 @@ class Flow:
 
     def amendment(self, action):
         """Use only a server-selected read and the already validated packet from this same turn."""
-        if not self.turn.binding.native or not self.packet or not self.packet.get("roster"):
+        if not self.turn.binding.native or not self.packet:
+            return None
+        if action["kind"] != "trial" and not self.packet.get("roster"):
             # Establishing a missing source can change links, rules and citations together.
             return None
         target = {"check_identity": "relations", "check_correspondence": "relations",

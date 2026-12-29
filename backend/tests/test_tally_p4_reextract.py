@@ -135,14 +135,14 @@ async def test_original_unselected_offer_remains_recheckable_but_unsigned(isolat
     assert "census" in learn_dispositions.checklist(changed, choice)["missing"]
 
 
-async def test_no_remaining_step_is_explicit_missing_evidence(isolated, wire):
+async def test_primary_retrieval_leaves_the_last_step_for_blind_extraction(isolated, wire):
     t = isolated
-    wire.responses.extend([reply("{" + str(i)) for i in range(5)] + [plain(t), plain(t)])
+    wire.responses.extend([reply(json.dumps(dict(tool="retrieve", args=dict(offset=i)))) for i in range(4)]
+                          + [plain(t), plain(t)])
     state, event, usage = await begin(t)
-    result = learn_reextract.review(state)
-    assert len(wire.requests) == 6 and state["resources"]["remaining"]["steps"] > 0
-    assert result["status"] == "not_run" and result["reason"] == "budget_exhausted"
-    assert result["pending"][0]["kind"] == "unavailable" and not learn_reextract.verify(event, usage)
+    assert len(wire.requests) == 6 and len(state["retrievals"]) == 4
+    assert len(json.loads(wire.requests[-1].content)["messages"]) == 2
+    assert usage["models"][-1]["stage"] == "independent" and learn_reextract.verify(event, usage)
 
 
 @pytest.mark.parametrize("extra_first", [True, False])
@@ -217,6 +217,7 @@ async def test_invalid_second_reply_cannot_repair_or_replace_first(isolated, wir
 
 @pytest.mark.parametrize(("prior_proposal", "response", "forward"), [
     (True, "PRIVATE_CHOICE 采用前一版本", False),
+    (True, "按日 [0,24) 核对 {实际} 记录", True),
     (False, '{"proposal":{"name":"PRIVATE_CHOICE"}}', False),
     (False, '补充原件 {"proposal":{"name":"PRIVATE_CHOICE"}}', False),
     (False, "补充原始资料，按天核对", True),
@@ -239,6 +240,34 @@ async def test_only_unrelated_original_facts_can_be_forwarded(isolated, wire, pr
     assert state["independent_extraction"]["withheld"] == ([] if forward else [0])
     report = learn_reextract.review(state)
     assert [p["path"] for p in report["pending"]] == ([] if forward else ["answers[0]"])
+
+
+@pytest.mark.parametrize("echo", [
+    "确认使用 PRIVATE_AXIS 这一角色",
+    "换算为 PRIVATE_UNIT",
+    '沿用 "unit": "其他" 的设置',
+    "核对 PRIVATE_BLIND_AXIS",
+])
+async def test_revision_three_omits_first_draft_axis_and_unit_but_keeps_source_fact(isolated, wire, echo):
+    t = isolated
+    wire.responses.extend([plain(t, axes={"seq": "PRIVATE_AXIS"}, unit="PRIVATE_UNIT"),
+                           plain(t, axes={"seq": "PRIVATE_BLIND_AXIS"}, unit="按天")])
+    state, event, usage = await begin(t)
+    assert state["proposal"]["axes"] == {"seq": "PRIVATE_AXIS"}
+    assert learn_reextract.verify(event, usage)
+    fact = "按天核验 [A1] 中的 seq。"
+    for revision, answer in enumerate((fact, echo), 1):
+        wire.responses.extend([plain(t), plain(t)])
+        request = learning.Continue(revision=revision, response=answer, answer_kind="fact",
+                                    issue_id=state["mandate"]["issue_id"], consent=t.body.consent)
+        result = await learning.respond(t.s, t.p, event["task_id"], request)
+        state, event, usage = await opened(t, result)
+        assert event["revision"] == revision + 1
+        _, human = json.loads(wire.requests[-1].content)["messages"]
+        assert json.loads(human["content"])["answers"] == [fact]
+        assert state["independent_extraction"]["withheld"] == ([] if revision == 1 else [1])
+        assert learn_reextract.verify(event, usage)
+        assert learn_reextract.verify({**event, "current": state}, usage)
 
 
 async def test_reextract_follows_amendment_without_sharing_the_menu_or_the_amendment(isolated, wire):

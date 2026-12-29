@@ -1,0 +1,704 @@
+"""Offline protocol and convergence checks over real reservations and the HTTP boundary."""
+from __future__ import annotations
+
+import ast
+from copy import deepcopy
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import sqlite3
+from typing import get_args
+
+import httpx2
+import pytest
+from jsonschema import Draft202012Validator
+
+from app.tally.contracts import Refusal, digest
+from app.tally.host import (
+    active_learning, learn_guard_reads, learn_inventory, learn_output, learn_reextract, learn_tasks,
+    learning, learning_checks, learning_turn,
+)
+from app.tally.host.learn_guard_models import LearningModelClient
+from app.tally.v2_contracts.llm_protocol import (
+    LearningModelClient as ClientPort, ModelCallSpec, ModelDecodeDiagnostic, ModelResponseEnvelope,
+    ProtocolMode, ProtocolPolicy,
+)
+from app.tally.v2_contracts.tse_plan import ExecutionRequestV2
+from tests.test_tally_learning_runtime import task, turn  # noqa: F401
+from tests.test_tally_p3_model_output import configure, plain, proposal
+from tests.test_tally_p3_native_tools import call, submit
+from tests.test_tally_p4_reextract import begin, isolated, opened  # noqa: F401
+from tests.test_tally_r4_guard_models import ask, reply, wire  # noqa: F401
+
+
+def test_structured_dispatch_has_no_backend_or_contextvar_dependency():
+    root = Path(__file__).resolve().parents[2] / "packages/harness/src/agentlab_harness"
+    for file in ("agent/structured.py", "dispatch.py"):
+        for node in ast.walk(ast.parse((root / file).read_text())):
+            if isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            elif isinstance(node, ast.Import):
+                names = [n.name for n in node.names]
+            else:
+                continue
+            assert not any(n.split(".")[0] in {"app", "contextvars"} for n in names)
+
+
+async def setup_model(t, name="unused", mode="native_tools_tolerant"):
+    t.prov.default_model = name
+    await t.s.commit()
+    await t.s.refresh(t.prov)
+    await configure(t, mode)
+
+
+def completion(answer, model, *, reasoning=None):
+    answer["model"] = model
+    msg = answer["choices"][0]["message"]
+    msg["content"] = " \n\t "
+    msg["tool_calls"][0]["index"] = 0
+    if reasoning is not None:
+        msg["reasoning_content"] = reasoning
+    return answer
+
+
+def minimal(t):
+    full = proposal(t)
+    return dict(name=full["name"], unit=full["unit"], axes=[], fact=dict(table="T1", keys=["seq"], day="day"),
+                roster=dict(table="T2", keys=["seq"], day="day"),
+                variants=[dict(meaning="按编号计数", quote=t.body.materials, left=dict(op="count"))],
+                grounding=dict(version=1, claims=[dict(kind="source", slot="fact", table="T1",
+                                                       quote=t.body.materials)]))
+
+
+async def test_qwen4_lm_studio_optional_keys_whitespace_index_and_verbatim_replay(isolated, wire):
+    t = isolated
+    model = "qwen/qwen4-35b-a3b"
+    await setup_model(t, model)
+    reasoning = "  first  line\n 私有推理 \t \n"
+    probe = completion(call("profile", dict(table="T1", columns=["seq"])), model, reasoning=reasoning)
+    probe["usage"] = dict(prompt_tokens=None, completion_tokens=None)
+    second = completion(call("submit_proposal", minimal(t)), model)
+    wire.responses.extend([probe, second, deepcopy(second)])
+    state, event, usage = await begin(t, share_values=True)
+    assert state["proposal"]["variants"][0]["right"] is None and learn_reextract.verify(event, usage)
+    first, retry, blind = [json.loads(r.content) for r in wire.requests]
+    assert first["enable_thinking"] is False and first["chat_template_kwargs"] == {"enable_thinking": False}
+    function = next(f["function"] for f in first["tools"] if f["function"]["name"] == "submit_proposal")
+    params = function["parameters"]
+    assert function["strict"] is False
+    Draft202012Validator.check_schema(params)
+    assert "roster" not in params["required"] and "variants" in params["required"]
+    assert "right" not in params["$defs"]["Interpretation"]["required"]
+    assert set(params["$defs"]["Claim"]["required"]) == {"kind", "slot", "quote"}
+    assert retry["messages"][2]["reasoning_content"] == reasoning
+    assert retry["messages"][2]["tool_calls"][0]["id"] == retry["messages"][3]["tool_call_id"]
+    assert len(blind["messages"]) == 2 and "私有推理" not in json.dumps(blind, ensure_ascii=False)
+    assert "私有推理" not in json.dumps(usage, ensure_ascii=False)
+    assert usage["models"][0]["diagnostic"]["input_tokens"] is None
+    assert usage["models"][0]["diagnostic"]["output_tokens"] is None
+    assert state["resources"]["used"]["output_unknown"] == 1
+
+
+@pytest.mark.parametrize("model", ["deepseek-chat", "glm-4", "moonshotai/kimi-k2", "doubao-pro"])
+async def test_provider_thinking_option_on_every_dispatch(isolated, wire, model):
+    await setup_model(isolated, model)
+    wire.responses.extend([completion(submit(isolated), model) for _ in range(2)])
+    _, event, usage = await begin(isolated)
+    assert learn_reextract.verify(event, usage)
+    assert [json.loads(r.content)["thinking"] for r in wire.requests] == [{"type": "disabled"}] * 2
+
+
+@pytest.mark.parametrize(("policy", "category"), [
+    (ProtocolPolicy(allow_extra_tool_call_keys=()), "envelope_extra_keys"),
+    (ProtocolPolicy(strip_whitespace_content=False), "non_empty_content"),
+    (ProtocolPolicy(allow_reasoning_content=False), "envelope_extra_keys"),
+])
+async def test_decoder_obeys_explicit_policy(task, wire, policy, category):
+    client = LearningModelClient(task.prov)
+    assert isinstance(client, ClientPort)
+    spec = ModelCallSpec(stage="propose", destination_model=task.prov.default_model,
+                         endpoint_url=task.prov.base_url, keyless=True, messages=[dict(role="user", content="x")],
+                         tools=[dict(type="function", function=dict(name="probe", parameters={"type": "object"}))],
+                         policy=policy)
+    wire.responses.append(completion(call("probe", {}), "unused", reasoning=" \n keep \t"))
+    result = await client.invoke(spec)
+    assert not result.ok and result.diagnostic.category == category
+    assert result.diagnostic.finish_reason == "tool_calls" and result.diagnostic.output_tokens == 13
+    assert result.diagnostic.recoverable is policy.allow_reasoning_content and len(wire.requests) == 1
+
+
+async def test_strict_missing_nullable_field_repairs_on_second_attempt(isolated, wire):
+    t = isolated
+    await setup_model(t, mode="native_tools_strict")
+    bad = proposal(t)
+    del bad["variants"][0]["right"]
+    bad_answer = completion(call("submit_proposal", bad), "unused", reasoning="\n  opaque  \t")
+    wire.responses.extend([bad_answer, submit(t), submit(t)])
+    state, event, usage = await begin(t)
+    rejected, accepted, blind = usage["models"]
+    d = ModelDecodeDiagnostic.model_validate(rejected["diagnostic"])
+    assert d.category == "missing_optional_fields" and d.recoverable
+    assert d.field_path == "variants.0.right" and d.finish_reason == "tool_calls"
+    assert d.tool_name == "submit_proposal" and d.input_tokens == 71 and d.output_tokens == 13
+    assert rejected["decision"] == "repair" and not rejected["adopted"]
+    assert accepted["correction"] and accepted["adopted"] and blind["stage"] == "independent"
+    retry = json.loads(wire.requests[1].content)
+    assert retry["tools"][0]["function"]["strict"] is True
+    assert retry["messages"][2]["reasoning_content"] == "\n  opaque  \t"
+    feedback = json.loads(retry["messages"][-1]["content"])["rejected"]
+    assert d.field_path in feedback and len(feedback) <= ProtocolPolicy().max_repair_feedback_chars
+    assert len(usage["reads"]) == 1 and learn_reextract.verify(event, usage)
+    assert state["resources"]["used"]["step_metrics"]["counts"]["correction"] == 1
+
+
+async def test_pydantic_rule_validation_keeps_diagnostic_and_native_reply(isolated, wire):
+    t = isolated
+    await setup_model(t, mode="native_tools_strict")
+    bad = proposal(t)
+    bad["variants"][0]["left"]["field"] = "seq"  # forbidden with count by Input's model validator
+    patch = {k: proposal(t)[k] for k in learn_tasks.FIELDS["rules"]}
+    wire.responses.extend([completion(call("submit_proposal", bad), "unused", reasoning="  keep  "),
+                           call("revise_rules", patch), submit(t)])
+    _, event, usage = await begin(t)
+    d = ModelDecodeDiagnostic.model_validate(usage["models"][0]["diagnostic"])
+    assert d.category == "schema_validation" and d.recoverable and d.field_path == "variants.0.left"
+    assert d.finish_reason == "tool_calls" and d.output_tokens == 13
+    retry = json.loads(wire.requests[1].content)
+    assert retry["messages"][2]["reasoning_content"] == "  keep  "
+    assert d.field_path in json.loads(retry["messages"][-1]["content"])["rejected"]
+    assert learn_reextract.verify(event, usage)
+
+
+@pytest.mark.parametrize("level", ["L1", "L2"])
+async def test_exploration_keeps_a_question_without_a_proposal(task, wire, level):
+    await setup_model(task)
+    op = turn(task)
+    op.execution_request = ExecutionRequestV2(release_id="explore", requested_assurance=level,
+                                               period=dict(start="2025-01-01", end="2025-01-02"))
+    await op.reserve()
+    question = "本次只计实收编号吗？"
+    wire.responses.append(call("report_gap", dict(question=question)))
+    with op.model_scope():
+        state = await active_learning.run(op.s, op.p, op.state, op.consent, op)
+    assert state["question"] == question and state["interview_open"]
+    assert "proposal" not in state and not op.usage["reads"] and len(wire.requests) == 1
+    await op.abort(RuntimeError())
+
+
+async def test_explicit_prompt_validated_declaration_uses_destination_binding(task):
+    from app.api.settings import _declare_learning_output
+
+    task.prov.kind = "anthropic"
+    _declare_learning_output(task.prov, "prompt_validated")
+    assert learn_output.profile(task.prov)["format"] == "prompt_validated"
+    task.prov.default_model = "different"
+    assert learn_output.profile(task.prov)["status"] == "unsupported"
+
+
+async def test_injected_native_client_cannot_extend_a_scoped_schema(task):
+    await setup_model(task, mode="native_tools_strict")
+
+    class Script:
+        specs = []
+
+        async def invoke(self, spec):
+            self.specs.append(spec)
+            args = proposal(task)
+            if len(self.specs) == 1:
+                args["approved"] = True
+            return ModelResponseEnvelope(ok=True, model_id=spec.destination_model, tool_name="submit_proposal",
+                                         tool_call_id="c1", arguments=args,
+                                         diagnostic=ModelDecodeDiagnostic(category="ok", finish_reason="tool_calls"))
+
+    op = turn(task)
+    await op.reserve()
+    client = Script()
+    with op.model_scope(client=client):
+        state = await active_learning.run(op.s, op.p, op.state, op.consent, op)
+    first, second = op.usage["models"][:2]
+    assert first["decision"] == "repair" and first["diagnostic"]["category"] == "schema_validation"
+    assert second["adopted"] and second["correction"] and "approved" not in state["proposal"]
+    assert len(op.usage["reads"]) == 1
+    await op.abort(RuntimeError())
+
+
+async def test_fresh_turn_rejects_inherited_source_history_before_dispatch(task, wire):
+    state = deepcopy(task.state)
+    state["source_log"] = [{"action": "other"}]
+    op = learning_turn.Turn(task.s, task.p, state, None, task.body, "begin")
+    await op.reserve()
+    with op.model_scope(), pytest.raises(Refusal) as caught:
+        await active_learning.run(op.s, op.p, state, op.consent, op)
+    assert caught.value.code == "unreserved_turn" and not wire.requests and not op.usage["models"]
+    await op.abort(caught.value)
+
+
+@pytest.mark.parametrize("category", ["uncertain_dispatch", "budget_exhausted"])
+async def test_injected_terminal_diagnostic_cannot_retry(task, category):
+    class Terminal:
+        specs = []
+
+        async def invoke(self, spec):
+            self.specs.append(spec)
+            return ModelResponseEnvelope(ok=False, diagnostic=ModelDecodeDiagnostic(category=category))
+
+    op = turn(task)
+    await op.reserve()
+    client = Terminal()
+    with op.model_scope(client=client), pytest.raises(Refusal) as caught:
+        await active_learning.run(op.s, op.p, op.state, op.consent, op)
+    attempt, = op.usage["models"]
+    spec, = client.specs
+    assert spec.mode == "prompt_validated" and spec.stage == "propose"
+    assert spec.endpoint_url == task.prov.base_url and spec.keyless
+    assert attempt["diagnostic"]["category"] == category and not attempt["adopted"]
+    assert not op.usage["reads"] and not attempt.get("correction")
+    assert caught.value.details["diagnostic"] == attempt["diagnostic"]
+    assert attempt["status"] == ("unknown" if category == "uncertain_dispatch" else "refused")
+    await op.abort(caught.value)
+
+
+async def test_repair_policy_limits_feedback_and_dispatches(task):
+    class Invalid:
+        specs = []
+
+        async def invoke(self, spec):
+            self.specs.append(spec)
+            return ModelResponseEnvelope(ok=False, diagnostic=ModelDecodeDiagnostic(
+                category="schema_validation", field_path="variants.0.left", detail="x" * 850, recoverable=True))
+
+    client = Invalid()
+    op = turn(task)
+    op.policy = ProtocolPolicy(max_repair_attempts=1, max_repair_feedback_chars=128)
+    await op.reserve()
+    with op.model_scope(client=client):
+        state = await active_learning.run(op.s, op.p, op.state, op.consent, op)
+    _, retry = client.specs
+    feedback = json.loads(retry.messages[-1]["content"])["rejected"]
+    assert len(feedback) == 128 and "variants.0.left" in feedback
+    assert state["proposal_failed"] and not op.usage["reads"]
+    assert [m["decision"] for m in op.usage["models"]] == ["repair", "refused"]
+    await op.abort(RuntimeError())
+
+
+async def choose_trial(request):
+    choice = json.loads(json.loads(request.content)["messages"][1]["content"])["menu"]
+    trial = next(a for a in choice["actions"] if a["kind"] == "trial")
+    return httpx2.Response(200, request=request, json=call(
+        "select_evidence", dict(action_id=trial["action_id"], fingerprint=choice["fingerprint"])))
+
+
+async def test_contrast_amendment_can_repair_variants_and_grounding_before_blind_extraction(isolated, wire):
+    t = isolated
+    await setup_model(t, mode="native_tools_strict")
+    first = proposal(t)
+    atom = dict(field="seq", op="eq", values=[1])
+    first["variants"].append({**first["variants"][0], "meaning": "只计第一项", "population": atom})
+    first["question"] = "是否只计第一项？"
+    final = proposal(t)
+    final["variants"][0]["population"] = atom
+    claim = final["grounding"]["claims"][0]
+    claim.update(kind="condition", slot="population.seq", op="eq", values=[1])
+    patch = {key: final[key] for key in learn_tasks.FIELDS["rules"]}
+    bad = deepcopy(patch)
+    bad["grounding"]["claims"][0]["values"] = [2]
+    wire.responses.extend([call("submit_proposal", first), choose_trial, call("revise_rules", bad),
+                           call("revise_rules", patch), call("submit_proposal", final)])
+    state, event, usage = await begin(t, share_values=True, share_trial=True)
+    assert [m["stage"] for m in usage["models"]] == ["proposal", "inquiry", "amend", "amend", "independent"]
+    for i in (2, 3):
+        fn, = json.loads(wire.requests[i].content)["tools"]
+        assert fn["function"]["name"] == "revise_rules"
+        assert {"variants", "grounding"} <= fn["function"]["parameters"]["properties"].keys()
+        assert usage["models"][i]["repair_scope"] == "rules_with_grounding"
+    assert usage["models"][2]["decision"] == "repair" and usage["models"][3]["correction"]
+    assert "comparisons" in wire.requests[2].content.decode()
+    assert len(usage["reads"]) == 2 and state["trial"]["feedback"]["results"][0]["value"] == "1"
+    assert state["grounding"]["claims"][0]["values"] == [1] and learn_reextract.verify(event, usage)
+    assert "comparisons" not in wire.requests[-1].content.decode()
+
+
+async def test_repeated_inquiry_preserves_a_blind_step_and_operator_clarifications(isolated, wire):
+    t = isolated
+    await setup_model(t)
+    draft = minimal(t)
+    draft.update(name="PRIVATE_FIRST", roster=None, question="哪些编号属于本次范围？")
+
+    async def choose(request):
+        data = json.loads(json.loads(request.content)["messages"][1]["content"])["menu"]
+        choice = dict(action_id=data["actions"][0]["action_id"], fingerprint=data["fingerprint"])
+        return httpx2.Response(200, request=request, json=call("select_evidence", choice))
+
+    amended = deepcopy(draft)
+    amended["variants"][0]["population"] = dict(field="seq", op="eq", values=[1])
+    # A prior material/probe step leaves precisely four requests after the first proposal.
+    wire.responses.extend([call("profile", dict(table="T1", columns=["day"])), call("submit_proposal", draft),
+                           choose, call("submit_proposal", amended), call("submit_proposal", amended)])
+    state, event, usage = await begin(t, share_values=True)
+    assert [m["stage"] for m in usage["models"]] == ["proposal", "proposal", "inquiry", "amend", "independent"]
+    assert state["question"] == draft["question"] and state["interview_open"] and learn_reextract.verify(event, usage)
+    answers = ["编号范围是 [1, 3]，业务分类为 {A, B}。", "补充 [2] 也计入，空集合写 {}。"]
+    for revision, response in enumerate(answers, 1):
+        wire.responses.extend([submit(t), submit(t)])
+        req = learning.Continue(revision=revision, answer_kind="fact", response=response, consent=t.body.consent,
+                                issue_id=state["mandate"]["issue_id"])
+        updated = await learning.respond(t.s, t.p, event["task_id"], req)
+        state, event, usage = await opened(t, updated)
+        messages = json.loads(wire.requests[-1].content)["messages"]
+        assert len(messages) == 2 and "PRIVATE_FIRST" not in str(messages)
+        assert json.loads(messages[-1]["content"])["answers"] == answers[:revision]
+        assert not state["independent_extraction"]["withheld"] and learn_reextract.verify(event, usage)
+
+
+async def test_profile_larger_than_former_cap_is_bounded_and_never_a_full_proof(isolated, monkeypatch):
+    t = isolated
+    path = Path(t.snap.db_path)
+    with sqlite3.connect(path) as db:
+        db.executemany("INSERT INTO events VALUES ('2025-01-01', ?)", ((i,) for i in range(4, 50006)))
+    db.close()
+    t.snap.db_sha256 = sha256(path.read_bytes()).hexdigest()
+    await t.s.commit()
+    monkeypatch.setattr(learn_guard_reads, "_PROFILE_ROWS", 50002)
+    op = turn(t, share_values=True)
+    op.execution_request = ExecutionRequestV2(release_id="explore", query_budget=1, timeout_s=20,
+                                               period=dict(start="2025-01-01", end="2025-01-02"))
+    await op.reserve()
+    profile = learning_checks.make_tools(t.s, t.p, op.state, op)[0]
+    result = await profile.ainvoke(dict(table="T1", columns=["seq"]))
+    assert result["status"] == "sampled" and result["sample_rows"] == 50002
+    read, = op.usage["reads"]
+    assert read["truncated"] and not read["complete"] and read["sampled"]
+    assert read["key"] not in op.memo and result["summary"]["seq"]["distinct"] == 50002
+    with pytest.raises(Refusal) as caught:
+        await profile.ainvoke(dict(table="T1", columns=["day"]))
+    assert caught.value.code == "read_budget" and op.resources["used"]["queries"] == 1
+    await op.abort(caught.value)
+
+
+async def _begin_bound(t, *, client=None, policy=None):
+    """Exercise a real reservation, settlement and event projection with explicit host ports."""
+    state = {k: deepcopy(t.state[k]) for k in ("materials", "zone", "tables", "object")}
+    op = learning_turn.Turn(t.s, t.p, state, None, t.body, "begin", client=client, policy=policy)
+    await op.reserve()
+    learn_inventory.pin(op.uid, state)
+    with op.model_scope():
+        await active_learning.run(t.s, t.p, state, op.consent, op)
+    await op.finish(state)
+    result = await learning.save(t.s, t.p, None, state, turn=op)
+    return await opened(t, result)
+
+
+async def test_blind_filter_checks_all_earlier_revisions_and_verifies_omission_receipts(isolated, wire):
+    t = isolated
+    variant = proposal(t)["variants"][0]
+    variant.update(meaning="PRIVATE_MEANING", population=dict(field="seq", op="eq", values=[1]))
+    wire.responses.extend([plain(t, name="PRIVATE_FIRST", variants=[variant]), plain(t, name="PRIVATE_SECOND")])
+    state, event, usage = await begin(t)
+    population = state["proposal"]["variants"][0]["population"]
+    safe = "编号 [A1] 属于 {A, B}。"
+    answers = [safe, "按 PRIVATE_FIRST 的定义", json.dumps(population),
+               '复制条件 "op":"eq","values":[1]', "PRIVATE_SECOND", "PRIVATE_MEANING"]
+    for n, answer in enumerate(answers, 1):
+        wire.responses.extend([plain(t), plain(t)])
+        req = learning.Continue(revision=n, response=answer, answer_kind="fact",
+                                issue_id=state["mandate"]["issue_id"], consent=t.body.consent)
+        result = await learning.respond(t.s, t.p, event["task_id"], req)
+        state, event, usage = await opened(t, result)
+        blind = json.loads(wire.requests[-1].content)["messages"]
+        assert len(blind) == 2 and json.loads(blind[1]["content"])["answers"] == [safe]
+        assert state["independent_extraction"]["withheld"] == list(range(1, n))
+        assert learn_reextract.verify(event, usage)
+        assert learn_reextract.verify({**event, "current": state}, usage)
+
+    # Even recomputing the public projection and the two input hashes cannot
+    # substitute a different filter for the one witnessed before dispatch.
+    for omitted in ([], list(range(len(answers))), [1, 2, 4, 5], [0, 2, 3, 4, 5]):
+        changed, receipts = deepcopy(event), deepcopy(usage)
+        current = changed["current"]
+        record = current["independent_extraction"]
+        record["withheld"] = omitted
+        record["version"] = receipts["independent_extraction"] = learn_reextract._version(current, record)
+        fingerprint = digest(learn_reextract._messages(current, record["output"]["format"], omitted))
+        receipts["models"][-1].update(input=fingerprint, independent_input=fingerprint)
+        assert not learn_reextract.verify(changed, receipts)
+
+
+@pytest.mark.parametrize(("aliases", "charged", "category"), [
+    ({"completion_tokens": 3300, "output_tokens": 0}, 3300, "budget_exhausted"),
+    ({"completion_tokens": 0, "output_tokens": 3300}, 3300, "budget_exhausted"),
+    ({"completion_tokens": 13, "output_tokens": 0}, 13, "transport_error"),
+    ({"input_tokens": 0, "prompt_tokens": 71}, 13, "transport_error"),
+    ({"completion_tokens": 13, "output_tokens": 13, "input_tokens": 71}, 13, "ok"),
+])
+async def test_token_aliases_cannot_hide_or_double_bill_a_response(task, wire, aliases, charged, category):
+    answer = reply()
+    answer["usage"].update(aliases)
+    wire.responses.extend([answer, reply()])
+    op = turn(task)
+    await op.reserve()
+    if category == "ok":
+        await ask(op)
+    else:
+        with pytest.raises(Refusal):
+            await ask(op)
+    item, = op.usage["models"]
+    assert item["diagnostic"]["category"] == category and item["adopted"] is (category == "ok")
+    assert item["input_tokens"] == 71 and item["output_tokens"] == op.resources["used"]["output_tokens"] == charged
+    assert item["raw_usage"] == answer["usage"] and len(wire.requests) == 1
+    await op.abort(RuntimeError())
+
+
+@pytest.mark.parametrize("reason", ["length", "model_context_window_exceeded", "max_tokens"])
+async def test_http_truncation_is_terminal_even_with_malformed_content(task, wire, reason):
+    wire.responses.extend([reply("{", stop=reason), reply()])
+    op = turn(task)
+    await op.reserve()
+    with pytest.raises(Refusal) as refused:
+        await ask(op)
+    item, = op.usage["models"]
+    assert refused.value.code == "model_budget" and item["diagnostic"]["finish_reason"] == reason
+    assert item["diagnostic"]["category"] == "budget_exhausted" and not item["diagnostic"]["recoverable"]
+    assert item["truncated"] and not item["adopted"] and len(wire.requests) == 1
+    await op.abort(refused.value)
+
+
+@pytest.mark.parametrize("damage", ['"index":0,"index":0', '"index":0,"logprobs":-1e999'])
+@pytest.mark.parametrize(("stop", "tokens", "category"), [
+    ("tool_calls", 13, "json_syntax"),
+    ("length", 13, "budget_exhausted"),
+    ("tool_calls", 3300, "budget_exhausted"),
+])
+async def test_invalid_outer_json_never_retries_or_loses_budget_receipts(task, wire, damage, stop, tokens, category):
+    await setup_model(task)
+    answer = call("profile", dict(table="T1", columns=["seq"]))
+    answer["choices"][0]["finish_reason"] = stop
+    answer["usage"] = reply(outgoing=tokens)["usage"]
+    body = json.dumps(answer, separators=(",", ":")).replace('"index":0', damage, 1)
+
+    async def invalid(request):
+        return httpx2.Response(200, request=request, content=body)
+
+    wire.responses.extend([invalid, submit(task)])
+    op = turn(task, share_values=True)
+    await op.reserve()
+    with op.model_scope(), pytest.raises(Refusal) as refused:
+        await active_learning.run(op.s, op.p, op.state, op.consent, op)
+    attempt, = op.usage["models"]
+    diagnostic = ModelDecodeDiagnostic.model_validate(attempt["diagnostic"])
+    assert len(wire.requests) == 1 and not op.usage["reads"] and not attempt["adopted"]
+    assert attempt["status"] == "refused" and attempt["decision"] == "refused"
+    assert attempt["returned"] and attempt["http_status"] == 200 and attempt["raw_usage"] == answer["usage"]
+    assert diagnostic.category == category and diagnostic.recoverable is False
+    assert diagnostic.finish_reason == stop and attempt["truncated"] is (stop == "length")
+    assert diagnostic.output_tokens == op.resources["used"]["output_tokens"] == tokens
+    assert diagnostic.input_tokens == 71 and refused.value.details["diagnostic"] == attempt["diagnostic"]
+    await op.abort(refused.value)
+
+
+@pytest.mark.parametrize(("body", "tokens"), [
+    (b'{"choices":', None),
+    (b'[]', None),
+    (b'{"choices":[{"finish_reason":"length","finish_reason":"stop"}],'
+     b'"usage":{"completion_tokens":3300,"completion_tokens":0}}', 3300),
+])
+async def test_invalid_envelopes_charge_unknown_or_highest_reported_usage(task, wire, body, tokens):
+    async def invalid(request):
+        return httpx2.Response(200, request=request, content=body)
+
+    wire.responses.extend([invalid, reply()])
+    op = turn(task)
+    await op.reserve()
+    with pytest.raises(Refusal) as refused:
+        await ask(op)
+    attempt, = op.usage["models"]
+    diagnostic = ModelDecodeDiagnostic.model_validate(attempt["diagnostic"])
+    assert len(wire.requests) == 1 and not diagnostic.recoverable and not attempt["adopted"]
+    assert diagnostic.output_tokens == tokens
+    if tokens is not None:
+        assert diagnostic.category == "budget_exhausted" and diagnostic.finish_reason == "length"
+        assert op.resources["used"]["output_tokens"] == tokens
+    else:
+        assert diagnostic.category == "json_syntax"
+        assert op.resources["used"]["output_unknown"] == 1
+    await op.abort(refused.value)
+
+
+@pytest.mark.parametrize(("ok", "tokens", "stop"), [
+    (False, 3201, "stop"), (True, 3201, "stop"), (True, 13, "length"),
+    (False, 13, "model_context_window_exceeded"),
+])
+async def test_injected_caps_precede_repairs_and_adoption(task, ok, tokens, stop):
+    class Capped:
+        calls = 0
+
+        async def invoke(self, spec):
+            self.calls += 1
+            diagnostic = ModelDecodeDiagnostic(category="ok" if ok else "schema_validation", recoverable=not ok,
+                                               finish_reason=stop, output_tokens=tokens)
+            return ModelResponseEnvelope(ok=ok, diagnostic=diagnostic, model_id=spec.destination_model,
+                                         arguments={"tool": "profile", "args": {"table": "T1", "columns": ["seq"]}})
+
+    op = turn(task, share_values=True)
+    await op.reserve()
+    client = Capped()
+    with op.model_scope(client=client), pytest.raises(Refusal) as refused:
+        await active_learning.run(op.s, op.p, op.state, op.consent, op)
+    item, = op.usage["models"]
+    assert refused.value.code == "model_budget" and client.calls == 1 and not op.usage["reads"]
+    assert item["diagnostic"]["category"] == "budget_exhausted" and not item["diagnostic"]["recoverable"]
+    assert item["output_tokens"] == tokens and item["decision"] == "refused" and not item["adopted"]
+    await op.abort(refused.value)
+
+
+def _tagged_distribution(fragment):
+    return "\n".join(["<tool_call>", "<function=check_distribution>", "<parameter=table>", "T1",
+                      "</parameter>", "<parameter=columns>", '["seq"]', "</parameter>", "<parameter=where>",
+                      '{"field":"seq","op":"eq",' + fragment + '}', "</parameter>", "</function>", "</tool_call>"])
+
+
+@pytest.mark.parametrize("fragment", [
+    '"values":[NaN],"values":[1]', '"values":[2],"values":[1]', '"values":[NaN]',
+    '"values":[Infinity]', '"values":[-Infinity]', '"values":[1e999]',
+])
+async def test_tagged_parameter_json_is_strict_before_real_probe_or_replay(isolated, wire, fragment):
+    t = isolated
+    wire.responses.extend([reply(_tagged_distribution(fragment)), plain(t), plain(t)])
+    _, event, usage = await begin(t, share_values=True)
+    first, retry, _ = usage["models"]
+    assert first["diagnostic"]["category"] == "json_syntax" and first["decision"] == "repair"
+    assert retry["correction"] and learn_reextract.verify(event, usage)
+    assert [r["kind"] for r in usage["reads"]] == ["trial"]
+    assert all(m["role"] != "assistant" for m in json.loads(wire.requests[1].content)["messages"])
+
+
+@pytest.mark.parametrize("invalid", ['{"a":[1e999]}', '{"a":{"b":1,"b":2}}', '{"a":NaN}', '{"a":'])
+async def test_invalid_native_numbers_and_duplicate_keys_never_reach_replay(isolated, wire, invalid):
+    t = isolated
+    await setup_model(t)
+    answer = call("profile", {})
+    answer["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = invalid
+    wire.responses.extend([answer, submit(t), submit(t)])
+    _, event, usage = await begin(t, share_values=True)
+    first, retry, _ = usage["models"]
+    assert first["diagnostic"]["category"] == "json_syntax" and first["diagnostic"]["tool_name"] == "profile"
+    assert first["diagnostic"]["recoverable"] and first["decision"] == "repair" and len(wire.requests) == 3
+    assert not first["adopted"] and retry["correction"] and learn_reextract.verify(event, usage)
+    assert all("tool_calls" not in m for m in json.loads(wire.requests[1].content)["messages"])
+    assert [r["kind"] for r in usage["reads"]] == ["trial"]
+
+
+@pytest.mark.parametrize("mode", ["json_object", "prompt_validated"])
+@pytest.mark.parametrize(("repairs", "payload"), [
+    (0, '{"tool":"not_in_the_menu","args":{}}'),
+    (0, '{"tool":"not_in_the_menu"}'),
+    (1, '{"tool":"not_in_the_menu","args":{}}'),
+])
+async def test_unknown_tool_has_real_diagnostic_and_obeys_repair_limit(task, wire, mode, repairs, payload):
+    await setup_model(task, mode=mode)
+    wire.responses.extend([reply(payload), plain(task)])
+    op = turn(task)
+    op.policy = ProtocolPolicy(max_repair_attempts=repairs)
+    await op.reserve()
+    with op.model_scope():
+        state = await active_learning.run(op.s, op.p, op.state, op.consent, op)
+    first = op.usage["models"][0]
+    d = ModelDecodeDiagnostic.model_validate(first["diagnostic"])
+    assert d.category == "tool_not_found" and d.field_path == "tool" and d.finish_reason == "stop"
+    assert d.input_tokens == 71 and d.output_tokens == 13 and not first["adopted"]
+    assert len(wire.requests) == repairs + 1 and first["decision"] == ("repair" if repairs else "refused")
+    assert bool(state.get("proposal")) == bool(repairs)
+    assert op.resources["used"]["step_metrics"]["counts"]["protocol"] == 1
+    await op.abort(RuntimeError())
+
+
+@pytest.mark.parametrize("mode", ["native_tools_tolerant", "prompt_validated"])
+async def test_injected_http_client_binds_actual_receipts_to_both_dispatches(isolated, wire, mode):
+    t = isolated
+    await setup_model(t, mode=mode)
+    client = LearningModelClient(t.prov)
+    answer = submit if mode == "native_tools_tolerant" else plain
+    wire.responses.extend([answer(t), answer(t)])
+    _, event, usage = await _begin_bound(t, client=client)
+    assert learn_reextract.verify(event, usage) and len(wire.requests) == 2
+    assert client.before_send is client.received is None
+    for i, item in enumerate(usage["models"]):
+        assert item["http_status"] == 200 and item["dispatched"] and item["returned"] and item["model_match"]
+        assert item["raw_usage"] == reply()["usage"] and item["output_tokens"] == 13
+        for key, value in (("http_status", 500), ("output_tokens", 0), ("truncated", True)):
+            changed = deepcopy(usage)
+            changed["models"][i][key] = value
+            assert not learn_reextract.verify(event, changed)
+        changed = deepcopy(usage)
+        changed["models"][i]["raw_usage"]["output_tokens"] = 0
+        assert not learn_reextract.verify(event, changed)
+
+
+async def test_injected_raw_blind_json_cannot_overflow_or_trigger_replay(isolated, wire):
+    t = isolated
+
+    class Raw:
+        async def invoke(self, spec):
+            content = (plain(t)["choices"][0]["message"]["content"] if spec.stage == "propose"
+                       else '{"variants":[{"population":[1e999]}]}')
+            return ModelResponseEnvelope(ok=True, model_id=spec.destination_model, raw_text=content,
+                                         diagnostic=ModelDecodeDiagnostic(category="ok", finish_reason="stop"))
+
+    state, event, usage = await _begin_bound(t, client=Raw())
+    first, blind = usage["models"]
+    assert first["adopted"] and not blind["adopted"] and blind["diagnostic"]["category"] == "json_syntax"
+    assert not blind["diagnostic"]["recoverable"] and state["independent_extraction"]["status"] == "failed"
+    assert not wire.requests and "http_status" not in blind and not learn_reextract.verify(event, usage)
+
+
+async def test_failure_before_http_hook_keeps_diagnostic_and_is_not_charged(task, wire, monkeypatch):
+    from langchain_core.messages import HumanMessage
+
+    async def fail(*args, **kwargs):
+        raise httpx2.ConnectError("private transport detail")
+
+    monkeypatch.setattr(httpx2.AsyncClient, "post", fail)
+    op = turn(task)
+    await op.reserve()
+    with op.model_scope(client=LearningModelClient(task.prov)) as binding, pytest.raises(Refusal) as refused:
+        await op.invoke(await binding.resolve(), [HumanMessage(content="test")])
+    item, = op.usage["models"]
+    assert item["diagnostic"]["category"] == "transport_error" and refused.value.code == "model_error"
+    assert refused.value.details["diagnostic"] == item["diagnostic"] and not item["dispatched"]
+    assert not wire.requests and "http_status" not in item and not item.get("returned")
+    assert op.resources["used"]["output_unknown"] == op.resources["used"]["model_dispatches"] == 0
+    await op.abort(refused.value)
+
+
+@pytest.mark.parametrize("reserve", [1, 2])
+async def test_primary_retrieval_respects_policy_and_leaves_blind_capacity(isolated, wire, reserve):
+    t = isolated
+    tools = [reply(json.dumps(dict(tool="retrieve", args=dict(offset=i)))) for i in range(5 - reserve)]
+    wire.responses.extend([*tools, plain(t), plain(t)])
+    state, event, usage = await _begin_bound(t, policy=ProtocolPolicy(reserve_reextract_steps=reserve))
+    assert len(wire.requests) == 7 - reserve and len(state["retrievals"]) == len(tools)
+    assert usage["models"][-1]["stage"] == "independent" and learn_reextract.verify(event, usage)
+    assert json.loads(wire.requests[-2].content)["messages"][-1]["role"] == "user"
+    assert len(json.loads(wire.requests[-1].content)["messages"]) == 2
+
+
+async def test_fifth_primary_retrieval_cannot_spend_the_independent_step(isolated, wire):
+    t = isolated
+    wire.responses.extend([reply(json.dumps(dict(tool="retrieve", args=dict(offset=i)))) for i in range(5)]
+                          + [plain(t), plain(t)])
+    state, _, usage = await begin(t)
+    assert len(wire.requests) == 5 and len(state["retrievals"]) == 4
+    assert state["proposal_failed"] and "proposal" not in state and not usage["models"][-1]["adopted"]
+    assert not usage["reads"] and "independent_extraction" not in state
+
+
+def test_provider_editor_exposes_every_tagged_learning_mode():
+    from app.api.settings import ProviderPatch
+
+    source = (Path(__file__).resolve().parents[2] / "frontend/src/pages/SettingsPage.tsx").read_text()
+    select = source.split('<Field label="业务学习输出协议"', 1)[1].split("</select>", 1)[0]
+    modes = set(re.findall(r'<option value="([^"]+)"', select))
+    assert modes == set(get_args(ProtocolMode))
+    for mode in modes:
+        assert ProviderPatch(tally_learning_format=mode).tally_learning_format == mode
+    assert "form.kind !== 'anthropic'" in select and select.index("prompt_validated") > select.index("</>}")

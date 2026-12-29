@@ -5,11 +5,13 @@ VERSION = 1
 
 
 def decision(item, action, event):
-    # Only host enums cross into the operational receipt. A diagnostic and a
-    # model's tool arguments are neither a classification nor evidence of a read.
+    # Host validators can refine a wire diagnostic after parsing a tool
+    # name or checking proposal fields. Never record the rejected payload.
     kind = event.get("repair_kind")
     if kind in ("json_syntax", "source_binding", "proposal_schema", "protocol", "candidate", "tool"):
         item["repair_kind"] = kind
+    if "diagnostic" in event:
+        item["diagnostic"] = event["diagnostic"]
     item.update(decision=action, adopted=action in ("submit", "tool") and not item.get("denied"))
     if event.get("repeated") is True:
         item["repeated"] = True

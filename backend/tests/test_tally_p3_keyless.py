@@ -9,6 +9,7 @@ import pytest
 from app.providers import factory
 from app.tally.contracts import Refusal
 from app.tally.host import learn_output, learn_reextract
+from app.tally.host.learn_guard_models import LearningModelClient
 from tests.test_tally_learning_runtime import task  # noqa: F401
 from tests.test_tally_p3_native_tools import configured, menu, submit
 from tests.test_tally_p4_reextract import begin, isolated  # noqa: F401
@@ -87,8 +88,7 @@ async def test_keyless_rejects_unexpected_sdk_identity_before_transport(configur
 def test_unreadable_saved_key_does_not_enable_anonymous_mode(monkeypatch):
     provider = SimpleNamespace(kind="openai_compatible", default_model="offline", extra={},
                                api_key=True, base_url="https://offline.invalid")
-    binding = SimpleNamespace(keyless=False, base_url=provider.base_url)
     monkeypatch.setattr(factory, "_resolve_key", lambda _: None)
     with pytest.raises(factory.ProviderNotConfigured) as rejected:
-        factory.build_chat_model(provider, factory.ModelSpec(), binding=binding)
-    assert rejected.value.code == "unavailable_api_key" and not binding.keyless
+        LearningModelClient(provider)
+    assert rejected.value.code == "unavailable_api_key"

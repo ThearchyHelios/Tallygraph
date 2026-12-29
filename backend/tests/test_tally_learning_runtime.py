@@ -14,6 +14,7 @@ from app.db.base import Base, new_id, utcnow
 from app.db.models import DataSource, Provider, SourceSnapshot
 from app.db.models_tally import TallyEvent, TallyLearningAction, TallyStudy
 from app.tally.contracts import Refusal
+from app.tally.v2_contracts.llm_protocol import ModelDecodeDiagnostic, ModelResponseEnvelope
 from app.tally.host import learn_signing, learning, learning_turn, trials
 from app.tally.host.agent import Consent, destination
 from app.tally.host.learn_guard_reads import current_read
@@ -98,12 +99,24 @@ class Metered:
         self.calls = 0
         self.fail = fail
 
-    async def ainvoke(self, messages):
+    async def invoke(self, spec):
         self.calls += 1
         if self.fail:
             raise TimeoutError()
-        return SimpleNamespace(usage_metadata=dict(input_tokens=10, output_tokens=25,
-                                                   output_token_details=dict(reasoning=8)))
+        return ModelResponseEnvelope(ok=True, arguments={"ok": True}, model_id=spec.destination_model,
+                                     diagnostic=ModelDecodeDiagnostic(category="ok", input_tokens=10,
+                                                                      output_tokens=25))
+
+
+async def invoke(turn, client):
+    from langchain_core.messages import HumanMessage
+
+    messages = [HumanMessage(content="meter")]
+    if turn.binding is not None:
+        return await turn.invoke(client, messages)
+    with turn.model_scope(client=client) as binding:
+        await binding.resolve()
+        return await turn.invoke(client, messages)
 
 
 def answer(t, **kw):
@@ -127,7 +140,7 @@ async def test_charges_survive_rollback_and_reconnect(task):
     x = turn(task)
     assert await x.reserve() is None
     model = Metered()
-    await x.invoke(model, [])
+    await invoke(x, model)
     with pytest.raises(Refusal):
         await x.reserve()
     await x.abort(Refusal("conflict", "rollback"))
@@ -135,7 +148,7 @@ async def test_charges_survive_rollback_and_reconnect(task):
         op = await s.get(TallyLearningAction, x.action_id)
         assert op.status == "failed"
         assert op.usage["models"][0]["output_tokens"] == 25
-        assert op.usage["models"][0]["reasoning"] == 8
+        assert op.usage["models"][0]["diagnostic"]["input_tokens"] == 10
         assert (await s.get(TallyStudy, task.uid)).revision == 1
     assert model.calls == 1
 
@@ -170,7 +183,7 @@ async def test_unknown_does_not_retry(task):
     await x.reserve()
     model = Metered(True)
     with pytest.raises(TimeoutError):
-        await x.invoke(model, [])
+        await invoke(x, model)
     await x.abort(TimeoutError())
     await task.s.refresh(task.row)
     with pytest.raises(Refusal) as caught:
@@ -189,10 +202,12 @@ async def test_step_and_interview_budget(task, monkeypatch):
     x = turn(task)
     await x.reserve()
     model = Metered()
-    for _ in range(6):
-        await x.invoke(model, [])
-    with pytest.raises(Refusal, match="预算"):
-        await x.invoke(model, [])
+    with x.model_scope(client=model) as binding:
+        await binding.resolve()
+        for _ in range(6):
+            await invoke(x, model)
+        with pytest.raises(Refusal, match="预算"):
+            await invoke(x, model)
     with pytest.raises(Refusal, match="访谈"):
         await x.finish({"progress": {"status": "interview"}, "question": "?"})
     assert model.calls == 6
@@ -253,7 +268,7 @@ async def test_lost_consent_stops_next_step(task, lost):
         task.prov.default_model = "changed"
     await task.s.commit()
     with pytest.raises(Refusal):
-        await x.invoke(model, [])
+        await invoke(x, model)
     assert model.calls == 0
 
 
@@ -261,7 +276,7 @@ async def test_conflicting_save_retains_usage_but_no_interview(task, monkeypatch
     monkeypatch.setenv("AGENTLAB_TALLY_LEARNING_TURNS", "1")
     x = turn(task)
     await x.reserve()
-    await x.invoke(Metered(), [])
+    await invoke(x, Metered())
     # Force a lost compare-and-swap after dispatch. Never overwrite the committed winner.
     async with task.sessions() as other:
         row = await other.get(TallyStudy, task.uid)
@@ -324,22 +339,27 @@ async def test_approval_requires_current_basis(task, trial_reads):
 
 
 async def test_reasoning_hint_failure_cannot_double_send(task, monkeypatch):
-    from app.providers import factory
-    from langchain_openai import ChatOpenAI
+    import httpx2
+    import json
+    from langchain_core.messages import HumanMessage
 
     calls = []
 
-    async def unavailable(self, messages, *args, **kwargs):
-        calls.append(kwargs)
-        raise ValueError("unsupported thinking parameter")
+    async def unavailable(self, request):
+        calls.append(json.loads(request.content))
+        return httpx2.Response(422, request=request, json={"error": {"message": "unsupported thinking parameter"}})
 
-    monkeypatch.setattr(ChatOpenAI, "_agenerate", unavailable)
-    model = factory.build_chat_model(task.prov, factory.ModelSpec(model="deepseek-test", thinking="off"))
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", unavailable)
+    task.prov.default_model = "deepseek-test"
+    await task.s.commit()
+    await task.s.refresh(task.prov)
+    task.body.consent.destination = destination(task.prov)
     x = turn(task)
     await x.reserve()
-    with pytest.raises(ValueError, match="unsupported"):
-        await x.invoke(model, [])
-    assert len(calls) == 1 and not factory.single_dispatch.get()
+    with x.model_scope() as binding, pytest.raises(Refusal) as caught:
+        await x.invoke(await binding.resolve(), [HumanMessage(content="sample")])
+    assert caught.value.code == "model_error" and len(calls) == 1
+    assert calls[0]["thinking"] == {"type": "disabled"}
 
 
 async def test_first_request_locked_even_when_client_changes_id(task):
@@ -353,7 +373,7 @@ async def test_first_request_locked_even_when_client_changes_id(task):
     with pytest.raises(Refusal, match="正在处理"):
         await duplicate.reserve()
     with pytest.raises(TimeoutError):
-        await start.invoke(Metered(True), [])
+        await invoke(start, Metered(True))
     await start.abort(TimeoutError())
     with pytest.raises(Refusal, match="结果未明"):
         await duplicate.reserve()
@@ -437,7 +457,7 @@ async def test_confirmation_cannot_be_borrowed_or_bypass_dispatch(task):
     active = turn(task)
     await active.reserve()
     with pytest.raises(TimeoutError):
-        await active.invoke(Metered(True), [])
+        await invoke(active, Metered(True))
     with pytest.raises(Refusal) as lost:
         await active.finish({**active.state, "progress": {"status": "error"}})
     assert lost.value.code == "outcome_unknown"
@@ -606,12 +626,12 @@ async def test_multi_candidate_reuse_keeps_the_complete_comparison_and_its_open_
 @pytest.mark.parametrize(("override", "expected"), [
     ({}, 1), ({"projection": "other"}, 2), ({"period": {"start": "2025-01-03", "end": "2025-01-04"}}, 2),
     ({"rule": "unproven"}, 2), ({"method": "changed"}, 2)])
-async def test_selected_option_can_cite_a_prior_read_without_transferring_other_alternatives(
+async def test_only_the_complete_matching_trial_can_cite_a_prior_read(
         task, monkeypatch, override, expected):
     days = {"start": "2025-01-01", "end": "2025-01-03"}
     from tests.m6_interviews import single
     from tests.m6_metering import (
-        alias_diagnostic, manual_pair, next_proposal, reopen, runtime_pair, watch, whole_diagnostic,
+        manual_pair, next_proposal, reopen, runtime_pair, watch,
     )
 
     plan = dict(name="备选", unit="项", axes={}, fact=dict(table="T1", keys=["seq"], day="day"),
@@ -629,16 +649,10 @@ async def test_selected_option_can_cite_a_prior_read_without_transferring_other_
         request, measured, pair = await manual_pair(flow, initial, calls, period=days, reads=2, hits=0,
                                                     queries=2, rows=12)
         assert len(pair.results) == 2
-        with pytest.raises(Refusal, match="完整试算"):
-            trials.single_result(pair.state["trial"], 0)
-        display = trials.single_result(pair.state["trial"], 1)["feedback"]
-        assert not display["comparisons"] and not display["examples"] and "effects" not in display
-        assert display["results"] == [measured.results[1]]
-        # The public path has no choices map. Narrowing the proposal is a
-        # fresh computation, independent of the display slice checked above.
+        # A narrower proposal always needs a dedicated computation.
         narrow = await next_proposal(flow, pair, "单列所有记录用于对照。", single(plan, 1))
         chosen = await reopen(flow, narrow, calls, reads=3, hits=1, queries=3, rows=18)
-        assert chosen.results == display["results"] and chosen.state["locations"] == [pair.state["locations"][1]]
+        assert chosen.results == [measured.results[1]] and chosen.state["locations"] == [pair.state["locations"][1]]
         assert chosen.state["trial"]["receipts"] != measured.state["trial"]["receipts"]
         assert chosen.state["trial"]["feedback"]["effects"]["complete"] == [True]
         assert chosen.state["trial"]["feedback"]["comparisons"] == []
@@ -653,8 +667,40 @@ async def test_selected_option_can_cite_a_prior_read_without_transferring_other_
             assert receipt["historical"] and receipt["trial"] == measured.state["trial"]
             assert receipt["resources"] == measured.view["resources"] and not receipt["progress"]["can_submit"]
         assert len(calls) == 4
-        await alias_diagnostic(flow, both, chosen, calls, override, expected)
-        await whole_diagnostic(flow, both, measured, calls, override, expected)
+        async with flow.sessions() as session:
+            uid = view["id"]
+            row = await learning.study(session, flow.actor, uid, both.view["revision"])
+            _, links, _ = await trials._plan(session, flow.actor, row)
+            key = trials._trial_key(row.state, days, measured.state["trial"]["method"], links)
+            request = Trial(revision=row.revision, request_id=new_id(), period=override.get("period", days))
+            op = learning_turn.Turn(session, flow.actor, deepcopy(row.state), row, request, "trial")
+            await op.reserve()
+
+            async def read():
+                raw, receipts, vector = await trials.read_projection(session, flow.actor, links, meter=op.read_meter)
+                return dict(receipts=receipts, vector=vector, rows=len(raw["base"]))
+
+            try:
+                value = await op.evidence("trial", {**key, **override}, read)
+                lookup, = op.usage["reads"]
+                assert len(calls) == 4 + expected - 1 and "option" not in lookup
+                if expected == 1:
+                    assert lookup["status"] == "reused" and lookup["source"] == measured.event["action_id"]
+                    assert value["feedback"] == measured.state["trial"]["feedback"]
+                    assert value["receipts"] == measured.state["trial"]["receipts"]
+                else:
+                    assert lookup["status"] == "received" and value["rows"] == 3
+                    assert value["receipts"] != measured.state["trial"]["receipts"]
+                # Even a synthetic choices map cannot create per-variant cache aliases.
+                grouped = dict(key, choices={"1": "other-rule"})
+                await op.evidence("trial", grouped, read)
+                await op.evidence("trial", {**key, "rule": "other-rule"}, read)
+                pair_read, narrowed = op.usage["reads"][-2:]
+                assert "choices" not in pair_read and "option" not in narrowed
+                assert pair_read["status"] == narrowed["status"] == "received"
+                assert len(calls) == 4 + expected + 1
+            finally:
+                await op.abort(RuntimeError())
     finally:
         await data_engine.engines.invalidate(task.src.id, broadcast=False)
 
@@ -663,7 +709,7 @@ async def test_unresolved_receipt_cannot_be_pushed_out_of_the_recovery_window(ta
     x = turn(task, request_id="old-request")
     await x.reserve()
     with pytest.raises(TimeoutError):
-        await x.invoke(Metered(fail=True), [])
+        await invoke(x, Metered(fail=True))
     await x.abort(TimeoutError())
     for _ in range(103):
         task.s.add(TallyLearningAction(actor_id=x.actor, study_id=new_id(), revision=1,

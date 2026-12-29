@@ -3,11 +3,20 @@ from __future__ import annotations
 
 import json
 
+import app.harness_path  # noqa: F401
+from agentlab_harness.dispatch import strict_json, unique_pairs
+
 from ..contracts import Refusal, digest
+from ..v2_contracts.llm_protocol import ModelCallSpec, ModelDecodeDiagnostic, ModelResponseEnvelope, ProtocolMode
 
 VERSION = "tally.learning.output/1"
 SETTING = "tally_learning_output"
-TOOLS = "openai_tools_strict"
+TOOLS = "openai_tools_strict"  # Existing destination-bound declarations remain valid.
+NATIVE = (TOOLS, "native_tools_strict", "native_tools_tolerant")
+
+
+def protocol(mode: str) -> ProtocolMode:
+    return {TOOLS: "native_tools_strict", "prompt": "prompt_validated"}.get(mode, mode)
 
 
 def profile(row, *, retry=False):
@@ -21,13 +30,13 @@ def profile(row, *, retry=False):
     else:
         spec = extra[SETTING]
         mode = spec.get("format") if type(spec) is dict else None
-        if (mode not in ("json_schema", "json_object", "prompt", TOOLS)
+        if (mode not in ("json_schema", "json_object", "prompt", "prompt_validated", *NATIVE)
                 or spec != dict(version=VERSION, target=target, format=mode)
-                or (mode != "prompt" and not compatible)):
+                or (protocol(mode) != "prompt_validated" and not compatible)):
             mode, status = "unsupported", "unsupported"
         else:
-            status = {"json_schema": "declared", TOOLS: "declared",
-                      "json_object": "syntax_only", "prompt": "prompt_only"}[mode]
+            status = {"json_object": "syntax_only", "prompt_validated": "prompt_only"}.get(
+                protocol(mode), "declared")
     return dict(version=VERSION, target=target, format=mode, status=status)
 
 
@@ -43,26 +52,32 @@ def _ref(name):
     return {"$ref": "#/$defs/" + name}
 
 
-def _strict(node):
-    """Portable structural subset. The original host validators still enforce all value constraints."""
+def _portable(node, strict):
+    """Keep the supported structural subset, preserving Pydantic defaults in tolerant mode."""
+    def visit(child):
+        return _portable(child, strict)
+
     if "properties" in node:
-        return _object(**{k: _strict(v) for k, v in node["properties"].items()})
+        result = _object(**{k: visit(v) for k, v in node["properties"].items()})
+        if not strict:
+            result["required"] = node.get("required", [])
+        return result
     values = node.get("additionalProperties")
     if node.get("patternProperties"):
         values, = node["patternProperties"].values()
     if isinstance(values, dict):
         # A strict object cannot have arbitrary user keys. Use a reversible list of pairs.
-        return _array(_object(key={"type": "string"}, value=_strict(values)))
+        return _array(_object(key={"type": "string"}, value=visit(values)))
     if "items" in node:
-        return _array(_strict(node["items"]))
+        return _array(visit(node["items"]))
     if "anyOf" in node:
-        return {"anyOf": [_strict(v) for v in node["anyOf"]]}
+        return {"anyOf": [visit(v) for v in node["anyOf"]]}
     if node.get("type") == "object":
         raise ValueError("An open object needs an explicit transport mapping")
     return {k: node[k] for k in ("type", "enum", "$ref") if k in node}
 
 
-def schema(stage, tools):
+def schema(stage, tools, *, strict=True):
     """Compile the actual learning wire, including the input expression tree before normalization."""
     if stage == "inquiry":
         return _object(action_id={"type": "string"}, fingerprint={"type": "string"})
@@ -75,56 +90,41 @@ def schema(stage, tools):
 
     def contract(model):
         node = model.model_json_schema()
-        for name, spec in node.pop("$defs", {}).items():
-            defs[name] = spec
-        return node["properties"]
+        defs.update(node.pop("$defs", {}))
+        return node
 
-    fields = {**contract(Proposal), **contract(Notes)}
-    fields["grounding"] = _ref("Grounding")
-    grounding = contract(Grounding)
-    grounding["version"] = {"type": "integer", "enum": [1]}
-    defs["Grounding"] = _object(**grounding)
+    proposal, notes = contract(Proposal), contract(Notes)
+    fields = proposal["properties"]
+    fields.update(notes["properties"])
+    fields["grounding"] = _ref("Grounding") if strict else {"anyOf": [_ref("Grounding"), {"type": "null"}]}
+    defs["Grounding"] = contract(Grounding)
+    defs["Grounding"]["properties"]["version"] = {"type": "integer", "enum": [1]}
     defs["Interpretation"]["properties"]["population"] = condition
     defs["Input"]["properties"]["where"] = condition
     defs["Condition"] = {"anyOf": [
         _ref("Test"), _object(all=_array(_ref("Condition"))), _object(any=_array(_ref("Condition"))),
         _object(**{"not": _ref("Condition")}),
     ]}
-    actions = [_object(proposal=_object(**fields)), _object(question=fields["question"], issues=fields["issues"])]
-    if stage == "independent":
-        # A new one-shot extraction has no operations and cannot borrow a previous choice.
-        if tools:
-            raise Refusal("consent", "独立抽取不能使用工具。")
-        root = _strict(_object(action=actions[0]))
-        root["$defs"] = {name: _strict(spec) for name, spec in defs.items()}
-        return root
+    gap = _object(question=fields["question"], issues=fields["issues"])
+    gap["required"] = ["question"]
+    actions = [_object(proposal=proposal), gap]
+    if stage == "independent" and tools:
+        raise Refusal("consent", "独立抽取不能使用工具。")
     for tool in tools:
         args = contract(tool.get_input_schema())
         if tool.name == "check_distribution":
-            args.update(where=condition, against=condition)
-        actions.append(_object(**{tool.name: _object(**args)}))
-    root = _strict(_object(action={"anyOf": actions}))
-    root["$defs"] = {name: _strict(spec) for name, spec in defs.items()}
+            args["properties"].update(where=condition, against=condition)
+        actions.append(_object(**{tool.name: args}))
+    action = actions[0] if stage == "independent" else {"anyOf": actions}
+    root = _portable(_object(action=action), strict)
+    root["$defs"] = {name: _portable(spec, strict) for name, spec in defs.items()}
     return root
-
-
-def _unique(pairs):
-    out = {}
-    for name, value in pairs:
-        if name in out:
-            raise ValueError("Duplicate property")
-        out[name] = value
-    return out
 
 
 def _mapping(entries):
     if any(p["key"].strip() != p["key"] for p in entries):
         raise ValueError("Ambiguous key")
-    return _unique((p["key"], p["value"]) for p in entries)
-
-
-def _invalid_constant(_):
-    raise ValueError("Non-finite number")
+    return unique_pairs((p["key"], p["value"]) for p in entries)
 
 
 def decode(text, contract, stage):
@@ -132,9 +132,9 @@ def decode(text, contract, stage):
     from jsonschema import Draft202012Validator
 
     try:
-        data = json.loads(text, object_pairs_hook=_unique, parse_constant=_invalid_constant)
-    except (ValueError, TypeError, RecursionError):
-        raise Refusal("model_json_invalid", "接入未返回唯一、完整的 JSON 对象。") from None
+        data = strict_json(text)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise Refusal("model_json_invalid", "接入未返回唯一、完整的 JSON 对象。") from exc
     try:
         if type(data) is not dict:
             raise ValueError
@@ -158,5 +158,142 @@ def decode(text, contract, stage):
             if result[key] is not None:
                 result[key] = _mapping(result[key])
         return result if "proposal" in action else {"tool": name, "args": result}
-    except (KeyError, TypeError, ValueError, RecursionError):
-        raise Refusal("model_protocol_invalid", "接入未遵守本次声明的输出结构。") from None
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise Refusal("model_protocol_invalid", "接入未遵守本次声明的输出结构。") from exc
+
+
+def schema_problem(contract, value):
+    """Return only schema-controlled locations and constraint names, never rejected values."""
+    from jsonschema import Draft202012Validator
+
+    issue = next(Draft202012Validator(contract).iter_errors(value), None)
+    if not issue:
+        return None
+    # anyOf includes disjoint actions. Prefer the branch that matched the
+    # most structure over an unrelated alternative missing its root field.
+    while issue.context:
+        issue = max(issue.context, key=lambda err: (len(err.absolute_path), err.validator != "type"))
+    path = list(issue.absolute_path)
+    category = "schema_validation"
+    if issue.validator == "required":
+        missing = next(k for k in issue.validator_value if k not in issue.instance)
+        path.append(missing)
+        field = issue.schema.get("properties", {}).get(missing, {})
+        if any(branch.get("type") == "null" for branch in field.get("anyOf", ())):
+            category = "missing_optional_fields"
+    return category, ".".join(map(str, path)) or "$", str(issue.validator)
+
+
+def usage_counts(usage):
+    """Charge a known count once. A contradictory alias never authorizes adoption."""
+    counts = {}
+    valid = all(type(n) is int and 0 <= n < 2**63 for n in usage.values())
+    for canonical, alias in (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens")):
+        values = {usage[k] for k in (canonical, alias)
+                  if type(usage.get(k)) is int and 0 <= usage[k] < 2**63}
+        counts[canonical] = max(values, default=None)
+        valid &= len(values) <= 1
+    return counts, valid
+
+
+def truncated(reason):
+    return isinstance(reason, str) and reason.strip().lower() in (
+        "length", "max_tokens", "max_output_tokens", "incomplete", "model_context_window_exceeded",
+        "context_window_exceeded", "context_length_exceeded",
+    )
+
+
+def decode_response(spec: ModelCallSpec, data: dict, *, usage: dict) -> ModelResponseEnvelope:
+    """Normalize a single assistant response before exposing an action to any tool."""
+    policy = spec.policy
+    model = data.get("model")
+    result = dict(model_id=model if isinstance(model, str) else "")
+    details, consistent = usage_counts(usage)
+
+    def outcome(category, field=None, detail="", *, repair=False):
+        diagnostic = ModelDecodeDiagnostic(category=category, recoverable=repair, field_path=field,
+                                           detail=detail, **details)
+        return ModelResponseEnvelope(ok=category == "ok", diagnostic=diagnostic, **result)
+
+    choices = data.get("choices")
+    single = isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict)
+    choice = choices[0] if single else {}
+    stop = choice.get("finish_reason")
+    if isinstance(stop, str):
+        details["finish_reason"] = stop[:80]
+    if (details["output_tokens"] or 0) > spec.max_tokens or truncated(stop):
+        return outcome("budget_exhausted", "max_tokens", "模型回复超限或被截断。")
+    if not consistent:
+        return outcome("transport_error", "usage", "模型用量回执无效或计数不一致。")
+    if not single:
+        return outcome("multiple_tool_calls", "choices", "要求唯一回复。")
+    if model != spec.destination_model:
+        return outcome("transport_error", "model", "模型标识与授权不一致。")
+    message = choice.get("message")
+    if not isinstance(message, dict) or message.get("role") != "assistant" or message.get("function_call"):
+        return outcome("schema_validation", "message", "要求单一助手回复。")
+    if message.get("refusal"):
+        return outcome("transport_error", "message.refusal", "接入拒绝输出。")
+    reasoning = {k: message[k] for k in ("reasoning_content", "reasoning", "reasoning_details")
+                 if message.get(k) is not None}
+    if reasoning and not policy.allow_reasoning_content:
+        return outcome("envelope_extra_keys", "message.reasoning_content", "本次未授权推理内容。")
+    if reasoning:
+        result["reasoning_payload"] = reasoning
+        text = reasoning.get("reasoning_content", reasoning.get("reasoning"))
+        if isinstance(text, str):
+            result["reasoning_text"] = text
+    content = message.get("content")
+    calls = message.get("tool_calls")
+    native = spec.mode in NATIVE
+    if native and spec.tool_choice != "none" and (calls or spec.tool_choice != "auto"):
+        if stop != "tool_calls":
+            return outcome("finish_reason_mismatch", "finish_reason", "原生函数调用须以 tool_calls 结束。", repair=True)
+        if content is not None and (type(content) is not str or
+                                    (content.strip() if policy.strip_whitespace_content else content)):
+            return outcome("non_empty_content", "message.content", "只返回函数调用，不写正文。", repair=True)
+        if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+            return outcome("multiple_tool_calls", "tool_calls", "每步只允许一次函数调用。", repair=True)
+        call = calls[0]
+        if call.keys() - {"function", "id", "type", *policy.allow_extra_tool_call_keys}:
+            return outcome("envelope_extra_keys", "tool_calls.0", "函数调用外层包含未声明字段。", repair=True)
+        uid, fun = call.get("id"), call.get("function")
+        if (call.get("type") != "function" or not isinstance(uid, str) or not 0 < len(uid) <= 256
+                or not all(32 < ord(c) < 127 for c in uid) or not isinstance(fun, dict)
+                or fun.keys() != {"name", "arguments"} or not isinstance(fun["arguments"], str)):
+            return outcome("schema_validation", "tool_calls.0.function", "函数调用结构无效。", repair=True)
+        name = fun["name"]
+        menu = {tool["function"]["name"]: tool["function"]["parameters"] for tool in spec.tools}
+        if (not isinstance(name, str) or name not in menu or
+                isinstance(spec.tool_choice, dict) and spec.tool_choice.get("function", {}).get("name") != name):
+            return outcome("tool_not_found", "tool_calls.0.function.name", "只允许当前菜单中的函数。", repair=True)
+        result.update(tool_call_id=uid, tool_name=name)
+        details["tool_name"] = name
+        raw, contract = fun["arguments"], menu[name]
+    else:
+        if calls or not isinstance(content, str):
+            return outcome("schema_validation", "message.content", "必须返回单一文本对象。")
+        if stop not in ("stop", "end_turn", "stop_sequence", "completed"):
+            return outcome("finish_reason_mismatch", "finish_reason", "回复未正常结束。", repair=True)
+        raw, contract = content, spec.output_schema
+        if spec.mode == "prompt_validated" and spec.stage != "reextract":
+            # The harness also handles a complete, tagged action in prompt mode.
+            raw = raw.strip()
+            if raw.startswith("```") and raw.endswith("```"):
+                raw = raw.split("\n", 1)[-1][:-3].strip()
+    result["raw_text"] = raw
+    try:
+        if spec.mode == "prompt_validated" and spec.stage != "reextract" and raw.startswith("<tool_call>"):
+            from agentlab_harness.agent.structured import action
+            obj = action(raw)
+        else:
+            obj = strict_json(raw)
+        if not isinstance(obj, dict):
+            return outcome("schema_validation", "$", "回复须为 JSON 对象。", repair=True)
+        result["arguments"] = obj
+        if contract and (issue := schema_problem(contract, obj)):
+            return outcome(*issue, repair=True)
+    except (ValueError, TypeError, RecursionError) as exc:
+        where = f"line {exc.lineno} column {exc.colno}" if isinstance(exc, json.JSONDecodeError) else "$"
+        return outcome("json_syntax", where, "请返回完整 JSON 对象，属性名不能重复。", repair=True)
+    return outcome("ok")

@@ -132,18 +132,12 @@ async def test_no_read_without_probe_permission_and_no_cross_purpose_cache(sourc
 
 
 async def test_learning_projection_cannot_bypass_the_reservation(sources):
-    from agentlab_harness.agent.structured import invocation_meter
-
     t = sources
     op = turn(t)
     await op.reserve()
-    token = invocation_meter.set(op.invoke)
-    try:
-        with pytest.raises(Refusal) as exc:
-            await callback(t)()
-        assert exc.value.code == "trial_receipt" and not op.resources["used"]["queries"]
-    finally:
-        invocation_meter.reset(token)
+    with pytest.raises(Refusal) as exc:
+        await callback(t)()
+    assert exc.value.code == "trial_receipt" and not op.resources["used"]["queries"]
     await op.abort(ValueError())
 
 

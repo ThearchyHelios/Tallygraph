@@ -118,16 +118,19 @@ async def test_native_probe_real_receipts_and_repair_are_metered_separately(task
 async def test_invalid_native_reply_never_falls_back_or_dispatches_a_tool(task, wire, operation, bad, code):
     op = await operation()
     wire.responses.extend([reply(bad), native(proposal=proposal(task))])
-    with pytest.raises(Refusal) as exc:
-        await run(op)
-    assert exc.value.code == code and len(wire.requests) == 1
-    assert not op.usage["reads"]
+    state = await run(op)
+    assert state["proposal"]["name"] == "合计" and len(wire.requests) == 2
+    first, retry = op.usage["models"]
+    assert first["code"] == code and first["decision"] == "repair" and not first["adopted"]
+    assert retry["correction"] and retry["adopted"]
+    assert all(json.loads(r.content)["response_format"]["type"] == "json_schema" for r in wire.requests)
+    assert [(r["kind"], r["model_step"]) for r in op.usage["reads"]] == [("trial", 2)]
     used = op.resources["used"]
-    assert used["model_refused"] == used["model_dispatches"] == 1
-    assert used["output_tokens"] == 13 and not used["output_unknown"]
+    assert used["model_refused"] == 1 and used["model_dispatches"] == 2
+    assert used["output_tokens"] == 26 and not used["output_unknown"]
     metrics = used["step_metrics"]
-    assert metrics["counts"]["correction"] == 0
-    assert metrics["shares"]["json_syntax" if code == "model_json_invalid" else "protocol"] == 1
+    assert metrics["counts"]["correction"] == 1
+    assert metrics["shares"]["json_syntax" if code == "model_json_invalid" else "protocol"] == 0.5
 
 
 async def test_rejected_output_parameter_is_not_retried_or_inferred_from_prose(task, wire, operation):
@@ -283,7 +286,8 @@ async def test_repeat_failure_and_permission_denial_do_not_invent_observations(t
     used = op.resources["used"]
     metrics = used["step_metrics"]
     assert metrics["counts"]["json_syntax"] == 2 and metrics["counts"]["correction"] == 1
-    assert metrics["counts"]["refused"] == 2 and used["denied"] == 1
+    assert metrics["counts"]["refused"] == 3 and used["denied"] == 1
+    assert used["model_refused"] == 2 and op.usage["models"][-1]["repeated"]
     assert metrics["counts"]["evidence"] == used["queries"] == 0
 
 
