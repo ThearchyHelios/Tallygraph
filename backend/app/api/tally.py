@@ -20,7 +20,7 @@ from app.tally.contracts import (
 )
 from app.tally.host import learn_library
 from app.tally.host import (
-    actions, example, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
+    actions, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
 )
 from app.tally.host import agent, intent, learning, probing, revision, trials
 from app.tally.host.access import authorize, descriptor, event, identity, manager
@@ -213,6 +213,8 @@ async def factory(s: Session, p: Actor) -> Json:
         if previous:
             rel = await authorize(s, p, previous.subject_id, historical=True)
             return descriptor(await authorize(s, p, rel.head.release_id, historical=True), p)
+        from app.tally.host import example
+
         definition = example.factory(await example.upload(s, "示例 · 1050", example.production()))
         require(not await s.get(TallyHead, governance.family(definition)), "occupied",
                 "示例口径标识已被占用，未替换现有版本。", status=409)

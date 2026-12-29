@@ -46,6 +46,61 @@ class ReviewContracts(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Refusal, "学习依据"):
             await governance._current_learning(self.s, definition, pending=True)
 
+    async def test_correction_keeps_the_old_trial_read_only_and_needs_a_new_observation(self):
+        raw = fixtures.proposed()
+        raw.update(roster=None, unresolved=["one remaining assumption"])
+        request = self.request()
+        request.observed_only = True
+        with self.transport(raw):
+            first = await learning.begin(self.s, self.actor, request)
+        uid = first["id"]
+        window = dict(start="2026-01-01", end="2026-01-02")
+
+        def observation(item):
+            progress = item["progress"]
+            reg = progress["registration"]
+            option, = reg["options"]
+            choice = dict(version=reg["version"], option_id=option["id"],
+                          item_ids=[i["id"] for i in option["items"]],
+                          retained=[p["id"] for p in progress["retained"]])
+            return trials.Trial(revision=item["revision"], request_id=new_id(), period=window, observation=choice)
+
+        original = observation(first)
+        old = await trials.trial(self.s, self.actor, uid, original)
+        self.assertFalse(old["progress"]["can_submit"])
+        self.assertEqual(old["trial"]["feedback"]["results"][0]["value"], "2")
+
+        narrower = deepcopy(raw)
+        narrower["variants"][0]["population"] = dict(field="x", op="eq", values=["x"])
+        amendment = learning.Continue(revision=old["revision"], request_id=new_id(),
+                                      issue_id=old["progress"]["issue_id"], answer_kind="correction",
+                                      scope="T1", response="Only x", consent=request.consent)
+        with self.transport(narrower):
+            revised = await learning.respond(self.s, self.actor, uid, amendment)
+        self.assertFalse(revised["progress"]["can_submit"])
+        self.assertNotIn("observation", revised)
+        self.assertNotIn("trial", revised)
+        self.assertEqual(revised["answers"][-1]["answer_kind"], "correction")
+        self.assertEqual(first["materials"], revised["materials"])
+        lifted = original.model_copy(update=dict(revision=revised["revision"], request_id=new_id()))
+        with self.assertRaises(Refusal) as caught:
+            await trials.trial(self.s, self.actor, uid, lifted)
+        self.assertEqual(caught.exception.code, "observation_scope")
+        new = await trials.trial(self.s, self.actor, uid, observation(revised))
+        self.assertFalse(new["progress"]["can_submit"])
+        self.assertEqual(new["trial"]["feedback"]["results"][0]["value"], "1")
+        self.assertEqual(new["progress"]["verification"]["levels"], ["L1"])
+        history = await trials.trial(self.s, self.actor, uid, original)
+        self.assertTrue(history["historical"])
+        self.assertFalse(history["progress"]["can_submit"])
+        self.assertEqual(history["trial"], old["trial"])
+        current = learning.view(await learning.study(self.s, self.actor, uid))
+        self.assertFalse(current["progress"]["can_submit"])
+        self.assertEqual(current["trial"], new["trial"])
+        effort = current["progress"]["effort"]
+        self.assertEqual((effort["observations"], effort["supplements"], effort["registrations"]), (2, 1, 0))
+        self.assertEqual(await self.s.scalar(select(func.count()).select_from(TallyDraft)), 0)
+
     async def test_manual_period_cannot_settle_the_registration_or_change_its_window(self):
         first = await self.start()
         signed = await self.command(first, "register")

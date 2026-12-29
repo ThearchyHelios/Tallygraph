@@ -33,6 +33,8 @@ source = SimpleNamespace(kind="postgresql", username="u", host="example.invalid"
                          database="test", port=None, options={})
 assert "***" in build_url(source)
 assert not accessed and "app.core.crypto" not in sys.modules
+assert "app.tally.host.example" not in sys.modules
+assert any(route.path.endswith("/examples/factory") for route in tally.router.routes)
 """
     subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(root)], check=True, cwd=tmp_path,
                    env=dict(AGENTLAB_DISABLE_DOTENV="1", AGENTLAB_SCHEDULER="0",
@@ -51,3 +53,29 @@ def test_missing_credential_store_still_blocks_real_resolution(monkeypatch):
         build_url(source, reveal=True)
     with pytest.raises(ModuleNotFoundError, match="app.core.crypto"):
         factory._resolve_key(SimpleNamespace(api_key=None))
+
+
+def test_resolution_preserves_decryption_precedence_and_propagates_errors(monkeypatch):
+    from app.core import crypto
+    from app.data.engine import build_url
+    from app.providers import factory
+
+    source = SimpleNamespace(kind="postgresql", username="u", host="example.invalid",
+                             database="test", port=None, options={})
+    provider = SimpleNamespace(kind="openai", api_key=None)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-fallback")
+    assert factory._resolve_key(provider) == "synthetic-fallback"
+    provider.api_key = source.password = crypto.encrypt("synthetic-input")
+    assert factory._resolve_key(provider) == "synthetic-input"
+    assert "synthetic-input" in build_url(source, reveal=True)
+    assert "synthetic-input" not in build_url(source)
+
+    def unavailable(_):
+        raise OSError("store unavailable")
+
+    monkeypatch.setattr(crypto, "decrypt", unavailable)
+    assert "***" in build_url(source)
+    with pytest.raises(OSError, match="store unavailable"):
+        build_url(source, reveal=True)
+    with pytest.raises(OSError, match="store unavailable"):
+        factory._resolve_key(provider)
