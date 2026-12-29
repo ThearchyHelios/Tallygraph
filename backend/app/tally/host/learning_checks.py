@@ -1,7 +1,9 @@
 """Small, task-scoped counterexample searches over the managed trial reader."""
 from __future__ import annotations
 
-from collections import Counter
+from bisect import bisect_right
+from collections import Counter, OrderedDict, defaultdict
+from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
 from pydantic import Field
@@ -10,11 +12,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.data.engine import SnapshotTampered
 from app.data.table_versions import SnapshotMissing
 
-from ..contracts import Contract, Refusal, digest
+from ..contracts import Contract, Refusal, digest, number, require
 from ..editions import active
-from ..tse import qualified
+from ..tse import calendar, qualified
 from ..tsm import predicates
+from ..tsm.binding import Calendar
 from ..tsm.knowledge import Test
+from ..v2_contracts import ConsequenceContrast, ProbeContrastSummary, RelationProbeSpec, TemporalProbeSpec
 from . import agent, learning
 
 if TYPE_CHECKING:
@@ -215,6 +219,229 @@ def _distribution(items, columns, domains, first, second):
     return result
 
 
+def _key(row, domains):
+    values = tuple(spec.key(row[name]) for name, spec in domains.items())
+    return values if all(v is not None and v.strip() for v in values) else None
+
+
+def _day(value, cal):
+    if type(value) is date or isinstance(value, str) and len(value) == 10:
+        return calendar.locate(value, "business_date", cal)[0]
+    return calendar.locate(calendar.instant(value, cal), "instant", cal)[0]
+
+
+def _contrast(name, summary, affected, **values):
+    # Only host labels and aggregate counts cross the boundary, including for small groups.
+    return ConsequenceContrast(contrast_id=name, summary=summary, affected_row_count=affected,
+                               variant_values={k: str(v) for k, v in values.items()})
+
+
+def _timeline(events):
+    """Count all overlapping pairs once and index matches without materializing a join."""
+    # Removing a long prefix of expired intervals must not make finding the sole
+    # remaining match scan all the empty slots of a large sparse hash table.
+    active, days, matches = OrderedDict(), [], []
+    overlap = 0
+    # Ends sort before starts, including on a shared boundary.
+    for day, start, index, value in sorted(events):
+        if start:
+            overlap += len(active)
+            active[index] = value
+        else:
+            del active[index]
+        days.append(day)
+        matches.append((len(active), next(iter(active.values())) if len(active) == 1 else None))
+    return days, matches, overlap
+
+
+def _relation_summary(spec, raw, left, right, cal):
+    intervals = spec.temporal_mode == "scd2_interval"
+    cutoff = calendar.instant_key(spec.as_of, cal) if spec.as_of else None
+    anchors = {}
+    if intervals and spec.period:
+        anchors["period_end"] = spec.period.end - timedelta(days=1)
+    if intervals and spec.as_of:
+        anchors["as_of_date"] = calendar.locate(spec.as_of, "instant", cal)[0]
+
+    events, direct, latest = defaultdict(list), {}, {}
+    nulls = 0
+    for index, item in enumerate(raw[spec.dimension_table]):
+        row = item["row"]
+        known = row.get(spec.known_at_col)
+        if spec.known_at_col and known is None:
+            nulls += 1
+        instant = None
+        if cutoff:
+            if known is None:
+                continue
+            instant = calendar.instant_key(known, cal)
+            if instant > cutoff:
+                continue
+        key = _key(row, right)
+        if key is None:
+            continue
+        value = row.get(spec.exposed_field)
+        if intervals:
+            start = _day(row[spec.valid_from_col], cal)
+            end = row[spec.valid_to_col]
+            events[key].append((start, True, index, value))
+            if end is not None:
+                end = _day(end, cal)
+                require(start < end, "invalid_interval", "维度有效区间须为非空的左闭右开区间。")
+                events[key].append((end, False, index, None))
+        else:
+            if spec.temporal_mode == "as_of":
+                require(instant is not None, "unsupported_as_of", "按知识时点查找须提供 as_of。")
+                if instant < latest.get(key, ""):
+                    continue
+                if instant > latest.get(key, ""):
+                    latest[key] = instant
+                    direct.pop(key, None)
+            direct[key] = (direct.get(key, (0, None))[0] + 1, value)
+
+    timelines = {key: _timeline(rows) for key, rows in events.items()}
+
+    def lookup(key, day):
+        if not intervals:
+            return direct.get(key, (0, None))
+        if key in timelines:
+            days, matches, _ = timelines[key]
+            i = bisect_right(days, day)
+            if i:
+                return matches[i - 1]
+        return 0, None
+
+    counts = Counter()
+    fact_keys, fanout = set(), set()
+    changes = {name: Counter() for name in anchors} if spec.exposed_field else {}
+    for item in raw[spec.table]:
+        row = item["row"]
+        day = _day(row[spec.fact_day_col], cal) if spec.fact_day_col else None
+        if spec.period and not spec.period.start <= day < spec.period.end:
+            continue
+        key = _key(row, left)
+        counts["rows"] += 1
+        if key is not None:
+            fact_keys.add(key)
+            counts["keys"] += 1
+        n, _ = lookup(key, anchors.get(spec.temporal_anchor, day))
+        counts["matched"] += n > 0
+        counts["joined"] += n
+        if n > 1:
+            fanout.add(key)
+            counts["multiplied"] += 1
+        if changes:
+            base = lookup(key, day)
+            for name, stats in changes.items():
+                other = lookup(key, anchors[name])
+                if max(base[0], other[0]) > 1:
+                    stats["ambiguous"] += 1
+                    continue
+                if base[0] == other[0] == 0:
+                    continue
+                stats["changed"] += base != other
+                stats["comparable"] += 1
+    contrasts = [
+        _contrast(f"anchor.fact_day.{name}",
+                  f"维持原归属的行数。改用 {name} 后变化 {stats['changed']} 行，另有 {stats['ambiguous']} 行多匹配未比较。",
+                  stats["changed"], fact_day=stats["comparable"], **{name: stats["comparable"] - stats["changed"]})
+        for name, stats in changes.items()
+    ]
+    kind = "扇出" if fanout else "N:1" if len(fact_keys) < counts["keys"] else "1:1"
+    if not counts["matched"]:
+        kind = "无匹配"
+    contrasts.append(_contrast("cardinality", f"可见键关联基数 {kind}，比较已匹配事实行数与展开行数。",
+                               counts["multiplied"], matched=counts["matched"], joined=counts["joined"]))
+    return ProbeContrastSummary(
+        probe_kind="relation_cardinality", table=spec.table, input_rows=counts["rows"],
+        matched_rows=counts["matched"], unmatched_rows=counts["rows"] - counts["matched"],
+        fanout_keys_count=len(fanout), overlap_count=sum(t[2] for t in timelines.values()),
+        null_known_at_count=nulls, contrasts=contrasts,
+    ).wire()
+
+
+def _temporal_summary(spec, items, domains, cal):
+    """Day-grain ties occupy fanout_keys_count. Cross-day identities occupy overlap_count.
+
+    Report both by name in contrasts too. A gap, invalid revision or latest tie
+    is never counted as successfully closed evidence.
+    """
+    cutoff = calendar.instant_key(spec.as_of, cal) if spec.as_of else None
+    groups, days, invalid = defaultdict(dict), defaultdict(set), set()
+    counts = Counter()
+    for item in items:
+        row = item["row"]
+        known = row.get(spec.known_at_col)
+        if cutoff and known is not None and calendar.instant_key(known, cal) > cutoff:
+            continue
+        day = _day(row[spec.day_col], cal)
+        key = _key(row, domains)
+        if key and (not cutoff or known is not None):
+            days[key].add(day)
+        if spec.period and not spec.period.start <= day < spec.period.end:
+            continue
+        counts["rows"] += 1
+        if spec.known_at_col and known is None:
+            counts["nulls"] += 1
+            if cutoff:
+                continue
+        if key is None:
+            counts["missing_key"] += 1
+            continue
+        versions = groups[day, key]
+        try:
+            rev = 1 if spec.revision_mode == "unique" else number(row[spec.revision_col])
+        except Refusal:
+            rev = None
+        cancelled = row.get(spec.cancelled_col, False)
+        if (rev is None or (spec.revision_mode == "increments" and
+                            (rev.denominator != 1 or not 1 <= rev <= 2**63 - 1))
+                or cancelled not in (0, 1, "0", "1", "true", "false")):
+            invalid.add((day, key))
+            counts["invalid"] += 1
+            continue
+        if rev in versions:
+            counts["duplicates"] += 1
+            versions[rev] = None  # Never choose an arbitrary winner for tied revisions.
+        else:
+            versions[rev] = cancelled in (1, "1", "true")
+
+    for grain, versions in groups.items():
+        if not versions:
+            continue
+        tied = None in versions.values()
+        counts["ties"] += tied
+        if spec.revision_mode == "increments":
+            missing = int(max(versions)) - len(versions)  # No expansion of large sparse sequences.
+            counts["missing"] += missing
+            if missing or tied or grain in invalid:
+                continue
+            effective = versions.values()
+        else:
+            if grain in invalid:
+                continue
+            effective = [versions[max(versions)]]
+        counts["cancelled"] += sum(c is True for c in effective)
+        counts["effective"] += sum(c is False for c in effective)
+    keys = {key for _, key in groups}
+    moved = sum(len(days[k]) > 1 for k in keys)
+    contrasts = [
+        _contrast("revision_ties", "按业务日与键核对重复行或同序修订。", counts["duplicates"],
+                  tied_keys=counts["ties"], duplicate_rows=counts["duplicates"], incomplete_keys=counts["missing_key"]),
+        _contrast("moved_day", "按日与跨日身份核对，统计跨多个业务日的键（含跨窗口）。", moved,
+                  day_scoped=len(groups), reject_moved_day=moved),
+        _contrast("lifecycle", "可见输入、闭合后有效行与有效版本中的撤销行。", counts["rows"] - counts["effective"],
+                  input=counts["rows"], effective=counts["effective"], cancelled=counts["cancelled"],
+                  invalid_controls=counts["invalid"]),
+    ]
+    return ProbeContrastSummary(
+        probe_kind="temporal_coverage", table=spec.table, input_rows=counts["rows"],
+        matched_rows=counts["effective"], unmatched_rows=counts["rows"] - counts["effective"],
+        fanout_keys_count=counts["ties"], overlap_count=moved, missing_sequence_count=counts["missing"],
+        null_known_at_count=counts["nulls"], contrasts=contrasts,
+    ).wire()
+
+
 def make_tools(s, p, state, turn) -> list[BaseTool]:
     """The actor, snapshot and destination consent never come from tool arguments."""
     from langchain_core.tools import tool
@@ -330,4 +557,52 @@ def make_tools(s, p, state, turn) -> list[BaseTool]:
         args = {"table": table, "columns": columns, "where": where, "against": against, "types": types or {}}
         return await run("check_distribution", args, prepare)
 
-    return [profile, check_identity, check_correspondence, check_distribution]
+    def visible(table, names):
+        columns = {name for name in names if name is not None}
+        _check(table in catalog and columns <= catalog[table]["columns"].keys(),
+               "请只使用当前授权目录的 T 编号与对应表的可见原列名。")
+        return columns
+
+    @tool(args_schema=RelationProbeSpec)
+    async def check_relation_cardinality(**kwargs) -> dict:
+        """按 table 和 dimension_table 的 join_keys 核对关联基数、失配与区间重叠。时态归属比较须给 exposed_field、fact_day_col 及 period 或 as_of。"""
+        spec = RelationProbeSpec.model_validate(kwargs)
+
+        def prepare():
+            facts = [pair.fact_col for pair in spec.join_keys]
+            dims = [pair.dim_col for pair in spec.join_keys]
+            projection = {spec.table: visible(spec.table, [*facts, spec.fact_day_col])}
+            columns = visible(spec.dimension_table, [*dims, spec.valid_from_col, spec.valid_to_col,
+                                                      spec.known_at_col, spec.exposed_field])
+            projection.setdefault(spec.dimension_table, set()).update(columns)
+            identity = ("source_id", "table", "snapshot_id")
+            same = all(catalog[spec.table].get(k) == catalog[spec.dimension_table].get(k) for k in identity)
+            _check(not same or spec.allow_self_join, "同一张表的自关联须显式设置 allow_self_join。")
+            _check(not spec.period or spec.fact_day_col, "限定 period 时须指定 fact_day_col。")
+            _check(spec.temporal_anchor != "period_end" or spec.period, "period_end 须指定左闭右开的 period。")
+            _check((spec.temporal_anchor != "as_of_date" and spec.temporal_mode != "as_of") or spec.as_of,
+                   "知识时点查询须指定带时区的 as_of。")
+            _check(not spec.as_of or spec.known_at_col, "按 as_of 探查须指定维表 known_at_col。")
+            cal = Calendar(zone=state.get("zone") or Calendar().zone)
+            left = domains(spec.table, facts, dict.fromkeys(facts, "identity"))
+            right = domains(spec.dimension_table, dims, dict.fromkeys(dims, "identity"))
+            return projection, lambda raw: _relation_summary(spec, raw, left, right, cal)
+
+        return await run("check_relation_cardinality", spec.wire(), prepare)
+
+    @tool(args_schema=TemporalProbeSpec)
+    async def check_temporal_coverage(**kwargs) -> dict:
+        """按 table、day_col、key_cols 查重复、修订并列、增量缺号、撤销、未知时点和跨业务日移键。仅返回计数。"""
+        spec = TemporalProbeSpec.model_validate(kwargs)
+
+        def prepare():
+            columns = visible(spec.table, [spec.day_col, *spec.key_cols, spec.revision_col,
+                                           spec.cancelled_col, spec.known_at_col])
+            keys = domains(spec.table, spec.key_cols, dict.fromkeys(spec.key_cols, "identity"))
+            cal = Calendar(zone=state.get("zone") or Calendar().zone)
+            return {spec.table: columns}, lambda raw: _temporal_summary(spec, raw[spec.table], keys, cal)
+
+        return await run("check_temporal_coverage", spec.wire(), prepare)
+
+    return [profile, check_identity, check_correspondence, check_distribution,
+            check_relation_cardinality, check_temporal_coverage]

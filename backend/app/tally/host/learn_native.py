@@ -8,9 +8,10 @@ from ..contracts import digest, require
 from . import learn_inquiry, learn_output, learn_tasks
 
 CONSENT = "实际函数菜单、上下文或模型授权与本步不一致。"
-_META = {"retrieve", "profile", "check_identity", "check_distribution", "check_correspondence"}
+_META = {"retrieve", "profile", "check_distribution", *learn_tasks.RELATION_PROBES}
 _TASK = {"retrieve": "metadata", "profile": "metadata", "check_identity": "relations",
          "check_correspondence": "relations", "check_distribution": "fields",
+         "check_relation_cardinality": "relations", "check_temporal_coverage": "relations",
          "select_evidence": "evidence", "report_gap": "draft", "submit_proposal": "rules"}
 
 
@@ -43,8 +44,8 @@ def _function(name, description, parameters):
     return dict(type="function", function=dict(name=name, strict=True, description=description, parameters=parameters))
 
 
-def _functions(stage, tools, allow_question, strict):
-    contract = learn_output.schema(stage, tools, strict=strict)
+def _functions(stage, tools, allow_question, strict, *, table_tags=()):
+    contract = learn_output.schema(stage, tools, strict=strict, table_tags=table_tags)
     if stage == "inquiry":
         yield _function("select_evidence", "只选择本轮已给出的查证动作。", contract)
         return
@@ -60,15 +61,15 @@ def _functions(stage, tools, allow_question, strict):
         name, = properties
         params = _closed(properties[name], contract["$defs"])
         if name == "proposal":
-            yield _function("submit_proposal", "提出可核对的完整候选，保留每种解释及其原文引用。", params)
+            yield _function("submit_proposal", "提出完整候选，逐项保留原文引用。映射 exposed_terms 也用 key、value 数组。", params)
         else:
             yield _function(name, learn_tasks.prompt(_TASK[name]) + descriptions[name], params)
 
 
-def _revision(task, strict):
-    contract = learn_output.schema("independent", (), strict=strict)
+def _revision(task, strict, *, table_tags=(), original=None):
+    contract = learn_output.schema("independent", (), strict=strict, table_tags=table_tags)
     proposal = contract["properties"]["action"]["properties"]["proposal"]
-    fields = {key: proposal["properties"][key] for key in learn_tasks.FIELDS[task]}
+    fields = {key: proposal["properties"][key] for key in learn_tasks.revision_fields(task, original)}
     params = learn_output._object(**fields)
     if not strict:
         params["required"] = [key for key in fields if key in proposal["required"]]
@@ -103,9 +104,10 @@ class Menu:
         return dict(tools=functions, tool_choice="required", parallel_tool_calls=False)
 
     def _menu(self):
-        if self.task:
-            return [_revision(self.task, self.require_keys)]
         turn = self.turn
+        tags = tuple(turn.state["tables"])
+        if self.task:
+            return [_revision(self.task, self.require_keys, table_tags=tags, original=self.original)]
         left = turn.resources["remaining"]
         # This attempt is already reserved. Only offer reads if another
         # primary step remains after the independent extraction allowance.
@@ -113,9 +115,11 @@ class Menu:
         probes = sum(r["kind"] == "probe" and r["status"] != "reused" for r in turn.usage["reads"])
         may_read = turn.share_values and left["reads"] and probes < 3
         tools = [tool for tool in self.tools if follow_up and (tool.name == "retrieve" or may_read)
+                 and (turn.usage["learning_output"]["format"] != learn_output.TOOLS
+                      or tool.name not in learn_tasks.PHASE2_PROBES)
                  and (tool.name != "check_correspondence" or len(turn.state["tables"]) > 1)]
         allow_question = not follow_up or learn_inquiry.exploratory(turn.state, turn)
-        return list(_functions(self.stage, tools, allow_question, self.require_keys))
+        return list(_functions(self.stage, tools, allow_question, self.require_keys, table_tags=tags))
 
     def prepare(self, item, messages):
         options = self.options()
@@ -139,10 +143,7 @@ class Menu:
         uid, name, args = envelope.tool_call_id, envelope.tool_name, envelope.arguments
         require(name in item["menu"] and uid and isinstance(args, dict), "consent", CONSENT)
         if self.task or name == "submit_proposal":
-            obj = dict(args)
-            for key in ("axes", "types", "basis"):
-                if key in obj:
-                    obj[key] = learn_output._mapping(obj[key])
+            obj = learn_output.proposal_maps(args)
             if self.task:
                 obj = {**self.original, **obj}
         elif name in ("report_gap", "select_evidence"):

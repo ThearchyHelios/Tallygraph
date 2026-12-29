@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+from copy import deepcopy
 
 import app.harness_path  # noqa: F401
 from agentlab_harness.dispatch import strict_json, unique_pairs
@@ -96,7 +98,8 @@ def schema(stage, tools, *, strict=True, table_tags=()):
     proposal, notes = contract(Proposal), contract(Notes)
     fields = proposal["properties"]
     fields.update(notes["properties"])
-    fields["grounding"] = _ref("Grounding") if strict else {"anyOf": [_ref("Grounding"), {"type": "null"}]}
+    fields["grounding"] = _ref("Grounding")
+    proposal["required"].append("grounding")
     defs["Grounding"] = contract(Grounding)
     defs["Grounding"]["properties"]["version"] = {"type": "integer", "enum": [1]}
     defs["Interpretation"]["properties"]["population"] = condition
@@ -118,42 +121,118 @@ def schema(stage, tools, *, strict=True, table_tags=()):
     action = actions[0] if stage == "independent" else {"anyOf": actions}
     root = _portable(_object(action=action), strict)
     root["$defs"] = {name: _portable(spec, strict) for name, spec in defs.items()}
-    if not strict:
-        definition = root["$defs"]["Claim"]
-        definition["properties"] = {"kind": definition["properties"]["kind"], **definition["properties"]}
-    if table_tags:
-        # Put the discriminator first so a constrained decoder can select the
-        # correct vocabulary before generating the slot. Field paths are dynamic.
-        fields = root["$defs"]["Claim"]["properties"].copy()
-        fields.pop("kind")
-        path = fields.pop("slot")
-        # Tags are host-generated protocol symbols (T1, T2, ...). Physical
-        # names and source data never become part of the transport schema.
-        table = {"type": "string", "enum": list(table_tags)}
-        root["$defs"]["Relation"]["properties"]["table"] = table
-        fields["table"] = {"anyOf": [table, {"type": "null"}]}
-        for key in ("start", "branch", "variant"):
-            fields[key]["anyOf"].sort(key=lambda opt: opt.get("type") != "null")
+    # Only host-issued ordinals can enter the schema, never physical names or row values.
+    if any(not isinstance(t, str) or not re.fullmatch(r"T[1-9][0-9]*", t) for t in table_tags):
+        raise Refusal("consent", "目录标识必须是宿主生成的 T 编号。")
+    table = {"type": "string", **({"enum": list(table_tags)} if table_tags else {"pattern": r"^T[1-9]\d*$"})}
+    for name in ("Fact", "Relation"):
+        root["$defs"][name]["properties"]["table"] = table
+    root["$defs"]["RelationCandidate"]["properties"]["dimension_table"] = table
+    for action in root["properties"]["action"].get("anyOf", ()):
+        for name, params in action["properties"].items():
+            if name in ("check_relation_cardinality", "check_temporal_coverage"):
+                params["properties"]["table"] = table
+                if name == "check_relation_cardinality":
+                    params["properties"]["dimension_table"] = table
+    root["$defs"]["Claim"] = _claims(root["$defs"]["Claim"], table, strict)
+    if stage == "independent":
+        from .learn_tasks import PHASE2
 
-        def claim(kinds, slots, **required):
-            return _object(kind=dict(type="string", enum=kinds),
-                           slot=dict(type="string", enum=slots) if slots else path,
-                           **(fields | required))
-
-        root["$defs"]["Claim"] = {"anyOf": [
-            claim(["source"], ["fact", "roster"], table=table),
-            claim(["identity"], ["time", "identity"], field={"type": "string"}),
-            claim(["measure"], ["left", "right"]),
-            claim(["requirement"], ["goal", "scope"]),
-            claim(["axis", "condition", "exception"], []),
-        ]}
+        root["properties"]["action"]["properties"]["proposal"]["description"] = PHASE2
     return root
+
+
+def _claims(definition, table, strict):
+    """The same kind-to-slot vocabulary for native functions, scoped repairs and JSON Schema."""
+    fields = definition["properties"].copy()
+    kind = fields.pop("kind")
+    fields.pop("slot")
+    fields["table"] = {"anyOf": [table, {"type": "null"}]}
+    for key in ("start", "branch", "variant"):
+        fields[key]["anyOf"].sort(key=lambda opt: opt.get("type") != "null")
+
+    def claim(kinds, slots, **required):
+        path = {"enum": slots} if isinstance(slots, list) else {"pattern": slots}
+        props = dict(kind={"type": "string", "enum": kinds}, slot={"type": "string", **path})
+        if strict:
+            return _object(**props, **(fields | required))
+        return {"properties": props | required, "required": ["kind", "slot", "quote", *required]}
+
+    choices = [
+        claim(["source"], ["fact", "roster"], table=table),
+        claim(["identity"], ["time", "identity"], field={"type": "string"}),
+        claim(["measure"], ["left", "right"]),
+        claim(["requirement"], ["goal", "scope"]),
+        claim(["axis"], r"^axes\..+$"),
+        claim(["condition", "exception"], r"^(population|left|right)\..+$",
+              op={"type": "string"}, values=next(v for v in fields["values"]["anyOf"] if v["type"] == "array")),
+    ]
+    if strict:
+        return {"anyOf": choices}
+    # Tolerant gateways often display only the common properties. Keep the required
+    # triple and put the discriminator before the dependent slot in that view too.
+    slot = dict(type="string", description=(
+        "source 用 fact 或 roster，identity 用 time 或 identity，measure 用 left 或 right，"
+        "requirement 用 goal 或 scope，axis 用 axes.列名，condition/exception 用 population.列名、left.列名或 right.列名。"))
+    return {**definition, "properties": dict(kind=kind, slot=slot, **fields), "anyOf": choices}
 
 
 def _mapping(entries):
     if any(p["key"].strip() != p["key"] for p in entries):
         raise ValueError("Ambiguous key")
     return unique_pairs((p["key"], p["value"]) for p in entries)
+
+
+def proposal_maps(args):
+    """Convert all transport maps, including those nested in alternative role selections."""
+    obj = deepcopy(args)
+    for key in ("axes", "types", "basis"):
+        if key in obj:
+            obj[key] = _mapping(obj[key])
+    for owner in [obj, *obj.get("variants", [])]:
+        for edge in owner.get("relations", []):
+            if "exposed_terms" in edge:
+                edge["exposed_terms"] = _mapping(edge["exposed_terms"])
+    return obj
+
+
+def _validation_view(contract, data):
+    """Expand only additive empty defaults for old strict responses, never a citation or an old field."""
+    defs = contract.get("$defs", {})
+    if (not isinstance(data, dict) or
+            ("fact_id" not in defs.get("Fact", {}).get("required", ())
+             and "relations" not in defs.get("Interpretation", {}).get("required", ()))):
+        return data
+    action = data.get("action", {})
+    if not isinstance(action, dict):
+        return data
+    target = action.get("proposal") if "action" in data else data
+    if not isinstance(target, dict):
+        return data
+    obj = deepcopy(target)
+    if "action" in data:
+        props = {"relations", "rule_layers", "extra_facts"}
+    else:
+        props = contract.get("properties", {})
+    for name in ("relations", "rule_layers", "extra_facts"):
+        if name in props:
+            obj.setdefault(name, [])
+    extras = obj.get("extra_facts")
+    for fact in [obj.get("fact"), *(extras if isinstance(extras, list) else [])]:
+        if isinstance(fact, dict):
+            for name in ("fact_id", "revision_mode", "revision_col", "known_at_col",
+                         "cancelled_col", "moved_day_policy", "missing_group"):
+                fact.setdefault(name, None)
+    variants = obj.get("variants")
+    for variant in variants if isinstance(variants, list) else []:
+        if not isinstance(variant, dict):
+            continue
+        variant.setdefault("relations", [])
+        variant.setdefault("rule_layers", [])
+        for slot in ("left", "right"):
+            if isinstance(variant.get(slot), dict):
+                variant[slot].setdefault("fact_id", None)
+    return {**data, "action": {**action, "proposal": obj}} if "action" in data else obj
 
 
 def decode(text, contract, stage):
@@ -169,7 +248,7 @@ def decode(text, contract, stage):
             raise ValueError
         if contract is None:
             return data
-        if not Draft202012Validator(contract).is_valid(data):
+        if not Draft202012Validator(contract).is_valid(_validation_view(contract, data)):
             raise ValueError
         if stage == "inquiry":
             return data
@@ -177,16 +256,12 @@ def decode(text, contract, stage):
         if "question" in action:
             return action
         if "proposal" in action:
-            result = action["proposal"]
-            fields = ("axes", "types", "basis")
-        else:
-            name, = action
-            result = action[name]
-            fields = ("types",) if name == "check_distribution" else ()
-        for key in fields:
-            if result[key] is not None:
-                result[key] = _mapping(result[key])
-        return result if "proposal" in action else {"tool": name, "args": result}
+            return proposal_maps(action["proposal"])
+        name, = action
+        result = action[name]
+        if name == "check_distribution" and "types" in result:
+            result["types"] = _mapping(result["types"])
+        return {"tool": name, "args": result}
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         raise Refusal("model_protocol_invalid", "接入未遵守本次声明的输出结构。") from exc
 
@@ -195,13 +270,19 @@ def schema_problem(contract, value):
     """Return only schema-controlled locations and constraint names, never rejected values."""
     from jsonschema import Draft202012Validator
 
-    issue = next(Draft202012Validator(contract).iter_errors(value), None)
+    issue = next(Draft202012Validator(contract).iter_errors(_validation_view(contract, value)), None)
     if not issue:
         return None
     # anyOf includes disjoint actions. Prefer the branch that matched the
     # most structure over an unrelated alternative missing its root field.
     while issue.context:
-        issue = max(issue.context, key=lambda err: (len(err.absolute_path), err.validator != "type"))
+        options = issue.context
+        if isinstance(issue.instance, dict) and "kind" in issue.instance:
+            for i, branch in enumerate(issue.schema.get("anyOf", [])):
+                if issue.instance["kind"] in branch.get("properties", {}).get("kind", {}).get("enum", []):
+                    options = [err for err in options if err.relative_schema_path[0] == i] or options
+                    break
+        issue = max(options, key=lambda err: (len(err.absolute_path), err.validator != "type"))
     path = list(issue.absolute_path)
     category = "schema_validation"
     if issue.validator == "required":
@@ -210,7 +291,11 @@ def schema_problem(contract, value):
         field = issue.schema.get("properties", {}).get(missing, {})
         if any(branch.get("type") == "null" for branch in field.get("anyOf", ())):
             category = "missing_optional_fields"
-    return category, ".".join(map(str, path)) or "$", str(issue.validator)
+    detail = str(issue.validator)
+    if len(path) >= 3 and path[-3] == "claims" and path[-1] == "slot":
+        detail = ("slot 只能按 kind 选择。source 用 fact/roster，identity 用 time/identity，measure 用 left/right，"
+                  "requirement 用 goal/scope，axis 用 axes.列名，condition/exception 用 population.列名 或 left/right.列名。")
+    return category, ".".join(map(str, path)) or "$", detail
 
 
 def usage_counts(usage):

@@ -8,7 +8,7 @@ import unicodedata
 
 from ..contracts import Refusal, digest, require
 from ..editions import LEARNING_METHOD
-from ..tsm.knowledge import Proposal
+from ..tsm.knowledge import Proposal, semantic_projection, semantic_variant
 from . import learn_inventory, learn_output, learn_registration, learn_tasks
 
 VERSION = "tally.independent/1"
@@ -58,6 +58,13 @@ _DRAFT_KEY = re.compile(
     r"""meaning|question|unresolved|name|unit|basis|quote|aside|issues|all|any|not)["']\s*:""",
     re.IGNORECASE,
 )
+_PHASE2_DRAFT_KEY = re.compile(
+    r"""["'](?:relations|rule_layers|extra_facts|fact_id|revision_mode|revision_col|cancelled_col|known_at_col|"""
+    r"""moved_day_policy|edge_id|role|dimension_table|join_keys|fact_col|dim_col|temporal_mode|temporal_anchor|"""
+    r"""unmatched_policy|valid_from_col|valid_to_col|exposed_terms|exposed_field|layer_id|target_scope|"""
+    r"""applies_to|effect|effective|predicate|overrides|provenance_ref)["']\s*:""",
+    re.IGNORECASE,
+)
 
 
 def _text(value):
@@ -65,12 +72,13 @@ def _text(value):
     return unicodedata.normalize("NFKC", value.replace('\\"', '"')).casefold()
 
 
-def _raw_answer(entry):
+def _raw_answer(entry, *, phase2=True):
     # Brackets, ranges and human labels such as [A1] remain valid inputs.
     return (type(entry) is dict and entry.keys() == _ANSWER and entry["kind"] == "supplement"
             and entry["answer_kind"] in ("fact", "correction", "unspecified")
             and type(entry["response"]) is str and bool(entry["response"].strip())
-            and not _DRAFT_KEY.search(_text(entry["response"])))
+            and not _DRAFT_KEY.search(_text(entry["response"]))
+            and not (phase2 and _PHASE2_DRAFT_KEY.search(_text(entry["response"]))))
 
 
 _FRAGMENT_COUNT = 64
@@ -159,13 +167,13 @@ def _copies_draft(events, response, materials):
     return False
 
 
-def _withheld(state):
+def _withheld(state, *, phase2=True):
     chain = state.get("learning_events", [])
     materials = "".join(_text(state["materials"]).split())
     withheld = []
     for i, entry in enumerate(state.get("answers", [])):
         revision = entry.get("revision") if isinstance(entry, dict) else None
-        if not _raw_answer(entry) or type(revision) is not int or not 2 <= revision <= len(chain) + 1:
+        if not _raw_answer(entry, phase2=phase2) or type(revision) is not int or not 2 <= revision <= len(chain) + 1:
             withheld.append(i)
             continue
         prior = chain[revision - 2]
@@ -316,9 +324,10 @@ def _native_receipt(models):
 
 def _store(state, turn, status, reason, *, step=None, withheld=(), second=None):
     mode = turn.usage["learning_output"]["format"]
-    # Native tools and JSON Schema still send the v2 instructions verbatim.
+    # New primary prompts and function schemas have their own version. Keep the
+    # blind system text byte-identical so the original v1/v2/v3 inputs replay.
     prompt_version = 2 if mode in (*learn_output.NATIVE, "json_schema") else 3
-    record = dict(protocol=VERSION, prompt_version=prompt_version, task_id=turn.uid,
+    record = dict(protocol=VERSION, prompt_version=prompt_version, task_protocol=learn_tasks.VERSION, task_id=turn.uid,
                   action_id=turn.action_id, revision=turn.revision,
                   actor=turn.actor, method=turn.usage["method"], destination=turn.usage["destination"],
                   scope=turn.vector, channel=_channel(turn.usage), output=deepcopy(turn.usage["learning_output"]),
@@ -330,6 +339,11 @@ def _store(state, turn, status, reason, *, step=None, withheld=(), second=None):
                   grounding=second.get("grounding") if second else None)
     if status == "compared" and record["output"]["format"] in learn_output.NATIVE:
         record["native"] = _native_receipt(turn.usage["models"])
+    if status == "compared":
+        projection = _projections(state, record)
+        if projection:
+            record["semantic_projection"] = projection
+            turn.usage["models"][-1]["semantic_projection"] = digest(projection)
     record["version"] = _version(state, record)
     state["independent_extraction"] = record
     turn.usage["independent_extraction"] = record["version"]
@@ -417,23 +431,12 @@ async def collect(state, turn):
     _store(state, turn, "compared", "", step=step, withheld=withheld, second=parsed)
 
 
-def _branches(expr):
-    # AND, OR and membership lists are unordered. Preserve every occurrence and branch boundary.
-    def atom(test):
-        if test["op"] in ("in", "not_in"):
-            return {**test, "values": sorted(test["values"], key=digest)}
-        return test
-    return sorted((sorted(map(atom, branch), key=digest) for branch in expr), key=digest)
-
-
-def _rules(proposal):
-    for index in range(len(proposal["variants"])):
-        execution = learn_registration.execution(proposal, index)
-        parts = {"population": _branches(execution["population"])}
-        for slot in ("left", "right"):
-            term = execution[slot]
-            parts[slot] = {**term, "where": _branches(term["where"])} if term else None
-        yield parts
+def _projections(state, record):
+    original = (state.get("mandate") or {}).get("original", state["proposal"])
+    proposals = [Proposal.model_validate(raw) for raw in (original, record["second"])]
+    if any(p.extended() for p in proposals):
+        return [semantic_projection(p).combined_digest for p in proposals]
+    return None
 
 
 def _difference(path, a, b):
@@ -459,19 +462,25 @@ def _claims(grounding, text):
     return sorted(claims, key=digest)
 
 
-def _compare(state, record):
+def compare(state, record):
     mandate = state.get("mandate") or {}
     original = mandate.get("original", state["proposal"])
     positions = mandate.get("positions", state["locations"])
     first, second = (Proposal.model_validate(raw).wire() for raw in (original, record["second"]))
     for slot in ("name", "unit", "fact", "roster", "axes", "types"):
         yield from _difference(slot, first[slot], second[slot])
+    p, q = semantic_projection(first), semantic_projection(second)
+    for slot, component in (("extra_facts", "facts_digest"), ("relations", "relations_digest"),
+                            ("rule_layers", "rule_layers_digest")):
+        if getattr(p, component) != getattr(q, component):
+            yield from _difference(slot, sorted(first.get(slot, []), key=digest),
+                                   sorted(second.get(slot, []), key=digest))
     claims = [_claims(source, state["materials"]) for source in (state.get("grounding"), record["grounding"])]
     if any(claims):
         yield from _difference("grounding.claims", *claims)
     else:
         yield dict(path="grounding.claims", kind="unavailable", first=None, second=None)
-    a, b = list(_rules(first)), list(_rules(second))
+    a, b = ([semantic_variant(v) for v in proposal["variants"]] for proposal in (first, second))
     rest = dict(enumerate(b))
     lost = {}
     for i, rule in enumerate(a):
@@ -485,8 +494,8 @@ def _compare(state, record):
         i, = lost
         j, = rest
         yield from _difference(f"variants[{i}].position", positions[i], record["positions"][j])
-        for slot in ("population", "left", "right"):
-            yield from _difference(f"variants[{i}].{slot}", lost[i][slot], rest[j][slot])
+        for slot in ("population", "left", "right", "relations", "rule_layers"):
+            yield from _difference(f"variants[{i}].{slot}", lost[i].get(slot), rest[j].get(slot))
     else:
         # Multiple unmatched variants have no objective pairing. Preserve both lists for the operator.
         for i, rule in lost.items():
@@ -500,6 +509,9 @@ def _compare(state, record):
             yield dict(path=path, kind="unresolved", first=x or None, second=y or None)
     for i in record["withheld"]:
         yield dict(path=f"answers[{i}]", kind="unavailable", first=None, second=None)
+
+
+_compare = compare  # Historical offline comparison callers.
 
 
 def review(state):
@@ -517,7 +529,7 @@ def review(state):
                 raise ValueError
             status, reason = record["status"], record["reason"]
             if status == "compared" and not reason and _pinned(state, record["task_id"]):
-                pending = [{**deepcopy(x), "id": digest([version, x])} for x in _compare(state, record)]
+                pending = [{**deepcopy(x), "id": digest([version, x])} for x in compare(state, record)]
                 return dict(version=version, status=status, reason="", pending=pending)
             if status not in ("not_run", "failed") or not reason:
                 raise ValueError
@@ -559,6 +571,13 @@ def verify(event, usage):
                     ("output", "learning_output"), ("action_id", "action")))):
             return False
         item = models[-1]
+        projection = _projections(state, record)
+        phase2 = record.get("task_protocol") == learn_tasks.VERSION
+        if (record.get("task_protocol") not in (None, learn_tasks.VERSION)
+                or projection and not phase2
+                or record.get("semantic_projection") != projection
+                or item.get("semantic_projection") != (digest(projection) if projection else None)):
+            return False
         mode = record["output"]["format"]
         if mode in learn_output.NATIVE and (
                 item["menu"] != ["submit_proposal"] or item["function"] != "submit_proposal"
@@ -578,8 +597,8 @@ def verify(event, usage):
         answers = state.get("answers", [])
         if (type(omitted) is not list or any(type(i) is not int or not 0 <= i < len(answers) for i in omitted)
                 or omitted != sorted(set(omitted)) or item["answer_filter"] != _answer_filter(state, omitted)
-                or ("learning_events" in state and omitted != _withheld(state))
-                or any(not _raw_answer(a) for i, a in enumerate(answers) if i not in omitted)):
+                or ("learning_events" in state and omitted != _withheld(state, phase2=phase2))
+                or any(not _raw_answer(a, phase2=phase2) for i, a in enumerate(answers) if i not in omitted)):
             return False
         prompt_version = record.get("prompt_version", 1)
         return bool(prompt_version in (1, 2, 3) and item["input"] == item["independent_input"]

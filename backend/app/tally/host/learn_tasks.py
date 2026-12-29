@@ -4,15 +4,18 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Annotated
 
-from pydantic import AfterValidator, ValidationInfo
+from pydantic import AfterValidator, Field, ValidationInfo
 
 from ..contracts import Contract, Label, digest, require
 from ..tsm.binding import Column
-from ..tsm.knowledge import Proposal, Relation
+from ..tsm.knowledge import Fact, Proposal, Relation, RelationCandidate, semantic_projection
 from ..tsm.predicates import Kind
 from . import learn_registration
 
-VERSION = "tally.learning.tasks/1"
+PROMPT_VERSION = 2
+VERSION = f"tally.learning.tasks/{PROMPT_VERSION}"
+PHASE2_PROBES = {"check_relation_cardinality", "check_temporal_coverage"}
+RELATION_PROBES = {"check_identity", "check_correspondence", *PHASE2_PROBES}
 DEPENDENCIES = {
     "metadata": (),
     "relations": ("metadata",),
@@ -28,11 +31,19 @@ FIELDS = {
     "rules": ("name", "unit", "variants", "question", "unresolved", "grounding"),
     "draft": ("grounding", "issues", "basis", "aside"),
 }
+
+
+def revision_fields(task, original):
+    """Only expand a scoped repair to include the extensions present in its original packet."""
+    extra = {"relations": ("extra_facts", "relations"), "rules": ("rule_layers",)}
+    return (*FIELDS[task], *(k for k in extra.get(task, ()) if k in (original or {})))
+
+
 SCOPES = {"relations": "relation_keys", "fields": "fields_and_types",
           "rules": "rules_with_grounding", "draft": "draft_only"}
 PROMPTS = {
     "metadata": "只核对本次授权目录与材料位置。未展示部分可分段读取。只有实际记载方式不明才剖析对应列。",
-    "relations": "只核对明细和独立清单。用目录标识、业务日和有序业务键逐一对应。无独立清单时 roster 为空。",
+    "relations": "用目录标识、业务日和有序业务键核对明细、角色维度、修订与独立清单。无独立清单时 roster 为空。",
     "fields": "只核对事实列的角色和语义。分组用 axes，类型用 types。身份、日期与分类分开，勿把整列解释改成逐行筛选。",
     "rules": """按获准原文建立可试算的规则候选。先提交一个完整候选包，缺事实时才按当前菜单查证。
 各解释单独保留共同总体、局部限定、否定和例外。计数按身份，求和按列，比率保留分母。执行期间由试算指定。
@@ -69,6 +80,18 @@ _SCHEMA_LINKS = ('\n提交前检查 grounding.claims。若 roster=null，source 
                  '控制总数表不是名册；提及它只能写 {"kind":"requirement","slot":"scope","quote":"逐字原文",'
                  '"variant":null,"start":null,"branch":null,"op":null,"values":null,"field":null,"table":null}。')
 
+# Keep _LINK, _RULE, _SOURCE and the previous blind prompt fragments byte-identical for replay.
+PHASE2 = """多事实用 extra_facts（同 fact，给 fact_id），计算项以 fact_id 引用，主表默认 base。
+有修订时给 revision_mode、revision_col、cancelled_col、known_at_col、moved_day_policy。按日身份用 day_scoped，跨日移键应拒绝用 reject_moved_day。
+relations 列出角色边，给 role、dimension_table、join_keys（每项 fact_col 与 dim_col）、exposed_field 和 unmatched_policy。多角色分别命名。
+scd2_interval 用 valid_from_col、valid_to_col 左闭右开，temporal_anchor 区分 fact_day、period_end（止日之前一天）、as_of_date（需双方 known_at_col）。
+rule_layers 逐层给 layer_id、target_scope、applies_to、effect、overrides、effective、predicate、provenance_ref，叶条件用 op=leaf 和 leaf={term_id,op,values}。include 必须显式覆盖祖先。
+共同 relations、rule_layers 放顶层，解释特有项放对应 variants 内。无依据不补造，缺省数组为空，缺省可空列用 null。
+grounding 仍用规定 slot。维度、修订、规则等原文限定用 requirement 的 scope，table、field 留空，禁止另造 slot。"""
+_PROBES = """获准查证且涉及历史角色时，先用 check_relation_cardinality 核对归属差异。
+table 与 dimension_table 用目录 T 编号，join_keys 用对象数组，给 exposed_field、fact_day_col，并按材料给 period（start 含、end 不含）或带时区的 as_of。
+修订、撤销与增量连续性用 check_temporal_coverage（table、day_col、key_cols、revision_mode 等）。不得用统计现象替人选择规则。"""
+
 
 def native_hint(model, mode, function="submit_proposal"):
     """LM Studio's generic Qwen4 tool template expects this delimiter, not XML."""
@@ -89,9 +112,10 @@ def prompt(stage, *, structured=False):
     wire = "" if structured else "\nvariants 每项的 quote 只摘录计算规则的最短连续原文，最多 180 字符。\n" + _WIRE
     if stage == "amend":
         return ("仅根据本次已获查证结果修正受影响的规则。保留未受影响的身份、字段、限定和引文。"
-                "查证不能覆盖业务决定。提交修订后的完整候选。\n" + _LINK + "\n" + _RULE + "\n" + _SOURCE + wire)
+                "查证不能覆盖业务决定。提交修订后的完整候选。\n" + _LINK + "\n" + _RULE + "\n" + _SOURCE
+                + "\n" + PHASE2 + wire)
     if stage == "rules":
-        return "\n".join((PROMPTS["rules"], _LINK, _RULE, _SOURCE)) + wire
+        return "\n".join((PROMPTS["rules"], _LINK, _RULE, _SOURCE, PHASE2, _PROBES)) + wire
     return PROMPTS[stage]
 
 
@@ -106,17 +130,40 @@ def check_link(name, link, tables):
     for i, key in enumerate(link.keys):
         if key not in visible:
             raise Repair(f"{name}.keys[{i}] 必须是所选表中的原列名。")
+    if isinstance(link, Fact):
+        for field in ("revision_col", "cancelled_col", "known_at_col"):
+            column = getattr(link, field)
+            if column and column not in visible:
+                raise Repair(f"{name}.{field} 必须是所选表中的原列名。")
 
 
 class _Links(Contract):
-    fact: Relation
+    fact: Fact
     roster: Relation | None = None
+    extra_facts: list[Fact] = Field(default_factory=list, max_length=23)
+    relations: list[RelationCandidate] = Field(default_factory=list, max_length=32)
+
+
+def _check_edges(edges, facts, main, tables):
+    from .agent import Repair
+
+    for i, edge in enumerate(edges):
+        parent = facts.get(edge.from_fact) if edge.from_fact else main
+        if not parent or edge.dimension_table not in tables:
+            raise Repair(f"relations[{i}] 须引用已声明的事实与目录中的维表编号。")
+        edge.probe(parent)
+        if not all(pair.fact_col in tables[parent.table]["columns"] for pair in edge.join_keys):
+            raise Repair(f"relations[{i}].join_keys 的 fact_col 须引用所选事实列。")
+        columns = [*(pair.dim_col for pair in edge.join_keys), *edge.terms().values(), edge.valid_from_col,
+                   edge.valid_to_col, edge.known_at_col, edge.revision_col, edge.cancelled_col]
+        if any(c and c not in tables[edge.dimension_table]["columns"] for c in columns):
+            raise Repair(f"relations[{i}] 的维度列须来自所选维表。")
 
 
 def _relations(raw, tables, observed_only):
     from .agent import Repair
 
-    parsed = _Links.model_validate({name: raw.get(name) for name in FIELDS["relations"]})
+    parsed = _Links.model_validate({name: raw[name] for name in _Links.model_fields if name in raw})
     links = {}
     for name in FIELDS["relations"]:
         link = getattr(parsed, name)
@@ -135,7 +182,76 @@ def _relations(raw, tables, observed_only):
         raise Repair("roster.table 不得复制 fact.table。只有独立逐键应报名册才填 roster，按日总数控制表用 roster=null。")
     if b and len(a["keys"]) != len(b["keys"]):
         raise Repair("roster.keys 须与 fact.keys 逐项对应，只有按日总数控制表时 roster=null。")
+    for i, fact in enumerate(parsed.extra_facts):
+        check_link(f"extra_facts[{i}]", fact, tables)
+    facts = {f.fact_id or f.table: f for f in parsed.extra_facts}
+    facts[parsed.fact.fact_id or "base"] = parsed.fact
+    _check_edges(parsed.relations, facts, parsed.fact, tables)
+    links.update(parsed.model_dump(mode="json", include={"relations", "extra_facts"}, exclude_unset=True))
     return links
+
+
+def _multiple_facts(raw, tables, text):
+    """Run the existing type checker in each operand's real table scope.
+
+    Never widen the primary catalog with columns from another fact. Reassemble the
+    normalized inputs in their original slots before checking the whole proposal.
+    """
+    from . import learning
+    from .agent import Repair
+
+    links = _relations(raw, tables, False)
+    main = links["fact"]
+    facts = {f.get("fact_id") or f["table"]: f for f in links["extra_facts"]}
+    facts[main.get("fact_id") or "base"] = main
+    data = deepcopy(raw)
+    positions = []
+    variants = data.get("variants")
+    if not isinstance(variants, list) or not 1 <= len(variants) <= 5:
+        raise Repair("variants 须给出一至五个可核对的解释。")
+    for variant in variants:
+        if not isinstance(variant, dict) or not isinstance(variant.get("left"), dict):
+            raise Repair("variants 每项须提供 left 计算项。")
+        for slot in ("left", "right"):
+            part = variant.get(slot)
+            if part is None:
+                continue
+            if not isinstance(part, dict) or not isinstance(part.get("fact_id") or "", str):
+                raise Repair("计算项须按 fact_id 绑定已声明的事实。")
+            fact = facts.get(part["fact_id"]) if part.get("fact_id") else main
+            if not fact:
+                raise Repair("计算项的 fact_id 未在 fact 或 extra_facts 声明。")
+            local = {k: variant[k] for k in ("quote", "meaning", "population") if k in variant}
+            local["left"] = part
+            if fact is not main:
+                # The local type check has a single, implicit primary fact.
+                local["left"] = {k: v for k, v in part.items() if k != "fact_id"}
+            view = dict(name=data.get("name"), unit=data.get("unit"), fact=fact, variants=[local],
+                        axes=data.get("axes", {}) if fact is main else {},
+                        types=data.get("types", {}) if fact is main else {},
+                        roster=links["roster"] if fact is main else None)
+            scoped = learning.validate_proposal(view, tables, text)
+            rule = scoped["proposal"]["variants"][0]
+            variant[slot] = {**part, "where": rule["left"]["where"]}
+        variant["population"] = rule["population"]
+        positions.append(scoped["locations"][0])
+    data.update(fact=main, roster=links["roster"])
+    proposal = Proposal.model_validate(data)
+    check_fields(proposal.axes, proposal.types, tables[main["table"]]["columns"], main["day"], main["keys"])
+    return dict(proposal=proposal.wire(), locations=positions, question=proposal.question,
+                factored_day=[name for name in ("fact", "roster")
+                              if raw.get(name) and raw[name]["day"] in raw[name]["keys"]])
+
+
+def validate_candidate(raw, tables, text):
+    from . import learning
+
+    answer = (_multiple_facts(raw, tables, text) if raw.get("extra_facts")
+              else learning.validate_proposal(raw, tables, text))
+    proposal = Proposal.model_validate(answer["proposal"])
+    for variant in proposal.variants:
+        _check_edges(proposal.relations + variant.relations, proposal.facts(), proposal.fact, tables)
+    return answer
 
 
 def _fact_column(key: str, info: ValidationInfo) -> str:
@@ -224,7 +340,11 @@ def _draft(state, review, evidence):
         rule = learn_registration.execution(proposal, i)
         paths = [key for key, _ in learn_registration.atoms(rule)]
         require(len(paths) == len(set(paths)), "invalid_evidence", "登记草案存在无法区分的位置。")
-        options.append(dict(index=i, rule=digest(rule), positions=paths))
+        option = dict(index=i, rule=digest(rule), positions=paths)
+        selected = Proposal.model_validate({**proposal, "variants": [variant]})
+        if selected.extended():
+            option["semantic_projection"] = semantic_projection(selected).combined_digest
+        options.append(option)
     return dict(options=options, pending=[p["id"] for p in review["pending"]],
                 contrasts=evidence["gaps"], issues=len(state.get("notices", [])) + len(proposal["unresolved"]))
 
@@ -271,8 +391,8 @@ class Flow:
 
     def relations(self, raw):
         observed = self.state.get("observed_only", False)
-        probes = _probes(self.state, self.turn.usage, {"check_identity", "check_correspondence"})
-        return self._run("relations", [observed, probes, {k: raw.get(k) for k in FIELDS["relations"]}],
+        probes = _probes(self.state, self.turn.usage, RELATION_PROBES)
+        return self._run("relations", [observed, probes, {k: raw.get(k) for k in _Links.model_fields}],
                          lambda: _relations(raw, self.state["tables"], observed))
 
     def fields(self, raw):
@@ -283,10 +403,8 @@ class Flow:
                          lambda: _fields(raw, columns, fact))
 
     def compile(self, raw):
-        from .learning import validate_proposal
-
         def validate():
-            return validate_proposal(raw, self.state["tables"], self.state["materials"])
+            return validate_candidate(raw, self.state["tables"], self.state["materials"])
 
         self.metadata()
         self.relations(raw)
@@ -319,8 +437,8 @@ class Flow:
         if action["kind"] != "trial" and not self.packet.get("roster"):
             # Establishing a missing source can change links, rules and citations together.
             return None
-        target = {"check_identity": "relations", "check_correspondence": "relations",
-                  "profile": "fields", "trial": "rules"}.get(action["kind"])
+        target = ("relations" if action["kind"] in RELATION_PROBES else
+                  {"profile": "fields", "trial": "rules"}.get(action["kind"]))
         return (target, self.packet) if target else None
 
     def conclude(self, report):
@@ -343,7 +461,8 @@ class Flow:
         self.nodes["draft"]["status"] = "draft"
 
     def record(self):
-        result = dict(protocol=VERSION, scope=self.scope, action=self.turn.action_id, nodes=deepcopy(self.nodes),
+        result = dict(protocol=VERSION, prompt_version=PROMPT_VERSION, scope=self.scope,
+                      action=self.turn.action_id, nodes=deepcopy(self.nodes),
                       draft=deepcopy(self.values.get("draft")))
         result["version"] = digest(result)
         self.state["learning_tasks"] = result
