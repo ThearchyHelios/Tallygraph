@@ -929,8 +929,11 @@ class CompositeExecutionResultV3(Contract):
             if value_kind == "boolean":
                 if type(val) is bool:
                     return ("boolean", val)
-                if isinstance(val, str) and val.strip().casefold() in {"true", "false"}:
-                    return ("boolean", val.strip().casefold() == "true")
+                if type(val) is int and val in (0, 1):
+                    return ("boolean", bool(val))
+                if isinstance(val, str) and val.strip().casefold() in {"true", "false", "1", "0"}:
+                    return ("boolean", val.strip().casefold() in {"true", "1"})
+                raise ValueError(f"{label} 的布尔分组成员值非法（{val!r}）。")
             return (type(val).__name__, val)
 
         def _operand_filter_sig(target_g: DefinitionGraph, oid: str, rule_scheds: Any) -> tuple[str, str, str]:
@@ -1249,11 +1252,24 @@ class CompositeExecutionResultV3(Contract):
                             raise ValueError(f"{label} 的分组 {oid}（distinct）基数超过有效计入行数。")
                     if op.measure_term and op.measure_term in p_groups:
                         m_kind = target_g.glossary.terms[op.measure_term].value_kind
+                        is_lookup_term = op.measure_term not in target_g.binding.facts[op.fact_id].term_columns
+                        supplied_unknown_literal = (
+                            is_lookup_term
+                            and m_kind in {"text", "identity", "code"}
+                            and any(
+                                e.from_fact == op.fact_id
+                                and op.measure_term in e.exposed_terms
+                                and e.unmatched_policy == "unknown_member"
+                                for e in target_g.binding.relations.values()
+                            )
+                        )
                         active_keys: set[tuple[str, Any]] = set()
                         for idx, (row, pv) in enumerate(zip(parts, part_vals, strict=True)):
                             if pv not in (Fraction(0), Fraction(1)):
                                 raise ValueError(f"{label} 按度量键 {op.measure_term} 分组的 distinct 分组[{idx}] 基数只能为 0 或 1。")
                             gval = row["groups"][op.measure_term] if isinstance(row.get("groups"), dict) else None
+                            if is_lookup_term and not supplied_unknown_literal and gval == "__unknown__":
+                                gval = None
                             if g_qs is not None and g_vs is not None:
                                 g_denom = g_vs[idx] if op.missing == "skip" else g_qs[idx]
                                 if (g_denom > 0 and pv != 1) or (g_denom == 0 and pv != 0):
