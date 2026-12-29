@@ -574,17 +574,19 @@ class DefinitionGraph(Contract):
     def inferred_units(self) -> dict[str, str]:
         """Propagate and verify exact units across all operands and nested formulas (R1 P0)."""
         units: dict[str, str] = {}
+        deferred: set[str] = set()
         for nid in self.topological_order():
             if nid in self.operands:
                 op = self.operands[nid]
                 units[nid] = op.unit or (self.glossary.terms[op.measure_term].unit if op.measure_term else "")
                 continue
             fnode = self.formulas[nid]
-            if fnode.op in ("add", "subtract"):
-                has_deferred_ref = any(
-                    c in self.formulas and self.formulas[c].op == "metric_ref" and not units[c]
-                    for c in fnode.inputs
-                )
+            if fnode.op == "metric_ref":
+                units[nid] = fnode.unit
+                if not fnode.unit:
+                    deferred.add(nid)
+            elif fnode.op in ("add", "subtract"):
+                has_deferred_ref = any(c in deferred for c in fnode.inputs)
                 child_units = {units[c] for c in fnode.inputs}
                 if has_deferred_ref:
                     declared = {u for u in child_units if u}
@@ -598,8 +600,12 @@ class DefinitionGraph(Contract):
                 if fnode.unit and inferred and fnode.unit != inferred:
                     raise ValueError(f"公式 {nid} 声明单位 {fnode.unit} 与输入推导单位 {inferred} 不一致。")
                 units[nid] = fnode.unit or inferred
+                if not units[nid] and has_deferred_ref:
+                    deferred.add(nid)
             else:
                 units[nid] = fnode.unit
+                if not fnode.unit and any(c in deferred for c in fnode.inputs):
+                    deferred.add(nid)
         return units
 
     def is_linear_additive(self, node_id: str) -> bool:
