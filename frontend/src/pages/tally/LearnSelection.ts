@@ -35,6 +35,22 @@ const interval = (p?: Period | null) => date(p?.start) && date(p?.end) && p.star
 
 export const historical = (item: Data) => !!item.historical || item.progress?.status === 'history'
 
+// Only the current interview may show a prompt. A proposal and a trial can
+// retain earlier questions for replay even after the operator deferred one.
+export function currentInterview(item: Data) {
+  const report = item.inquiry
+  if (historical(item) || item.progress?.status !== 'interview' || item.interview_open !== true ||
+      report?.ask !== true || !id(item.question) || item.question !== report.question) return
+  const effect = item.progress.effort?.impact
+  const window = item.trial?.feedback?.period
+  const points = item.trial?.feedback?.results
+  const measured = interval(effect?.period) && window?.start === effect.period.start && window?.end === effect.period.end &&
+    Array.isArray(points) && Number.isSafeInteger(effect.a) && Number.isSafeInteger(effect.b) &&
+    effect.a >= 0 && effect.a < effect.b && effect.b < points.length &&
+    typeof effect.value_changed === 'boolean' && Number.isSafeInteger(effect.members) && effect.members >= 0
+  return { question: item.question, impact: measured ? effect : undefined }
+}
+
 // Decode the current server controls only. Never infer one from proposal text,
 // a historical offer, a trial result or the contents of a verification report.
 export function registrationView(item: Data): Registration | undefined {

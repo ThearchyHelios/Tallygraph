@@ -31,6 +31,14 @@ def variant(population=None, left=None, right=None, quote="alpha"):
 
 
 class Structural(unittest.TestCase):
+    def test_effort_distinguishes_unknown_scope_and_post_confirmation_from_automatic_proof(self):
+        from app.tally.host.learn_effort import _current
+        self.assertIsNone(_current([]))
+        self.assertEqual(_current([dict(status="unknown"), dict(status="deferrable"),
+                                   dict(status="eliminated", reason="verified_registration"),
+                                   dict(status="eliminated", reason="tsm_permutation")]),
+                         dict(unknown=1, deferrable=1, confirmed=1, equivalent=1))
+
     def test_positions_do_not_collapse_fields(self):
         rules = [variant([[atom("x", v)]], [[atom("x", v)]]) for v in ("a", "b")]
         rows = consequences.compare(rules, scope="s", fingerprint="f", feedback=None)

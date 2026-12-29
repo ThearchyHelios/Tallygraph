@@ -572,6 +572,63 @@ class Joined(unittest.IsolatedAsyncioTestCase):
             await self.command(first, "register")
         self.assertEqual(denied.exception.code, "invalid_history")
 
+    async def test_measured_question_survives_replay_without_reopening_after_defer(self):
+        raw = proposed()
+        raw["question"] = "?"
+        other = dict(meaning="op2", quote="γδ", population=dict(field="x", op="eq", values=["x"]),
+                     left=dict(op="count", field=None, where=None), right=None)
+        raw["variants"].append(other)
+        with self.transport(raw):
+            first = await learning.begin(self.s, self.actor, self.request())
+        self.assertFalse(first["progress"]["can_submit"])
+        self.assertEqual(first["progress"]["status"], "interview")
+        self.assertTrue(first["question"])
+        effort = first["progress"]["effort"]
+        self.assertEqual(effort["asked"], 1)
+        self.assertEqual(effort["distinct"], 1)
+        self.assertEqual(effort["current"], {"necessary": 1})
+        self.assertEqual(effort["impact"]["members"], 1)
+        self.assertTrue(effort["impact"]["value_changed"])
+        self.assertEqual(effort["impact"]["period"], first["trial"]["feedback"]["period"])
+        reg = first["progress"]["registration"]
+        body = learning.Continue(revision=first["revision"], request_id=new_id(), issue_id=reg["issue_id"],
+                                 selection=dict(action="defer", version=reg["version"]))
+        later = await learning.respond(self.s, self.actor, first["id"], body)
+        duplicate = await learning.respond(self.s, self.actor, first["id"], body)
+        self.assertEqual(duplicate, later)
+        self.assertFalse(later["progress"]["can_submit"] or later["question"])
+        self.assertNotEqual(later["progress"]["status"], "interview")
+        cost = later["progress"]["effort"]
+        self.assertEqual((cost["asked"], cost["distinct"], cost["deferred"]), (1, 1, 1))
+        self.assertIsNone(cost["current"])
+        self.assertNotIn("impact", cost)
+        manual = await self.compute(later)
+        self.assertFalse(manual["progress"]["can_submit"] or manual["question"])
+        self.assertNotIn("trial_readonly", manual["progress"], manual["progress"]["verification"]["gaps"])
+        self.assertEqual({r["execution_id"] for r in manual["trial"]["receipts"]}, {manual["resources"]["action"]})
+        self.assertEqual(manual["resources"]["used"]["reads"], later["resources"]["used"]["reads"] + 1)
+        self.assertEqual(manual["progress"]["effort"]["asked"], 1)
+        self.assertEqual(manual["progress"]["effort"]["current"], {"necessary": 1})
+        self.assertNotIn("impact", manual["progress"]["effort"])
+        second = await self.compute(manual)
+        self.assertEqual(second["resources"]["used"]["reads"], manual["resources"]["used"]["reads"])
+        self.assertEqual(second["progress"]["effort"], manual["progress"]["effort"])
+        self.assertFalse(second["progress"]["can_submit"] or second["question"])
+        registered = await self.command(second, "register")
+        cost = (await self.compute(registered))["progress"]["effort"]
+        self.assertEqual(cost["current"], {"confirmed": 1})
+        self.assertEqual((cost["registrations"], cost["observations"], cost["asked"]), (1, 0, 1))
+
+    async def test_unlinked_interview_usage_is_unknown_instead_of_zero(self):
+        from app.db.models_tally import TallyLearningAction as Action
+        first = await self.start()
+        action = await self.s.get(Action, first["resources"]["action"])
+        action.usage = dict(action.usage, interview=True, inquiry_question=new_id())
+        await self.s.commit()
+        later = learning.view(await learning.study(self.s, self.actor, first["id"]))
+        self.assertIsNone(later["progress"]["effort"])
+        self.assertFalse(later["progress"]["can_submit"])
+
     async def test_registered_submission_replay_and_withdrawal(self):
         fresh = await self.start()
         uid = fresh["id"]
@@ -690,6 +747,8 @@ class Joined(unittest.IsolatedAsyncioTestCase):
             changed = await learning.respond(self.s, self.actor, old["id"], new)
         self.assertFalse(changed["progress"]["can_submit"])
         self.assertEqual(changed["progress"]["registration"]["status"], "open")
+        self.assertEqual(changed["progress"]["effort"]["supplements"], 1)
+        self.assertEqual(changed["progress"]["effort"]["registrations"], 1)
         self.assertNotEqual(changed["progress"]["issue_id"], issue)
         self.assertEqual(changed["materials"], first["materials"])
         self.assertEqual(changed["source_log"], first["source_log"])
@@ -1028,6 +1087,10 @@ class Joined(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(item["progress"]["verification"]["levels"], ["L1"])
             self.assertEqual(item["proposal"]["unresolved"], raw["unresolved"])
             self.assertEqual(item["observation"]["decision"]["retained"], pending)
+            cost = item["progress"]["effort"]
+            self.assertEqual((cost["registrations"], cost["observations"], cost["retained"]), (0, 1, 2))
+            self.assertEqual(cost["asked"], 0)
+            self.assertIsNone(cost["current"])
             with self.assertRaises(Refusal):
                 await trials.decide(self.s, self.actor, start["id"], self.send_body(item), preview=True)
 

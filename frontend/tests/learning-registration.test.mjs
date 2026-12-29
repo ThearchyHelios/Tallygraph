@@ -1,9 +1,23 @@
 // Run with node --experimental-strip-types --test frontend/tests/learning-registration.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { pastedMembers, registrationView, selectionRequest } from '../src/pages/tally/LearnSelection.ts'
+import { currentInterview, pastedMembers, registrationView, selectionRequest } from '../src/pages/tally/LearnSelection.ts'
 
 const period = { start: '2025-01-01', end: '2025-01-02' }
+test('only the current interview exposes its measured impact, including equal totals', () => {
+  const impact = { period, a: 0, b: 1, members: 2, value_changed: false }
+  const active = { question: 'Which?', interview_open: true, inquiry: { ask: true, question: 'Which?' },
+    progress: { status: 'interview', effort: { impact } }, trial: { feedback: { period, results: [{}, {}] } } }
+  assert.deepEqual(currentInterview(active), { question: 'Which?', impact })
+  for (const patch of [{ historical: true }, { interview_open: false }, { inquiry: { ask: false } },
+    { question: 'stale' }, ...['history', 'trial', 'data', 'review', 'material', 'error'].map(status => ({
+      progress: { ...active.progress, status },
+    }))]) assert.equal(currentInterview({ ...active, ...patch }), undefined)
+  for (const patch of [{ b: 2 }, { period: { ...period, end: '2025-01-03' } }, { value_changed: null }, { members: -1 }]) {
+    const progress = { ...active.progress, effort: { impact: { ...impact, ...patch } } }
+    assert.deepEqual(currentInterview({ ...active, progress }), { question: 'Which?', impact: undefined })
+  }
+})
 const draft = {
   option_id: 'option-b', item_ids: ['right', 'left'], period, members: [['2025-01-01', ['001', ' x ']]],
   independent: true, complete: true,

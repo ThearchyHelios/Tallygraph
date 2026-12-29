@@ -183,14 +183,20 @@ async def check_scope(s, p, state):
             await current_sources(s, p, source["vector"])
 
 
+async def _refresh(s, row, p):
+    from .learn_effort import measure
+    await learn_eligibility.load_activity(s, row)
+    await learn_signing.authenticate(s, row, p)
+    row.recorded_effort = await measure(s, row)
+
+
 async def study(s, p, uid, revision=None):
     manager(p)
     row = await s.get(TallyStudy, uid, populate_existing=True)
     require(row and row.actor_id == identity(p), "study_missing", "找不到可访问的建模任务。", status=404)
     require(revision is None or row.revision == revision, "stale_study", "任务已有更新，请刷新。", status=409)
     await learning_turn.scope(s, p, row.state)
-    await learn_eligibility.load_activity(s, row)
-    await learn_signing.authenticate(s, row, p)
+    await _refresh(s, row, p)
     return row
 
 
@@ -226,7 +232,8 @@ def view(row):
     result = {"id": row.id, "revision": row.revision, **_visible(row.state)}
     result.setdefault("resources", {"history": "unknown"})
     submit, check = learn_eligibility.projection(row)
-    progress = result["progress"] = dict(can_submit=submit, verification=check)
+    progress = result["progress"] = dict(can_submit=submit, verification=check,
+                                         effort=getattr(row, "recorded_effort", None))
     if getattr(row, "learning_head", None):
         current = learn_signing.projection(row)
         facts = current["current"]
@@ -263,6 +270,9 @@ def view(row):
         progress.update(status="review", reason="已核对本版结构登记、来源和指定期间试算。",
                         resume="请核对登记及试算后选择送审。", needs_window=False)
     check["resume"] = progress["resume"]
+    if progress["status"] != "interview":
+        result["question"] = ""
+        result["interview_open"] = False
     return result
 
 
@@ -350,8 +360,7 @@ async def save(s, p, row, state, *, turn=None, reuse_id=None):
         require(res.rowcount == 1, "stale_study", "任务已有更新，请刷新。", status=409)
     await s.commit()
     await s.refresh(row)
-    await learn_eligibility.load_activity(s, row)
-    await learn_signing.authenticate(s, row, p)
+    await _refresh(s, row, p)
     return view(row)
 
 

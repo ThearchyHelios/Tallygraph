@@ -475,7 +475,7 @@ class Turn:
         if kind == "trial":
             # Default trials prove their resolved period, never the reverse.
             # A single confirmed choice can point to an earlier complete pair.
-            for r in (r for u in [self.usage, *reversed(self.past)] for r in u["reads"]
+            for r in (r for u in self._cache_history() for r in u["reads"]
                       if r["status"] == "received"):
                 if r["key"] == tag or r.get("resolved") == tag:
                     evidence_tag = r["key"]
@@ -543,15 +543,26 @@ class Turn:
         await self.persist()
         return value
 
+    def _cache_history(self):
+        # Manual trials must reopen against an original manual trial (check_original).
+        # A proposal's diagnostic read cannot stand in for that action, even at the
+        # same snapshot and period. Apply this before resolving any aliases.
+        for usage in (self.usage, *reversed(self.past)):
+            if self.kind != "trial" or usage.get("kind") == "trial":
+                yield usage
+
     async def cached(self, tag):
-        reads = {u["action"]: r for u in [*self.past, self.usage] for r in u["reads"]
+        reads = {u["action"]: r for u in self._cache_history() for r in u["reads"]
                  if r.get("key") == tag and r["status"] == "received" and r.get("adopted") and r.get("complete")}
         source = self.action_id
         cached = self.memo.get(tag)
         if self.pinned and cached is None and reads:
-            row = (await self.s.execute(select(Action.id, Action.evidence).where(
+            originals = select(Action.id, Action.evidence).where(
                 Action.actor_id == self.actor, Action.study_id == self.uid, Action.id.in_(reads),
-                Action.status == "saved").order_by(Action.created_at.desc()).limit(1))).first()
+                Action.status == "saved")
+            if self.kind == "trial":
+                originals = originals.where(Action.kind == "trial")
+            row = (await self.s.execute(originals.order_by(Action.created_at.desc()).limit(1))).first()
             if row:
                 source, evidence = row
                 cached = evidence.get(tag)

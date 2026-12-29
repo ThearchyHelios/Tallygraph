@@ -1,6 +1,6 @@
-import { short, type Data } from './api'
+import { periodText, short, type Data } from './api'
 import { Raw, Table } from './common'
-import { registrationView } from './LearnSelection'
+import { currentInterview, registrationView } from './LearnSelection'
 
 const counters: Record<string, string> = {
   turns: '学习轮次', steps: '模型步骤', interviews: '访谈', reads: '读取', queries: '查询', rows: '读取行数',
@@ -185,8 +185,30 @@ function Verification({ check }: { check: Data }) {
   </>
 }
 
+const decisionLabels: Record<string, string> = {
+  necessary: '会改变结果或计入范围', deferrable: '仅本期可暂缓', confirmed: '已由签认解决',
+  equivalent: '已证明等价', unknown: '缺少可比依据',
+}
+
+function Effort({ effort }: { effort?: Data | null }) {
+  if (effort === undefined) return null
+  if (!effort) return <p>操作与记录未能一一对应，人工投入暂时无法核对。</p>
+  return <details className="tg-details">
+    <summary>人工核对记录 · 已发问 {effort.asked} 次 · 探索试算授权 {effort.observations} 次</summary>
+    <p>历次发问涉及 {effort.distinct} 个问题编号。补充材料 {effort.supplements} 次，登记 {effort.registrations} 次，暂缓 {effort.deferred} 次，
+      撤回 {effort.withdrawn} 次，恢复 {effort.restored} 次。</p>
+    {effort.current ? <p>本版对照　{Object.entries(effort.current).map(([key, count]) =>
+      (decisionLabels[key] || '未知') + ' ' + count + ' 项').join(' · ')}</p>
+      : <p>本版没有可分类的候选差异，无法判断需要多少项业务决定。</p>}
+    {effort.retained > 0 && <p>本次试算保留 {effort.retained} 项未决问题。授权只适用于已确认的范围和期间。</p>}
+    <p>仅统计已保存的操作。实际阅读时间和独立业务判断数需另行记录。</p>
+  </details>
+}
+
 export function Progress({ item }: { item: Data }) {
   const p = item.progress
+  const interview = currentInterview(item)
+  const impact = interview?.impact
   const submit = !!registrationView(item) && p.can_submit === true
   return <section className="tg-note tg-stack" aria-label="学习进度">
     <div className="tg-line" role="status">
@@ -199,7 +221,13 @@ export function Progress({ item }: { item: Data }) {
       {p.impact && <><dt>业务影响</dt><dd>{p.impact}</dd></>}
       {p.resume && <><dt>如何继续</dt><dd>{p.resume}</dd></>}
     </dl>}
-    {item.question && <strong>{item.question}</strong>}
+    {interview && <div role="status">
+      <strong>{interview.question}</strong>
+      {impact && <p>{periodText(impact.period)}，候选 {impact.a + 1} 与 {impact.b + 1} 的结果值
+        {impact.value_changed ? '不同' : '相同'}，参与计算的成员有 {impact.members} 个不同。
+        暂缓后保留待决事项，本次不会送审。</p>}
+    </div>}
+    <Effort effort={p?.effort} />
     {p && Object.entries({ open: '待确认', conflicts: '冲突', facts: '已知事实', actions: '本轮操作' })
       .map(([key, label]) => p[key]?.length > 0 && <details key={key} className="tg-details" open={key === 'conflicts'}>
         <summary>{label} · {p[key].length}</summary>
