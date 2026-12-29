@@ -51,6 +51,8 @@ jobs:
           python -m pytest -x -q \
             backend/tests/test_tally_phase_invariants.py \
             backend/tests/test_tally_m1_registration.py \
+            backend/tests/test_tally_m2_inquiry.py \
+            backend/tests/test_tally_m3_review.py \
             backend/tests/test_tally_learning_events.py \
             backend/tests/test_tally_phase_methods.py
 
