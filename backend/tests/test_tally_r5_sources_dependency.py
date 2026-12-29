@@ -1,52 +1,30 @@
-"""A new documentary dependency can contradict an old positive source role."""
-import json
+"""Distinguish a new source premise from an unsigned note about another role."""
+from copy import deepcopy
 
 import pytest
 
-from app.tally.host import learn_eligibility as gate
-from app.tally.host import learn_evidence as proof
-from app.tally.host import learning_turn
-from app.tally.host.learn_knowledge import NONBINDING
-from app.tally.host.learn_review import anchors
-from app.tally.host.learn_sources import Sources
+from app.tally.host import learn_registration
+from tests.m6_interviews import interview, wire  # noqa: F401
+from tests.tally_source_changes import open_pair, supplement
+from tests.tally_source_controls import role_check, span
 
 
 @pytest.fixture(params=["orchard", "stage"])
-def study(request):
+async def study(request, interview):
     key = "plot" if request.param == "orchard" else "performer"
-    catalog = {tag: dict(table=alias, source_id="batch", snapshot_id="fixed",
-                         columns={"stamp": "DATE", key: "TEXT"})
-               for tag, alias in (("A5", "amethyst"), ("C2", "citrine"), ("D9", "topaz"))}
     text = f"A5 为实报明细。C2 为独立应报名册。业务日 stamp。唯一键 {key}。按日计数。"
-    prop = dict(name="记录数", unit="份", axes={}, fact=dict(table="A5", day="stamp", keys=[key]),
-                roster=dict(table="C2", day="stamp", keys=[key]),
-                variants=[dict(meaning="按日计数", quote="按日计数", population=[], right=None,
-                               left=dict(op="count", where=[], field=None))])
-    state = dict(materials=text, proposal=prop, tables=catalog, progress={"status": "review"},
-                 resources={"method": learning_turn.implementation()}, source_log=[{"actor": "owner"}])
-    gap, relation = bind(state)
-    assert not gap and not relation["pending"]
-    state["knowledge"] = {"relation": relation}
-    return state
+    before = await open_pair(interview, text, ("amethyst", "citrine", "topaz"),
+                             day="stamp", key=key, quote="按日计数")
+    return interview, before
 
 
-def bind(state):
-    book = Sources(state)
-    return proof.source_binding(book, state["proposal"], lambda p: not NONBINDING.search(p.body),
-                                needs=anchors(book))
-
-
-def correction(state, note):
-    return {**state, "materials": state["materials"] + "\n业务方补充或纠正（最新）：" + note}
-
-
-def eligible(state):
-    # Reseal the current text. The source premise, not the old text digest,
-    # must stop both use of the stored result and a manual new window.
-    restored = json.loads(json.dumps(state))
-    restored["review_basis"] = gate.material_basis(restored)
-    return (gate.consistent(restored, {"proof": {"complete": True}}, {}),
-            gate.trial_permission(restored))
+def control(rev):
+    option, = rev.options
+    columns = {item["label"]: item for item in option["items"]}
+    assert columns["correspondence"]["value"] == [option["execution"][k] for k in ("fact", "roster")]
+    assert not rev.view["progress"]["can_submit"]
+    assert learn_registration.confirmed(rev.state) is None
+    return columns
 
 
 @pytest.mark.parametrize("cause", [
@@ -56,19 +34,19 @@ def eligible(state):
 @pytest.mark.parametrize("consequence", [
     "，不具备独立性，撤回上述依据。", "，其来源并不独立，撤回其原有的登记依据。", "。",
 ])
-def test_dependency_of_the_selected_roster_changes_the_recheck(study, cause, consequence):
-    assert eligible(study) == (True, True)
-    changed = correction(study, cause + consequence)
-    assert changed["tables"] == study["tables"] and changed["proposal"] == study["proposal"]
-    assert eligible(changed) == (False, False)
-    [issue] = proof.source_revocations(changed)
-    assert (issue["table"], issue["role"]) == ("C2", "roster")
-    assert cause in Sources(changed).read(issue["ref"])
-    gap, relation = bind(changed)
-    assert not relation and issue["reason"] in gap
-    assert proof.source_roles(Sources(changed), lambda p: True)[:2] == ({"A5"}, set())
-    assert "C2" not in {t for t, _ in proof.control_hypotheses(
-        Sources(changed), changed["proposal"]["fact"], lambda p: True)}
+async def test_dependency_of_the_selected_roster_changes_the_recheck(study, cause, consequence):
+    flow, before = study
+    alert = cause + consequence
+    # A typed open issue is supplied by a model fixture, not deduced by the host from a phrase.
+    changed, check = await supplement(flow, before, alert, proposal=dict(flow.plan, unresolved=[alert]))
+    assert changed.state["tables"] == before.state["tables"]
+    assert changed.state["proposal"]["roster"] == before.state["proposal"]["roster"]
+    assert control(changed) == control(before)
+    assert not learn_registration.eligible_offer(changed.state, changed.state["mandate"])
+    assert learn_registration.eligible_offer(before.state, before.state["mandate"])
+    assert any(d["path"] == "unresolved" and d["first"] == [alert] for d in check["differences"])
+    assert any(g["reason"] == "unverified_issue" for g in changed.state["inquiry"]["gaps"])
+    await flow.stale(changed, before, text=alert)
 
 
 @pytest.mark.parametrize("note", [
@@ -80,25 +58,43 @@ def test_dependency_of_the_selected_roster_changes_the_recheck(study, cause, con
     "“C2 是 A5 的副本”是旧版注释。", "C2 是 A5 的镜像？",
     "假设 C2 是 A5 的副本，是否独立？", "上期 C2 是 A5 的镜像。",
 ])
-def test_no_transfer_from_another_subject_or_a_nonassertion(study, note):
-    revised = correction(study, note)
-    assert proof.source_revocations(revised) == []
-    assert eligible(revised) == (True, True)
-    gap, relation = bind(revised)
-    assert not gap and not relation["pending"]
-    assert all(ptr[1] <= len(study["materials"]) for ptr in relation["references"])
+async def test_no_transfer_from_another_subject_or_a_nonassertion(study, note):
+    flow, before = study
+    revised, check = await supplement(flow, before, note)
+    assert control(revised) == control(before)
+    assert revised.state["proposal"] == before.state["proposal"]
+    assert check["paragraphs"][-1]["text"] == note
+    assert learn_registration.eligible_offer(revised.state, revised.state["mandate"])
+    assert not any(row["path"] in {"fact", "roster"} for row in check["differences"])
+    assert revised.offer["issue_id"] != before.offer["issue_id"]
 
 
-def test_replacement_and_reestablishment_need_their_own_evidence(study):
-    first = correction(study, "C2 由 A5 复制，因而不是独立来源，撤回原说明。")
-    assert eligible(first) == (False, False)
-    assert eligible(correction(first, "仍按上次提议统计。")) == (False, False)
-    alternate = correction(first, "D9 是独立应报名册。")
-    alternate["proposal"] = {**study["proposal"], "roster": {**study["proposal"]["roster"], "table": "D9"}}
-    assert proof.source_revocations(alternate) == []
-    gap, proof2 = bind(alternate)
-    assert not gap and proof2["pair"]["roster"]["table"] == "D9"
-    restored = correction(first, "C2 由独立部门事前登记，作为应报名册。")
-    gap, proof3 = bind(restored)
-    assert not gap and eligible(restored) == (True, True)
-    assert any(r[0] >= len(first["materials"]) for r in proof3["references"])
+async def test_replacement_and_reestablishment_need_their_own_evidence(study):
+    flow, before = study
+    dependency = "C2 由 A5 复制，因而不是独立来源，撤回原说明。"
+    unresolved = dict(flow.plan, unresolved=[dependency])
+    first, _ = await supplement(flow, before, dependency, proposal=unresolved)
+    held, _ = await supplement(flow, first, "仍按上次提议统计。", proposal=unresolved)
+    assert not learn_registration.eligible_offer(held.state, held.state["mandate"])
+    changed = deepcopy(flow.plan)
+    changed["roster"]["table"] = "T3"
+    alternate, check = await supplement(flow, held, "D9 是独立应报名册。", proposal=changed)
+    assert any(item["path"] == "roster" for item in check["differences"])
+    old, new = control(held), control(alternate)
+    assert old["fact"] == new["fact"]
+    assert old["roster"] != new["roster"] and old["correspondence"] != new["correspondence"]
+    note = "C2 由独立部门事前登记，作为应报名册。"
+    revised, review = await supplement(flow, alternate, note)
+    assert control(revised) == control(before)
+    assert revised.options[0]["id"] != before.options[0]["id"]
+    assert len({s["id"] for s in review["paragraphs"]}) == 5
+    assert review["paragraphs"][-1]["text"] == note
+    records = [("new", "literal", True, note)]
+    pair = {"atom": old["correspondence"]["id"]}
+    assert role_check(note, records, [span(note, note)], demanded="literal",
+                      positions=pair)["proofs"][0]["evidence"] == ["new"]
+    substituted = {"atom": new["correspondence"]["id"]}
+    mismatch = role_check(note, records, [span(note, note)], demanded="literal",
+                          positions=pair, candidate=substituted)
+    assert mismatch["plan"]["unbound"] == ["control"] and mismatch["plan"]["extra"] == ["use"]
+    await flow.stale(revised, held, text=dependency)

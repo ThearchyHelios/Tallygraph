@@ -1,28 +1,24 @@
-"""A pure confirmation can reaffirm an original pair. It cannot decide a new rule."""
+"""A statement about a pair is not an authorized choice or a new decision."""
 from copy import deepcopy
 
 import pytest
 
-from app.tally.host import learn_evidence
-from app.tally.host.learn_sources import Sources, ref
+from app.tally.host import active_learning, agent, learn_registration
+from tests.m6_interviews import interview, wire  # noqa: F401
+from tests.tally_source_changes import open_pair, supplement
+from tests.tally_source_controls import audit, span
 
 
 @pytest.fixture(params=["satellite", "tunnel"])
 def pair(request):
     key = "orbit" if request.param == "satellite" else "passage"
-    tables = {tag: dict(table=alias, source_id=tag, snapshot_id=alias,
-                        columns={"cycle": "DATE", key: "TEXT"})
-              for tag, alias in [("N6", "north"), ("Z3", "west"), ("B4", "east")]}
     before = f"N6 是事实来源。Z3 为独立应报清单。业务日 cycle。唯一键 {key}。逐日计数。"
-    prop = dict(fact=dict(table="N6", day="cycle", keys=[key]), roster=dict(table="Z3", day="cycle", keys=[key]))
-    return before, tables, prop
+    return before, key
 
 
-def answer(pair, body):
-    before, tables, prop = pair
-    prefix = before + "\n业务方补充或纠正（最新）："
-    book = Sources(dict(materials=prefix+body, tables=tables))
-    return book, prop, ref(book.text, len(prefix), len(book.text))
+async def initial(flow, pair):
+    text, key = pair
+    return await open_pair(flow, text, ("north", "west", "east"), day="cycle", key=key, quote="逐日计数")
 
 
 @pytest.mark.parametrize("body", [
@@ -31,15 +27,25 @@ def answer(pair, body):
     "Z3 并非 N6 的副本，Z3 为独立清单。N6 为事实来源。",
     "确认 Z3 是独立应报清单，Z3 没有复制 N6。",
 ])
-def test_reasserted_source_and_explicit_dependency_denial_are_both_required(pair, body):
-    book, prop, pointer = answer(pair, body)
-    assert learn_evidence.source_confirmation(book, prop, pointer) is True
-    assert book.read(pointer) == body
-    reversed_pair = {"fact": prop["roster"], "roster": prop["fact"]}
-    assert not learn_evidence.source_confirmation(book, reversed_pair, pointer)
-    substitute = deepcopy(prop)
-    substitute["roster"]["table"] = "B4"
-    assert not learn_evidence.source_confirmation(book, substitute, pointer)
+async def test_reasserted_source_and_explicit_dependency_denial_are_both_required(pair, body, interview):
+    before = await initial(interview, pair)
+    after, _ = await supplement(interview, before, body)
+    unchanged = after.options[0]["execution"]
+    assert unchanged == before.options[0]["execution"]
+    assert after.options[0]["id"] != before.options[0]["id"]
+    assert after.options[0]["items"] == before.options[0]["items"]
+    claims = [dict(slot="fact", table="T1", kind="source", quote="N6 是事实来源"),
+              dict(slot="roster", table="T2", kind="source", quote="Z3 为独立应报清单")]
+    anchored = dict(interview.plan, grounding=dict(version=1, claims=claims))
+    valid = active_learning.candidate(after.state, anchored)
+    assert valid["proposal"] == after.state["proposal"]
+    reversed_pair = dict(anchored, fact=anchored["roster"], roster=anchored["fact"])
+    substitute = deepcopy(anchored)
+    substitute["roster"]["table"] = "T3"
+    for proposed in (reversed_pair, substitute):
+        with pytest.raises(agent.Repair, match="来源绑定"):
+            active_learning.candidate(after.state, proposed)
+    await interview.stale(after, before, text=body)
 
 
 PURE = "Z3 没有复制 N6，Z3 仍为独立应报清单。"
@@ -57,22 +63,37 @@ PURE = "Z3 没有复制 N6，Z3 仍为独立应报清单。"
     PURE + "Z3 来源待确认。", PURE + "N6 是另一份独立清单。", PURE + "请以附件为准。",
     "我方决定使用 Z3，" + PURE, "因此按第一种解释。" + PURE,
 ])
-def test_every_additional_commitment_or_unresolved_part_prevents_confirmation(pair, body):
-    assert learn_evidence.source_confirmation(*answer(pair, body)) is False
+async def test_every_additional_commitment_or_unresolved_part_prevents_confirmation(pair, body, interview):
+    before = await initial(interview, pair)
+    after, check = await supplement(interview, before, body)
+    assert not check["missing"] and after.state["mandate"]["status"] == "open"
+    assert after.state["proposal"] == before.state["proposal"]
+    assert after.offer["receipt"]["action_id"] != before.offer["receipt"]["action_id"]
+    assert after.view["resources"]["used"]["registration_actions"] == 0
+    assert (await interview.reload(after.view)).state["answers"] == after.state["answers"]
 
 
-def test_cut_or_changed_reference_cannot_hide_a_decision(pair):
-    book, prop, pointer = answer(pair, "另择第二种解释。\n" + PURE + "选择第一项。")
-    assert not learn_evidence.source_confirmation(book, prop, book.cite(PURE))
-    book, prop, pointer = answer(pair, "另择第二种解释，" + PURE)
-    assert not learn_evidence.source_confirmation(book, prop, book.cite(PURE))
-    book, prop, pointer = answer(pair, PURE)
-    assert not learn_evidence.source_confirmation(book, prop, [*pointer[:2], "tampered"])
-    assert not learn_evidence.source_confirmation(book, {}, pointer)
+async def test_cut_or_changed_reference_cannot_hide_a_decision(pair, interview):
+    prior = await initial(interview, pair)
+    for body in ("另择第二种解释。\n" + PURE + "选择第一项。", "另择第二种解释，" + PURE):
+        after, check = await supplement(interview, prior, body)
+        report = audit(body, (span(body, PURE), PURE))
+        assert report["partial"] and not report["matched"]
+        assert len(report["missing"]) == len(body.splitlines())
+        assert check["paragraphs"][-1]["text"] == body.splitlines()[-1]
+        prior = after
+    assert audit(PURE, (span(PURE, PURE), "tampered"))["rejected"]
+    assert learn_registration.confirmed({}) is None
 
 
 def test_a_current_reassertion_cannot_supply_missing_or_revoked_prior_authority(pair):
-    before, tables, prop = pair
+    from tests.tally_source_controls import role_check
+
+    before, _ = pair
     for original in [before.partition("。")[2], before.replace("独立", ""),
                      before + "Z3 为 N6 的副本。", before + "撤回 Z3 的独立性认定。"]:
-        assert not learn_evidence.source_confirmation(*answer((original, tables, prop), PURE))
+        full = original + "\n" + PURE
+        result = role_check(full, [("old", "rule", False, original),
+                                   ("supplement", "literal", True, PURE)], [span(full, PURE)])
+        assert result["proofs"][0]["state"] == "unknown"
+        assert not result["proofs"][0]["evidence"]
