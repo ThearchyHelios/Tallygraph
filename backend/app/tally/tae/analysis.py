@@ -6,12 +6,18 @@ from typing import Callable
 from ..contracts import AnalysisOptions, Json, Refusal, condition, digest, exact, number, require
 from ..tsm.capabilities import restriction
 from ..tsm.evaluation import Model, additive, checked_unit, comparable_windows, delta_scale, delta_unit, ratio_of
-from ..v2_contracts import DefinitionGraph, ExecutionRequestV2, ExecutionResultV2, ReleaseWrapperV2
+from ..tsm.metrics import references
+from ..v2_contracts import (
+    EDITION_V3, AnalysisGoal, AnalysisPlanV3, BiTemporalEvidence, CompositeExecutionResultV3, DefinitionGraph,
+    ExecutionRequestV2, ExecutionResultV2, MetricDagBundle, ObservationReuseRef, ReleaseWrapperV2,
+)
+from .axes import discover_axes
 from .contributions import apply_display_mask, contributions, validate_partition
-from .formula import formula, member_drilldown
+from .formula import formula, formula_v3, member_drilldown
+from .planner import MethodRegistry, plan_analysis
 from .requirements import execution_domain, execution_endpoint, requirements, same_execution_domain
-from .search import search
-from .version import VersionEvidence, allocate_v2
+from .search import search, search_v3
+from .version import VersionEvidence, allocate_v2, restate_bitemporal
 
 EDITION = "tae/1.0.0"
 EDITION_V2 = "tae.graph/2.0.0"
@@ -20,7 +26,7 @@ LABELS = {"actual": "实际变化", "target": "目标差额", "statistical": "�
           "forecast": "预测偏差", "scenario": "情景差额"}
 
 
-def compare(m: Model, target: Json, reference: Json) -> Json:
+def compare(m: Model, target: Json, reference: Json, *, bundle: MetricDagBundle | None = None) -> Json:
     require(reference and reference["kind"] in LABELS and target["kind"] == "actual", "reference_required",
             "实际观测必须搭配一个明确参照。")
     require(target["scope"] == reference["scope"] and target["release"] == reference["release"],
@@ -55,7 +61,7 @@ def compare(m: Model, target: Json, reference: Json) -> Json:
         delta = delta * 100 / initial
     identity = {"target": target["id"], "reference": reference["id"], "kind": kind,
                 "quantity": m.policy.compare, "direction": "target_minus_reference", "scope": target["scope"],
-                "release": target["release"], "unit": delta_unit(m), **disclosure}
+                "release": target["release"], "unit": delta_unit(m, bundle=bundle), **disclosure}
     if disclosure.get("unequal_months") == "daily_rate" and m.policy.compare != "relative":
         identity["unit"] += "/天"
     sign = 1 if delta > 0 else -1 if delta < 0 else 0
@@ -276,5 +282,246 @@ def _analyze_graph(graph: DefinitionGraph | ReleaseWrapperV2, request: Execution
     return result
 
 
+def _default_goal(request: ExecutionRequestV2, options: AnalysisOptions) -> AnalysisGoal:
+    comparing = request.reference_period is not None
+    operations = options.operations + options.preferred
+    kind = "compare" if comparing else "read"
+    if "C10" in operations:
+        kind = "restate"
+    elif comparing:
+        if "C08" in operations:
+            kind = "multi_dim_discover"
+        elif {"C05", "C06"} & set(operations):
+            kind = "locate_drivers"
+        elif "C07" in operations:
+            kind = "formula_decompose"
+    preferred = [op for op in operations if op != "C07" or options.method == "auto"]
+    if "C07" in operations and options.method != "auto":
+        preferred.append(options.method)
+    return AnalysisGoal(goal=kind, comparing=comparing, groups=request.groups, preferred_methods=preferred,
+                        allow_auto_axis=bool(request.groups))
+
+
+def _v3_points(graph, release, request, target, reference, bundle):
+    points = {}
+    raw = {}
+    for side, result, period in (("target", target, request.period),
+                                 ("reference", reference, request.reference_period)):
+        if result is None:
+            continue
+        require(period, "reference_required", "参照端点缺少获准业务窗。")
+        if isinstance(result, CompositeExecutionResultV3):
+            require(result.dag == bundle, "release_mismatch", "两端复合指标依赖图不一致。")
+            raw[side] = result.parent_result
+        else:
+            require(not references(graph), "unresolved_metric", "复合指标须提供完整的子发布执行证明。")
+            raw[side] = result
+        point = execution_endpoint(graph, result, request.groups, request=request, side=side, release=release)
+        point.update(release=request.release_id, scope=execution_domain(raw[side]),
+                     window={**period.wire(), "days": period.days})
+        points[side] = point
+    if reference is not None:
+        same_execution_domain(raw["reference"], raw["target"])
+    return points, raw["target"].replay_material
+
+
+def _formula_view(graph, base, current, options, bundle, method, plan):
+    result = formula_v3(graph, base, current, options, method=method, bundle=bundle)
+    if not options.groups:
+        return result
+    selected = any(s.method_id == "member_drilldown" for s in plan.selected_steps)
+    try:
+        if not selected:
+            reason = next((r for r in plan.rejected_methods if r.method_id == "member_drilldown"), None)
+            raise Refusal(reason.code if reason else "plan_budget", reason.reason if reason else "分组分解超出规划预算。")
+        for endpoint in base, current:
+            if issue := endpoint.get("partition_issue"):
+                raise Refusal(issue["code"], issue["message"])
+        drilldown = member_drilldown(graph, base, current, options, bundle=bundle)
+        result["drilldown"] = drilldown
+        for key in ("visible_net", "hidden_net", "hidden_count"):
+            if key in drilldown:
+                result[key] = drilldown[key]
+    except Refusal as exc:
+        result["drilldown_issue"] = exc.wire()
+    return result
+
+
+def _verify_reuse(observations, points, material, request):
+    """A preview's reuse list is a request. Only a verified endpoint can discharge it."""
+    # _v3_points already established the common release, actor and pins.
+    for obs in observations or ():
+        point = points.get(obs.side)
+        period = request.period if obs.side == "target" else request.reference_period
+        require(point and point["id"] == obs.observation_id and point["groups"] == obs.groups
+                and all(p["id"] != obs.observation_id for side, p in points.items() if side != obs.side)
+                and point["partition"]["side"] == obs.side and period == obs.period and request.as_of == obs.as_of
+                and material["release_fingerprint"] == obs.release_fingerprint
+                and digest(material["source_pins"]) == obs.source_pins_digest
+                and material["actor_domain"] == obs.actor_domain,
+                "observation_mismatch", "复用观测的标识、端点或授权坐标与已核验原件不同。")
+
+
+def analyze_v3(
+    graph: DefinitionGraph | ReleaseWrapperV2, request: ExecutionRequestV2,
+    target: ExecutionResultV2 | CompositeExecutionResultV3,
+    reference: ExecutionResultV2 | CompositeExecutionResultV3 | None = None, *,
+    goal: AnalysisGoal | None = None, plan: AnalysisPlanV3 | None = None,
+    options: AnalysisOptions | None = None, disabled: tuple[str, ...] = (),
+    release: ReleaseWrapperV2 | None = None, bundle: MetricDagBundle | None = None,
+    existing_observations: list[ObservationReuseRef] | None = None,
+    version: BiTemporalEvidence | None = None, cancellation_budget: int = 1,
+) -> Json:
+    """Execute only the selected methods on the exact endpoints that discharged the goal."""
+    if isinstance(graph, ReleaseWrapperV2):
+        require(release is None or graph == release, "release_mismatch", "执行发布身份不一致。")
+        release, graph = graph, graph.definition
+    if isinstance(target, CompositeExecutionResultV3):
+        bundle = bundle or target.dag
+        release = release or bundle.parent_release
+    options = options or AnalysisOptions()
+    require(not options.groups or options.groups == request.groups, "different_grain", "分析与执行的维度不同。")
+    require(not options.display or not request.display or options.display == request.display,
+            "different_display", "分析和执行的展示规则不同。")
+    options = options.model_copy(update={"groups": request.groups, "display": request.display or options.display})
+    points, material = _v3_points(graph, release, request, target, reference, bundle)
+    current, base = points["target"], points.get("reference")
+    if plan:
+        require(goal is None or plan.goal == goal, "plan_mismatch", "分析目标与计划不一致。")
+        goal = plan.goal
+        if existing_observations is None:
+            existing_observations = [o for s in plan.selected_steps for o in s.reused_observations]
+    goal = goal or _default_goal(request, options)
+    require(goal.comparing == (request.reference_period is not None)
+            and (not goal.groups or goal.groups == request.groups), "plan_mismatch", "分析目标与请求坐标不同。")
+    if not plan and request.groups and not goal.groups:
+        goal = goal.model_copy(update={"groups": request.groups})
+    if not plan and options.method != "auto" and goal.goal in ("locate_drivers", "formula_decompose"):
+        preferences = list(dict.fromkeys([options.method, *goal.preferred_methods]))
+        goal = goal.model_copy(update={"preferred_methods": preferences})
+    _verify_reuse(existing_observations, points, material, request)
+    expected = plan_analysis(
+        graph, goal, release_fingerprint=material["release_fingerprint"], actor_domain=material["actor_domain"],
+        source_pins_digest=digest(material["source_pins"]), period=request.period,
+        reference_period=request.reference_period, as_of=request.as_of, disabled=disabled,
+        existing_observations=existing_observations, bundle=bundle, players=options.players,
+    )
+    require(plan is None or plan == expected, "plan_mismatch", "所选方法、预算或执行坐标与已核对的计划不同。")
+    require(not plan or all(step.groups == request.groups for step in plan.selected_steps),
+            "different_grain", "计划所需的分组与执行原件不同。")
+    plan = expected
+    axes = discover_axes(graph, bundle=bundle)
+    specs = {s.method_id: s for s in MethodRegistry().list_methods()}
+    claims, checks, missing, views, receipts = [], [], [], {}, {}
+    comparison = table = None
+    # Retain explicit requirements even if the planner rejected the method.
+    drilldown_required = bool({"member_drilldown", "C07.member_drilldown"}.intersection(goal.preferred_methods))
+    for step in plan.selected_steps:
+        op = step.operation
+        if step.method_id == "member_drilldown":
+            # The parent and its optional drilldown share one view digest.
+            drilldown_required = step.required
+            continue
+        observed = {side: {"observation": p["id"], "parent": digest(p["parent"]),
+                           "partition": digest(p["partition"]), "assurance": p["assurance"]}
+                    for side, p in points.items() if side in step.sides}
+        receipt = {"need": digest(step.wire()), "observed": observed, "issue": None}
+        receipts[op] = receipt
+        try:
+            if reason := restriction(graph, op, disabled, bundle=bundle):
+                raise Refusal("policy_disabled", reason)
+            if op not in ("C01", "C10"):
+                require(set(observed) == set(step.sides), "missing_side", "缺少对照端点。")
+            scope = current["scope"]
+            basis = [p["observation"] for p in observed.values()]
+            if op == "C01":
+                payload = {"value": current["parent"]["value"], "unit": checked_unit(graph, bundle=bundle),
+                           "window": current["window"]}
+                basis = [current["id"]]
+            elif op in ("C02", "C03"):
+                require(step.groups == request.groups, "different_grain", "尚未取得规划所需的完整分组。")
+                payload = {"groups": step.groups}
+                for point in points.values():
+                    issue = point.get("partition_issue", {})
+                    require(point["cells"], issue.get("code", "no_cells"), issue.get("message", "缺少完整分区。"))
+                    if op == "C03":
+                        validate_partition(graph, point, tuple(graph.operands), bundle=bundle)
+                if not options.display or options.display.include_hidden_summary:
+                    payload["counts"] = [len(p["cells"]) for p in points.values()]
+            elif op == "C04":
+                comparison = compare(graph, current, base, bundle=bundle)
+                payload, scope = comparison, comparison["id"]
+            else:
+                if op == "C10":
+                    require(isinstance(version, BiTemporalEvidence) and release == version.current_release
+                            and version.cell_11 == target and request.purpose == "restate",
+                            "version_material", "缺少与本次执行一致的双时间重述证明。")
+                    allocation = restate_bitemporal(version)
+                    require(allocation.status == "verified", "insufficient_evidence", "重述证据不完整。")
+                    result = allocation.wire()
+                else:
+                    require(comparison and base, "comparison_required", "比较未成立。")
+                    scope, basis = comparison["id"], [comparison["id"]]
+                    if op == "C07":
+                        result = _formula_view(graph, base, current, options, bundle, step.method_id, plan)
+                    else:
+                        require("C02" in receipts and not receipts["C02"]["issue"] and step.groups == request.groups,
+                                "groups_required", "缺少规划所需的已证分组。")
+                        if op == "C08":
+                            require(table, "no_basis", "缺少已核对的全量联合格。")
+                            result = search_v3(graph, table, options.search, base=base, target=current,
+                                               display=options.display, cancellation_budget=cancellation_budget,
+                                               bundle=bundle).wire()
+                        else:
+                            full = contributions(graph, base, current, ratio=op == "C06", bundle=bundle)
+                            require(full["delta"] == comparison["value"], "different_quantity", "贡献与比较量不一致。")
+                            table = full
+                            result = apply_display_mask(full, options.display) if options.display else full
+                    if op != "C08":
+                        require(result["delta"] == comparison["value"], "different_quantity", "贡献与比较量不一致。")
+                view_id = digest([EDITION_V3, plan.plan_id, scope, op, result])
+                views[op] = {"id": view_id, "comparison_id": scope, **result}
+                basis.append(view_id)
+                payload = {"view": view_id, "method": result["method"], "unit": result["unit"],
+                           "total": result.get("total", result.get("total_delta"))}
+            payload = {**payload, "assurance": {side: v["assurance"] for side, v in observed.items()}}
+            claims.append(claim(op, scope, basis, payload, limit=specs[step.method_id].non_causal_limit))
+            checks.append(condition(op, "verified", "satisfied", "已核对获准执行材料。", stage="verify"))
+        except Refusal as exc:
+            receipt["issue"] = exc.wire()
+            if step.required:
+                missing.append(op)
+            checks.append(condition(op, exc.code, "violated", exc.message, stage="verify", limit="不得出具本项结论"))
+    if drilldown_required and "drilldown" not in views.get("C07", {}):
+        issue = views.get("C07", {}).get("drilldown_issue")
+        reason = next((r for r in plan.rejected_methods if r.method_id == "member_drilldown"), None)
+        if not issue:
+            issue = Refusal(reason.code if reason else "missing_prerequisite",
+                            reason.reason if reason else "未能核验所需的公式成员分解。").wire()
+        missing.append("member_drilldown")
+        checks.append(condition("C07", issue["code"], "violated", issue["message"], subject="member_drilldown",
+                                stage="verify", limit="不得出具成员分解结论"))
+    requested = set(options.operations) | {"C01"}
+    if goal.groups:
+        requested.add("C02")
+    if goal.comparing:
+        requested.add("C04")
+    required = {"formula_decompose": "C07", "multi_dim_discover": "C08", "restate": "C10"}
+    if goal.goal in required:
+        requested.add(required[goal.goal])
+    if goal.goal == "locate_drivers" and not views.keys() & {"C05", "C06", "C07"}:
+        requested.add("C06" if ratio_of(graph, bundle=bundle) else "C05")
+    for op in sorted(requested - receipts.keys()):
+        reason = next((r for r in plan.rejected_methods if r.operation == op), None)
+        missing.append(op)
+        checks.append(condition(op, reason.code if reason else "plan_budget", "violated",
+                                reason.reason if reason else "所需方法未在预算内完成。"))
+    return {"edition": EDITION_V3, "plan": plan.wire(), "axis_discovery": axes.wire(), "options": options.wire(),
+            "receipts": receipts, "needs": [s.wire() for s in plan.selected_steps], "comparison": comparison,
+            "views": views, "claims": claims, "checks": checks, "missing": missing,
+            "status": "partial" if missing or not plan.complete else "complete"}
+
+
 # Replay must select the exact registered edition. Never fall back to the active method.
-METHODS: dict[str, Callable] = {EDITION: analyze, EDITION_V2: analyze_v2, EDITION_V2_2: analyze_v2_2}
+METHODS: dict[str, Callable] = {EDITION: analyze, EDITION_V2: analyze_v2, EDITION_V2_2: analyze_v2_2,
+                                EDITION_V3: analyze_v3}
