@@ -31,7 +31,8 @@ async def snapshot(flow, tables):
             db.executemany(f'INSERT INTO "{name}" VALUES ({",".join("?" for c in columns)})', rows)
             catalog[name] = dict(columns=[dict(name=c, type="TEXT") for c in columns])
     schema = dict(tables=catalog)
-    src = DataSource(id=source_id, name=source_id, kind="sqlite", readonly=True, origin="upload",
+    # Display names are authorized catalog data. Never use a private ID as the test name.
+    src = DataSource(id=source_id, name="catalog-" + new_id(), kind="sqlite", readonly=True, origin="upload",
                      schema_cache=schema, current_snapshot_id=pin)
     snap = SourceSnapshot(id=pin, source_id=source_id, db_path=str(path),
                           db_sha256=sha256(path.read_bytes()).hexdigest(), schema_cache=schema)

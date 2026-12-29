@@ -218,14 +218,36 @@ def test_claim_join_is_keyed_and_directional(claim, ok):
 
 
 async def test_member_delta_feedback_needs_two_grants_and_the_same_subject(interview):
+    from app.auth import current_mode
+    from app.auth.sessions import principal_of
+    from app.db.models import User
+
     # Actual SDK request bodies in a disposable synthetic fixture. No remote call.
     first = await conflict(interview, "stage", "slot", "A", "B", share_trial=True)
     prior = first.state["trial"]
     summary = trials.model_feedback(prior, share=True)
+    assert summary == {
+        "comparisons": [[0, 1, "different", "same"]], "logic": "unknown",
+        "counts": [dict(different=4, added=2, removed=2, population_changed=4,
+                        eligibility_changed=4, values_changed=0)],
+        "results": [{"status": "computed"}, {"status": "computed"}],
+    }
     delta, = summary["counts"]
     assert (delta["added"], delta["removed"], delta["population_changed"]) == (2, 2, 4)
     assert trials.model_feedback(prior, share=False) == {"status": "local_only"}
     assert not any(key in str(summary) for key in ("source_id", "snapshot", "membership"))
+    # An existing task under another builder cannot leak even a count or a prompt.
+    calls = len(interview.transport.requests)
+    async with interview.sessions() as s:
+        other = User(username="another-editor", role="builder", kind="person")
+        s.add(other)
+        await s.commit()
+        actor = await principal_of(s, other, current_mode())
+        assert actor.user_id != interview.actor.user_id
+        request = interview.request(first, "另一人查证").model_copy(update=dict(share_values=True, share_trial=True))
+        with pytest.raises(Refusal) as denied:
+            await learning.respond(s, actor, first.view["id"], request)
+        assert denied.value.code == "study_missing" and len(interview.transport.requests) == calls
     # The last answer can authorize this turn but cannot reauthorize the preceding refusal.
     for values, trial, visible in ((True, True, True), (False, True, False), (True, False, False),
                                    (True, True, False)):
@@ -241,14 +263,38 @@ async def test_member_delta_feedback_needs_two_grants_and_the_same_subject(inter
                 view = await learning.respond(s, interview.actor, first.view["id"], request)
         calls = interview.transport.requests[size:]
         incoming = [json.loads(q.content)["messages"] for q in calls]
-        assert len(incoming) >= 2
-        assert ("原候选试算差异" in str(incoming[0])) is visible
+        assert len(incoming) == 2
+        context = json.loads(incoming[0][-1]["content"])
+        assert ("原候选试算差异" in context) is visible
         if visible:
-            assert "population_changed" in str(incoming[0])
-        assert "原候选试算差异" not in str(incoming[-1])
+            assert context.pop("原候选试算差异") == summary
+        second = json.loads(incoming[-1][-1]["content"])
+        assert set(second) == {"materials", "catalog", "answers"}
+        for key in ("原候选试算差异", "population_changed", "eligibility_changed", "values_changed"):
+            assert key not in str(context) and key not in str(incoming[-1])
+        for receipt in prior["receipts"]:
+            for key in ("source_id", "snapshot", "content"):
+                assert str(receipt[key]) not in str(incoming)
         assert view["resources"]["share_trial"] is trial and view["resources"]["share_values"] is values
         first = await reload_study(interview, view)
         assert len(first.state["trial"]["receipts"]) == 1  # Both tables in a single upload.
+
+    only = await start(interview, TEXT, program(), pair(), values=True, share_trial=True)
+    assert only.state["trial"]["feedback"]["comparisons"] == []
+    assert only.results[0]["value"] == "2" and only.results[0]["proof"]["complete"]
+    assert only.state["resources"]["share_trial"] and only.state["resources"]["share_values"]
+    request = interview.request(only, "补充核对", kind="fact").model_copy(update=dict(
+        share_trial=True, share_values=True))
+    size = len(interview.transport.requests)
+    interview.script(interview.plan)
+    async with interview.sessions() as s:
+        with without_hints():
+            view = await learning.respond(s, interview.actor, only.view["id"], request)
+    await reload_study(interview, view)
+    calls = interview.transport.requests[size:]
+    assert len(calls) == 2
+    for call in calls:
+        assert "原候选试算差异" not in str(json.loads(call.content)["messages"])
 
 
 @pytest.mark.asyncio

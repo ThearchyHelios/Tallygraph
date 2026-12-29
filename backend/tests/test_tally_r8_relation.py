@@ -180,9 +180,20 @@ def check_result(saved, members, amounts, *, substitution=False):
     assert proof["membership"] == digest(records)
     # The untrusted report can differ without changing either original. This
     # is the pure set comparator; no attestation or registration is created.
-    reference = [*members]
-    if substitution:
-        reference[-1] = (*reference[-1][:-1], {"B9": "C8", "U6": "U8"}[reference[-1][-1]])
+    # The fixture writes a natural-language list. This test supplies an independent
+    # literal annotation and pins it to the source before using the annotated keys.
+    # Do not select the comparator output just from the case flag.
+    if len(members[0]) == 2:
+        annotations = {"A7、B9": [(DAY, "A7"), (DAY, "B9")],
+                       "A7、C8": [(DAY, "A7"), (DAY, "C8")]}
+    else:
+        annotations = {"(P3, U5)、(P3, U6)": [(DAY, "P3", "U5"), (DAY, "P3", "U6")],
+                       "(P3, U5)、(P3, U8)": [(DAY, "P3", "U5"), (DAY, "P3", "U8")]}
+    literal, = [text for text in annotations if "每日应报成员为 " + text + "。" in saved["materials"]]
+    start = saved["materials"].index(literal)
+    assert saved["materials"].count(literal) == 1 and saved["materials"][start:start + len(literal)] == literal
+    reference = annotations[literal]
+    assert (reference != list(members)) is substitution
     external = dict(id="comparison-only", period=PERIOD, members=digest(reference))
     compared, _ = learn_registration.compare_external(external, PERIOD, result, dict(records))
     assert compared["proof"]["external"]["complete"] is (not substitution)
@@ -229,7 +240,40 @@ async def test_counterevidence_is_specific_to_the_endpoints(study, case, grounde
             assert not delta["first"] and notice["slot"] == "roster"
             assert notice["quote"] == f'T1 {plan["fact"]["keys"][-1]} 不对应 T2 {plan["roster"]["keys"][-1]}。'
     else:
-        assert any(d["path"] == "grounding.claims" for d in checks["differences"])
+        missing, = [d for d in checks["differences"] if d["path"] == "grounding.claims"]
+        assert missing["kind"] == "unavailable" and missing["first"] is missing["second"] is None
+        # Separate absent grounding from evidence that the second pass actually
+        # disputes. Keep both independent requests and the original text fixed.
+        explicit, _ = await begin(case, grounded=True)
+        assert explicit["materials"] == saved["materials"]
+        grounded_checks = await check_unsigned(person, explicit)
+        assert not any(d["path"] == "grounding.claims" for d in grounded_checks["differences"])
+        if case in {"same_name", "swapped"}:
+            assert any(d["path"].startswith("roster") for d in grounded_checks["differences"])
+            assert explicit["trial"]["feedback"]["results"][0]["issue"]["code"] == "population_gap"
+            return
+        check_result(explicit, members, amounts)
+        # The scripted pair can miss the same distinction. That remains an
+        # unknown, never an attestation of independence or current validity.
+        assert not grounded_checks["differences"]
+        if case in {"conflict", "reversed_conflict", "ambiguous", "past", "no_link"}:
+            x, y = plan["fact"]["keys"][-1], plan["roster"]["keys"][-1]
+            expected = {
+                "conflict": f"T1 {x} 不对应 T2 {y}。",
+                "reversed_conflict": f"T2 {y} 不对应 T1 {x}。",
+                "ambiguous": f"{x} 不对应 {y}。",
+                "past": f"旧版 T1 {x} 不对应 T2 {y}。",
+                "no_link": f"T2 {x} 不对应 T1 {y}。",
+            }[case]
+            assert expected in saved["materials"]
+            alerted, _ = await begin(case, grounded=True, counter_notice=True)
+            assert alerted["materials"] == saved["materials"] and alerted["proposal"] == explicit["proposal"]
+            disputed = await check_unsigned(person, alerted)
+            delta, = disputed["differences"]
+            assert (delta["path"], delta["kind"]) == ("notices", "unresolved")
+            notice, = delta["second"]
+            assert not delta["first"] and (notice["slot"], notice["quote"]) == ("roster", expected)
+            check_result(alerted, members, amounts)
 
 
 @pytest.mark.parametrize("case", ["separate", "missing_day", "no_origin", "copy", "substitution"])

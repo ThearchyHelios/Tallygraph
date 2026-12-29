@@ -394,6 +394,32 @@ async def test_zero_interview_and_zero_step_limits(app, monkeypatch):
             await learning.respond(session, app.flow.actor, first.view["id"], request)
         assert exc.value.code == "turn_budget"
     assert len(app.flow.transport.requests) == calls and not first.view["question"]
+    # The turn ceiling is an earlier gate. Exhaust just the current step after
+    # a successful reservation and require the real dispatch guard to fire.
+    monkeypatch.setenv("AGENTLAB_TALLY_LEARNING_TURNS", "8")
+    original = learning_turn.Turn.invoke
+    attempts = []
+
+    async def exhausted(turn, model, messages):
+        assert turn.record and turn.resources["remaining"]["steps"] > 0
+        assert turn.steps_left > 0 and not turn.usage["models"]
+        attempts.append(turn.action_id)
+        turn.steps_left = 0
+        return await original(turn, model, messages)
+
+    monkeypatch.setattr(learning_turn.Turn, "invoke", exhausted)
+    async with app.flow.sessions() as session:
+        body = request.model_copy(update=dict(request_id=new_id()))
+        with pytest.raises(Refusal) as exhausted_step:
+            await learning.respond(session, app.flow.actor, first.view["id"], body)
+        refusal = exhausted_step.value
+        assert refusal.code == "step_budget" and attempts == [refusal.details["action"]]
+        assert refusal.details["outcome"] == "failed" and len(app.flow.transport.requests) == calls
+        action = await session.get(learning_turn.Action, attempts[0], populate_existing=True)
+        assert action.status == "failed" and action.slot is None
+        assert not action.usage["models"] and not action.usage["reads"]
+        unchanged = await learning.study(session, app.flow.actor, first.view["id"], first.view["revision"])
+        assert unchanged.learning_head == first.event["head"] and not learning.view(unchanged)["progress"]["can_submit"]
 
 
 @pytest.mark.asyncio

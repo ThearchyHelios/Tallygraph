@@ -124,6 +124,9 @@ async def trial_summary(state, turn, *, prior):
             state = facts
         task = SimpleNamespace(id=turn.uid, revision=revision, state=state)
         trial = state["trial"]
+        if prior and not trial["feedback"].get("comparisons"):
+            # A previous status or gap alone is not a comparison to share.
+            return None
         method = active("observation", True)["fingerprint"]
         if (trial["method"] != method or trial["rule"] != digest(state["proposal"])
                 or trial["binding"] != trials._binding(task, trial) or not learn_eligibility.receipts_match(trial)):
@@ -133,7 +136,8 @@ async def trial_summary(state, turn, *, prior):
         if (trial["vector"] != (await reader.describe_sources(turn.s, links, turn.p))["vector"]
                 or not await _observed(turn, trial, tag, previous=previous, sharing=True)):
             return None
-        return trials.model_feedback(trial, share=True)
+        summary = trials.model_feedback(trial, share=True)
+        return summary if not prior or summary["comparisons"] else None
     except (KeyError, IndexError, ValueError, TypeError, AttributeError):
         return None
 
