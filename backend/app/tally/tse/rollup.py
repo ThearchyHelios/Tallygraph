@@ -59,14 +59,18 @@ def prove(model: ModelRevision, point: Json) -> Json:
 
 def align_v2(graph, facts, groups, raw_counts):
     """Outer-align only aggregate states and prove the full partition before D."""
-    from fractions import Fraction
     from .aggregate import evaluate_v2
 
+    require(facts.keys() == graph.facts.keys() == raw_counts.keys() and all(None in b for b in facts.values()),
+            "partition_gap", "跨事实对齐缺少独立聚合分支或父量。")
     keys = set().union(*(set(cells) for cells in facts.values())) - {None}
     require(len(keys) <= graph.policy.max_groups, "too_many_groups", "超过分组上限，无法证明全量分区。")
     parent, supports = {}, {}
     for fid, cells in facts.items():
         n, operands = cells[None]
+        required = {oid for oid, op in graph.operands.items() if op.fact_id == fid}
+        require(operands.keys() == required and 0 <= n <= raw_counts[fid],
+                "partition_gap", "事实父量与核验范围或操作数不一致。")
         require(n >= graph.policy.min_group_size or n == 0 and raw_counts[fid] == 0,
                 "small_population", "总体缺失或低于最小样本量。")
         parent.update(operands)

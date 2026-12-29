@@ -21,8 +21,10 @@ from app.data.guard import QueryLimits, SqlRejected
 from ..contracts import Period, Refusal, digest, number, require
 from ..tsm.binding import FactBinding
 from ..tsm.predicates import reject_float
-from .calendar import locate
-from .projection import Link, Projection, Relation, check_source, columns, compile_bound, policies, storage, verify_schema
+from .calendar import locate, native_instant
+from .projection import (
+    Link, Projection, Relation, check_source, columns, compile_bound, fixed_width_text, policies, storage, verify_schema,
+)
 
 
 def _reflect(sync, rel):
@@ -99,12 +101,32 @@ def binary_type(physical):
         r"(?:\(\d+(?:, *\d+)?\))?(?: UNSIGNED)?", physical.strip(), re.I))
 
 
+def validate_knowledge_type(dialect, physical):
+    require(storage(physical) == "timestamp" or dialect == "sqlite" and storage(physical) == "text",
+            "unsupported_as_of", "知识时点须使用可核验的时间戳。")
+
+
+def validate_revision_type(physical, dialect, *, increments=False):
+    # A VARCHAR declaration provides no ordinal ordering, even if every
+    # current value looks numeric. SQLite also needs a per-value type check.
+    family = storage(physical)
+    if not increments and dialect in {"postgres", "mysql"} and family in {"timestamp", "date"}:
+        return
+    require(family == "number" and physical.upper() != "MONEY",
+            "revision_sequence" if increments else "revision_conflict", "修订列须具备可核验的精确次序。")
+
+
 def validate_fact_types(builder, types):
     """Do not rely on lossy implicit native casts for calendar or arithmetic inputs."""
     binding = builder.binding
     day = types[binding.day_column]
     family = storage(day)
     local = builder.dialect == "sqlite"
+    if binding.known_at_column and builder.branch.scan.as_of:
+        validate_knowledge_type(builder.dialect, types[binding.known_at_column])
+    if builder.fact.revision_mode in {"latest", "increments"}:
+        validate_revision_type(types[binding.revision_column], builder.dialect,
+                               increments=builder.fact.revision_mode == "increments")
     if binding.day_kind == "business_date":
         require(family == "date" or local and family == "text", "native_clock", "请使用业务日列。")
     else:
@@ -112,12 +134,21 @@ def validate_fact_types(builder, types):
                 or builder.dialect == "oracle" and family == "date",
                 "native_clock", "发生时刻的物理类型不符。")
         if not local:
-            physical = day.upper()
-            zoned = (builder.dialect == "mysql" and physical.startswith("TIMESTAMP")
-                     or builder.dialect == "postgres" and
-                     ("WITH TIME ZONE" in physical or physical.startswith("TIMESTAMPTZ")))
+            zoned = native_instant(builder.dialect, day)
             require(zoned == (binding.day_kind == "instant"), "native_clock", "时间戳与已批准的转换方式不符。")
     validate_term_types(builder, types, {t: binding.term_columns[t] for t in builder.branch.scan.projected_terms})
+
+
+def validate_relation_types(builder, edge, types, dialect):
+    for left, right in edge.join_keys:
+        require(storage(builder.control_types[left]) == storage(types[right]),
+                "physical_type", "关联键须具备相同的物理类型，不能隐式转换。")
+    if edge.revision_col:
+        validate_revision_type(types[edge.revision_col], dialect)
+    if edge.known_at_col:
+        validate_knowledge_type(dialect, types[edge.known_at_col])
+    selected = {t: edge.exposed_terms[t] for t in builder.detail_terms() if t in edge.exposed_terms}
+    validate_term_types(builder, types, selected)
 
 
 def validate_term_types(builder, types, columns):
@@ -132,6 +163,8 @@ def validate_term_types(builder, types, columns):
             require(family in {"number", "text"}, "physical_type", "数值字段须为数值或精确数值文本。")
             if not builder.physical(term) and (family == "text" or types[col].upper() == "MONEY"):
                 builder.verified_types[term] = types[col]
+        elif fixed_width_text(types[col]):
+            builder.verified_types[term] = types[col]
 
 
 def _wire(value, physical, kind):
@@ -383,7 +416,18 @@ async def _sqlite_tables(conn, schema, name, *, fact):
     return bases
 
 
-async def _relation_identity(batch, dialect, schema, name, *, fact=False):
+async def _view_bases(batch, dialect, dependencies, path):
+    """A fact view can be attested only against a separate base table."""
+    bases = set()
+    for schema, name in dependencies:
+        require((schema, name) not in path and len(path) < 32, "invalid_control", "视图依赖不能闭合。")
+        item = await _relation_identity(batch, dialect, schema, name, fact=True, path=path | {(schema, name)})
+        bases.update(item if isinstance(item, frozenset) else [item])
+    require(bases, "invalid_control", "无法核对事实视图的底层表。")
+    return frozenset(bases)
+
+
+async def _relation_identity(batch, dialect, schema, name, *, fact=False, path=frozenset()):
     conn = batch.checked_connection(batch.source.id, dialect)
     if dialect == "sqlite":
         return batch.file_identity, await _sqlite_tables(conn, schema, name, fact=fact)
@@ -399,6 +443,15 @@ async def _relation_identity(batch, dialect, schema, name, *, fact=False):
               AND (CAST(:schema AS text) IS NOT NULL OR pg_catalog.pg_table_is_visible(c.oid))
         """), {"schema": schema, "name": name})
         started, port, db_oid, rel_oid, address, kind = row.one()
+        if fact and kind == "v":
+            dependencies = await conn.execute(text("""
+                SELECT DISTINCT n.nspname, c.relname FROM pg_catalog.pg_rewrite r
+                JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_rewrite'::regclass AND d.objid = r.oid
+                JOIN pg_catalog.pg_class c ON d.refclassid = 'pg_catalog.pg_class'::regclass AND c.oid = d.refobjid
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE r.ev_class = :oid AND c.oid <> r.ev_class
+            """), {"oid": rel_oid})
+            return await _view_bases(batch, dialect, dependencies, path)
         require(kind == "r" and isinstance(started, datetime)
                 and all(type(n) is int and n > 0 for n in (port, db_oid, rel_oid)),
                 "invalid_control", "无法确认 PostgreSQL 控制表身份。")
@@ -411,6 +464,12 @@ async def _relation_identity(batch, dialect, schema, name, *, fact=False):
             WHERE TABLE_SCHEMA=COALESCE(:schema,DATABASE()) AND TABLE_NAME=:name
         """), {"schema": schema, "name": name})
         server, port, namespace, kind = row.one()
+        if fact and kind == "VIEW":
+            dependencies = await conn.execute(text("""
+                SELECT DISTINCT TABLE_SCHEMA, TABLE_NAME FROM information_schema.VIEW_TABLE_USAGE
+                WHERE VIEW_SCHEMA = :schema AND VIEW_NAME = :name
+            """), {"schema": namespace, "name": name})
+            return await _view_bases(batch, dialect, dependencies, path)
         require(kind == "BASE TABLE" and server and port is not None and namespace,
                 "invalid_control", "无法确认 MySQL 控制表身份。")
         return server.casefold(), port, namespace.casefold(), name.casefold()
@@ -442,6 +501,8 @@ async def same_relation(left, left_table, right, right_table):
             return False
         if dialect == "sqlite":
             return a[0] == b[0] and not a[1].isdisjoint(b[1])
+        if isinstance(a, frozenset):
+            return b in a
         return a == b
     except engine.SnapshotTampered:
         raise Refusal("snapshot_changed", "已打开的数据库文件被替换。") from None
@@ -513,7 +574,7 @@ async def register_v2_functions(batch, graph):
         ("tg_key_bool", 1, lambda raw: str(boolean_value(raw)).lower()),
         ("tg_instant", 1, lambda raw: locate(raw, "instant", cal)[0].isoformat()),
         ("tg_local_time", 1, lambda raw: locate(raw, "local_time", cal)[0].isoformat()),
-        ("tg_known", 1, lambda raw: instant_key(raw, cal, offset=True)),
+        ("tg_known", 1, lambda raw: instant_key(raw, cal)),
         ("tg_closure", 1, closure),
     ):
         await driver.create_function(name, size, nullable(function), deterministic=True)

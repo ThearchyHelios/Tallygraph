@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import Any
 
 from ..contracts import Constraint, Json, Period, condition, digest, require
 from .request import Request, tree
@@ -17,12 +16,14 @@ from .calendar import resolve
 def v2_source_requirements(graph: DefinitionGraph) -> dict[str, str | None]:
     """The host must authorize and pin proof sources as well as the facts they attest."""
     pins = {}
-    bindings = [graph.binding.facts[fid] for fid in graph.facts]
-    for ref in [*bindings, *graph.assurance.effective_rosters(), *graph.assurance.batch_controls]:
-        fixed = getattr(ref, "snapshot_id", None)
-        if fixed and pins.get(ref.source_id):
-            require(pins[ref.source_id] == fixed, "version_conflict", "同一来源不能混用不同快照。")
-        pins[ref.source_id] = fixed or pins.get(ref.source_id)
+    bindings = [graph.binding.facts[fid] for fid in sorted(graph.facts)]
+    sources = [(ref.source_id, ref.snapshot_id) for ref in [*bindings, *graph.assurance.effective_rosters()]]
+    sources.extend((ctrl.source_id, None) for ctrl in graph.assurance.batch_controls)
+    sources.extend((edge.to_source_id, edge.snapshot_id) for _, edge in sorted(graph.binding.relations.items()))
+    for sid, fixed in sources:
+        if fixed and pins.get(sid):
+            require(pins[sid] == fixed, "version_conflict", "同一来源不能混用不同快照。")
+        pins[sid] = fixed or pins.get(sid)
     return pins
 
 

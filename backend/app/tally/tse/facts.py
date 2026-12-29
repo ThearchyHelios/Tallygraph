@@ -1,16 +1,20 @@
 """Effective fact resolution before business scope. Preserve source coordinates separately."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from fractions import Fraction
+from itertools import pairwise
 from typing import Any, Iterable
 
 from ..contracts import Constraint, Json, Refusal, digest, number, require
 from ..tsm.binding import Calendar, FactBinding, Predicate, Role
 from ..tsm.model import Fact, ModelRevision
 from ..tsm import predicates as pred
-from .calendar import instant, locate, shift
+from .calendar import business_day, cut, instant, instant_key, locate, native_key, shift
+
+UNKNOWN_MEMBER = "__unknown__"
 
 
 def accepts(value: Any, predicate: Predicate) -> bool:
@@ -146,6 +150,7 @@ def normalized_value(value, kind, numeric):
 
     if value is None:
         return None
+    require(value != UNKNOWN_MEMBER, "reserved_member", "来源成员与缺失成员保留值冲突。")
     if kind == "number":
         return ingest_numeric(value, numeric)
     pred.reject_float(value)
@@ -163,3 +168,100 @@ def normalized_value(value, kind, numeric):
 def group_key(values):
     require(all(v is not None and str(v).strip() for v in values), "missing_role", "分组成员缺失。")
     return tuple(str(v).lower() if type(v) is bool else str(v) for v in values)
+
+
+def _join_key(values):
+    """SQL nulls never match, including a null component of a composite key."""
+    key = tuple(values)
+    for value in key:
+        pred.reject_float(value)
+    return None if None in key else key
+
+
+class TemporalLookup:
+    """Index one pinned role. Only dimension winners are retained, never fact rows."""
+
+    def __init__(self, graph, node, period, types, dialect):
+        self.edge = edge = graph.binding.relations[node.edge_id]
+        self.calendar = graph.binding.calendar
+        self.node, self.types, self.dialect = node, types, dialect
+        self.interval = edge.temporal_mode == "scd2_interval" or (
+            edge.temporal_mode == "as_of" and edge.valid_from_col is not None)
+        self.anchor = None
+        if edge.temporal_anchor == "period_end":
+            self.anchor = period.end - timedelta(days=1)
+        elif edge.temporal_anchor == "as_of_date":
+            self.anchor = business_day(node.as_of, self.calendar)
+        self.intervals = defaultdict(list)
+        self.rows = self.unmatched = 0
+
+    def _instant(self, value, column):
+        return native_key(value, self.calendar, self.dialect, self.types[column])
+
+    def _boundary(self, row, column):
+        if self.edge.valid_time_kind == "timestamp":
+            return self._instant(row[column], column)
+        return locate(row[column], "business_date", self.calendar)[0]
+
+    async def load(self, cursor):
+        edge = self.edge
+        winners = {}
+        # SQL has already applied known_at <= as_of, in the dimension's
+        # transaction. In the absence of a revision ordinal use knowledge time.
+        async for values in cursor:
+            row = dict(zip(self.node.projected_columns, values, strict=True))
+            key = _join_key(row[right] for _, right in edge.join_keys)
+            if key is None:
+                continue
+            start = self._boundary(row, edge.valid_from_col) if self.interval else date.min
+            rank = 0
+            if edge.revision_col:
+                revision = row[edge.revision_col]
+                require(revision is not None, "revision_conflict", "关联修订号缺失。")
+                pred.reject_float(revision)
+                if isinstance(revision, datetime):
+                    rank = self._instant(revision, edge.revision_col)
+                else:
+                    rank = revision if type(revision) is date else number(revision)
+            elif edge.known_at_col:
+                rank = self._instant(row[edge.known_at_col], edge.known_at_col)
+            previous = winners.get((key, start))
+            if previous is None or rank > previous[0]:
+                winners[key, start] = (rank, row, False)
+            elif rank == previous[0]:
+                winners[key, start] = (rank, row, True)
+        for (key, start), (_, row, tied) in winners.items():
+            require(not tied, "revision_conflict" if edge.revision_col or edge.known_at_col else "join_fanout",
+                    "关联键的可见版本不唯一。")
+            if edge.cancelled_col and boolean_value(row[edge.cancelled_col]):
+                continue
+            end = None
+            if self.interval and edge.valid_to_col and row[edge.valid_to_col] is not None:
+                end = self._boundary(row, edge.valid_to_col)
+                require(start < end, "temporal_interval", "关联有效期为空或反向。")
+            self.intervals[key].append((start, end, row))
+        for entries in self.intervals.values():
+            entries.sort(key=lambda entry: entry[0])
+            for previous, current in pairwise(entries):
+                require(previous[1] is not None and previous[1] <= current[0],
+                        "temporal_overlap", "同一关联键的生效区间重叠。")
+
+    def match(self, keys, day):
+        self.rows += 1
+        edge = self.edge
+        key = _join_key(keys[left] for left, _ in edge.join_keys)
+        entries = self.intervals.get(key)
+        if entries:
+            if not self.interval:
+                return entries[0][2]
+            anchor = self.anchor or date.fromisoformat(day)
+            if edge.valid_time_kind == "timestamp":
+                anchor = instant_key(cut(anchor, self.calendar), self.calendar)
+            index = bisect_right(entries, anchor, key=lambda entry: entry[0]) - 1
+            if index >= 0:
+                _, end, row = entries[index]
+                if end is None or anchor < end:
+                    return row
+        self.unmatched += 1
+        require(edge.unmatched_policy != "reject", "unmatched_relation", "存在没有有效归属的事实。")
+        return None
