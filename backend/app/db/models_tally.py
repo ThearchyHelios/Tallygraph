@@ -409,3 +409,14 @@ def _grant_and_proof_guards(metadata, connection, tables, **kw):
         for action in ("INSERT", "UPDATE"):
             install("tally_proof_" + action.lower(), "tally_obligations", "BEFORE", action,
                     "NEW.status = 'satisfied' AND NEW.claim_kind IN ('factual', 'derived')", guard)
+
+
+# Register Phase 5 additive platform tables on Base.metadata without altering Phase 1-4 tables.
+from app.db.models_tally_v5 import (  # noqa: E402, F401
+    TallyAuditEvent,
+    TallyBlindReceipt,
+    TallyCutoverRoute,
+    TallyExchangeRecord,
+    TallyPlatformJob,
+    TallyTenantPolicy,
+)
