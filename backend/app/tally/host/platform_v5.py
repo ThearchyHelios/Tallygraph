@@ -13,12 +13,14 @@ from weakref import WeakValueDictionary
 
 from pydantic import ConfigDict, Field, StrictInt, TypeAdapter, ValidationError
 from sqlalchemy import event, insert, or_, select, text, update
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.expression import RollbackToSavepointClause
 
 from app.api.deps import Principal
 from app.cluster.mutex import advisory_key
+from app.db import base
 from app.db.base import new_id, utcnow
 from app.db.models_tally_v5 import TallyAuditEvent, TallyPlatformJob, TallyTenantPolicy
 
@@ -147,28 +149,84 @@ def _access_limits(
     return limits
 
 
+def _clear_sqlite_savepoint_state(info: dict) -> None:
+    info.update(sqlite_deferred_outer=False, sqlite_dirty=False, sqlite_sp_depth=0)
+
+
+def _reset_sqlite_transaction(conn: Connection) -> None:
+    if not conn.invalidated:
+        _clear_sqlite_savepoint_state(conn.info)
+
+
+def _reset_sqlite_connection(_driver, record, _reset_state) -> None:
+    _clear_sqlite_savepoint_state(record.info)
+
+
 def _begin_before_savepoint(conn: Connection, _name: str | None) -> None:
-    # The driver may have started a transaction for a write since the last read.
+    # SQLite's legacy driver can issue a SAVEPOINT with no physical outer transaction.
+    # Releasing such a savepoint would commit the caller's writes.
+    info = conn.info
     if not conn.connection.driver_connection.in_transaction:
         conn.exec_driver_sql("BEGIN")
+        info.update(sqlite_deferred_outer=True, sqlite_dirty=False, sqlite_sp_depth=1)
+    elif info.get("sqlite_deferred_outer"):
+        info["sqlite_sp_depth"] += 1
 
 
-async def _ensure_sqlite_begin(session: AsyncSession, *, reading: bool = False) -> None:
-    """A first SAVEPOINT in SQLite's legacy mode otherwise commits on RELEASE."""
-    if session.get_bind().dialect.name != "sqlite" or session.in_nested_transaction():
+def _track_sqlite_writes(conn: Connection, _cursor, statement: str, *_args) -> None:
+    info = conn.info
+    if info.get("sqlite_dirty"):
         return
-    if not reading and not session.in_transaction():
-        return  # The first DML starts the transaction itself.
+    sql = statement.lstrip()[:24].upper()
+    # Treat unfamiliar statements inside our BEGIN conservatively too. A write can
+    # start with a comment or a WITH clause.
+    if sql.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER")) or (
+        info.get("sqlite_deferred_outer")
+        and not sql.startswith(("SELECT", "SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT"))
+    ):
+        info["sqlite_dirty"] = True
+
+
+def _release_sqlite_snapshot(conn: Connection, _cursor, statement: str, _params, context, _many) -> None:
+    info = conn.info
+    if not info.get("sqlite_deferred_outer"):
+        return
+    # SQLAlchemy ends a rolled-back nested transaction with ROLLBACK TO alone.
+    # A manually issued ROLLBACK TO can still be followed by a RELEASE.
+    if not statement.lstrip().upper().startswith("RELEASE SAVEPOINT") and not isinstance(
+        getattr(context.compiled, "statement", None), RollbackToSavepointClause
+    ):
+        return
+    info["sqlite_sp_depth"] = max(0, info["sqlite_sp_depth"] - 1)
+    if info["sqlite_sp_depth"] == 0 and not info["sqlite_dirty"]:
+        # Release only our empty BEGIN. A lingering reader can block a writer or keep
+        # a stale WAL snapshot. Leave the caller's SQLAlchemy transaction in place.
+        info["sqlite_deferred_outer"] = False
+        conn.exec_driver_sql("ROLLBACK")
+
+
+def _install_sqlite_savepoint_guard(engine: Engine) -> None:
+    # Execution-option engines inherit listeners from their parent.
+    if engine.dialect.name != "sqlite" or _begin_before_savepoint in engine.dispatch.savepoint:
+        return
+    event.listen(engine, "savepoint", _begin_before_savepoint)
+    event.listen(engine, "before_cursor_execute", _track_sqlite_writes)
+    event.listen(engine, "after_cursor_execute", _release_sqlite_snapshot)
+    event.listen(engine, "commit", _reset_sqlite_transaction)
+    event.listen(engine, "rollback", _reset_sqlite_transaction)
+    event.listen(engine, "reset", _reset_sqlite_connection)
+
+
+_install_sqlite_savepoint_guard(base.engine.sync_engine)
+
+
+async def _ensure_sqlite_begin(session: AsyncSession) -> None:
+    """Start a physical transaction for a write after a read-only preview."""
+    if session.get_bind().dialect.name != "sqlite" or not session.in_transaction() or session.in_nested_transaction():
+        return
     conn = await session.connection()
     raw = await conn.get_raw_connection()
-    if raw.driver_connection.in_transaction:
-        return
-    if reading:
-        # A BEGIN before SELECT would pin a stale snapshot and block concurrent admissions.
-        # Defer it until the first SAVEPOINT on just this caller's connection.
-        if not event.contains(conn.sync_connection, "savepoint", _begin_before_savepoint):
-            event.listen(conn.sync_connection, "savepoint", _begin_before_savepoint)
-    else:
+    if not raw.driver_connection.in_transaction:
         await conn.exec_driver_sql("BEGIN")
 
 
@@ -209,7 +267,9 @@ class SqlTenantPlatformService:
 
     def __init__(self, session: AsyncSession):
         self.session = session
-        self._dialect = session.get_bind().dialect.name
+        bind = session.get_bind()
+        self._dialect = bind.dialect.name
+        _install_sqlite_savepoint_guard(bind.engine)
 
     def _columns(self, table, value: _Sealed) -> Json:
         """Project the sealed fields duplicated in the SQL indexes and ledger columns."""
@@ -231,7 +291,6 @@ class SqlTenantPlatformService:
         return value
 
     async def _policy(self, tenant_id: str, space_id: str, *, lock: bool) -> TenantWorkspacePolicy | None:
-        await _ensure_sqlite_begin(self.session, reading=True)
         scope = _scope(TallyTenantPolicy, tenant_id, space_id)
         stmt = select(TallyTenantPolicy).where(scope).execution_options(populate_existing=True)
         if lock:
@@ -267,13 +326,11 @@ class SqlTenantPlatformService:
             return policy
 
     async def get_policy(self, tenant_id: str, space_id: str) -> TenantWorkspacePolicy | None:
-        await _ensure_sqlite_begin(self.session, reading=True)
         return await self._policy(tenant_id, space_id, lock=False)
 
     async def list_policies(
         self, *, tenant_id: str | None = None, space_id: str | None = None
     ) -> list[TenantWorkspacePolicy]:
-        await _ensure_sqlite_begin(self.session, reading=True)
         stmt = select(TallyTenantPolicy).order_by(TallyTenantPolicy.tenant_id, TallyTenantPolicy.space_id)
         if tenant_id is not None:
             stmt = stmt.where(TallyTenantPolicy.tenant_id == _scope_key(tenant_id))
@@ -302,7 +359,6 @@ class SqlTenantPlatformService:
     async def list_audit_events(
         self, tenant_id: str, space_id: str, *, limit: int = 100
     ) -> list[AuditMetricEvent]:
-        await _ensure_sqlite_begin(self.session, reading=True)
         require(type(limit) is int and limit >= 0, "invalid_limit", "条数必须是非负整数。")
         stmt = (select(TallyAuditEvent).where(_scope(TallyAuditEvent, tenant_id, space_id))
                 .order_by(TallyAuditEvent.recorded_at.desc(), TallyAuditEvent.event_id.desc()).limit(limit))
@@ -372,7 +428,6 @@ class SqlTenantPlatformService:
         requested_rows: int = 0, requested_model_calls: int = 0, caller_tenant_id: str | None = None,
         now: datetime | None = None,
     ) -> TenantQuotaDecision:
-        await _ensure_sqlite_begin(self.session, reading=True)
         sources = _check_request(requested_rows, requested_model_calls, source_ids)
         # A preview is observational. Its audit insert must not flush pending policy or job writes.
         with self.session.no_autoflush:
@@ -385,7 +440,6 @@ class SqlTenantPlatformService:
     async def _job(
         self, tenant_id: str, space_id: str, *criteria, lock: bool, shared: bool = False,
     ) -> IdempotentJobReceipt | None:
-        await _ensure_sqlite_begin(self.session, reading=True)
         stmt = select(TallyPlatformJob).where(_scope(TallyPlatformJob, tenant_id, space_id), *criteria)
         if lock:
             stmt = stmt.with_for_update(read=shared)
@@ -393,14 +447,12 @@ class SqlTenantPlatformService:
         return self._read(row, IdempotentJobReceipt, "job_corrupt") if row else None
 
     async def get_job(self, tenant_id: str, space_id: str, job_id: str) -> IdempotentJobReceipt:
-        await _ensure_sqlite_begin(self.session, reading=True)
         job = await self._job(tenant_id, space_id, TallyPlatformJob.job_id == job_id, lock=False)
         if job is None or job.job_id != job_id:
             raise Refusal("unknown_job", "任务不存在或不可用。", status=404)
         return job
 
     async def list_jobs(self, tenant_id: str, space_id: str) -> list[IdempotentJobReceipt]:
-        await _ensure_sqlite_begin(self.session, reading=True)
         stmt = (select(TallyPlatformJob).where(_scope(TallyPlatformJob, tenant_id, space_id))
                 .order_by(TallyPlatformJob.created_at.desc(), TallyPlatformJob.job_id.desc()))
         rows = await self.session.scalars(stmt.execution_options(populate_existing=True))

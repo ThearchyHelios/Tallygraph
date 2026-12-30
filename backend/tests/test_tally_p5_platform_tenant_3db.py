@@ -30,6 +30,7 @@ from app.tally.v2_contracts import (
 )
 from sqlalchemy import event as sql_event
 from sqlalchemy import select, update
+from sqlalchemy import text as sql_text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
@@ -40,6 +41,9 @@ NEXT = NOW + timedelta(milliseconds=50)
 SCOPE = {"tenant_id": "TenantA", "space_id": "Workspace"}
 QUOTA = {**SCOPE, "actor_id": "actor", "source_ids": ["source"], "now": NOW}
 RESERVE = {**QUOTA, "kind": "query", "idempotency_key": "Key", "request_digest": digest(["query"])}
+_TABLES = [
+    model.__table__ for model in (TallyTenantPolicy, TallyPlatformJob, TallyAuditEvent, User, Group, GroupMember)
+]
 
 
 @pytest.fixture
@@ -53,10 +57,8 @@ async def sessions(db):
             await conn.execute(CreateSchema(schema))
         engine = engine.execution_options(schema_translate_map={None: schema})
     try:
-        tables = [TallyTenantPolicy, TallyPlatformJob, TallyAuditEvent, User, Group, GroupMember]
         async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all, tables=[model.__table__ for model in tables],
-                                checkfirst=False)
+            await conn.run_sync(Base.metadata.create_all, tables=_TABLES, checkfirst=False)
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
         if schema:
@@ -900,38 +902,115 @@ async def test_rollback_after_cancel_and_conflicting_retry_restores_job(service,
         assert [e.action for e in events if e.category == "job"] == ["reserve_job"]
 
 
-async def test_outer_rollback_restores_job_after_released_cancellation_savepoint(sessions):
-    async with sessions.begin() as session:
-        ledger = SqlTenantPlatformService(session)
-        policy = await ledger.upsert_policy(_policy())
-        original = await ledger.reserve_job(**RESERVE, requested_model_calls=2)
-
-    key = {**SCOPE, "job_id": original.job_id}
+def _trace_savepoint(connection):
     statements = []
+
+    @sql_event.listens_for(connection.sync_connection, "before_cursor_execute")
+    def trace(_conn, _cursor, sql, *_):
+        statements.append("ROLLBACK TO" if sql.startswith("ROLLBACK TO") else sql.split()[0].upper())
+
+    return statements
+
+
+async def _cancel_in_first_savepoint(sessions, job, entry):
     with _refused("idempotency_conflict"):
         async with sessions.begin() as session:
             connection = await session.connection()
-
-            @sql_event.listens_for(connection.sync_connection, "before_cursor_execute")
-            def trace(_conn, _cursor, sql, *_):
-                statements.append(sql.split()[0].upper())
-
-            ledger = SqlTenantPlatformService(session)
-            assert await ledger.get_policy(**SCOPE) == policy
+            statements = _trace_savepoint(connection)
+            if entry == "validate_actor":
+                actor = Principal(username="actor", user_id="actor", role="user", verified=True,
+                                  mode="local", via="session")
+                await host.access.validate_actor(session, actor)
+            elif entry == "policy_first":
+                assert (await SqlTenantPlatformService(session).get_policy(**SCOPE)).revision == 1
             async with session.begin_nested():
-                cancelled = await ledger.cancel_job(**key, reason="stop", now=NEXT)
-                assert cancelled.state == "cancelled"
+                ledger = SqlTenantPlatformService(session)
+                if entry == "nested_policy":
+                    assert (await ledger.get_policy(**SCOPE)).revision == 1
+                result = await ledger.cancel_job(**SCOPE, job_id=job.job_id, reason="stop", now=NEXT)
+                assert result.state == "cancelled"
+            if connection.dialect.name == "sqlite":
+                assert (await connection.get_raw_connection()).driver_connection.in_transaction
+                assert statements.count("BEGIN") == 1 and "ROLLBACK" not in statements
+                assert statements.index("BEGIN") < statements.index("SAVEPOINT") < statements.index("RELEASE")
             await ledger.reserve_job(**(RESERVE | {"request_digest": digest(["changed"])}))
 
+
+async def _revoke_after_read_only_savepoint(sessions, job, *, rollback_inner):
+    async with sessions.begin() as session:
+        ledger = SqlTenantPlatformService(session)
+        connection = await session.connection()
+        statements = _trace_savepoint(connection)
+        assert (await ledger.get_policy(**SCOPE)).revision == 1
+        async with session.begin_nested():
+            assert await ledger.list_jobs(**SCOPE) == [job]
+            if rollback_inner:
+                async with session.begin_nested() as inner:
+                    assert await ledger.list_jobs(**SCOPE) == [job]
+                    await inner.rollback()
+                if connection.dialect.name == "sqlite":
+                    assert (await connection.get_raw_connection()).driver_connection.in_transaction
+                    assert connection.info["sqlite_sp_depth"] == 1
+        if connection.dialect.name == "sqlite":
+            assert not (await connection.get_raw_connection()).driver_connection.in_transaction
+            assert statements.count("ROLLBACK") == 1
+            assert statements[statements.index("RELEASE") + 1] == "ROLLBACK"
+        async with sessions.begin() as writer:
+            await SqlTenantPlatformService(writer).upsert_policy(_policy(revision=2, allowed_actor_ids=[]))
+        with _refused("actor_not_allowed", 403):
+            await ledger.reserve_job(**(RESERVE | {"idempotency_key": "other"}))
+
+
+_SAVEPOINT_CASES = ("validate_actor", "nested_policy", "read_only", "nested_rollback")
+
+
+async def _check_first_savepoint(sessions, case):
+    async with sessions.begin() as session:
+        session.add(User(id="actor", username="actor", role="user"))
+        ledger = SqlTenantPlatformService(session)
+        await ledger.upsert_policy(_policy())
+        job = await ledger.reserve_job(**RESERVE, requested_model_calls=2)
+    if case in ("read_only", "nested_rollback"):
+        await _revoke_after_read_only_savepoint(sessions, job, rollback_inner=case == "nested_rollback")
+    else:
+        await _cancel_in_first_savepoint(sessions, job, case)
     async with sessions() as session:
         reader = SqlTenantPlatformService(session)
-        restored = await reader.get_job(**key)
-        assert restored == original
+        assert await reader.list_jobs(**SCOPE) == [job]
+        restored = await reader.get_job(**SCOPE, job_id=job.job_id)
+        assert restored == job
         assert (restored.state, restored.queries_charged, restored.model_calls_charged) == ("queued", 1, 2)
         assert all(event.action != "cancel_job" for event in await reader.list_audit_events(**SCOPE))
-        if session.get_bind().dialect.name == "sqlite":
-            assert statements.count("BEGIN") == 1
-            assert statements.index("BEGIN") < statements.index("SAVEPOINT") < statements.index("RELEASE")
+
+
+async def test_outer_rollback_restores_job_after_released_cancellation_savepoint(sessions):
+    await _check_first_savepoint(sessions, "policy_first")
+
+
+@pytest.mark.parametrize("case", _SAVEPOINT_CASES)
+async def test_first_savepoint_on_fixture_engine(sessions, monkeypatch, case):
+    monkeypatch.setenv("AGENTLAB_AUTH_MODE", "local")
+    if sessions.kw["bind"].dialect.name == "sqlite":
+        async with sessions() as session:
+            assert await session.scalar(sql_text("PRAGMA journal_mode")) == "delete"
+    await _check_first_savepoint(sessions, case)
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize("case", ("policy_first", *_SAVEPOINT_CASES))
+async def test_first_savepoint_on_wal_session_local(tmp_path, monkeypatch, case):
+    monkeypatch.setenv("AGENTLAB_AUTH_MODE", "local")
+    assert sql_event.contains(base.engine.sync_engine, "savepoint", host._begin_before_savepoint)
+    # Use the application's session factory and WAL settings with a pool local to this test's event loop.
+    wal = base.make_engine(f"sqlite+aiosqlite:///{tmp_path}/wal.db")
+    monkeypatch.setitem(base.SessionLocal.kw, "bind", wal)
+    try:
+        async with wal.begin() as conn:
+            assert await conn.scalar(sql_text("PRAGMA journal_mode")) == "wal"
+            await conn.run_sync(Base.metadata.create_all, tables=_TABLES, checkfirst=False)
+        await _check_first_savepoint(base.SessionLocal, case)
+    finally:
+        await wal.dispose()
 
 
 async def test_rollback_discards_successful_reservation_against_committed_policy(service, sessions):
