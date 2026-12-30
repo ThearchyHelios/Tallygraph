@@ -463,7 +463,7 @@ async def get_investigation_v4(s, p, uid):
     return result
 
 
-async def _start(s, p, q, planner, connector, uid, private):
+async def _start(s, p, q, planner, connector, uid, private, sealed):
     runner = None
     hypotheses = q.hypotheses
     menu = access.investigation_menu_tokens(b.wire() for b in q.bindings.values())
@@ -479,17 +479,17 @@ async def _start(s, p, q, planner, connector, uid, private):
                 "invalid_budget", "自主模式按完整调查预算执行，须授权模型调用。")
         # The authorized menu is for tool selection only, never public hypothesis prose.
         labels = [token.value if isinstance(token, access.LogStatusLiteral) else token for token in menu]
-        if q.anomaly:
-            labels.extend([q.anomaly.metric_name, *q.anomaly.public_labels])
         access.check_investigation_labels(private, labels)
         runner = AutonomousInvestigationAgent(DualModelInvestigationClient.from_provider(provider))
         if q.anomaly:
+            access.check_investigation_labels(
+                private | sealed, [q.anomaly.subject, q.anomaly.metric_name, *q.anomaly.public_labels])
             require(q.anomaly.subject == q.subject and q.anomaly.window_start == q.window_start
                     and q.anomaly.window_end == q.window_end, "wrong_scope", "异常摘要不属于本次调查。")
             hypotheses = await runner.propose_initial_hypotheses(
                 anomaly=q.anomaly, release_id=q.release_id, bindings=q.bindings, budget=q.budget,
             )
-    await _admit(s, p, q, hypotheses, private | menu)
+    await _admit(s, p, q, hypotheses, private | menu | sealed)
     plan = planner.initialize(investigation_id=uid, release_id=q.release_id, anchor_record_id=q.anchor_record_id,
                               subject=q.subject, window_start=q.window_start, window_end=q.window_end,
                               known_at=q.known_at, budget=q.budget, hypotheses=hypotheses)
@@ -516,8 +516,10 @@ async def _dispatch(s, p, rel, q, intent, uid, parent, bindings, scope, claim_op
     private.update(await _private_names(s, bindings, vector))
     if previous:
         private.update(access.investigation_identifiers(parent.body["investigation"], stored))
-    access.check_investigation_labels(private, [previous.subject if previous else q.subject,
-                                                update.summary if update else None])
+    # Keep the lookup with the catalog reads so a refused seed opens no new transaction in dispatch.
+    sealed = await records.sealed_source_vocabulary(s, {b.source_id for b in bindings.values()})
+    access.check_investigation_labels(private | sealed, [previous.subject if previous else q.subject,
+                                                        update.summary if update else None])
     timeout = max(1, math.ceil((budget.max_wall_ms - used.wall_ms) / 1000))
     # The connector inspects a single extra row to prove truncation. Its charge
     # stays in the physical ledger, outside the admitted evidence row count.
@@ -535,7 +537,7 @@ async def _dispatch(s, p, rel, q, intent, uid, parent, bindings, scope, claim_op
             executor = PlanExecutor(sources, principal=p, timeout_s=timeout, meter=work)
             connector = ReadOnlyLogConnector(executor, calendar=rel.d.binding.calendar, watermark_utc=marks)
         if previous is None:
-            plan, receipts = await _start(s, p, q, planner, connector, uid, private)
+            plan, receipts = await _start(s, p, q, planner, connector, uid, private, sealed)
         else:
             receipts = stored["model_call_receipts"]
             if reading:

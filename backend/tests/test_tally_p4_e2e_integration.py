@@ -53,7 +53,8 @@ from app.tally.tse.executor_v2 import PlanExecutor
 from app.tally.tse.log_connector import ReadOnlyLogConnector
 from app.tally.tsm import graph
 from app.tally.v2_contracts import INVESTIGATION_EDITION_V4, KnowledgeDiffPreview
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from tests import test_tally_p2_host_bitemporal_ui as phase2
 from tests import test_tally_p3_e2e_integration as phase3
@@ -278,6 +279,188 @@ async def test_autonomous_redirect_and_reader_replay(signed, db, monkeypatch, mo
     ):
         assert value not in json.dumps(view)
     assert len(calls) == 3
+
+
+async def assert_private_before_read(t, path, body):
+    before = set(await t.s.scalars(select(TallyRecord.id)))
+    app_engine = t.s.get_bind()
+    reads = []
+
+    def observe(conn, cursor, sql, *args):
+        if conn.engine is not app_engine and "SELECT" in sql.upper():
+            reads.append(conn.dialect.name)
+
+    event.listen(Engine, "before_cursor_execute", observe)
+    try:
+        with phase3.offline(t.s):
+            response = await t.client.post(path, json=body)
+    finally:
+        event.remove(Engine, "before_cursor_execute", observe)
+    assert (response.status_code, response.json().get("code"), reads) == (422, "private_label", [])
+    assert set(await t.s.scalars(select(TallyRecord.id))) == before
+
+
+async def test_sealed_source_labels_precede_fresh_probes(signed, db, monkeypatch):
+    t = signed
+    neutral = "CobaltLineQuarantine846"
+    start = db.stamp("2026-01-01 00:00:00")
+    end = db.stamp("2026-01-02 00:00:00")
+    await db.execute(f"INSERT INTO {{returns_n}} VALUES ('neutral-event','unit-1','{neutral}',{start},{end},{end})")
+    seed = request(t)
+    origin = await t.post(ROOT, **seed)
+    plan, _ = await replay(t, origin)
+    assert {(e.event_id, e.role, e.status) for e in plan.probes[1].events} == {
+        ("hidden-event", "support", "hit_B"),
+        ("neutral-event", "neutral", neutral),
+    }
+    with phase3.offline(t.s):
+        other = new_id()
+        assert not await records.sealed_source_vocabulary(t.s, {other})
+        names = await records.sealed_source_vocabulary(t.s, {other, t.source_id})
+        assert {"hidden-event", access.LogStatusLiteral(neutral)} <= names
+        assert names.isdisjoint({origin["id"], plan.investigation_id, plan.subject, plan.release_id})
+        expiry = (await t.s.get(TallyRecord, origin["id"])).expires_at
+        with patch.object(records, "utcnow", return_value=expiry):
+            assert not await records.sealed_source_vocabulary(t.s, {t.source_id})
+
+    autonomous, calls = await consented(t, monkeypatch)
+    for subject in ("hidden-event", neutral):
+        manual = dict(deepcopy(seed), key=new_id(), subject=subject)
+        for h in manual["hypotheses"]:
+            h["subject"] = subject
+            for prediction in h["predictions"]:
+                prediction["subject"] = subject
+        await assert_private_before_read(t, ROOT, manual)
+        anomaly = dict(autonomous["anomaly"], subject=subject)
+        await assert_private_before_read(t, ROOT, dict(autonomous, key=new_id(), subject=subject, anomaly=anomaly))
+        # Also check the anomaly independently, before the ordinary scope mismatch refusal.
+        await assert_private_before_read(t, ROOT, dict(autonomous, key=new_id(), anomaly=anomaly))
+    assert not calls
+
+    for label in ("hidden-event", neutral, "case_" + neutral):
+        for rounds in (None, 1):
+            body = dict(deepcopy(seed), key=new_id())
+            if rounds is not None:
+                body["rounds"] = rounds
+            body["hypotheses"][0]["label"] = label
+            await assert_private_before_read(t, ROOT, body)
+
+    for label in ("Scope narrowed", "Exhibit B"):
+        body = dict(deepcopy(seed), key=new_id())
+        body["bindings"]["log_B"]["window_statuses"] = ["OPEN"]
+        body["hypotheses"][0]["label"] = label
+        repeat, _ = await replay(t, await t.post(ROOT, **body))
+        assert repeat.hypotheses[0].label == label and repeat.stopping_reason == "confirmed"
+
+    # A value first visible at a later cutoff must still fail the post-read check.
+    later = dict(deepcopy(seed), key=new_id(), known_at=phase2.AFTER)
+    later["hypotheses"][0]["label"] = "late-event"
+    with phase3.business_connections(t.s) as opened:
+        response = await t.client.post(ROOT, json=later)
+    assert opened and response.status_code == 422 and response.json()["code"] == "private_label"
+
+
+def late_update(rid, summary):
+    return dict(
+        update_id=new_id(),
+        kind="late_arriving_evidence",
+        base_release_id=rid,
+        target_release_id=rid,
+        prior_known_at=host.KNOWN,
+        new_known_at=phase2.AFTER,
+        preserves_prior_comparison=True,
+        triggers_recomputation="hypothesis_update_only",
+        summary=summary,
+    )
+
+
+async def test_sealed_source_labels_precede_model_and_update_reads(signed, monkeypatch):
+    t = signed
+    # The one-round parent never observed B. Only a different live seal knows its event ID.
+    parent = await t.post(ROOT, **request(t, rounds=1))
+    await replay(t, await t.post(ROOT, **request(t)))
+    update = late_update(parent["release_id"], "Check hidden-event")
+    await assert_private_before_read(t, f"{ROOT}/{parent['id']}/advance", dict(key=new_id(), material_update=update))
+
+    unsafe = models.proposals()
+    unsafe["hypotheses"][0]["label"] = "hidden-event"
+    replies = [unsafe] + [models.proposals(), models.SELECT_A, models.SELECT_B] * 2
+    body, calls = await consented(t, monkeypatch, answers=replies)
+    for changes in ({"metric_name": "hidden-event"}, {"public_labels": ["hidden-event"]}):
+        anomaly = dict(body["anomaly"], **changes)
+        await assert_private_before_read(t, ROOT, dict(body, key=new_id(), anomaly=anomaly))
+    assert not calls
+    await assert_private_before_read(t, ROOT, body)
+    assert [name for name, _, _ in calls] == ["propose_hypotheses"]
+    for _ in range(2):
+        result = await t.post(ROOT, **dict(body, key=new_id()))
+        plan, receipts = await replay(t, result)
+        assert plan.stopping_reason == "confirmed" and len(receipts) == 3
+
+
+@pytest.mark.parametrize("fault", ["content_hash", "bindings_list", "source_id_list", "vector_list"])
+async def test_corrupt_seal_only_blocks_its_own_sources(signed, db, fault):
+    t = signed
+    await db.execute("CREATE TABLE {capacity} AS SELECT * FROM {returns_n}")
+    (other,) = await register_tables(t.s, db, "capacity")
+    foreign = request(t, rounds=1)
+    for binding in foreign["bindings"].values():
+        binding.update(source_id=other.source_id, source_origin_id="other_origin", table=other.table)
+    try:
+        origin = await t.post(ROOT, **foreign)
+    finally:
+        await engine.engines.invalidate(other.source_id, broadcast=False)
+    material = await t.s.get(TallyMaterial, origin["id"])
+    if fault == "content_hash":
+        material.content_hash = "0" * 64
+    elif fault == "bindings_list":
+        material.content = dict(material.content, bindings=list(material.content["bindings"].values()))
+    elif fault == "source_id_list":
+        damaged = deepcopy(material.content)
+        damaged["bindings"]["log_A"]["source_id"] = [other.source_id]
+        material.content = damaged
+    else:
+        record = await t.s.get(TallyRecord, origin["id"])
+        record.body = dict(record.body, vector=[{}])
+    await t.s.commit()
+
+    # The release, subject and binding names are shared, but the log sources are disjoint.
+    parent = await t.post(ROOT, **request(t, rounds=1))
+    await replay(t, parent)
+    path = f"{ROOT}/{parent['id']}/advance"
+    update = late_update(parent["release_id"], "Check late evidence")
+    advanced = await t.post(path, key=new_id(), material_update=update)
+    plan, _ = await replay(t, advanced)
+    assert plan.probes[-1].events[0].event_id == "late-event"
+
+    with phase3.offline(t.s):
+        response = await t.client.post(ROOT, json=dict(foreign, key=new_id()))
+        code = "record_mismatch" if fault == "vector_list" else "evidence_corrupt"
+        assert response.status_code == 409 and response.json()["code"] == code
+
+    async def assert_blocked(code):
+        await t.s.commit()
+        with phase3.offline(t.s):
+            response = await t.client.post(ROOT, json=request(t))
+            assert response.status_code == 409 and response.json()["code"] == code
+
+    row = await t.s.get(TallyRecord, advanced["id"])
+    local = await t.s.get(TallyMaterial, advanced["id"])
+    local.content_hash = "0" * 64
+    await assert_blocked("evidence_corrupt")
+
+    # Removing either reference must still trigger validation.
+    local.content_hash = row.body["material_hash"]
+    intact = local.content
+    local.content = dict(intact, bindings={})
+    await assert_blocked("evidence_corrupt")
+    local.content = intact
+    row.body = dict(row.body, vector={})
+    await assert_blocked("record_mismatch")
+
+    # A coverage proof alone still identifies this source if both other references are damaged.
+    local.content = dict(intact, bindings={})
+    await assert_blocked("record_mismatch")
 
 
 async def test_repaired_seed_and_deterministic_resume_keep_each_call_once(signed, monkeypatch):
