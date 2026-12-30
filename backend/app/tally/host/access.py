@@ -64,6 +64,18 @@ class LogStatusLiteral:
     value: str
 
 
+def _status_patterns(value: str):
+    """Match a complete code at ASCII alphanumeric boundaries, including after an underscore."""
+    left = r"(?<![a-z0-9])" if value[0].isascii() and value[0].isalnum() else ""
+    right = r"(?![a-z0-9])" if value[-1].isascii() and value[-1].isalnum() else ""
+    yield re.compile(left + re.escape(value) + right)
+    # Preserve punctuation on one-part literals such as "Closed.".
+    parts = re.findall(r"[a-z0-9]+", value)
+    if len(parts) >= 2:
+        separated = r"[\W_]+".join(re.escape(part) for part in parts)
+        yield re.compile(r"(?<![a-z0-9])" + separated + r"(?![a-z0-9])")
+
+
 def check_labels(identifiers, labels):
     """Check every public label against the whole bound catalog, including other tables."""
     def canonical(value):
@@ -80,7 +92,7 @@ def check_labels(identifiers, labels):
                 private.add(suffix)
     # A quoted, qualified or non-ASCII identifier can span more than one token.
     compound = {name for name in private if not re.fullmatch(r"[a-z0-9_$]+", name)}
-    compound_statuses = {value for value in statuses if not re.fullmatch(r"[a-z0-9_$]+", value)}
+    patterns = [pattern for value in statuses for pattern in _status_patterns(value)]
     for label in labels:
         if label:
             text = canonical(label)
@@ -88,10 +100,8 @@ def check_labels(identifiers, labels):
             tokens = re.findall(r"[a-z0-9_$]+", text)
             require(text not in private and private.isdisjoint(tokens) and not any(name in text for name in compound),
                     "private_label", "业务名称、单位或展示标签不能包含物理字段名或表名。")
-            require(statuses.isdisjoint(tokens) and not any(
-                value in text and re.search(rf"(?<![a-z0-9_$]){re.escape(value)}(?![a-z0-9_$])", text)
-                for value in compound_statuses
-            ), "private_label", "调查说明或模板中不能包含日志状态值。")
+            require(not any(pattern.search(text) for pattern in patterns),
+                    "private_label", "调查说明或模板中不能包含日志状态值。")
 
 
 async def catalog_identifiers(s, tables, *, whole_sources=False):
@@ -781,6 +791,12 @@ def check_investigation_labels(identifiers, labels):
 
     names = {compact(part) for name in identifiers if isinstance(name, str) for part in name.split(".")}
     names = {name for name in names if len(name) >= 4}
+    # Short status words such as OPEN can occur across ordinary word boundaries after compaction.
+    for name in identifiers:
+        if isinstance(name, LogStatusLiteral):
+            code = compact(name.value)
+            if len(code) >= 8 or (len(code) >= 5 and re.search(r"[a-z]", code) and re.search(r"[0-9]", code)):
+                names.add(code)
     for label in labels:
         if label:
             text = compact(label)

@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.data import engine, tally_readonly
+from app.data import engine, table_versions, tally_readonly
 from app.db.base import new_id
 from app.db.models import DataSource, User
 from app.db.models_tally import (
@@ -55,7 +55,14 @@ def test_empty_identifier_suffix_does_not_disable_catalog_screening():
 
 class InvestigationHost(phase2.PhaseTwoFixture):
     async def asyncSetUp(self):
-        await super().asyncSetUp()
+        # A physical table named "b" would independently block the control label "Exhibit B".
+        publish = table_versions.publish_upload
+
+        async def fixture_upload(session, source, raw, filename):
+            return await publish(session, source, raw, "fixture_" + filename)
+
+        with patch.object(table_versions, "publish_upload", fixture_upload):
+            await super().asyncSetUp()
         self.enterContext(patch.object(learn_completeness, "graph_for", approved_graph))
         await self.setup_sources(immutable=True)
         self.release = await self.publish(phase2.proposal(), readers=[self.actor.username])
@@ -446,10 +453,12 @@ class InvestigationHost(phase2.PhaseTwoFixture):
                        ("neutral-event", "unit-1", neutral, START, END, END, "other"))
         request = self.request_v4()
         binding = request["bindings"]["log_B"]
-        binding.update(refute_statuses=["RestrictedReversal928"], window_statuses=["ReservedWindow"],
+        binding.update(refute_statuses=["RestrictedReversal928", "Closed."], window_statuses=["ReservedWindow", "OPEN"],
                        response_statuses=["ReservedResponse"])
         tokens = ["hidden-event", "hit_B", neutral, "hit_A", "RestrictedReversal928", "ReservedWindow",
-                  "ReservedResponse"]
+                  "ReservedResponse", "review_hit_B", "review_hit-B", "review_hidden_event",
+                  "case_CobaltLineQuarantine846", "caseCobaltLineQuarantine846",
+                  "qa_RestrictedReversal928", "qaRestrictedReversal928", "status_OPEN", "review_Closed."]
         path = "v2/mechanisms"
         template = dict(applicable_metric_kinds=["amount"], preconditions=["同一对象"],
                         discriminating_predictions=["对应事件"], failure_conditions=["条件不满足"])
@@ -457,6 +466,7 @@ class InvestigationHost(phase2.PhaseTwoFixture):
         for i, name in enumerate(tokens):
             await self.post(path, **template, template_id=f"prior{i}", name=name)
         origin = await self.post(ROOT, **request)
+        assert (await self.post(f"{ROOT}/{origin['id']}/verify"))["verified"]
         material = (await self.s.get(TallyMaterial, origin["id"])).content
         observed = {e["status"] for group in material["events"].values() for e in group}
         assert observed == {"hit_B", neutral}
@@ -473,9 +483,11 @@ class InvestigationHost(phase2.PhaseTwoFixture):
                 response = await writer.post(path, json=dict(template, template_id=f"new{i}", name=name))
                 assert response.status_code == 422 and response.json()["code"] == "private_label"
         await self.post(path, **template, template_id="independent", name="独立检查")
+        await self.post(path, **template, template_id="scope", name="Scope narrowed")
+        await self.post(path, **template, template_id="exhibit", name="Exhibit B")
         for params in ({}, dict(metric_kind="amount", active_preconditions=template["preconditions"])):
             items = (await reader.get(path, params=params)).raise_for_status().json()["templates"]
-            assert [item["template_id"] for item in items] == ["independent"]
+            assert {item["template_id"] for item in items} == {"independent", "scope", "exhibit"}
 
     async def test_dotted_status_keeps_unrelated_templates_and_investigation_readable(self):
         from app.main import tally_refusal

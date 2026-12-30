@@ -690,6 +690,30 @@ async def test_last_seed_repair_cannot_cross_wall_deadline(monkeypatch, expire_a
     assert [r["http_status"] for r in receipts] == [200, 200, 200]
 
 
+@pytest.mark.parametrize("label", [
+    "review_hit_B", "review_hit-B", "case_CobaltLineQuarantine846", "caseCobaltLineQuarantine846",
+    "qa_RestrictedReversal928", "qaRestrictedReversal928", "status_OPEN", "review_Closed.",
+    "traceAb123x", "traceABCDEFGHx", "复核_已撤回", "check_保留", "review_hidden_event",
+])
+async def test_status_in_hypothesis_label_requires_public_repair(label):
+    authorized = bindings()
+    authorized["log_B"].refute_statuses.extend([
+        "CobaltLineQuarantine846", "RestrictedReversal928", "OPEN", "Closed.", "AB123", "abcdefgh",
+        "已撤回", "保留", "hidden-event",
+    ])
+    invalid, safe = proposals(), proposals()
+    invalid["hypotheses"][0]["label"] = label
+    safe["hypotheses"][0]["label"] = "Scope narrowed"
+    safe["hypotheses"][1]["label"] = "Exhibit B"
+    agent, requests = gateway(invalid, safe)
+    items = await agent.propose_initial_hypotheses(
+        anomaly=ANOMALY, release_id="rel", bindings=authorized, budget=InvestigationBudget(max_model_calls=2),
+    )
+    assert [h.label for h in items] == ["Scope narrowed", "Exhibit B"]
+    assert len(requests) == 2
+    assert [r["status"] for r in agent.agent_trace["model_call_receipts"]] == ["schema_validation", "ok"]
+
+
 @pytest.mark.parametrize("issue", [
     "unknown_binding", "private_column", "private_table", "key", "invented_evidence",
     "same_predictions", "self_reference", "missing_competitor", "duplicate_id", "repeated_binding",
