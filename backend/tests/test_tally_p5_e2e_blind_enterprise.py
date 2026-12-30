@@ -25,7 +25,7 @@ import httpx
 import httpx2
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import Text, cast, event, literal, select, update
+from sqlalchemy import Text, cast, event, literal, select, text, update
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
@@ -834,11 +834,18 @@ async def test_registry_drift_blocks_resolution_and_duplicate_writer(enterprise,
         assert list(await t.s.scalars(select(TallyCutoverRoute.entry_id))) == [route.entry_id]
 
 
-async def test_unreadable_route_body_is_isolated(enterprise, signed_release):
-    t, rel = enterprise, signed_release
+@pytest.fixture
+async def disjoint_route(enterprise, signed_release):
+    t = enterprise
     other = await publish(t, await learn(t, native=True))
-    assert other.row.object_id != rel.row.object_id
-    broken = await register_route(t, other.row, "attribution", "harness_diagnostics", scope=LOWER)
+    assert other.row.object_id != signed_release.row.object_id
+    route = await register_route(t, other.row, "attribution", "harness_diagnostics", scope=LOWER)
+    return other, route
+
+
+async def test_unreadable_route_body_is_isolated(enterprise, signed_release, disjoint_route):
+    t = enterprise
+    other, broken = disjoint_route
     # SQLite accepts truncated JSON text. The other engines require a valid JSON value,
     # so store the same text as a scalar instead of a registry object.
     truncated = '{"broken'
@@ -850,7 +857,27 @@ async def test_unreadable_route_body_is_isolated(enterprise, signed_release):
     await t.s.commit()
     raw = await t.s.scalar(select(cast(TallyCutoverRoute.body, Text)).where(condition))
     assert (raw if t.dialect == "sqlite" else json.loads(raw)) == truncated
+    await check_unreadable_route_isolation(t, signed_release, other)
 
+
+@pytest.mark.parametrize("enterprise", ["sqlite"], indirect=True)
+async def test_sqlite_truncated_utf8_route_is_isolated(enterprise, signed_release, disjoint_route):
+    t = enterprise
+    other, broken = disjoint_route
+    params = {"uid": broken.entry_id}
+    # Keep SQLite's storage class TEXT, with the last character missing its final byte.
+    await t.s.execute(text(
+        "UPDATE tally_cutover_routes SET body = CAST(X'7B2262726F6B656E223A22E6B58BE8AF' AS TEXT) "
+        "WHERE entry_id = :uid"
+    ), params)
+    await t.s.commit()
+    query = text("SELECT typeof(body), CAST(body AS BLOB) FROM tally_cutover_routes WHERE entry_id = :uid")
+    stored = (await t.s.execute(query, params)).one()
+    assert stored == ("text", '{"broken":"测试'.encode("utf-8")[:-1])
+    await check_unreadable_route_isolation(t, signed_release, other)
+
+
+async def check_unreadable_route_isolation(t, rel, other):
     # Exercise unrelated application paths, including a real Q1 on the legacy metric.
     point = await execute_point(t, rel)
     issue = dict(points=[point.id], key=new_id())

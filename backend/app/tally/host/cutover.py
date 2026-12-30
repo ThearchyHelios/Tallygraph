@@ -9,7 +9,7 @@ import json
 from typing import Annotated
 
 from pydantic import Field, StrictBool, StrictInt, StringConstraints, ValidationError
-from sqlalchemy import Text, cast, select, update
+from sqlalchemy import LargeBinary, Text, cast, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import SessionTransactionOrigin
@@ -113,21 +113,22 @@ async def _scan_routes(s: AsyncSession, *targets: dict[str, str]) -> list[Cutove
     def matches(fields: Json) -> bool:
         return any(all(fields.get(k) == v for k, v in target.items()) for target in targets)
 
-    # Read raw text so a malformed JSON value cannot abort an unrelated lookup in the ORM.
+    # SQLite can store invalid UTF-8 as TEXT. Defer decoding until inside the per-row guard.
     r = TallyCutoverRoute
+    body_type = LargeBinary if s.get_bind().dialect.name == "sqlite" else Text
     query = select(
         r.entry_id, r.tenant_id, r.space_id, r.object_id, r.purpose, r.writer_authority,
-        r.release_id, r.revision, r.actor_id, r.entry_digest, cast(r.body, Text).label("raw_body"),
+        r.release_id, r.revision, r.actor_id, r.entry_digest, cast(r.body, body_type).label("raw_body"),
     )
     entries = []
     for row in (await s.execute(query)).mappings():
         indexed = dict(row)
         raw = indexed.pop("raw_body")
         try:
-            if isinstance(raw, (bytes, bytearray)):
-                raw = raw.decode("utf-8")
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                raw = bytes(raw).decode("utf-8")
             body = json.loads(raw)
-        except (ValueError, TypeError, RecursionError):
+        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
             body = None
         if matches(indexed) or (isinstance(body, dict) and matches(body)):
             entries.append(_verified(indexed, body))
