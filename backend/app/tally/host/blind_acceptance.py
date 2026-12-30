@@ -5,7 +5,7 @@ import hashlib
 import os
 import stat
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import PureWindowsPath
 
 from sqlalchemy import and_, select
@@ -107,6 +107,9 @@ class FrozenCoreBlindRunner:
         for raw, model in ((manifest_before, before), (manifest_after, after), (spec, case), (receipt, result)):
             if raw != (model.wire() if isinstance(raw, dict) else model):
                 raise _mismatch()
+        if (after.captured_at.astimezone(UTC) <= before.captured_at.astimezone(UTC)
+                or after.manifest_digest == before.manifest_digest):
+            raise Refusal("blind_receipt_mismatch", "执行前后的冻结核心快照必须具有严格递增的采集时间与独立快照摘要。", status=409)
         if (
             result.case_id != case.case_id or result.tenant_id != case.tenant_id or result.space_id != case.space_id
             or before.core_digest != case.frozen_core_digest
@@ -247,6 +250,8 @@ def _stored_receipt(row: TallyBlindReceipt, event: TallyAuditEvent | None) -> Bl
             raise _mismatch()
         return result
     except (Refusal, ValueError, TypeError) as exc:
+        if isinstance(exc, Refusal) and exc.code == "blind_receipt_mismatch":
+            raise
         raise _mismatch() from exc
 
 

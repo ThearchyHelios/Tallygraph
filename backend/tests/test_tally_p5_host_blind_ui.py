@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from hashlib import sha256
 from types import SimpleNamespace
 from typing import get_args
@@ -22,7 +22,7 @@ from app.tally.host import access
 from app.tally.host.blind_acceptance import FrozenCoreBlindRunner
 from app.tally.v2_contracts import (
     AuditMetricEvent, BlindAcceptanceReceipt, BlindAcceptanceRunner, BlindEnterpriseCaseSpec, BlindStageKind,
-    FrozenCoreManifest, SemanticExchangeEnvelope, seal_blind_acceptance_receipt, seal_cutover_decision,
+    FrozenCoreManifest, SemanticExchangeEnvelope, seal_audit_event, seal_blind_acceptance_receipt, seal_cutover_decision,
     seal_cutover_entry, seal_exchange_envelope, seal_job_receipt, seal_tenant_policy,
 )
 from tests.test_tally_p3_e2e_integration import api_client, offline
@@ -185,7 +185,10 @@ async def test_blind_http_save_scope_and_verify_are_offline(host):
     with offline(t.s):
         result = await t.builder.post(SNAPSHOT, json={"git_commit": COMMIT})
         before = FrozenCoreManifest.model_validate(result.raise_for_status().json())
-        after = snapshot(t.core, 1)
+        after = FrozenCoreBlindRunner().snapshot_frozen_core(
+            str(t.core), git_commit=before.git_commit, core_roots=before.core_roots,
+            captured_at=before.captured_at + timedelta(seconds=1),
+        )
         assert before.core_digest == after.core_digest and before.manifest_digest != after.manifest_digest
         data = bundle(before, after)
         saved = (await t.builder.post(RECEIPTS, json=data)).raise_for_status().json()
@@ -208,6 +211,41 @@ async def test_blind_http_save_scope_and_verify_are_offline(host):
         assert (await t.outsider.get(RECEIPTS, params=SCOPE)).status_code == 403
         assert (await t.outsider.post(VERIFY)).status_code in (403, 404)
         assert (await t.other_builder.post(RECEIPTS, json=data)).status_code == 403
+
+
+@pytest.mark.parametrize("order", ["reused", "reversed", "same_instant"])
+@pytest.mark.parametrize("stored", [False, True], ids=["save", "verify"])
+async def test_blind_receipts_require_two_strictly_ordered_captures(host, order, stored):
+    t = host
+    before, after = snapshot(t.core), snapshot(t.core, 1)
+    if order == "same_instant":
+        other = FrozenCoreBlindRunner().snapshot_frozen_core(
+            str(t.core), git_commit=COMMIT, core_roots=before.core_roots,
+            captured_at=before.captured_at.astimezone(timezone(timedelta(hours=8))),
+        )
+        assert other.manifest_digest != before.manifest_digest
+        data = bundle(before, other)
+    else:
+        data = bundle(before, before) if order == "reused" else bundle(after, before)
+    (t.core / "backend/app/tally/z.py").write_bytes(b"changed")
+    with offline(t.s):
+        if stored:
+            # Reproduce a pre-fix record with matching receipt, indexes and audit seal.
+            (await t.builder.post(RECEIPTS, json=bundle(before, after))).raise_for_status()
+            row = await t.s.scalar(select(TallyBlindReceipt))
+            row.body = data
+            row.receipt_digest = data["receipt"]["receipt_digest"]
+            row.frozen_manifest_digest = data["manifest_before"]["manifest_digest"]
+            event = await t.s.scalar(select(TallyAuditEvent))
+            metadata = {"receipt_digest": row.receipt_digest, "body_digest": digest(data)}
+            audit = seal_audit_event(**dict(event.body, metadata=metadata))
+            event.body, event.event_digest = audit.wire(), audit.event_digest
+            await t.s.commit()
+            response = await t.reader.post(VERIFY)
+        else:
+            response = await t.builder.post(RECEIPTS, json=data)
+        assert response.status_code == 409 and response.json()["code"] == "blind_receipt_mismatch"
+        assert response.json()["message"] == "执行前后的冻结核心快照必须具有严格递增的采集时间与独立快照摘要。"
 
 
 async def test_snapshot_rejects_escapes_missing_files_and_noncanonical_paths(host):
