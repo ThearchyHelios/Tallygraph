@@ -4,6 +4,9 @@ import type {
 } from '@agentlab/sdk'
 import { change, fmt, operations, periodText, short } from './api'
 import { Table } from './common'
+import { BudgetMeters, CancellationTornado, MetricDagGraph } from './charts'
+import { hasCompleteWatermark } from './charts/MetricDagGraph'
+import { StatusPill } from './ui/primitives'
 
 export const goals = {
   read: '核对原值', compare: '比较两期', locate_drivers: '定位变化来源',
@@ -22,13 +25,11 @@ function Watermarks({ closure: w, dag, name }: {
 }) {
   const label = (id: string) => dag.nodes.find(n => n.release_id === id)?.name || short(id)
   const local = w.parent_has_local_facts
-  const incomplete = !w.common_watermark || w.incomplete_watermarks.length > 0
-    || (local && (!w.parent_local_watermark || !w.parent_local_achieved_level))
-    || w.dependencies.some(d => !d.latest_closed_watermark)
+  const incomplete = !hasCompleteWatermark(w, dag)
   return <div className="tg-stack">
     <div className="tg-line">
       <h3>{name} · {periodText(w.period)}</h3>
-      <span className="tg-pill">最低保障 {w.minimum_achieved_level}</span>
+      <StatusPill tone={incomplete ? 'caution' : 'good'}>最低保障 {w.minimum_achieved_level}</StatusPill>
     </div>
     {incomplete ? <div className="tg-warn" role="alert">
       <strong>共同水位未闭合</strong>
@@ -63,15 +64,18 @@ function Dependencies({ value, dag, preview }: { value: Evidence; dag: TallyMetr
   const releases = new Map(dag.nodes.map(n => [n.release_id, n.name + ' · v' + n.version]))
   return <section className="tg-panel tg-stack" aria-label="指标依赖与闭合水位">
     <h2>固定版本依赖</h2>
-    <ol className="tg-dependencies">{[...dag.nodes].reverse().map(n =>
-      <li key={n.release_id}>
-        <strong>{releases.get(n.release_id)}</strong>
-        {n.has_local_facts && <span className="tg-meta">含本地事实</span>}
-        {Object.entries(n.references).map(([node, child]) =>
-          <span key={node} className="tg-pick">{node} → {releases.get(child)}
-            {value.reused_child_aliases?.[n.release_id + ':' + node] && <b>已复用</b>}
-          </span>)}
-      </li>)}</ol>
+    <MetricDagGraph dag={dag} closure={value.watermark_closure} reusedAliases={value.reused_child_aliases} preview={preview} />
+    <details className="tg-details"><summary>查看逐项引用关系</summary>
+      <ol className="tg-dependencies">{[...dag.nodes].reverse().map(n =>
+        <li key={n.release_id}>
+          <strong>{releases.get(n.release_id)}</strong>
+          {n.has_local_facts && <span className="tg-meta">含本地事实</span>}
+          {Object.entries(n.references).map(([node, child]) =>
+            <span key={node} className="tg-pick">{node} → {releases.get(child)}
+              {value.reused_child_aliases?.[n.release_id + ':' + node] === child && <b>已复用</b>}
+            </span>)}
+        </li>)}</ol>
+    </details>
     {value.watermark_closure ? <Watermarks closure={value.watermark_closure} dag={dag} name="本期" />
       : preview ? <p>执行后核对每项输入的保障与闭合水位。</p>
         : <p className="tg-warn" role="alert">缺少共同水位凭据，无法确认闭合。</p>}
@@ -83,9 +87,11 @@ function Dependencies({ value, dag, preview }: { value: Evidence; dag: TallyMetr
 function Plan({ value: p, axes }: { value: TallyAnalysisPlanV3; axes?: TallyAxisDiscoveryResult }) {
   const names = new Map(axes?.common_axes.map(a => [a.term_id, a.label]))
   return <section className="tg-panel tg-stack" aria-label="分析计划">
-    <div className="tg-line"><h2>{goals[p.goal.goal]} · 分析计划</h2>
-      <span className="tg-meta">已检查 {p.explored_nodes} 个节点 · 预计成本 {p.explored_cost} / {p.goal.max_query_cost}</span>
-    </div>
+    <h2>{goals[p.goal.goal]} · 分析计划</h2>
+    <BudgetMeters items={[
+      { label: '已检查节点', used: p.explored_nodes, limit: p.goal.max_plan_nodes, unit: '个' },
+      { label: '预计成本', used: p.explored_cost, limit: p.goal.max_query_cost },
+    ]} />
     {!p.complete && <div className="tg-warn" role="status"><strong>规划已截断，仍有未探索分支</strong>
       {p.unexplored_branches.map(b => <p key={b}>{b}</p>)}</div>}
     {p.selected_steps.length ? <Table title="已选择的方法" headers={['步骤', '分组', '复用观测', '成本']}>
@@ -106,7 +112,7 @@ function Plan({ value: p, axes }: { value: TallyAnalysisPlanV3; axes?: TallyAxis
       <div className="tg-line">{axes.common_axes.map(a => <span key={a.term_id} className="tg-pick">
         {a.label} · {a.origin === 'direct_fact' ? '直接绑定' : a.origin === 'static_relation' ? '静态关联' : '时态关联'}
       </span>)}{!axes.common_axes.length && '没有共同可用的维度'}</div>
-      <p className="tg-meta">{axes.criterion}</p>
+      {axes.criterion && <p className="tg-meta">{axes.criterion}</p>}
       {axes.rejected_axes.length > 0 && <details className="tg-details"><summary>排除的维度与原因（{axes.rejected_axes.length}）</summary>
         {axes.rejected_axes.map(a => <p key={a.term_id}><b>{a.term_id}</b>　{a.reason}</p>)}
       </details>}
@@ -125,8 +131,9 @@ function Candidates({ value: v, axes }: { value: TallyMultiDimSearchResult; axes
     {!v.complete && <div className="tg-warn" role="status"><strong>仅在已检查范围内排名</strong>
       <p>未访问的维度组合　{v.unvisited_axes.map(group => group.map(axis).join(' × ')).join('、') || '部分组合内仍有未检查的成员'}</p>
     </div>}
-    <p>{v.scope_disclosure}</p>
+    {v.scope_disclosure && <p>{v.scope_disclosure}</p>}
     <p className="tg-meta">各切片可能重叠，贡献不可直接相加。排名不代表因果关系。</p>
+    <CancellationTornado search={v} axisLabels={names} />
     {v.candidates.length ? <Table title={v.complete ? '全局贡献排名' : '已检查范围内的贡献排名'} headers={['排名', '切片', '全局净贡献', '绝对贡献上界', '抵消比例']}>
       {v.candidates.map(c => {
         const child = reserved.some(cells => cells.size > c.cells.length && c.cells.every(i => cells.has(i)))
@@ -143,9 +150,9 @@ function Candidates({ value: v, axes }: { value: TallyMultiDimSearchResult; axes
     </Table> : <p>当前展示范围内没有满足条件的切片。</p>}
     {v.coverage && <p>切片并集净贡献　<b>{change(v.coverage.union, v.unit)}</b>　未覆盖　<b>{change(v.coverage.uncovered, v.unit)}</b></p>}
     {v.cutoff_ties > 0 && <p>另有 {v.cutoff_ties} 项与展示边界并列。</p>}
-    <details className="tg-details"><summary>已检查的维度组合</summary>
+    {v.searched_axes.length > 0 && <details className="tg-details"><summary>已检查的维度组合</summary>
       <p>{v.searched_axes.map(group => group.map(axis).join(' × ')).join('、')}</p>
-    </details>
+    </details>}
   </section>
 }
 
