@@ -1,43 +1,52 @@
 import { useEffect, useState } from 'react'
-import { CornerDownRight, GitCompareArrows, Layers, Search } from 'lucide-react'
-import { change, fmt, metric, numeric, operations, send, type Data, type Point, type Release, type Result } from './api'
+import { CornerDownRight, GitCompareArrows, Layers, Minus, Search, TrendingDown, TrendingUp } from 'lucide-react'
+import { change, fmt, metric, numeric, operations, periodText, send, type Data, type Point, type Release, type Result } from './api'
 import { ErrorLine, Raw, Table } from './common'
+import { AttributionWaterfall, chartFraction } from './charts/AttributionWaterfall'
+import { KpiCard, KpiStrip } from './ui/primitives'
 
 export function Summary({ result }: { result: Result }) {
   const r = result.release, c = result.analysis?.comparison
   const points = Object.values(result.observations)
-  const target = c ? result.observations[c.target] : points.find(x => x.side === 'target') || points[0]
+  const target = (c && result.observations[c.target]) ?? points.find(x => x.side === 'target') ?? points[0]
   if (!target) return null
-  return <div className="tg-summary">
-    <div><span>本期 · {target.window.start}</span><strong>{metric(target.parent.value, r)}</strong></div>
+  const direction = c?.change ?? numeric(c?.value)
+  const TrendIcon = direction > 0 ? TrendingUp : direction < 0 ? TrendingDown : Minus
+  const tone = c?.favorability ?? direction
+  const daily = c?.unequal_months === 'daily_rate'
+  const reference = c && (c.kind === 'actual' ? result.observations[c.reference]?.window : result.plan?.reference?.period)
+  return <KpiStrip>
+    <KpiCard label={daily ? '本期日均值' : '本期'} tone="accent"
+      value={metric(c?.current ?? target.parent.value, r)} meta={periodText(target.window)} />
     {c && <>
-      <div><span>{c.kind === 'actual' ? '参照期 · ' + result.observations[c.reference]?.window.start :
-        result.plan?.reference?.label ?? '批准参照'}</span><strong>{metric(c.base, r)}</strong></div>
-      <div><span>{c.label}</span><strong className={c.favorability > 0 ? 'tg-positive' : c.favorability < 0 ? 'tg-negative' : ''}>
-        {change(c.value)} <small>{c.unit}</small></strong></div>
+      <KpiCard label={c.kind === 'actual' ? daily ? '参照期日均值' : '参照期' : result.plan?.reference?.label ?? '批准参照'}
+        value={metric(c.base, r)} meta={reference && periodText(reference)} />
+      <KpiCard label={c.label} value={change(c.value, c.unit)} meta={c.note || '本期相对参照'}
+        tone={tone > 0 ? 'positive' : tone < 0 ? 'negative' : 'neutral'} icon={<TrendIcon size={17} aria-hidden />} />
     </>}
-  </div>
+  </KpiStrip>
 }
 
 const memberLabels: Record<string, string> = { enter: '进入', exit: '退出', no_exposure: '无暴露' }
 const methods: Record<string, string> = { 'formula.integral/1': '多项式积分', 'formula.shapley/1': '精确 Shapley',
   'formula.lmdi/1': '对数平均', 'additive/1': '加和分解', 'ratio.midpoint/1': '中点对称法', 'ratio.entry_net/1': '进退单列法' }
 
-function Bars({ items, unit }: { items: { label: string; value: string }[]; unit: string }) {
-  const max = Math.max(...items.map(v => Math.abs(numeric(v.value))), 0.00000001)
-  return <div className="tg-bars">
-    {items.map(({ label, value }, i) => {
-      const v = numeric(value)
-      return <div key={i} className="tg-bar">
-        <span>{label}</span><div aria-hidden className="tg-axis">
-          <i className={v >= 0 ? 'up' : 'down'} style={{ width: Math.min(50, 50 * Math.abs(v / max)) + '%' }} />
-        </div><b>{change(value)} <small>{unit}</small></b>
-      </div>
-    })}
+export function Breakdown({ view, r }: { view: Data; r: Release }) {
+  return <div className="tg-stack">
+    <BreakdownPanel view={view} r={r} />
+    <Raw title="核对方法、原始分量与引用" data={view} />
   </div>
 }
 
-export function Breakdown({ view, r }: { view: Data; r: Release }) {
+// A comparison stores levels as fractions. Its percentage-point contributions
+// are already scaled, so scale only the chart endpoints, before formatting.
+function chartLevel(value: string | undefined, unit: string) {
+  if (value == null || unit !== '个百分点') return value
+  return chartFraction(value, 100n)
+}
+
+function BreakdownPanel({ view, r, comparison }: { view: Data; r: Release; comparison?: Data }) {
+  const [chart, showChart] = useState(true)
   const isRatio = Boolean(view.components), formula = Boolean(view.players)
   const [size, expand] = useState(100)
   const rows: Data[] = view.rows
@@ -47,12 +56,19 @@ export function Breakdown({ view, r }: { view: Data; r: Release }) {
   const values = isRatio ? [
     { label: '组内表现', value: view.totals.rate }, { label: '构成变化', value: view.totals.mix },
     ...(entries ? [{ label: '进入与退出', value: view.totals.entry }] : []),
-  ] : rows.slice(0, 12).map(row => ({ label: label(row), value: row.net }))
-  return <div className="tg-stack">
-    <div className="tg-line"><h3>{isRatio ? '组内表现与构成变化' : formula ?
-      (view.players === 'underlying' ? '底层基础量' : '直接因子') : '各组贡献'}</h3>
-      <span className="tg-meta">{methods[view.method] ?? view.method}</span></div>
-    <Bars items={values} unit={view.unit} />
+  ] : rows.map(row => ({ label: label(row), value: row.net, detail: memberLabels[row.membership] }))
+  const title = isRatio ? '组内表现与构成变化' : formula
+    ? (view.players === 'underlying' ? '底层基础量' : '直接因子') : '各组贡献'
+  return <div className="tg-stack tg-breakdown">
+    <div className="tg-line">
+      <h3>{title}</h3><span className="tg-meta">{methods[view.method] ?? view.method}</span>
+      <div className="tg-segmented" role="group" aria-label="贡献展示方式">
+        <button type="button" aria-pressed={chart} onClick={() => showChart(true)}>图表 + 明细</button>
+        <button type="button" aria-pressed={!chart} onClick={() => showChart(false)}>仅明细表</button>
+      </div>
+    </div>
+    {chart && <AttributionWaterfall items={values} unit={view.unit}
+      baseValue={chartLevel(comparison?.base, view.unit)} targetValue={chartLevel(comparison?.current, view.unit)} />}
     {isRatio && <p>按{view.groups.map((k: string) => r.dimensions[k]?.label).join(' × ')}分组，以{r.measures[view.components[1]]?.label}计算权重。两期的公共中心为 {metric(view.center, r)}。</p>}
     {formula && <p>每个共享输入同步替换。此视角单独核对总差，不能再与维度贡献相加。</p>}
     <Table title="逐项贡献与核算" headers={[formula ? '因子' : '成员', '参照', '本期',
@@ -66,14 +82,21 @@ export function Breakdown({ view, r }: { view: Data; r: Release }) {
           <td>{show(row.base)}{isRatio && <small>{row.amounts[0]} / {row.amounts[1]} · 权重 {fmt(row.weights[0], '%', false, 2, true)}</small>}</td>
           <td>{show(row.target)}{isRatio && <small>{row.amounts[2]} / {row.amounts[3]} · 权重 {fmt(row.weights[1], '%', false, 2, true)}</small>}</td>
           {isRatio && <><td>{change(row.rate)}</td><td>{change(row.mix)}</td>{entries && <td>{change(row.entry)}</td>}</>}
-          <td><b>{change(row.net)}</b></td>
+          <td title={row.net}><b>{change(row.net, view.unit)}</b></td>
         </tr>
       })}
     </Table>
-    {rows.length > size && <button className="tg-link" onClick={() => expand(size + 100)}>查看更多（共 {rows.length} 项）</button>}
-    {view.offset != null && <p className="tg-meta">正向合计 {change(view.positive, view.unit)} · 负向合计 {change(view.negative, view.unit)} · 相互抵消 {fmt(view.offset, view.unit)}</p>}
-    <p className="tg-meta">按原始精度核对 · 合计 {change(view.total, view.unit)} · 未分配 {fmt(view.unassigned)} · 数值残差 {view.numeric_error}</p>
-    <Raw title="核对方法、原始分量与引用" data={view} />
+    {rows.length > size && <button type="button" className="tg-link" onClick={() => expand(size + 100)}>查看更多（共 {rows.length} 项）</button>}
+    <dl className="tg-accounting" aria-label="按原始精度核对">
+      {view.offset != null && <>
+        <div><dt>正向合计</dt><dd title={view.positive}>{change(view.positive, view.unit)}</dd></div>
+        <div><dt>负向合计</dt><dd title={view.negative}>{change(view.negative, view.unit)}</dd></div>
+        <div><dt>相互抵消</dt><dd title={view.offset}>{fmt(view.offset, view.unit, false, 4)}</dd></div>
+      </>}
+      <div><dt>合计</dt><dd title={view.total}>{change(view.total, view.unit)}</dd></div>
+      <div><dt>未分配</dt><dd title={view.unassigned}>{fmt(view.unassigned, view.unit, false, 4)}</dd></div>
+      <div><dt>数值残差</dt><dd title={view.numeric_error}>{change(view.numeric_error, view.unit)}</dd></div>
+    </dl>
   </div>
 }
 
@@ -159,7 +182,7 @@ export function Views({ result }: { result: Result }) {
     {withdrawn.has(tab) ? <div className="tg-note">所选视角已失效，只能查阅历史内容。
       <Raw title="查看更正前的原始结果" data={view} /></div>
       : tab === 'states' ? points.map(p => <StateTable key={p.id} point={p} r={result.release} proof={proofs?.[p.id]} />)
-      : tab === 'C08' ? <Joint view={view} result={result} /> : <Breakdown view={view} r={result.release} />}
+      : tab === 'C08' ? <Joint view={view} result={result} /> : <BreakdownPanel key={tab} view={view} r={result.release} comparison={analysis.comparison} />}
     {!!analysis.checks.some(c => c.state !== 'satisfied') && <div className="tg-note">
       {analysis.checks.filter(c => c.state !== 'satisfied').map(c => <p key={c.operation}>
         <CornerDownRight size={12} aria-hidden /><b>{operations[c.operation]}</b>　{c.message}</p>)}

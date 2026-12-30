@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react'
+import { CalendarDays, ShieldAlert, ShieldCheck, TriangleAlert } from 'lucide-react'
 import type {
   TallyBiTemporalAttributionResult, TallyBiTemporalMode, TallyBiTemporalRequest,
   TallyPlanV2, TallyRequestV2, TallyResultV2,
@@ -7,6 +8,8 @@ import { actionKey, change, fmt, metric, offset, operations, periodText, send, u
   type Catalog, type Data, type Period, type Release } from './api'
 import { ClaimLimits, DiscoveryEvidence } from './DiscoveryEvidence'
 import { Definition, ErrorLine, Field, Table } from './common'
+import { AttributionWaterfall, BiTemporalBridge } from './charts'
+import { AuditDrawer, DateRangePresets, StatusPill } from './ui/primitives'
 
 const modes: Record<TallyBiTemporalMode, string> = {
   ordered_data_first: '先修订数据，再变更规则',
@@ -17,9 +20,10 @@ const modes: Record<TallyBiTemporalMode, string> = {
 export function TrustBadge({ label }: { label?: string }) {
   const level = label?.match(/L[123]/)?.[0]
   if (!level) return null
-  return <span className={'tg-pill ' + (level === 'L1' ? 'caution' : 'good')} title={label}>
+  const Icon = level === 'L1' ? ShieldAlert : ShieldCheck
+  return <StatusPill tone={level === 'L1' ? 'caution' : 'good'} title={label} icon={<Icon size={14} aria-hidden />}>
     {level} · {level === 'L3' ? '独立清单核对' : level === 'L2' ? '每日总数核对' : '仅供探索'}
-  </span>
+  </StatusPill>
 }
 
 // The attribution engine scales both levels to percent before allocating
@@ -33,20 +37,7 @@ export function RestatementPanel({ value: v }: { value: TallyBiTemporalAttributi
       <span className="tg-meta">{modes[v.method.split('.')[1].split('/')[0] as TallyBiTemporalMode]}</span></div>
     <p>业务期间　{periodText(v.period)}</p>
     <p className="tg-meta">原报时点　{v.as_of_before}<br />重述时点　{v.as_of_after}</p>
-    {v.status === 'insufficient_evidence' ? <div className="tg-warn" role="status">
-      <strong>证据不足</strong>
-      <ul>{v.uncertain_items.map((text, i) => <li key={i}>{text}</li>)}</ul>
-    </div> : <>
-      <div className="tg-line">
-        <span>原报值　<b>{fmt(v.original_reported, unit)}</b></span>
-        <span>重述值　<b>{fmt(v.current_restated, unit)}</b></span>
-      </div>
-      <dl className="tg-grid-list tg-note">
-        <dt>数据修订差额</dt><dd title={v.data_revision_delta}>{change(v.data_revision_delta, v.unit)}</dd>
-        <dt>规则与资格变更差额</dt><dd title={v.qualification_and_rule_delta}>{change(v.qualification_and_rule_delta, v.unit)}</dd>
-        <dt>总差额</dt><dd title={v.total_delta}><strong>{change(v.total_delta, v.unit)}</strong></dd>
-      </dl>
-    </>}
+    <BiTemporalBridge value={v} levelUnit={unit} />
   </section>
 }
 
@@ -73,16 +64,16 @@ function AnalysisStatus({ analysis, release }: { analysis: TallyResultV2['analys
   }
   return <>
     <div className="tg-line">
-      <span className={'tg-pill ' + (partial ? 'caution' : 'good')} data-status={status}>
+      <StatusPill tone={partial ? 'caution' : 'good'}
+        icon={partial ? <TriangleAlert size={14} aria-hidden /> : <ShieldCheck size={14} aria-hidden />}>
         {partial ? '分析部分完成' : '分析完成'}
-      </span>
+      </StatusPill>
       {!!missing.length && <strong className="tg-warn">未完成　{missing.map(op).join('、')}</strong>}
     </div>
     {issues.length > 0 && <div className="tg-warn tg-stack" role="status">
       {issues.map((c, i) => <div key={i}>
         <b>{op(c.operation)} · {c.code}</b>
-        <p>{c.message}</p>
-        {(c.claim_limit || c.limit) && <p>{c.claim_limit || c.limit}</p>}
+        {c.message && <p>{c.message}</p>}
       </div>)}
     </div>}
     {comparisonFailed ? <p className="tg-warn">本期值可查，两期比较未成立，无法出具差额。</p> :
@@ -101,15 +92,19 @@ export function GraphResult({ value, release }: { value: TallyResultV2; release?
   const view = views.C06 || views.C05 || drilldown
   const unit = (typeof view?.unit === 'string' && view.unit) || comparison?.unit || release?.unit || ''
   const rows = value.displayed_rows
-  const contributions = rows.some(r => r.net != null)
+  const label = (row: typeof rows[number]) => row.members.map(x => x ?? '未匹配').join(' · ') || '总体'
+  const contributions = rows.flatMap(row => row.net == null ? [] : [{ label: label(row), value: row.net }])
+  const checkLimits = (analysis.checks ?? []).filter(c => c.state === 'violated' || c.state === 'unknown')
+    .map(c => c.claim_limit || c.limit || '')
   return <><section className="tg-panel tg-stack" aria-label="统一定义查询结果" aria-live="polite">
     <div className="tg-line"><h2>{release?.name || '查询结果'}</h2><TrustBadge label={value.assurance.achieved_level} /></div>
-    <p className="tg-meta">{value.trust_label}</p>
+    {value.trust_label && value.trust_label !== value.assurance.achieved_level && <p className="tg-meta">{value.trust_label}</p>}
     <h3>本期总值　{release ? metric(value.parent_total, release) : value.parent_total}</h3>
     <AnalysisStatus analysis={analysis} release={release} />
-    <ClaimLimits analysis={analysis} assurance={value.assurance.claim_limits} />
-    {rows.length > 0 && <Table title="已展示分组" headers={['分组', contributions ? '净贡献' : '本期值']}>
-      {rows.map((r, i) => <tr key={i}><th scope="row">{r.members.map(x => x ?? '未匹配').join(' · ') || '总体'}</th>
+    <ClaimLimits analysis={analysis} assurance={[...(value.assurance.claim_limits ?? []), ...checkLimits]} />
+    {contributions.length > 0 && <AttributionWaterfall title="已展示分组的净贡献" items={contributions} unit={unit} />}
+    {rows.length > 0 && <Table title="已展示分组" headers={['分组', contributions.length ? '净贡献' : '本期值']}>
+      {rows.map((r, i) => <tr key={i}><th scope="row">{label(r)}</th>
         <td>{r.net != null ? change(r.net, unit) : release ? metric(r.value ?? null, release) : r.value ?? '—'}</td></tr>)}
     </Table>}
     <HiddenNet value={value.hidden_net} count={typeof view?.hidden_count === 'number' ? view.hidden_count : undefined} unit={unit} />
@@ -125,18 +120,33 @@ export function GraphResult({ value, release }: { value: TallyResultV2; release?
 
 export function TemporalRecord({ result }: { result: Data }) {
   const job = useJob()
-  const [verified, set] = useState(false)
+  const [verified, set] = useState<boolean>()
   return <div className="tg-stack">
+    <div className="tg-action-bar tg-record-review">
+      <strong>复核原件</strong>
+      {result.release?.version && <span className="tg-meta">v{result.release.version}</span>}
+      <button className="btn btn-xs btn-primary" type="button" disabled={job.busy} onClick={() => job.run(async () => {
+        set(undefined)
+        const proof = await send<{ id: string; verified: boolean }>('/v2/records/' + encodeURIComponent(result.id) + '/verify')
+        set(proof.id === result.id && proof.verified === true)
+      })}><ShieldCheck size={14} aria-hidden />{job.busy ? '核验中…' : '一键离线核验'}</button>
+      <AuditDrawer title="原件与审计证据" subtitle={result.release?.name}>
+        <dl className="tg-grid-list">
+          <dt>分析记录</dt><dd><code>{result.id}</code></dd>
+          <dt>动作</dt><dd><code>{result.action_id}</code></dd>
+          <dt>内容校验</dt><dd><code>{result.fingerprint}</code></dd>
+          {result.plan_id && <><dt>查询计划</dt><dd><code>{result.plan_id}</code></dd></>}
+          {result.committed_result_digest && <><dt>结果摘要</dt><dd><code>{result.committed_result_digest}</code></dd></>}
+          <dt>方法版本</dt><dd>{result.analysis?.edition || result.version_analysis?.method}</dd>
+        </dl>
+      </AuditDrawer>
+      {verified === true && <span role="status" className="tg-positive">回放核验通过</span>}
+      {verified === false && <span role="alert" className="tg-warn">未能确认这份原件的核验结果。</span>}
+      <ErrorLine message={job.error} />
+    </div>
     {result.kind === 'analysis_v2' ? <GraphResult value={result as TallyResultV2} release={result.release} /> :
       <RestatementPanel value={result.version_analysis} />}
     {result.notices?.map((n: Data, i: number) => <p className="tg-warn" key={i}>{n.reason ?? n.kind}</p>)}
-    <div className="tg-line">
-      <button className="btn" type="button" disabled={job.busy} onClick={() => job.run(async () => {
-        set(false)
-        set((await send<{ verified: boolean }>('/v2/records/' + encodeURIComponent(result.id) + '/verify')).verified)
-      })}>复核原件</button>
-      {verified && <span role="status">回放核验通过</span>}<ErrorLine message={job.error} />
-    </div>
   </div>
 }
 
@@ -175,6 +185,12 @@ export function TemporalQuery({ release, initial, children }: { release: Release
     r.space_id === release.space_id && r.object_id === release.object_id && r.binding_key === release.binding_key &&
     r.version < release.version)
   const invalid = restate && before && after && Date.parse(before) > Date.parse(after)
+  const clearResult = () => {
+    setResult(undefined)
+    setPreview(undefined)
+    setSplit(undefined)
+    job.clear()
+  }
   const submit = () => job.run(async () => {
     setResult(undefined)
     setSplit(undefined)
@@ -190,25 +206,32 @@ export function TemporalQuery({ release, initial, children }: { release: Release
     } else {
       const request: TallyRequestV2 = {
         period, release_id: release.release_id, groups, reference_period: compare ? reference : null,
-        ...(after && { as_of: new Date(after).toISOString() }),
+        ...(release.supports_as_of && after && { as_of: new Date(after).toISOString() }),
         ...(groups.length && { display: { limit: 20, include_hidden_summary: true } }),
       }
       setPreview({ plan: await send('/v2/plan', request), key: actionKey(), request })
     }
   })
   return <div className="tg-columns">
-    <form className="tg-panel tg-stack tg-form" onSubmit={e => { e.preventDefault(); void submit() }}>
-      <fieldset className="tg-stack" disabled={job.busy} onChange={() => {
-        setResult(undefined); setPreview(undefined); setSplit(undefined); job.clear()
-      }}>
+    <form className="tg-section-card tg-form tg-temporal-form" aria-label="时间查询条件"
+      onSubmit={e => { e.preventDefault(); void submit() }}>
+      <fieldset className="tg-stack" disabled={job.busy} onChange={clearResult}>
         <legend>查询条件</legend>
         {children}
         {release.uses.includes('restate') && release.operations.includes('C10') &&
-          <Field label="操作"><select className="field" value={restate ? 'restate' : 'query'}
-            onChange={e => switchMode(e.target.value === 'restate')}>
-            <option value="query">按知识时点查询</option><option value="restate">双时间重述</option>
-          </select></Field>}
-        <Dates name="业务" period={period} update={setPeriod} />
+          <div className="tg-segmented" role="group" aria-label="操作">
+            <button type="button" aria-pressed={!restate} onClick={() => {
+              if (restate) { switchMode(false); clearResult() }
+            }}>按知识时点查询</button>
+            <button type="button" aria-pressed={restate} onClick={() => {
+              if (!restate) { switchMode(true); clearResult() }
+            }}>双时间重述</button>
+          </div>}
+        <div className="tg-temporal-period">
+          <strong><CalendarDays size={14} aria-hidden /> 业务期间</strong>
+          <DateRangePresets anchorEnd={period.end} onSelect={p => { setPeriod(p); clearResult() }} />
+          <Dates name="业务" period={period} update={setPeriod} />
+        </div>
         {restate && <>
           <Field label="原报版本"><select className="field" value={original} onChange={e => select(e.target.value)}>
             <option value={release.release_id}>v{release.version} · 同版数据修订</option>
@@ -226,7 +249,11 @@ export function TemporalQuery({ release, initial, children }: { release: Release
         {!restate && <>
           {release.operations.includes('C04') && <label className="tg-pick"><input type="checkbox" checked={compare}
             onChange={e => setCompare(e.target.checked)} />比较另一业务期间</label>}
-          {compare && <Dates name="对照" period={reference} update={setReference} />}
+          {compare && <div className="tg-temporal-period">
+            <strong><CalendarDays size={14} aria-hidden /> 对照期间</strong>
+            <DateRangePresets anchorEnd={reference.end} onSelect={p => { setReference(p); clearResult() }} />
+            <Dates name="对照" period={reference} update={setReference} />
+          </div>}
           {release.operations.includes('C02') && <div className="tg-line">{Object.entries(release.dimensions).map(([k, d]) =>
             <label className="tg-pick" key={k}><input type="checkbox" checked={groups.includes(k)}
               onChange={e => setGroups(e.target.checked ? [...groups, k] : groups.filter(g => g !== k))} />{d.label}</label>)}</div>}
