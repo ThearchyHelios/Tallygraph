@@ -7,15 +7,30 @@ with zero combinatorial solvers.
 from __future__ import annotations
 
 import math
+import posixpath
 import re
 from datetime import UTC, date, datetime
-from typing import Any, Literal, Protocol, Self, runtime_checkable
+from typing import Annotated, Any, Literal, Protocol, Self, runtime_checkable
 
-from pydantic import AwareDatetime, Field, StrictBool, StrictInt, model_validator
+from pydantic import AwareDatetime, ConfigDict, Field, StrictBool, StrictInt, StringConstraints, model_validator
 
 from ..contracts import Contract, Json, Key, Label, Member, digest
 
 PLATFORM_EDITION_V5 = "tally.platform/5.0.0"
+
+# Length-bounded scalar aliases aligned 1-to-1 with models_tally_v5.py SQL column widths
+# (portable across SQLite 3.49.1, PostgreSQL 18.6, and MySQL 8.0.46).
+RefId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+ActorId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+IdemKey = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+FormatVersion = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+RelPath = Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=256)]
+
+
+class _P5Contract(Contract):
+    """Always revalidate nested typed instances so model_construct or mutated objects cannot bypass seals."""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, revalidate_instances="always")
+
 
 CutoverSurface = Literal[
     "chat_attribution",
@@ -102,6 +117,17 @@ def _require_unique(items: list[Any], field_name: str) -> None:
         raise ValueError(f"{field_name} 不允许包含重复项。")
 
 
+def _require_canonical_relpath(path: str, field_name: str) -> None:
+    """Reject non-canonical, dot-segment, empty-segment, backslash, or root-escaped paths."""
+    if not path or path != path.strip() or "\\" in path or path.startswith("/") or path.endswith("/"):
+        raise ValueError(f"{field_name} 必须为规范化的相对 POSIX 路径。")
+    segments = path.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        raise ValueError(f"{field_name} 不允许包含空段、'.' 或 '..' 路径段。")
+    if posixpath.normpath(path) != path or path == ".":
+        raise ValueError(f"{field_name} 必须为规范化路径。")
+
+
 def _validate_json_value(value: Any, field_name: str, *, depth: int = 0) -> None:
     if depth > 16:
         raise ValueError(f"{field_name} 嵌套层级过深。")
@@ -124,6 +150,26 @@ def _validate_json_value(value: Any, field_name: str, *, depth: int = 0) -> None
     raise ValueError(f"{field_name} 必须为合法 JSON 值。")
 
 
+_UNSEALED_CACHE: dict[type[Contract], type[Contract]] = {}
+
+
+def _seal_model(cls: type[Contract], tag: str, digest_field: str, raw: dict[str, Any]) -> Any:
+    """Validate fields (including nested typed models), compute canonical wire digest, and re-validate."""
+    unsealed = _UNSEALED_CACHE.get(cls)
+    if unsealed is None:
+        class _Unsealed(cls):  # type: ignore[valid-type,misc]
+            @model_validator(mode="after")
+            def _validate(self) -> Self:  # type: ignore[override]
+                return self
+
+        _UNSEALED_CACHE[cls] = unsealed = _Unsealed
+    probe = unsealed.model_validate({**raw, digest_field: "0" * 64})
+    wire = probe.wire()
+    wire.pop(digest_field, None)
+    computed = digest([tag, wire])
+    return cls.model_validate({**wire, digest_field: computed})
+
+
 # ---------------------------------------------------------------------------
 # 1. Unified Entry Cutover & Single-Writer Routing (R-P5-1)
 # ---------------------------------------------------------------------------
@@ -134,7 +180,7 @@ def compute_cutover_entry_digest(entry: CutoverRegistryEntry | dict[str, Any]) -
     return digest(["tally.cutover_entry/5.0.0", payload])
 
 
-class CutoverRegistryEntry(Contract):
+class CutoverRegistryEntry(_P5Contract):
     """Single formal writer assignment for one (tenant, space, object, purpose)."""
     edition: Literal["tally.platform/5.0.0"] = PLATFORM_EDITION_V5
     entry_id: Key
@@ -143,14 +189,14 @@ class CutoverRegistryEntry(Contract):
     object_id: Key
     purpose: CutoverPurpose
     writer_authority: WriterAuthority
-    release_id: Member | None = None
+    release_id: RefId | None = None
     revision: StrictInt = Field(default=1, ge=1)
     enabled_surfaces: list[CutoverSurface] = Field(min_length=1, max_length=6)
     forbid_silent_fallback: StrictBool = True
     rollback_routing_only: StrictBool = True
     previous_authority: WriterAuthority | None = None
     updated_at: AwareDatetime
-    updated_by: Member
+    updated_by: ActorId
     entry_digest: str
 
     @model_validator(mode="after")
@@ -174,45 +220,13 @@ class CutoverRegistryEntry(Contract):
         return self
 
 
-_UNSEALED_CACHE: dict[type[Contract], type[Contract]] = {}
-
-
-def _provisional_digest(cls: type[Contract], digest_field: str, raw: dict[str, Any]) -> str:
-    """Compute exact canonical digest from validated field shapes without mutating caller data."""
-    tags = {
-        CutoverRegistryEntry: "tally.cutover_entry/5.0.0",
-        CutoverRouteDecision: "tally.cutover_decision/5.0.0",
-        TenantWorkspacePolicy: "tally.tenant_policy/5.0.0",
-        IdempotentJobReceipt: "tally.job_receipt/5.0.0",
-        AuditMetricEvent: "tally.audit_event/5.0.0",
-        SemanticExchangeEnvelope: "tally.exchange_envelope/5.0.0",
-        FrozenCoreManifest: "tally.frozen_manifest/5.0.0",
-        BlindAcceptanceReceipt: "tally.blind_receipt/5.0.0",
-    }
-    unsealed = _UNSEALED_CACHE.get(cls)
-    if unsealed is None:
-        class _Unsealed(cls):  # type: ignore[valid-type,misc]
-            @model_validator(mode="after")
-            def _validate(self) -> Self:  # type: ignore[override]
-                return self
-
-        _UNSEALED_CACHE[cls] = unsealed = _Unsealed
-    probe = unsealed.model_validate({**raw, digest_field: "0" * 64})
-    wire = probe.wire()
-    wire.pop(digest_field, None)
-    return digest([tags[cls], wire])
-
-
 def seal_cutover_entry(**kwargs: Any) -> CutoverRegistryEntry:
     raw = {k: v for k, v in kwargs.items() if k != "entry_digest"}
     raw["edition"] = PLATFORM_EDITION_V5
-    return CutoverRegistryEntry.model_validate({
-        **raw,
-        "entry_digest": _provisional_digest(CutoverRegistryEntry, "entry_digest", raw),
-    })
+    return _seal_model(CutoverRegistryEntry, "tally.cutover_entry/5.0.0", "entry_digest", raw)
 
 
-class LegacyFallbackRefusal(Contract):
+class LegacyFallbackRefusal(_P5Contract):
     """Explicit fail-closed refusal when a cutover-active or unmapped request cannot fall back."""
     code: FallbackRefusalCode
     surface: CutoverSurface
@@ -239,7 +253,7 @@ def compute_cutover_decision_digest(decision: CutoverRouteDecision | dict[str, A
     return digest(["tally.cutover_decision/5.0.0", payload])
 
 
-class CutoverRouteDecision(Contract):
+class CutoverRouteDecision(_P5Contract):
     """Auditable routing verdict returned by CutoverRouter for any unified entry surface."""
     edition: Literal["tally.platform/5.0.0"] = PLATFORM_EDITION_V5
     decision_id: Key
@@ -249,7 +263,7 @@ class CutoverRouteDecision(Contract):
     object_id: Key
     purpose: CutoverPurpose
     resolved_authority: WriterAuthority
-    release_id: Member | None = None
+    release_id: RefId | None = None
     registry_revision: StrictInt = Field(ge=0)
     allowed: StrictBool
     fallback_blocked: StrictBool = True
@@ -287,10 +301,7 @@ class CutoverRouteDecision(Contract):
 def seal_cutover_decision(**kwargs: Any) -> CutoverRouteDecision:
     raw = {k: v for k, v in kwargs.items() if k != "decision_digest"}
     raw["edition"] = PLATFORM_EDITION_V5
-    return CutoverRouteDecision.model_validate({
-        **raw,
-        "decision_digest": _provisional_digest(CutoverRouteDecision, "decision_digest", raw),
-    })
+    return _seal_model(CutoverRouteDecision, "tally.cutover_decision/5.0.0", "decision_digest", raw)
 
 
 # ---------------------------------------------------------------------------
@@ -303,13 +314,13 @@ def compute_tenant_policy_digest(policy: TenantWorkspacePolicy | dict[str, Any])
     return digest(["tally.tenant_policy/5.0.0", payload])
 
 
-class TenantWorkspacePolicy(Contract):
+class TenantWorkspacePolicy(_P5Contract):
     """Strict tenant and workspace isolation boundary plus hard operational quotas."""
     edition: Literal["tally.platform/5.0.0"] = PLATFORM_EDITION_V5
     tenant_id: Key
     space_id: Key
-    allowed_source_ids: list[Member] = Field(default_factory=list, max_length=64)
-    allowed_actor_ids: list[Member] = Field(default_factory=list, max_length=256)
+    allowed_source_ids: list[RefId] = Field(default_factory=list, max_length=64)
+    allowed_actor_ids: list[ActorId] = Field(default_factory=list, max_length=256)
     max_concurrent_jobs: StrictInt = Field(default=4, ge=1, le=64)
     max_daily_queries: StrictInt = Field(default=200, ge=1, le=100_000)
     max_rows_per_query: StrictInt = Field(default=50_000, ge=1, le=1_000_000)
@@ -336,13 +347,10 @@ class TenantWorkspacePolicy(Contract):
 def seal_tenant_policy(**kwargs: Any) -> TenantWorkspacePolicy:
     raw = {k: v for k, v in kwargs.items() if k != "policy_digest"}
     raw["edition"] = PLATFORM_EDITION_V5
-    return TenantWorkspacePolicy.model_validate({
-        **raw,
-        "policy_digest": _provisional_digest(TenantWorkspacePolicy, "policy_digest", raw),
-    })
+    return _seal_model(TenantWorkspacePolicy, "tally.tenant_policy/5.0.0", "policy_digest", raw)
 
 
-class TenantQuotaUsage(Contract):
+class TenantQuotaUsage(_P5Contract):
     """Point-in-time quota usage snapshot for one tenant workspace on a UTC day."""
     tenant_id: Key
     space_id: Key
@@ -363,7 +371,7 @@ class TenantQuotaUsage(Contract):
         return self
 
 
-class TenantQuotaDecision(Contract):
+class TenantQuotaDecision(_P5Contract):
     """Fail-closed admission result against TenantWorkspacePolicy."""
     tenant_id: Key
     space_id: Key
@@ -391,15 +399,15 @@ def compute_job_receipt_digest(receipt: IdempotentJobReceipt | dict[str, Any]) -
     return digest(["tally.job_receipt/5.0.0", payload])
 
 
-class IdempotentJobReceipt(Contract):
+class IdempotentJobReceipt(_P5Contract):
     """Durable idempotent job lifecycle receipt with explicit cancellation and metering."""
     edition: Literal["tally.platform/5.0.0"] = PLATFORM_EDITION_V5
     job_id: Key
     tenant_id: Key
     space_id: Key
-    actor_id: Member
+    actor_id: ActorId
     kind: PlatformJobKind
-    idempotency_key: Member
+    idempotency_key: IdemKey
     request_digest: str
     state: PlatformJobState
     attempt: StrictInt = Field(default=1, ge=1, le=32)
@@ -407,7 +415,7 @@ class IdempotentJobReceipt(Contract):
     queries_charged: StrictInt = Field(default=0, ge=0)
     rows_charged: StrictInt = Field(default=0, ge=0)
     model_calls_charged: StrictInt = Field(default=0, ge=0)
-    result_record_id: Member | None = None
+    result_record_id: RefId | None = None
     created_at: AwareDatetime
     updated_at: AwareDatetime
     cancelled_at: AwareDatetime | None = None
@@ -453,10 +461,7 @@ class IdempotentJobReceipt(Contract):
 def seal_job_receipt(**kwargs: Any) -> IdempotentJobReceipt:
     raw = {k: v for k, v in kwargs.items() if k != "receipt_digest"}
     raw["edition"] = PLATFORM_EDITION_V5
-    return IdempotentJobReceipt.model_validate({
-        **raw,
-        "receipt_digest": _provisional_digest(IdempotentJobReceipt, "receipt_digest", raw),
-    })
+    return _seal_model(IdempotentJobReceipt, "tally.job_receipt/5.0.0", "receipt_digest", raw)
 
 
 def compute_audit_event_digest(event: AuditMetricEvent | dict[str, Any]) -> str:
@@ -465,13 +470,13 @@ def compute_audit_event_digest(event: AuditMetricEvent | dict[str, Any]) -> str:
     return digest(["tally.audit_event/5.0.0", payload])
 
 
-class AuditMetricEvent(Contract):
+class AuditMetricEvent(_P5Contract):
     """Secret-free structured audit and observability event (scalar metadata only)."""
     edition: Literal["tally.platform/5.0.0"] = PLATFORM_EDITION_V5
     event_id: Key
     tenant_id: Key
     space_id: Key
-    actor_id: Member
+    actor_id: ActorId
     surface: CutoverSurface
     category: AuditCategory
     action: Key
@@ -501,17 +506,14 @@ class AuditMetricEvent(Contract):
 def seal_audit_event(**kwargs: Any) -> AuditMetricEvent:
     raw = {k: v for k, v in kwargs.items() if k != "event_digest"}
     raw["edition"] = PLATFORM_EDITION_V5
-    return AuditMetricEvent.model_validate({
-        **raw,
-        "event_digest": _provisional_digest(AuditMetricEvent, "event_digest", raw),
-    })
+    return _seal_model(AuditMetricEvent, "tally.audit_event/5.0.0", "event_digest", raw)
 
 
 # ---------------------------------------------------------------------------
 # 3. Loss-Disclosed External Semantic Exchange Adapter Seam (R-P5-3)
 # ---------------------------------------------------------------------------
 
-class LossDisclosure(Contract):
+class LossDisclosure(_P5Contract):
     """Explicit semantic loss or scope restriction incurred during external exchange."""
     element_path: Member
     feature: Key
@@ -532,11 +534,15 @@ def compute_exchange_digest(envelope: SemanticExchangeEnvelope | dict[str, Any])
 
 
 class SemanticExchangeEnvelope(Contract):
-    """Signed bidirectional exchange artifact with mandatory loss disclosure and zero silent drift."""
+    """Signed bidirectional exchange artifact with mandatory loss disclosure and verbatim payload keys."""
+    # Disable global whitespace stripping so payload keys/values (e.g. {"metrics": 7, " metrics ": 41})
+    # are NEVER silently stripped or merged during round-trip validation.
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False, revalidate_instances="always")
+
     edition: Literal["tally.platform/5.0.0"] = PLATFORM_EDITION_V5
     exchange_id: Key
     format: ExchangeFormat
-    format_version: Member
+    format_version: FormatVersion
     direction: Literal["export", "import"]
     tenant_id: Key
     space_id: Key
@@ -581,43 +587,53 @@ class SemanticExchangeEnvelope(Contract):
 def seal_exchange_envelope(**kwargs: Any) -> SemanticExchangeEnvelope:
     raw = {k: v for k, v in kwargs.items() if k != "envelope_digest"}
     raw["edition"] = PLATFORM_EDITION_V5
-    return SemanticExchangeEnvelope.model_validate({
-        **raw,
-        "envelope_digest": _provisional_digest(SemanticExchangeEnvelope, "envelope_digest", raw),
-    })
+    return _seal_model(SemanticExchangeEnvelope, "tally.exchange_envelope/5.0.0", "envelope_digest", raw)
 
 
 # ---------------------------------------------------------------------------
 # 4. Frozen-Core Blind Enterprise Acceptance Harness (R-P5-4, R-P5-7)
 # ---------------------------------------------------------------------------
 
-class FrozenCoreFileHash(Contract):
+class FrozenCoreFileHash(_P5Contract):
     """SHA-256 hash entry for one frozen core file."""
-    relative_path: Member
+    relative_path: RelPath
     sha256: str
     byte_size: StrictInt = Field(ge=0)
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
-        if self.relative_path.startswith("/") or ".." in self.relative_path.split("/") or "\\" in self.relative_path:
-            raise ValueError("relative_path 必须为规范化的相对 POSIX 路径。")
+        _require_canonical_relpath(self.relative_path, "relative_path")
         _require_sha256(self.sha256, "sha256")
         return self
 
 
+def compute_frozen_core_digest(manifest: FrozenCoreManifest | dict[str, Any]) -> str:
+    """Timestamp-independent cryptographic identity of frozen core files and roots."""
+    data = manifest.wire() if isinstance(manifest, FrozenCoreManifest) else dict(manifest)
+    core_payload = {
+        "edition": data["edition"],
+        "git_commit": data["git_commit"],
+        "core_roots": data["core_roots"],
+        "files": data["files"],
+    }
+    return digest(["tally.frozen_core/5.0.0", core_payload])
+
+
 def compute_frozen_manifest_digest(manifest: FrozenCoreManifest | dict[str, Any]) -> str:
+    """Full snapshot seal including captured_at and stable core_digest."""
     data = manifest.wire() if isinstance(manifest, FrozenCoreManifest) else dict(manifest)
     payload = {k: v for k, v in data.items() if k != "manifest_digest"}
     return digest(["tally.frozen_manifest/5.0.0", payload])
 
 
-class FrozenCoreManifest(Contract):
+class FrozenCoreManifest(_P5Contract):
     """Cryptographic hash pin of core engine, prompts, and built-in assets before/after blind run."""
     edition: Literal["tally.platform/5.0.0"] = PLATFORM_EDITION_V5
     git_commit: str
     captured_at: AwareDatetime
-    core_roots: list[Member] = Field(min_length=1, max_length=16)
+    core_roots: list[RelPath] = Field(min_length=1, max_length=16)
     files: list[FrozenCoreFileHash] = Field(min_length=1, max_length=2000)
+    core_digest: str
     manifest_digest: str
 
     @model_validator(mode="after")
@@ -626,18 +642,18 @@ class FrozenCoreManifest(Contract):
             raise ValueError("git_commit 必须为 40 位小写十六进制提交哈希。")
         _to_utc(self.captured_at, "captured_at")
         _require_unique(self.core_roots, "core_roots")
-        normalized_roots = []
         for root in self.core_roots:
-            if root.startswith("/") or ".." in root.split("/") or "\\" in root:
-                raise ValueError("core_roots 必须为规范化的相对 POSIX 路径。")
-            normalized_roots.append(root.rstrip("/"))
+            _require_canonical_relpath(root, "core_roots")
         paths = [item.relative_path for item in self.files]
         _require_unique(paths, "files")
         if paths != sorted(paths):
             raise ValueError("files 必须按 relative_path 严格升序排列。")
         for path in paths:
-            if not any(path == r or path.startswith(r + "/") for r in normalized_roots):
+            if not any(path == r or path.startswith(r + "/") for r in self.core_roots):
                 raise ValueError(f"冻结文件 {path} 不在声明的 core_roots 范围内。")
+        _require_sha256(self.core_digest, "core_digest")
+        if self.core_digest != compute_frozen_core_digest(self):
+            raise ValueError("core_digest 与冻结核心文件哈希集合不匹配。")
         _require_sha256(self.manifest_digest, "manifest_digest")
         if self.manifest_digest != compute_frozen_manifest_digest(self):
             raise ValueError("manifest_digest 与冻结核心清单内容不匹配。")
@@ -645,16 +661,27 @@ class FrozenCoreManifest(Contract):
 
 
 def seal_frozen_manifest(**kwargs: Any) -> FrozenCoreManifest:
-    raw = {k: v for k, v in kwargs.items() if k != "manifest_digest"}
+    raw = {k: v for k, v in kwargs.items() if k not in ("core_digest", "manifest_digest")}
     raw["edition"] = PLATFORM_EDITION_V5
-    return FrozenCoreManifest.model_validate({
-        **raw,
-        "manifest_digest": _provisional_digest(FrozenCoreManifest, "manifest_digest", raw),
-    })
+    unsealed = _UNSEALED_CACHE.get(FrozenCoreManifest)
+    if unsealed is None:
+        class _UnsealedManifest(FrozenCoreManifest):
+            @model_validator(mode="after")
+            def _validate(self) -> Self:  # type: ignore[override]
+                return self
+
+        _UNSEALED_CACHE[FrozenCoreManifest] = unsealed = _UnsealedManifest
+    probe = unsealed.model_validate({**raw, "core_digest": "0" * 64, "manifest_digest": "0" * 64})
+    wire = probe.wire()
+    core_digest = compute_frozen_core_digest(wire)
+    wire["core_digest"] = core_digest
+    wire.pop("manifest_digest", None)
+    manifest_digest = compute_frozen_manifest_digest(wire)
+    return FrozenCoreManifest.model_validate({**wire, "manifest_digest": manifest_digest})
 
 
-class BlindEnterpriseCaseSpec(Contract):
-    """Generic blind acceptance case declaration pinned to a pre-run frozen core digest."""
+class BlindEnterpriseCaseSpec(_P5Contract):
+    """Generic blind acceptance case declaration pinned to a pre-run stable frozen core digest."""
     case_id: Key
     tenant_id: Key
     space_id: Key
@@ -662,25 +689,25 @@ class BlindEnterpriseCaseSpec(Contract):
     database_dialects: list[DatabaseDialect] = Field(min_length=1, max_length=3)
     required_stages: list[BlindStageKind] = Field(min_length=1, max_length=7)
     expected_refusal_controls: list[Key] = Field(min_length=1, max_length=16)
-    frozen_manifest_digest: str
+    frozen_core_digest: str
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
         _require_unique(self.database_dialects, "database_dialects")
         _require_unique(self.required_stages, "required_stages")
         _require_unique(self.expected_refusal_controls, "expected_refusal_controls")
-        _require_sha256(self.frozen_manifest_digest, "frozen_manifest_digest")
+        _require_sha256(self.frozen_core_digest, "frozen_core_digest")
         return self
 
 
-class BlindStageReceipt(Contract):
+class BlindStageReceipt(_P5Contract):
     """Outcome and offline verification proof for one stage of a blind enterprise acceptance run."""
     stage: BlindStageKind
     passed: StrictBool
     offline_verify_passed: StrictBool
     zero_business_db_opens_on_verify: StrictBool
     masking_clean: StrictBool
-    record_ids: list[Member] = Field(default_factory=list, max_length=32)
+    record_ids: list[RefId] = Field(default_factory=list, max_length=32)
     detail: Label
 
     @model_validator(mode="after")
@@ -697,13 +724,15 @@ def compute_blind_receipt_digest(receipt: BlindAcceptanceReceipt | dict[str, Any
     return digest(["tally.blind_receipt/5.0.0", payload])
 
 
-class BlindAcceptanceReceipt(Contract):
+class BlindAcceptanceReceipt(_P5Contract):
     """Signed Chapter-12 blind enterprise acceptance verdict enforcing correctness, usefulness, and generality."""
     edition: Literal["tally.platform/5.0.0"] = PLATFORM_EDITION_V5
     receipt_id: Key
     case_id: Key
     tenant_id: Key
     space_id: Key
+    frozen_core_digest_before: str
+    frozen_core_digest_after: str
     frozen_manifest_digest_before: str
     frozen_manifest_digest_after: str
     generality_zero_core_edits: StrictBool
@@ -711,13 +740,15 @@ class BlindAcceptanceReceipt(Contract):
     stages: list[BlindStageReceipt] = Field(min_length=1, max_length=7)
     refusal_controls_verified: list[Key] = Field(default_factory=list, max_length=16)
     correctness_floor_violations: StrictInt = Field(ge=0)
-    historical_tags_replayed: list[Member] = Field(default_factory=list, max_length=8)
+    historical_tags_replayed: list[RefId] = Field(default_factory=list, max_length=8)
     accepted: StrictBool
     executed_at: AwareDatetime
     receipt_digest: str
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
+        _require_sha256(self.frozen_core_digest_before, "frozen_core_digest_before")
+        _require_sha256(self.frozen_core_digest_after, "frozen_core_digest_after")
         _require_sha256(self.frozen_manifest_digest_before, "frozen_manifest_digest_before")
         _require_sha256(self.frozen_manifest_digest_after, "frozen_manifest_digest_after")
         _to_utc(self.executed_at, "executed_at")
@@ -725,9 +756,9 @@ class BlindAcceptanceReceipt(Contract):
         _require_unique([item.stage for item in self.stages], "stages")
         _require_unique(self.refusal_controls_verified, "refusal_controls_verified")
         _require_unique(self.historical_tags_replayed, "historical_tags_replayed")
-        same_core = self.frozen_manifest_digest_before == self.frozen_manifest_digest_after
+        same_core = self.frozen_core_digest_before == self.frozen_core_digest_after
         if self.generality_zero_core_edits != same_core:
-            raise ValueError("generality_zero_core_edits 必须与执行前后冻结核心摘要一致。")
+            raise ValueError("generality_zero_core_edits 必须与执行前后稳定核心摘要 core_digest 一致。")
         if self.accepted:
             if not self.generality_zero_core_edits:
                 raise ValueError("盲验期间核心代码发生改动，禁止签发 accepted=True。")
@@ -741,6 +772,7 @@ class BlindAcceptanceReceipt(Contract):
                     and item.offline_verify_passed
                     and item.zero_business_db_opens_on_verify
                     and item.masking_clean
+                    and item.record_ids
                 ):
                     raise ValueError(f"阶段 {item.stage} 未同时满足执行通过、离线验真、零查库复核与脱敏要求。")
         _require_sha256(self.receipt_digest, "receipt_digest")
@@ -752,10 +784,7 @@ class BlindAcceptanceReceipt(Contract):
 def seal_blind_acceptance_receipt(**kwargs: Any) -> BlindAcceptanceReceipt:
     raw = {k: v for k, v in kwargs.items() if k != "receipt_digest"}
     raw["edition"] = PLATFORM_EDITION_V5
-    return BlindAcceptanceReceipt.model_validate({
-        **raw,
-        "receipt_digest": _provisional_digest(BlindAcceptanceReceipt, "receipt_digest", raw),
-    })
+    return _seal_model(BlindAcceptanceReceipt, "tally.blind_receipt/5.0.0", "receipt_digest", raw)
 
 
 # ---------------------------------------------------------------------------

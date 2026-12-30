@@ -35,6 +35,7 @@ from app.tally.v2_contracts import (
     compute_cutover_decision_digest,
     compute_cutover_entry_digest,
     compute_exchange_digest,
+    compute_frozen_core_digest,
     compute_frozen_manifest_digest,
     compute_job_receipt_digest,
     compute_tenant_policy_digest,
@@ -72,15 +73,23 @@ def _baseline_cutover_entry() -> CutoverRegistryEntry:
     )
 
 
-def _baseline_blind_receipt(*, accepted: bool = True, after_digest: str = SHA_A) -> BlindAcceptanceReceipt:
+def _baseline_blind_receipt(
+    *,
+    accepted: bool = True,
+    after_core_digest: str = SHA_A,
+    manifest_before: str = SHA_A,
+    manifest_after: str = SHA_B,
+) -> BlindAcceptanceReceipt:
     return seal_blind_acceptance_receipt(
         receipt_id="blind_01",
         case_id="case_unseen_01",
         tenant_id="tenant_blind",
         space_id="space_blind",
-        frozen_manifest_digest_before=SHA_A,
-        frozen_manifest_digest_after=after_digest,
-        generality_zero_core_edits=(SHA_A == after_digest),
+        frozen_core_digest_before=SHA_A,
+        frozen_core_digest_after=after_core_digest,
+        frozen_manifest_digest_before=manifest_before,
+        frozen_manifest_digest_after=manifest_after,
+        generality_zero_core_edits=(SHA_A == after_core_digest),
         database_dialects_verified=["sqlite", "postgresql", "mysql"],
         stages=[
             BlindStageReceipt(
@@ -326,6 +335,13 @@ def test_tenant_policy_quota_job_and_audit_seals():
     # Succeeded job requires result_record_id; cancelled job requires cancelled_at + cancel_reason.
     with pytest.raises(ValidationError):
         seal_job_receipt(**{**job_ok.wire(), "result_record_id": None})
+    # Storage-aligned length bounds prevent PostgreSQL/MySQL truncation failures.
+    with pytest.raises(ValidationError):
+        seal_job_receipt(**{**job_ok.wire(), "idempotency_key": "k" * 129})
+    with pytest.raises(ValidationError):
+        seal_job_receipt(**{**job_ok.wire(), "result_record_id": "r" * 65})
+    with pytest.raises(ValidationError):
+        seal_job_receipt(**{**job_ok.wire(), "actor_id": "a" * 129})
     job_cancel = seal_job_receipt(
         job_id="job_02",
         tenant_id="tenant_a",
@@ -378,6 +394,24 @@ def test_semantic_exchange_equivalence_and_loss_disclosure_invariants():
         losses=[],
     )
     assert env_full.envelope_digest == compute_exchange_digest(env_full)
+
+    # Whitespace-distinct payload keys MUST be preserved verbatim without silent collision.
+    ws_env = seal_exchange_envelope(
+        exchange_id="ex_ws",
+        format="dbt_metricflow_v1",
+        format_version="0.214.0",
+        direction="export",
+        tenant_id="tenant_a",
+        space_id="space_01",
+        source_definition_digest=SHA_A,
+        equivalence="full_equivalent",
+        executable_in_tse=True,
+        payload={"metrics": 7, " metrics ": 41, "nested": {" k ": " v "}},
+        losses=[],
+    )
+    assert ws_env.payload == {"metrics": 7, " metrics ": 41, "nested": {" k ": " v "}}
+    reloaded = SemanticExchangeEnvelope.model_validate(ws_env.wire())
+    assert reloaded.payload == {"metrics": 7, " metrics ": 41, "nested": {" k ": " v "}}
 
     scoped_loss = LossDisclosure(
         element_path="facts.sales.effective_window",
@@ -435,7 +469,7 @@ def test_semantic_exchange_equivalence_and_loss_disclosure_invariants():
 
 
 def test_frozen_core_manifest_and_blind_acceptance_receipt():
-    manifest = seal_frozen_manifest(
+    manifest_t0 = seal_frozen_manifest(
         git_commit=COMMIT_HEX,
         captured_at=NOW,
         core_roots=["backend/app/tally"],
@@ -444,16 +478,29 @@ def test_frozen_core_manifest_and_blind_acceptance_receipt():
             FrozenCoreFileHash(relative_path="backend/app/tally/editions.py", sha256=SHA_B, byte_size=2345),
         ],
     )
-    assert manifest.manifest_digest == compute_frozen_manifest_digest(manifest)
+    manifest_t1 = seal_frozen_manifest(
+        git_commit=COMMIT_HEX,
+        captured_at=NOW + timedelta(seconds=1),
+        core_roots=["backend/app/tally"],
+        files=manifest_t0.files,
+    )
+    assert manifest_t0.core_digest == compute_frozen_core_digest(manifest_t0)
+    assert manifest_t0.manifest_digest == compute_frozen_manifest_digest(manifest_t0)
+    # Identical core captured 1s later has identical core_digest but distinct timestamped manifest_digest!
+    assert manifest_t0.core_digest == manifest_t1.core_digest
+    assert manifest_t0.manifest_digest != manifest_t1.manifest_digest
 
-    # Unsorted files or path outside core_roots fail closed.
+    # Unsorted files, dot/empty segments (core/./x, core//x), or path outside core_roots fail closed.
     with pytest.raises(ValidationError):
         seal_frozen_manifest(
             git_commit=COMMIT_HEX,
             captured_at=NOW,
             core_roots=["backend/app/tally"],
-            files=list(reversed(manifest.files)),
+            files=list(reversed(manifest_t0.files)),
         )
+    for bad_path in ("backend/app/tally/./contracts.py", "backend/app/tally//contracts.py", "backend/app/tally/"):
+        with pytest.raises(ValidationError):
+            FrozenCoreFileHash(relative_path=bad_path, sha256=SHA_A, byte_size=10)
     with pytest.raises(ValidationError):
         seal_frozen_manifest(
             git_commit=COMMIT_HEX,
@@ -470,18 +517,36 @@ def test_frozen_core_manifest_and_blind_acceptance_receipt():
         database_dialects=["sqlite", "postgresql", "mysql"],
         required_stages=["learn", "investigate_redirect"],
         expected_refusal_controls=["missing_obligation_unobserved"],
-        frozen_manifest_digest=manifest.manifest_digest,
+        frozen_core_digest=manifest_t0.core_digest,
     )
-    assert spec.frozen_manifest_digest == manifest.manifest_digest
+    assert spec.frozen_core_digest == manifest_t1.core_digest
 
-    receipt = _baseline_blind_receipt()
+    receipt = _baseline_blind_receipt(
+        manifest_before=manifest_t0.manifest_digest,
+        manifest_after=manifest_t1.manifest_digest,
+    )
     assert receipt.receipt_digest == compute_blind_receipt_digest(receipt)
     assert receipt.accepted and receipt.generality_zero_core_edits
+    # Round-trip JSON revalidation MUST pass.
+    assert BlindAcceptanceReceipt.model_validate(receipt.wire()) == receipt
+
+    # Typed stage constructed with blank record_ids=[""] MUST be rejected by revalidate_instances.
+    forged_stage = BlindStageReceipt.model_construct(
+        stage="learn",
+        passed=True,
+        offline_verify_passed=True,
+        zero_business_db_opens_on_verify=True,
+        masking_clean=True,
+        record_ids=[""],
+        detail="invalid stage",
+    )
+    with pytest.raises(ValidationError):
+        seal_blind_acceptance_receipt(**{**receipt.wire(), "stages": [forged_stage, receipt.stages[1]]})
 
     # Core drift forbids accepted=True.
     with pytest.raises(ValidationError):
-        _baseline_blind_receipt(accepted=True, after_digest=SHA_B)
-    rejected_drift = _baseline_blind_receipt(accepted=False, after_digest=SHA_B)
+        _baseline_blind_receipt(accepted=True, after_core_digest=SHA_B)
+    rejected_drift = _baseline_blind_receipt(accepted=False, after_core_digest=SHA_B)
     assert not rejected_drift.accepted and not rejected_drift.generality_zero_core_edits
 
     # Correctness violation or failed offline verify forbids accepted=True.
@@ -566,3 +631,5 @@ def test_runtime_protocols_and_orm_metadata():
         for tbl in tables:
             ddl = str(CreateTable(tbl).compile(dialect=dialect))
             assert tbl.name in ddl
+            if dialect.name == "mysql":
+                assert "utf8mb4_bin" in ddl
