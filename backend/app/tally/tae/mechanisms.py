@@ -15,8 +15,10 @@ _ACQUISITION = {
 }
 _ENTITY = r"(?:client|customer|tenant|entity|subject|member|account|record|user|object|instance)"
 _ID = r"(?:id|key|name|value|number|code|uuid|guid)s?"
+# Quoting a key in JSON, SQL or prose does not make its value reusable.
+_ASSIGNMENT = r"""(?:__\w+)?[\s"'`‘’“”«»\\\]]*[=:：#]"""
 _EMBEDDED = re.compile(
-    rf"(?<![a-z]){_ENTITY}(?:[ _-]?{_ID})?\s*(?:[=:：#]|[_-]?(?=\w*\d))"
+    rf"(?<![a-z]){_ENTITY}(?:[ _-]?{_ID})?(?:{_ASSIGNMENT}|\s*[_-]?(?=\w*\d))"
     rf"|(?<![a-z]){_ENTITY}[ _-]?{_ID}\s+['\"]?[\w.-]+"
     r"|(?:客户|实体|租户|主体|成员|用户)(?:标识|编号|编码|id|id号)\s*[=:：#]?"
     r"|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b",

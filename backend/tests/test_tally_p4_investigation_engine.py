@@ -703,11 +703,13 @@ def test_replay_rejects_premature_stops_with_selectable_alternatives(reason):
 
 def test_stop_uses_reconstructed_actions_and_metered_work():
     plan = PLANNER.advance(_plan(_hyp("a"), _hyp("b")), probe_result=_probe("a", "support"))
-    inflated = plan.wire()
-    inflated["consumed"]["wall_ms"] = plan.budget.max_wall_ms
-    inflated.update(stopping_reason="budget_exhausted", stopping_explanation="Time limit reached")
+    # Host overhead is part of the sealed wall time, but one remaining
+    # millisecond still makes a time-limit stop premature.
+    premature = plan.wire()
+    premature["consumed"]["wall_ms"] = plan.budget.max_wall_ms - 1
+    premature.update(stopping_reason="budget_exhausted", stopping_explanation="Time limit reached")
     with pytest.raises(ValueError):
-        verify_envelope_offline(_reseal(inflated))
+        verify_envelope_offline(_reseal(premature))
     hidden = plan.wire()
     hidden["hypotheses"][1]["status"] = "deferred"
     hidden.update(stopping_reason="evidence_unavailable", stopping_explanation="No work remains")
@@ -811,3 +813,148 @@ def test_nested_null_deletion_does_not_lose_independent_local_overrides():
     combined, _ = compute_three_way_diff({"x": None, "y": None}, {"y": None}, {"x": None, "y": None})
     assert len(combined) == 1 and combined[0].change_kind == "modified"
     assert combined[0].local_value == {"y": None} and combined[0].proposed_value == {}
+
+
+def _seeded_hypothesis(ref, *, defect=False):
+    h = _hyp("a", binding=None, origin="definition_defect" if defect else "driver_edge", defect=defect)
+    h.predictions[0] = h.predictions[0].model_copy(update={
+        "support_refs": [ref], "direction": "supported", "distinct_independent_origins": 1,
+    })
+    h.predictions.append(_hyp("b").predictions[0].model_copy(update={"hypothesis_id": "a"}))
+    return h
+
+
+@pytest.mark.parametrize("side", ["support", "refute"])
+def test_expired_seed_is_rejected_before_initialization_replay_or_amendment(side):
+    doc = _citation(f"{side}:p_a:doc").model_copy(update={
+        "captured_at": KNOWN - 2 * HOUR, "valid_until": KNOWN - HOUR,
+    })
+    h = _seeded_hypothesis(doc, defect=True)
+    if side == "refute":
+        h.predictions[0] = h.predictions[0].model_copy(update={
+            "direction": "refuted", "support_refs": [], "refute_refs": [doc], "required_for_hypothesis": False,
+        })
+    with pytest.raises(ValueError):
+        _plan(h)
+    # The frozen contract checks the order of citation dates. The planner also
+    # checks whether the citation was admissible at this investigation's cutoff.
+    forged = seal_investigation_plan({**_plan(_hyp("a")).wire(), "hypotheses": [h.wire()]})
+    with pytest.raises(ValueError):
+        verify_envelope_offline(forged.wire())
+    with pytest.raises(ValueError):
+        PLANNER.advance(forged, probe_result=_probe("b", "support"))
+
+
+def test_late_cutoff_cannot_backdate_a_seed_into_a_conflict_redirect():
+    doc = _citation("support:p_a:doc")
+    h = _seeded_hypothesis(doc)
+    h.predictions[1].required_for_hypothesis = False
+    h.predictions.append(_hyp("d").predictions[0].model_copy(update={"hypothesis_id": "a"}))
+    first = PLANNER.advance(_plan(h, _hyp("c")), probe_result=_probe("b", "refute"))
+    assert first.redirects[0].at_round == 1 and first.redirects[0].to_hypothesis_id == "c"
+    later = PLANNER.advance(first, material_update=_material("late_arriving_evidence"))
+    assert verify_envelope_offline(later.wire()) == later
+
+    future = doc.model_copy(update={"captured_at": KNOWN + HOUR})
+    with pytest.raises(ValueError):
+        _plan(_seeded_hypothesis(future))
+    wire = later.wire()
+    wire["hypotheses"][0]["predictions"][0]["support_refs"] = [future.wire()]
+    with pytest.raises(ValueError):
+        verify_envelope_offline(seal_investigation_plan(wire).wire())
+
+    unseeded = h.model_copy(deep=True)
+    unseeded.predictions[0] = _hyp("a", binding=None).predictions[0]
+    early = PLANNER.advance(_plan(unseeded, _hyp("c")), probe_result=_probe("b", "refute"))
+    assert not early.redirects
+    admitted = PLANNER.advance(early, material_update=_material("late_arriving_evidence"), evidence_refs=[future])
+    assert admitted.redirects[0].at_round == 2 and verify_envelope_offline(admitted.wire()) == admitted
+
+
+def test_seed_valid_at_admission_survives_multiple_cutoffs_beyond_expiry():
+    doc = _citation("support:p_a:seed").model_copy(update={"valid_until": KNOWN})
+    plan = _plan(_seeded_hypothesis(doc))
+    assert verify_envelope_offline(plan.wire()) == plan
+    late = _material("late_arriving_evidence")
+    with pytest.raises(ValueError):
+        PLANNER.advance(plan, material_update=late.model_copy(update={"prior_known_at": KNOWN - HOUR}))
+    # This second citation shares the seed's support bucket but was admitted
+    # in a later round. Both survive the next cutoff, each at its own expiry.
+    extra = _citation("support:p_a:late").model_copy(update={
+        "captured_at": KNOWN + HOUR, "valid_until": KNOWN + HOUR,
+    })
+    first = PLANNER.advance(plan, material_update=late, evidence_refs=[extra])
+    assert verify_envelope_offline(first.wire()) == first
+    later = _material("late_arriving_evidence").model_copy(update={
+        "update_id": "late_2", "prior_known_at": KNOWN + HOUR, "new_known_at": KNOWN + 2 * HOUR,
+    })
+    final = PLANNER.advance(first, material_update=later, probe_result=_probe("b", "support", known=KNOWN + 2 * HOUR))
+    assert final.stopping_reason == "confirmed"
+    assert final.hypotheses[0].predictions[0].support_refs == [doc, extra]
+    assert verify_envelope_offline(final.wire()) == final
+    reordered = seal_investigation_plan({**final.wire(), "material_updates": list(reversed(final.material_updates))})
+    assert verify_envelope_offline(reordered.wire()) == reordered
+
+
+@pytest.mark.parametrize("field", [
+    "name", "preconditions", "discriminating_predictions", "failure_conditions", "counterexample_patterns",
+])
+@pytest.mark.parametrize("selector", [
+    'Inspect "customer_id" = "ACME"', '{"customer_id":"ACME"}', "Inspect 'customer_id' = 'ACME'",
+    'Inspect “customer_id” = “ACME”', 'Inspect `customer_id` = "ACME"', '{"customer_id__in":["ACME"]}',
+])
+def test_quoted_client_selectors_cannot_enter_template_text_or_drafts(field, selector):
+    template = _template().model_copy(update={field: selector if field == "name" else [selector]})
+    with pytest.raises(ValueError):
+        MechanismTemplateRegistry([template])
+    with pytest.raises(ValueError):
+        draft_hypothesis_from_template(
+            template, metric_kind="sum", active_preconditions=template.preconditions, hypothesis_id="a",
+            subject="unit_01", metric_release_id="rel_1", proposition="Current case", predictions=_hyp("a").predictions,
+        )
+
+
+def test_host_overhead_uses_the_same_budget_for_selection_advance_and_replay():
+    plan = _plan(_hyp("a"), _hyp("b"), _hyp("c"), budget=InvestigationBudget(max_wall_ms=1000))
+    first = PLANNER.advance(plan, probe_result=_probe("a", "support"), wall_ms_delta=1)
+    host = seal_investigation_plan({**first.wire(), "consumed": {**first.consumed.wire(), "wall_ms": 2}})
+    assert verify_envelope_offline(host.wire()) == host
+    assert PLANNER.select_next_action(host) is not None
+    exhausted = PLANNER.advance(host, probe_result=_probe("b", "support"), wall_ms_delta=998)
+    assert exhausted.consumed.wall_ms == 1000 and exhausted.stopping_reason == "budget_exhausted"
+    assert verify_envelope_offline(exhausted.wire()) == exhausted
+    assert PLANNER.select_next_action(exhausted) is None
+    with pytest.raises(ValueError):
+        PLANNER.advance(exhausted, probe_result=_probe("c"))
+    cleared = seal_investigation_plan({**exhausted.wire(), "stopping_reason": None, "stopping_explanation": ""})
+    with pytest.raises(ValueError):
+        verify_envelope_offline(cleared.wire())
+    underreported = seal_investigation_plan({**cleared.wire(), "consumed": {**cleared.consumed.wire(), "wall_ms": 998}})
+    with pytest.raises(ValueError):
+        verify_envelope_offline(underreported.wire())
+
+
+def test_host_wall_limit_before_the_first_query_requires_a_budget_stop():
+    plan = _plan(_hyp("a"), budget=InvestigationBudget(max_wall_ms=1000))
+    wire = plan.wire()
+    wire["consumed"]["wall_ms"] = 1000
+    with pytest.raises(ValueError):
+        verify_envelope_offline(_reseal(wire))
+    wire.update(stopping_reason="budget_exhausted", stopping_explanation="Host elapsed time reached the limit.")
+    stopped = verify_envelope_offline(_reseal(wire))
+    assert PLANNER.select_next_action(stopped) is None
+    with pytest.raises(ValueError):
+        PLANNER.advance(stopped, probe_result=_probe("a"))
+
+
+def test_idle_manual_resume_keeps_an_empty_round_replayable_until_new_evidence():
+    empty = PLANNER.advance(_plan(_hyp("a")))
+    stopped = seal_investigation_plan({**empty.wire(), "stopping_reason": "user_stopped",
+                                       "stopping_explanation": "Investigator paused."})
+    resumed = PLANNER.advance(stopped, resume=True)
+    assert resumed.stopping_reason == "evidence_unavailable"
+    assert resumed.consumed == empty.consumed and resumed.steps == empty.steps
+    assert verify_envelope_offline(resumed.wire()) == resumed
+    later = PLANNER.advance(resumed, material_update=_material("late_arriving_evidence"))
+    assert PLANNER.select_next_action(later) is not None
+    assert verify_envelope_offline(later.wire()) == later

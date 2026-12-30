@@ -217,6 +217,13 @@ def _check_absence_sources(hypotheses: list[HypothesisInstance]) -> None:
                 raise ValueError("An absence requires a closed log coverage proof.")
 
 
+def _check_citation_at(ref: EvidenceRef, cutoff: datetime) -> None:
+    if ref.captured_at > cutoff:
+        raise ValueError("Citation was captured after its admission cutoff.")
+    if ref.valid_until is not None and ref.valid_until < cutoff:
+        raise ValueError("An expired citation cannot update an investigation.")
+
+
 def _evaluate(
     p: EvidencePrediction, probe: LogProbeResult | None, citations: list[EvidenceRef],
     proof_sources: dict[str, LogProbeResult],
@@ -269,8 +276,7 @@ def _update_hypotheses(
     by_prediction = defaultdict(list)
     log_refs = []
     for ref in refs:
-        if ref.valid_until is not None and ref.valid_until < plan.known_at:
-            raise ValueError("An expired citation cannot update an investigation.")
+        _check_citation_at(ref, plan.known_at)
         if ref.kind == "log_probe":
             if probe is None or ref.record_id != probe.probe_id:
                 raise ValueError("Log citations must accompany their probe receipt.")
@@ -394,7 +400,16 @@ def _pause_defects(
         plan.amendment_proposals.append(proposal)
 
 
-def _stop(plan: InvestigationPlanV4, *, empty_round: bool = False) -> tuple[StoppingReason | None, str]:
+def _empty_round_at_cutoff(plan: InvestigationPlanV4) -> bool:
+    """A manual pause does not invalidate the last unanswered request. A later cutoff does."""
+    last = next((s for s in reversed(plan.steps) if s.executed), None)
+    if last is None or last.action_kind != "human_clarify" or last.discriminating_prediction_ids:
+        return False
+    meter = _METER.search(last.outcome_summary)
+    return meter is not None and datetime.fromisoformat(meter["cutoff"]) == plan.known_at
+
+
+def _stop(plan: InvestigationPlanV4) -> tuple[StoppingReason | None, str]:
     statuses = {h.status for h in plan.hypotheses if h.status != "withdrawn"}
     if plan.claim_pauses:
         return "definition_amendment_required", "已暂停受定义缺陷影响的声明，并提交修订草案供建模复核。"
@@ -410,7 +425,7 @@ def _stop(plan: InvestigationPlanV4, *, empty_round: bool = False) -> tuple[Stop
         return "budget_exhausted", "已达到调查预算上限，尚未完成的核验保持未决。"
     if not remaining:
         return "evidence_unavailable", "暂无可用的新增证据或必要前提未满足，不能排除未决假设。"
-    if empty_round:
+    if _empty_round_at_cutoff(plan):
         return "evidence_unavailable", "本轮没有可核验的新增证据，保留未决预测及未知替代机制。"
     return None, ""
 
@@ -512,6 +527,7 @@ class InvestigationPlannerV4:
             hypotheses=hypotheses, causal_boundary=causal_boundary or CausalClaimBoundary(),
         ))
         _check_absence_sources(plan.hypotheses)
+        _validate_seed_citations(plan)
         return plan
 
     def select_next_action(self, plan: InvestigationPlanV4) -> InvestigationStep | None:
@@ -551,12 +567,11 @@ class InvestigationPlannerV4:
         updated.parent_plan_revision = plan.plan_revision
         updated.plan_revision += 1
         work = bool(probe_result or evidence_refs or wall_ms_delta or model_calls_delta)
-        if updated.stopping_reason == "user_stopped":
+        resuming = updated.stopping_reason == "user_stopped"
+        if resuming:
             if resume is not True:
                 raise ValueError("The investigation is manually stopped. Pass resume=True to continue.")
             updated.stopping_reason, updated.stopping_explanation = _stop(updated)
-            if not work and material_update is None:
-                return seal_investigation_plan(updated.wire())
         if material_update is not None:
             update = MaterialUpdateRecord.model_validate(material_update.wire())
             if update.kind != "late_arriving_evidence":
@@ -572,8 +587,9 @@ class InvestigationPlannerV4:
                 # previously stopped for conflict review.
                 updated.stopping_reason, updated.stopping_explanation = _stop(updated)
             updated.material_updates.append(update)
-            if not work:
-                return seal_investigation_plan(updated.wire())
+        _validate_seed_citations(updated)
+        if not work and (resuming or material_update is not None):
+            return seal_investigation_plan(updated.wire())
         if updated.claim_pauses:
             raise ValueError("Paused claims require modeling review before further investigation.")
         if _exhausted(updated):
@@ -591,9 +607,7 @@ class InvestigationPlannerV4:
             defect_kind=amendment_defect_kind, original_rule_ref=amendment_original_rule_ref,
             proposed_patch=amendment_proposed_patch,
         )
-        updated.stopping_reason, updated.stopping_explanation = _stop(
-            updated, empty_round=not targets and not model_calls_delta,
-        )
+        updated.stopping_reason, updated.stopping_explanation = _stop(updated)
         return seal_investigation_plan(updated.wire())
 
     @staticmethod
@@ -604,8 +618,8 @@ class InvestigationPlannerV4:
 # The frozen outcome is the step's only place for a per-round meter, knowledge
 # cutoff and direct citation counts. The step digest binds it to the receipts.
 _METER = re.compile(
-    r"(?:各预测新增外部引用（支持/反驳）([0-9/,]+)。)?"
-    r"本轮模型调用 (\d+) 次，耗时 (\d+) 毫秒。知识截止 ([^。]+)。$"
+    r"(?:各预测新增外部引用（支持/反驳）(?P<additions>[0-9/,]+)。)?"
+    r"本轮模型调用 (?P<calls>\d+) 次，耗时 (?P<wall>\d+) 毫秒。知识截止 (?P<cutoff>[^。]+)。$"
 )
 
 
@@ -614,7 +628,6 @@ class _Round(NamedTuple):
     cutoff: datetime
     probe: LogProbeResult | None
     direct: list[EvidenceRef]
-    empty: bool
 
 
 def _frozen_prefix_length(plan: InvestigationPlanV4) -> int:
@@ -633,18 +646,51 @@ def _frozen_prefix_length(plan: InvestigationPlanV4) -> int:
     return 0
 
 
-def _verify_steps(
-    plan: InvestigationPlanV4, frozen: int,
-) -> tuple[list[_Round], list[HypothesisInstance], BudgetConsumption]:
-    probes = {pr.probe_id: pr for pr in plan.probes}
+def _validate_seed_citations(
+    plan: InvestigationPlanV4,
+) -> tuple[dict[str, tuple[list[EvidenceRef], list[EvidenceRef]]], dict[int, list[EvidenceRef]]]:
+    """Check initial citations and return them separately from later, metered additions."""
     buckets = {
         p.prediction_id: ([r for r in p.support_refs if r.kind != "log_probe"],
                           [r for r in p.refute_refs if r.kind != "log_probe"])
         for h in plan.hypotheses for p in h.predictions
     }
+    by_step = {}
+    for step in reversed(plan.steps):
+        meter = _METER.search(step.outcome_summary) if step.executed else None
+        if not meter or not meter["additions"]:
+            continue
+        direct = []
+        for pid, counts in zip(step.discriminating_prediction_ids, meter["additions"].split(","), strict=True):
+            for bucket, n in zip(buckets[pid], counts.split("/"), strict=True):
+                amount = int(n)
+                if amount > len(bucket):
+                    raise ValueError("Missing direct evidence for an investigation step.")
+                if amount:
+                    direct.extend(bucket[-amount:])
+                    del bucket[-amount:]
+        by_step[step.step_index] = direct
+
+    # Later evidence can widen the live cutoff, but cannot admit a future
+    # document retroactively or expire a citation that was valid at admission.
+    initial_known_at = min(
+        (u.prior_known_at for u in plan.material_updates
+         if u.kind == "late_arriving_evidence" and u.prior_known_at is not None),
+        default=plan.known_at,
+    )
+    for support, refute in buckets.values():
+        for ref in support + refute:
+            _check_citation_at(ref, initial_known_at)
+    return buckets, by_step
+
+
+def _verify_steps(
+    plan: InvestigationPlanV4, frozen: int,
+) -> tuple[list[_Round], list[HypothesisInstance]]:
+    probes = {pr.probe_id: pr for pr in plan.probes}
+    buckets, by_step = _validate_seed_citations(plan)
     trace = []
     wall = calls = 0
-    # Walk backwards so any pre-existing certified citations remain in the seed.
     for step in reversed(plan.steps):
         if not step.executed:
             fields = step.model_dump(
@@ -654,7 +700,7 @@ def _verify_steps(
                 raise ValueError("Invalid planned step digest.")
             continue
         probe = probes.get(step.probe_result_id)
-        direct = []
+        direct = by_step.get(step.step_index, [])
         if step.step_index < frozen:
             expected = digest(["step", step.step_index, step.probe_result_id])
             cutoff = probe.coverage_proof.known_at
@@ -663,44 +709,28 @@ def _verify_steps(
             meter = _METER.search(step.outcome_summary)
             if not meter:
                 raise ValueError("Missing execution meter on a planner step.")
-            additions, count, elapsed, timestamp = meter.groups()
-            cutoff = datetime.fromisoformat(timestamp)
+            cutoff = datetime.fromisoformat(meter["cutoff"])
             if cutoff.utcoffset() is None or cutoff > plan.known_at:
                 raise ValueError("Invalid knowledge cutoff in investigation step.")
-            if step.action_kind == "llm_propose" and not int(count):
+            if step.action_kind == "llm_propose" and not int(meter["calls"]):
                 raise ValueError("An executed model step must charge at least one call.")
-            if additions:
-                for pid, counts in zip(step.discriminating_prediction_ids, additions.split(","), strict=True):
-                    for bucket, n in zip(buckets[pid], counts.split("/"), strict=True):
-                        amount = int(n)
-                        if amount > len(bucket):
-                            raise ValueError("Missing direct evidence for an investigation step.")
-                        if amount:
-                            direct.extend(bucket[-amount:])
-                            del bucket[-amount:]
             fields = step.model_dump(mode="json", exclude={"step_digest"})
             expected = _step_digest(fields, probe, direct)
-            calls += int(count)
-            wall += int(elapsed)
+            calls += int(meter["calls"])
+            wall += int(meter["wall"])
         if step.step_digest != expected:
             raise ValueError("Investigation step digest mismatch.")
-        if (probe and probe.coverage_proof.known_at > cutoff) or any(r.captured_at > cutoff for r in direct):
+        if probe and probe.coverage_proof.known_at > cutoff:
             raise ValueError("Step cited evidence later than its knowledge cutoff.")
-        empty = step.action_kind == "human_clarify" and not direct and not step.discriminating_prediction_ids
-        trace.append(_Round(step.round_number, cutoff, probe, direct, empty))
+        trace.append(_Round(step.round_number, cutoff, probe, direct))
         if probe:
             for h in plan.hypotheses:
                 if h.status != "withdrawn" and any(_matches(probe, p) for p in h.predictions):
                     if h.hypothesis_id not in step.target_hypothesis_ids:
                         raise ValueError("A probe target is missing from its producer step.")
-    # A host may report additional work (e.g. final sealing time). Only
-    # independently accounted work can establish a planner budget stop.
-    metered = BudgetConsumption(
-        rounds_used=trace[0].number if trace else 0,
-        model_calls_used=calls, wall_ms=wall,
-        queries_used=sum(s.executed and s.action_kind in _QUERY_ACTIONS for s in plan.steps),
-        rows_read=sum(p.coverage_proof.scanned_rows for p in plan.probes),
-    )
+    # The frozen contract checks the round, query and row floors. The step
+    # meters also bound calls and elapsed time from below. The sealed totals
+    # include host overhead and govern admission and stopping in both paths.
     if wall > plan.consumed.wall_ms or calls > plan.consumed.model_calls_used:
         raise ValueError("Under-reported investigation metering.")
 
@@ -716,7 +746,7 @@ def _verify_steps(
         seed = [_with_refs(p.model_copy(update={"coverage_proof": None}), *buckets[p.prediction_id])
                 for p in h.predictions]
         initial.append(h.model_copy(update={"predictions": seed, "status": _status(h, seed)}))
-    return list(reversed(trace)), initial, metered
+    return list(reversed(trace)), initial
 
 
 def _verify_prediction(p: EvidencePrediction, probes: list[LogProbeResult]) -> None:
@@ -766,6 +796,7 @@ def _replay(
     if pivots(state.redirects) != pivots(plan.redirects):
         raise ValueError("Redirects disagree with the replayed hypothesis transitions.")
     state.known_at = plan.known_at
+    state.consumed = plan.consumed
     return state
 
 
@@ -778,9 +809,8 @@ def verify_envelope_offline(payload: Json) -> InvestigationPlanV4:
     plan = InvestigationPlanV4.model_validate(payload)
     _check_absence_sources(plan.hypotheses)
     frozen = _frozen_prefix_length(plan)
-    trace, initial, metered = _verify_steps(plan, frozen)
+    trace, initial = _verify_steps(plan, frozen)
     replayed = _replay(plan, trace, initial, frozen)
-    replayed.consumed = metered
     for h, actual in zip(plan.hypotheses, replayed.hypotheses, strict=True):
         if h.status == "withdrawn":
             continue
@@ -790,9 +820,10 @@ def verify_envelope_offline(payload: Json) -> InvestigationPlanV4:
                 raise ValueError("Prediction direction disagrees with the replayed evidence.")
         if h.status != actual.status and (trace or any(p.direction != "unobserved" for p in h.predictions)):
             raise ValueError("Hypothesis status disagrees with its predictions.")
-    if plan.stopping_reason != "user_stopped" and (trace or plan.stopping_reason or plan.claim_pauses):
-        empty = bool(trace and trace[-1].empty and trace[-1].cutoff == plan.known_at)
-        expected, _ = _stop(replayed, empty_round=empty)
+    if plan.stopping_reason != "user_stopped" and (
+        trace or plan.stopping_reason or plan.claim_pauses or _exhausted(plan)
+    ):
+        expected, _ = _stop(replayed)
         if expected != plan.stopping_reason:
             raise ValueError("Stopping reason disagrees with the replayed investigation.")
     return plan
