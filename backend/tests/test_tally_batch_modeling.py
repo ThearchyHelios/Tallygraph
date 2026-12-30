@@ -818,6 +818,48 @@ class PausedPublicationRegression(unittest.IsolatedAsyncioTestCase):
         assert _by_key(restored)["income"]["status"] == "published"
         assert _by_key(restored)["margin"]["can_launch"]
 
+    async def test_rebinding_upstream_release_changes_plan_digest_and_blocks_stale_composite_launch(self):
+        consent = self.request().consent.wire()
+        sources = [choice.wire() for choice in self.choices]
+        client = await self.enterAsyncContext(_app(lambda: self.actor, lambda: self.s))
+        with self.transport(dict(fixtures.proposed(), name="ERP 收入", unit="元")):
+            s1 = await learning.begin(self.s, self.actor, self.request())
+        rel_erp = (await self._approve(s1["id"])).row.id
+        with self.transport(dict(fixtures.proposed(), name="MES 收入", unit="元")):
+            s2 = await learning.begin(self.s, self.actor, self.request())
+        rel_mes = (await self._approve(s2["id"])).row.id
+
+        batch = await _ok(client.post("batches", json=dict(name="跨页签改绑上游", zone="UTC", items=[
+            dict(metric_key="rev", name="上游收入", unit="元", materials="αβ γδ", selected_sources=sources),
+            dict(metric_key="comp", name="派生指标", kind="composite", unit="%",
+                 materials=composite.TEXT, depends_on=["rev"]),
+        ])))
+        path = "batches/" + batch["id"]
+        leaf_id = _by_key(batch)["rev"]["id"]
+        link_url = f"{path}/items/{leaf_id}/link-release"
+
+        # Tab A binds ERP and captures plan_digest before approval.
+        tab_a = await _ok(client.post(link_url, json=dict(release_id=rel_erp)))
+        assert tab_a["plan_digest"] != batch["plan_digest"]
+        assert _by_key(tab_a)["comp"]["diagnostics"]["resolved_upstream"] == {"rev": rel_erp}
+        assert _by_key(tab_a)["comp"]["can_launch"]
+
+        # Tab B rebinds the same leaf to MES -> plan_digest MUST change!
+        tab_b = await _ok(client.post(link_url, json=dict(release_id=rel_mes)))
+        assert tab_b["plan_digest"] != tab_a["plan_digest"]
+        assert _by_key(tab_b)["comp"]["diagnostics"]["resolved_upstream"] == {"rev": rel_mes}
+
+        # Tab A attempts to launch the composite using its stale digest -> HTTP 409 BEFORE any model call!
+        before_studies = await self.s.scalar(select(func.count()).select_from(TallyStudy))
+        await _rejected(
+            client.post(path + "/launch", json=dict(
+                layer=1, consent=consent, expected_plan_digest=tab_a["plan_digest"])),
+            "plan_changed",
+            status=409,
+        )
+        after_studies = await self.s.scalar(select(func.count()).select_from(TallyStudy))
+        assert after_studies == before_studies
+
 
 async def test_refresh_during_pre_action_prep_keeps_lease_and_attaches_study(lab, monkeypatch):
     import asyncio

@@ -611,6 +611,17 @@ _PLAN_FIELDS = ("metric_key", "name", "kind", "unit", "dimensions", "materials",
                 "external_release_ids", "selected_sources", "layer")
 
 
+def _plan_digest(batch, items, rows=None):
+    by_id = {row["id"]: row for row in (rows or ())}
+    return digest([batch.name, batch.zone, batch.source_ids, batch.conformed_dimensions, [
+        {k: getattr(i, k) for k in _PLAN_FIELDS} | {
+            "skipped": i.status == "skipped",
+            "linked": (i.diagnostics or {}).get("linked"),
+            "release_id": by_id[i.id]["release_id"] if i.id in by_id else i.release_id,
+            "resolved_upstream": by_id[i.id]["diagnostics"]["resolved_upstream"] if i.id in by_id else {},
+        } for i in items]])
+
+
 def _plan(batch, items, catalog):
     dimensions, annotations, warnings = {}, defaultdict(set), []
 
@@ -641,8 +652,7 @@ def _plan(batch, items, catalog):
                 warn("cross_db_multi_fact", item.metric_key, _JOIN_WARNING)
     batch.conformed_dimensions = list(dimensions.values())
     batch.warnings = warnings
-    batch.plan_digest = digest([batch.name, batch.zone, batch.source_ids, batch.conformed_dimensions, [
-        {k: getattr(i, k) for k in _PLAN_FIELDS} | {"skipped": i.status == "skipped"} for i in items]])
+    batch.plan_digest = _plan_digest(batch, items)
 
 
 # A plan never grants eligibility. Re-open studies and pinned releases on every detail read.
@@ -973,6 +983,7 @@ async def _detail(s, p, batch, items, catalog):
         batch.status = "running"
     else:
         batch.status = "ready" if summary["ready_to_launch"] else "draft"
+    batch.plan_digest = _plan_digest(batch, items, rows)
     await s.flush()
     public_keys = _public_keys(batch, items, catalog)
     pk = lambda key: public_keys.get(key, catalog.clean(key))
@@ -1201,11 +1212,11 @@ async def launch_wave(s, p, batch_id, request):
         batch, items = await _load(s, p, batch_id)
         body = _parse(LaunchRequest, request)
         await learning_turn.check_destination(s, body.consent)
-        if body.expected_plan_digest is not None:
-            require(body.expected_plan_digest == batch.plan_digest, "plan_changed",
-                    "批量计划已在其他窗口变更，请刷新并重新确认授权后再启动。", status=409)
         catalog = await _catalog(s, batch.source_ids, strict=False)
         detail = await _detail(s, p, batch, items, catalog)
+        if body.expected_plan_digest is not None:
+            require(body.expected_plan_digest == detail["plan_digest"], "plan_changed",
+                    "批量计划或上游生效版本已变更，请刷新并重新确认授权后再启动。", status=409)
         ready = [row for row in detail["items"] if row["can_launch"]]
         if body.item_ids is not None:
             selected = set(body.item_ids)
