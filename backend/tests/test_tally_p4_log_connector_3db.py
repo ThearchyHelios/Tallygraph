@@ -44,13 +44,17 @@ def _row(key="a", *, rev=1, cancelled=0, subject="unit", status="on", start=STAR
     }
 
 
-async def _logs(db, *rows, kind="timestamp"):
+async def _logs(db, *rows, kind="timestamp", fixed_width=False, text_known=False):
     wall = {"sqlite": "TEXT", "postgres": "TIMESTAMP", "mysql": "DATETIME(6)"}
     clock = {"timestamp": db.clock, "datetime": wall[db.dialect], "date": "DATE"}[kind]
+    recorded = "VARCHAR(48)" if text_known else clock
     reserved = db.engine.dialect.identifier_preparer.quote_identifier("order")
+    identity, revision, subject, status = (
+        ("CHAR(8)",) * 4 if fixed_width else ("VARCHAR(32)", "INTEGER", "VARCHAR(64)", "VARCHAR(20)")
+    )
     await db.execute(
-        "CREATE TABLE {returns} (event_id VARCHAR(32), rev INTEGER, cancelled INTEGER, unit_id VARCHAR(64), "
-        f"{reserved} VARCHAR(20), ts_from {clock}, ts_to {clock}, recorded {clock})"
+        f"CREATE TABLE {{returns}} (event_id {identity}, rev {revision}, cancelled INTEGER, unit_id {subject}, "
+        f"{reserved} {status}, ts_from {clock}, ts_to {clock}, recorded {recorded})"
     )
     if rows:
 
@@ -173,6 +177,116 @@ async def test_cancelled_chain_as_of_boundary_and_overflow_by_one(db):
     assert cp.truncated and cp.scanned_rows == 1 and not short.events
     assert not cp.absent_refutation_allowed and not cp.visibility_proven and not cp.closed_watermark_proven
     assert any("truncated" in gap for gap in cp.gaps) and verify_coverage(cp)
+
+
+async def test_fixed_width_subject_status_and_revision_match_canonical_members(db):
+    binding = await _logs(
+        db,
+        _row("alpha", rev="1", subject="unit", status="on"),
+        _row(" alpha ", rev="\t1 ", subject=" unit ", status="\ton "),
+        _row(" beta ", rev=" 2 ", subject=" unit  ", status=" on "),
+        fixed_width=True,
+    )
+    probe = await ReadOnlyLogConnector(await db.executor(), watermark_utc=DEADLINE).probe(binding, **REQUEST)
+    assert [(e.event_id, e.subject, e.status, e.role, e.revision) for e in probe.events] == [
+        ("alpha", "unit", "on", "support", "1"),
+        ("beta", "unit", "on", "support", "2"),
+    ]
+    assert probe.coverage_proof.support_events == probe.support_count == 2
+    assert verify_probe_offline(probe.wire()) == probe
+
+
+async def test_fixed_width_cancellation_and_lookahead_share_normalized_order(db):
+    binding = await _logs(
+        db,
+        _row("alpha", rev="1"),
+        _row("alpha   ", rev=" 2 ", cancelled=1),
+        # This key sorts between the two raw spellings on SQLite.
+        _row("alpha\t!", rev="1", subject="other"),
+        fixed_width=True,
+    )
+    connector = ReadOnlyLogConnector(await db.executor(), watermark_utc=DEADLINE)
+    complete = await connector.probe(binding, **REQUEST)
+    assert not complete.events and complete.coverage_proof.scanned_rows == 3
+    assert complete.coverage_proof.absent_refutation_allowed
+    short = await connector.probe(binding, **(REQUEST | {"row_budget": 1}))
+    assert not short.events and short.coverage_proof.truncated
+    assert not short.coverage_proof.absent_refutation_allowed
+
+
+@pytest.mark.parametrize("kind", ["timestamp", "datetime", "date"])
+async def test_null_knowledge_clock_cannot_establish_absence(db, kind):
+    at = {"timestamp": START, "datetime": START.replace(tzinfo=None), "date": START.date()}[kind]
+    binding = await _logs(db, _row(start=at, end=at + timedelta(days=1), known=None), kind=kind)
+    connector = ReadOnlyLogConnector(await db.executor(), watermark_utc=DEADLINE)
+    with pytest.raises(Refusal) as err:
+        await connector.probe(binding, **REQUEST)
+    assert err.value.code == "bad_instant"
+
+
+async def test_null_knowledge_clock_is_checked_before_the_row_limit(db):
+    binding = await _logs(db, _row("a"), _row("b"), _row("z", known=None))
+    connector = ReadOnlyLogConnector(await db.executor(), watermark_utc=DEADLINE)
+    with pytest.raises(Refusal) as err:
+        await connector.probe(binding, **(REQUEST | {"row_budget": 1}))
+    assert err.value.code == "bad_instant"
+
+
+async def test_unparseable_knowledge_clock_cannot_establish_absence(db):
+    binding = await _logs(db, _row(known="unparseable"), text_known=True)
+    connector = ReadOnlyLogConnector(await db.executor(), watermark_utc=DEADLINE)
+    with pytest.raises(Refusal) as err:
+        await connector.probe(binding, **REQUEST)
+    assert err.value.code == ("bad_instant" if db.dialect == "sqlite" else "unsupported_as_of")
+
+
+@pytest.mark.parametrize(
+    ("unresolved", "window_end", "cutoff"),
+    [
+        ("2026-11-01T01:45:00", "2026-11-01T01:00:00-04:00", "2026-11-01T01:15:00-05:00"),
+        ("2026-03-08T02:15:00", "2026-03-08T01:00:00-05:00", "2026-03-08T01:55:00-05:00"),
+    ],
+    ids=["fall-back", "spring-forward"],
+)
+async def test_unresolved_local_knowledge_clock_after_wall_cutoff_fails_closed(db, unresolved, window_end, cutoff):
+    end, known = datetime.fromisoformat(window_end), datetime.fromisoformat(cutoff)
+    start = end - 60 * MINUTE
+    binding = await _logs(
+        db,
+        _row(
+            start=start.replace(tzinfo=None),
+            end=(end - MINUTE).replace(tzinfo=None),
+            known=datetime.fromisoformat(unresolved),
+        ),
+        kind="datetime",
+    )
+    binding.late_minutes = 7
+    connector = ReadOnlyLogConnector(
+        await db.executor(), calendar=Calendar(zone="America/New_York"), watermark_utc=known
+    )
+    with pytest.raises(Refusal) as err:
+        await connector.probe(binding, subject="unit", window_start=start, window_end=end, known_at=known, row_budget=1)
+    assert err.value.code == "ambiguous_time"
+
+
+async def test_valid_future_local_revision_stays_out_of_the_visible_chain(db):
+    first = datetime(2026, 1, 9, 19)
+    last = first + 60 * MINUTE
+    later = last + 10 * MINUTE + TICK
+    binding = await _logs(
+        db,
+        _row(start=first, end=last, known=first),
+        _row(rev=2, cancelled=1, start=first, end=last, known=later),
+        kind="datetime",
+    )
+    connector = ReadOnlyLogConnector(
+        await db.executor(), calendar=Calendar(zone="America/New_York"), watermark_utc=DEADLINE
+    )
+    early = await connector.probe(binding, **REQUEST)
+    assert early.support_count == 1 and early.events[0].revision == "1"
+    assert early.coverage_proof.scanned_rows == 1 and not early.coverage_proof.truncated
+    corrected = await connector.probe(binding, **(REQUEST | {"known_at": DEADLINE + TICK}))
+    assert not corrected.events and corrected.coverage_proof.scanned_rows == 2
 
 
 async def test_executor_ceiling_and_protocol_budget_share_one_lookahead(db):

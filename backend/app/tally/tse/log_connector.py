@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timedelta
+from string import whitespace
 
 from sqlglot import exp as sql
 
@@ -28,10 +29,10 @@ from ..v2_contracts.phase4_investigation import (
     _span_minutes,
 )
 from . import database, reader
-from .calendar import business_day, instant, instant_key, locate
+from .calendar import business_day, instant, instant_key, locate, native_instant
 from .executor_v2 import PlanExecutor
 from .facts import effective
-from .projection import storage
+from .projection import fixed_width_text, storage
 from .pushdown import SQL, func
 
 
@@ -64,6 +65,17 @@ def _clock(value, calendar: Calendar):
     return value
 
 
+def _member(b: SQL, name: str, physical: str) -> sql.Expression:
+    """Remove CHAR padding before both binary ordering and projection."""
+    column = b.col(name)
+    if not fixed_width_text(physical):
+        return column
+    if b.dialect == "mysql":
+        # MySQL TRIM accepts only a single substring.
+        return func("REGEXP_REPLACE", column, b.bind(f"^[{whitespace}]+|[{whitespace}]+$"), b.bind(""))
+    return func("BTRIM" if b.dialect == "postgres" else "TRIM", column, b.bind(whitespace))
+
+
 async def _scan(
     executor: PlanExecutor, binding: LogSourceBinding, calendar: Calendar, known_at: datetime, row_budget: int
 ) -> tuple[list[Json], int, bool, str]:
@@ -85,11 +97,17 @@ async def _scan(
         types = await database.verify_table(batch, binding.table, set(columns))
         b = SQL(dialect)
         known = binding.known_at_column
+        local_clock = False
+        failures = []
         if dialect == "sqlite":
             driver = await engine._driver(batch.checked_connection(sid, dialect))
 
             def key(value):
-                return instant_key(_clock(value, calendar), calendar) if value is not None else None
+                try:
+                    return instant_key(_clock(value, calendar), calendar) if value is not None else None
+                except Refusal as exc:
+                    failures.append(exc)
+                    raise
 
             await driver.create_function("tg_log_known", 1, key, deterministic=True)
             visible = func("TG_LOG_KNOWN", b.col(known)) <= b.bind(key(known_at), "timestamp")
@@ -98,35 +116,52 @@ async def _scan(
         else:
             database.validate_knowledge_type(dialect, types[known])
             visible = b.visible(known, known_at, calendar, types[known])
+            local_clock = not native_instant(dialect, types[known]) and calendar.zone != "UTC"
 
-        # Binary identity order keeps chains contiguous even under insensitive
-        # source collations. No business predicate may hide a later correction.
+        # Prioritize missing clocks so even a short read sees them. Order
+        # visible chains by the same unpadded identity returned to Python.
         identity = binding.event_id_column
-        order = [b.text(b.col(identity))]
+        clocks = {known, binding.event_start_column, binding.event_end_column}
+        fields = {c: b.col(c) if c in clocks else _member(b, c, types[c]) for c in columns}
+        missing = b.col(known).is_(sql.Null())
+        order = [missing.desc(), b.text(fields[identity])]
         if binding.revision_column:
-            order.append(b.col(binding.revision_column))
-        query = (
-            sql.select(*(b.col(c) for c in columns))
-            .from_(b.table(binding.table))
-            .where(visible)
-            .order_by(*order, b.col(known))
-            .limit(b.bind(row_budget + 1))
-        )
+            order.append(fields[binding.revision_column])
+        query = sql.select(*fields.values()).from_(b.table(binding.table))
+        if local_clock:
+            # A later wall time may be ambiguous or nonexistent. Prioritize
+            # likely visible rows but validate the entire bounded read in UTC.
+            order.insert(1, visible.desc())
+        else:
+            query = query.where(sql.or_(missing, visible))
+        query = query.order_by(*order, b.col(known)).limit(b.bind(row_budget + 1))
         statement = b.statement(query, sid, [binding.binding_id])
-        dispatch = reader.V2Dispatch(snapshot.batches, min(1, executor.query_budget), meter=executor.meter)
+        dispatch = reader.V2Dispatch(
+            snapshot.batches, min(1, executor.query_budget), function_failures={sid: failures}, meter=executor.meter
+        )
         records = []
+        scanned = 0
+        known_index = columns.index(known)
         async with dispatch.stream(statement) as cursor:
             async for values in cursor:
-                if len(records) == row_budget:
+                clock = _clock(database._wire(values[known_index], types[known], dialect), calendar)
+                at = instant(clock, calendar)
+                if scanned == row_budget:
                     # The lookahead is metered by the reader, never used as
                     # evidence. Withhold a chain split by the budget boundary.
-                    next_id = database._wire(values[0], types[identity], dialect)
-                    while records and records[-1]["row"][identity] == next_id:
-                        records.pop()
+                    if at <= known_at:
+                        next_id = database._wire(values[0], types[identity], dialect)
+                        while records and records[-1]["row"][identity] == next_id:
+                            records.pop()
                     return records, row_budget, True, statement.statement_digest
                 snapshot.budget.take()
-                row = {c: database._wire(v, types[c], dialect) for c, v in zip(columns, values, strict=True)}
-                row[known] = _clock(row[known], calendar)
+                scanned += 1
+                if at > known_at:
+                    continue
+                row = {
+                    c: clock if c == known else database._wire(v, types[c], dialect)
+                    for c, v in zip(columns, values, strict=True)
+                }
                 records.append({"row": row, "query_id": statement.statement_digest, "index": len(records)})
     return records, len(records), False, statement.statement_digest
 
