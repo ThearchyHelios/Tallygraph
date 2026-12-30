@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import os
+import subprocess
+import sys
 from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -1000,7 +1005,8 @@ async def test_first_savepoint_on_fixture_engine(sessions, monkeypatch, case):
 @pytest.mark.parametrize("case", ("policy_first", *_SAVEPOINT_CASES))
 async def test_first_savepoint_on_wal_session_local(tmp_path, monkeypatch, case):
     monkeypatch.setenv("AGENTLAB_AUTH_MODE", "local")
-    assert sql_event.contains(base.engine.sync_engine, "savepoint", host._begin_before_savepoint)
+    assert sql_event.contains(Engine, "savepoint", host._begin_before_savepoint)
+    host._install_sqlite_savepoint_guard()  # Repeated installation must not double-count nested savepoints.
     # Use the application's session factory and WAL settings with a pool local to this test's event loop.
     wal = base.make_engine(f"sqlite+aiosqlite:///{tmp_path}/wal.db")
     monkeypatch.setitem(base.SessionLocal.kw, "bind", wal)
@@ -1011,6 +1017,117 @@ async def test_first_savepoint_on_wal_session_local(tmp_path, monkeypatch, case)
         await _check_first_savepoint(base.SessionLocal, case)
     finally:
         await wal.dispose()
+
+
+async def _probe_sqlite_import_order(case, journal, data_dir, receipt):
+    """Executed as source in a fresh interpreter, without importing this test module."""
+    from app.tally.host import access
+
+    original = IdempotentJobReceipt.model_validate_json(receipt)
+    scope = {"tenant_id": original.tenant_id, "space_id": original.space_id}
+    key = {**scope, "job_id": original.job_id}
+    request = {**scope, "actor_id": original.actor_id, "kind": original.kind,
+               "idempotency_key": original.idempotency_key, "request_digest": digest(["changed"])}
+    actor = Principal(username="actor", user_id="actor", role="user", verified=True, mode="local", via="session")
+    if case == "rebind":
+        from app.tally.host import platform_v5
+
+        old_engine = base.engine
+        await base.rebind_sqlite_data_dir(data_dir)
+        assert base.engine is not old_engine
+    if journal == "delete":
+        # Leave the fixture in rollback-journal mode on each new application connection.
+        sql_event.remove(base.engine.sync_engine, "connect", base._set_sqlite_pragma)
+    try:
+        with _refused("idempotency_conflict"):
+            async with base.SessionLocal.begin() as session:
+                conn = await session.connection()
+                assert (await conn.exec_driver_sql("PRAGMA journal_mode")).scalar_one() == journal
+                statements = _trace_savepoint(conn)
+                async with session.begin_nested():
+                    await access.validate_actor(session, actor)
+                    assert "SAVEPOINT" in statements
+                    if case == "cold":
+                        assert "app.tally.host.platform_v5" not in sys.modules
+                        from app.tally.host import platform_v5
+
+                    ledger = platform_v5.SqlTenantPlatformService(session)
+                    policy = await ledger.get_policy(**scope)
+                    assert policy and policy.revision == 1
+                    if case == "rebind":
+                        assert statements.index("BEGIN") < statements.index("SAVEPOINT")
+                        cancelled = await ledger.cancel_job(**key, reason="stop", now=original.created_at)
+                        assert cancelled.state == "cancelled"
+                    else:
+                        assert "BEGIN" not in statements
+                        assert await ledger.list_policies(**scope) == [policy]
+                        assert await ledger.get_job(**key) == original
+                        assert await ledger.list_jobs(**scope) == [original]
+                        audit = (await ledger.list_audit_events(**scope))[0]
+                        for write, kwargs in (
+                            (ledger.cancel_job, key | {"reason": "stop"}),
+                            (ledger.reserve_job, request),
+                            (ledger.upsert_policy, {"policy": policy}),
+                            (ledger.record_audit, {"event": audit}),
+                        ):
+                            with _refused("unsafe_nested_transaction"):
+                                await write(**kwargs)
+                        with _refused("unsafe_nested_transaction"):
+                            await platform_v5._sqlite_writer(session, True)
+                        async with session.begin_nested():
+                            with _refused("unsafe_nested_transaction"):
+                                await ledger.cancel_job(**key, reason="stop")
+                        assert not {"UPDATE", "INSERT", "DELETE"} & set(statements)
+                await ledger.reserve_job(**request)
+        async with base.SessionLocal() as session:
+            ledger = platform_v5.SqlTenantPlatformService(session)
+            job = await ledger.get_job(**key)
+            assert job == original and (job.state, job.queries_charged, job.model_calls_charged) == ("queued", 1, 2)
+            assert all(event.action != "cancel_job" for event in await ledger.list_audit_events(**scope))
+            assert (await ledger.start_job(**key, now=original.created_at)).state == "running"
+            await session.rollback()
+    finally:
+        await base.engine.dispose()
+
+
+@pytest.mark.parametrize(("case", "journal"), [("rebind", "wal"), ("cold", "wal"), ("cold", "delete")])
+async def test_sqlite_savepoint_import_order(tmp_path, case, journal):
+    # Seed outside the child so no service construction can install listeners on its engine.
+    data_dir = tmp_path / "seeded"
+    data_dir.mkdir()
+    url = f"sqlite+aiosqlite:///{data_dir}/agentlab.db"
+    seed = base.make_engine(url) if journal == "wal" else create_async_engine(url)
+    try:
+        async with seed.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all, tables=_TABLES, checkfirst=False)
+        async with async_sessionmaker(seed).begin() as session:
+            session.add(User(id="actor", username="actor", role="user"))
+            ledger = SqlTenantPlatformService(session)
+            await ledger.upsert_policy(_policy())
+            original = await ledger.reserve_job(**RESERVE, requested_model_calls=2)
+    finally:
+        await seed.dispose()
+
+    backend = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, AGENTLAB_DISABLE_DOTENV="1", AGENTLAB_AUTH_MODE="local", AGENTLAB_DATABASE_URL="",
+               AGENTLAB_DATA_DIR=str(tmp_path / "initial" if case == "rebind" else data_dir),
+               PYTHONPATH=os.pathsep.join([str(backend), str(backend.parent / "packages/harness/src")]))
+    script = """
+import asyncio, sys, pytest
+from contextlib import contextmanager
+from sqlalchemy import event as sql_event
+from app.api.deps import Principal
+from app.db import base
+from app.tally.contracts import Refusal, digest
+from app.tally.v2_contracts import IdempotentJobReceipt
+"""
+    script += "\n".join(inspect.getsource(fn) for fn in (_refused, _trace_savepoint, _probe_sqlite_import_order))
+    script += "\nasyncio.run(_probe_sqlite_import_order(*sys.argv[1:]))"
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script, case, journal, str(data_dir), original.model_dump_json()],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 async def test_rollback_discards_successful_reservation_against_committed_policy(service, sessions):

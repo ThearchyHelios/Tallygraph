@@ -20,7 +20,6 @@ from sqlalchemy.sql.expression import RollbackToSavepointClause
 
 from app.api.deps import Principal
 from app.cluster.mutex import advisory_key
-from app.db import base
 from app.db.base import new_id, utcnow
 from app.db.models_tally_v5 import TallyAuditEvent, TallyPlatformJob, TallyTenantPolicy
 
@@ -150,44 +149,59 @@ def _access_limits(
 
 
 def _clear_sqlite_savepoint_state(info: dict) -> None:
-    info.update(sqlite_deferred_outer=False, sqlite_dirty=False, sqlite_sp_depth=0)
+    info.update(sqlite_outer_guarded=False, sqlite_deferred_outer=False, sqlite_dirty=False, sqlite_sp_depth=0)
 
 
 def _reset_sqlite_transaction(conn: Connection) -> None:
-    if not conn.invalidated:
+    if conn.dialect.name == "sqlite" and not conn.invalidated:
         _clear_sqlite_savepoint_state(conn.info)
 
 
 def _reset_sqlite_connection(_driver, record, _reset_state) -> None:
-    _clear_sqlite_savepoint_state(record.info)
+    # Pool reset gets a DBAPI connection without a SQLAlchemy dialect.
+    if record is not None and "sqlite_outer_guarded" in record.info:
+        _clear_sqlite_savepoint_state(record.info)
 
 
 def _begin_before_savepoint(conn: Connection, _name: str | None) -> None:
+    if conn.dialect.name != "sqlite":
+        return
     # SQLite's legacy driver can issue a SAVEPOINT with no physical outer transaction.
     # Releasing such a savepoint would commit the caller's writes.
     info = conn.info
     if not conn.connection.driver_connection.in_transaction:
         conn.exec_driver_sql("BEGIN")
-        info.update(sqlite_deferred_outer=True, sqlite_dirty=False, sqlite_sp_depth=1)
+        info.update(sqlite_outer_guarded=True, sqlite_deferred_outer=True, sqlite_dirty=False, sqlite_sp_depth=1)
     elif info.get("sqlite_deferred_outer"):
         info["sqlite_sp_depth"] += 1
+    elif not conn.in_nested_transaction():
+        # A physical transaction predating the first savepoint protects its writes.
+        # A deeper savepoint cannot establish that an earlier, unseen one was safe.
+        info["sqlite_outer_guarded"] = True
 
 
 def _track_sqlite_writes(conn: Connection, _cursor, statement: str, *_args) -> None:
+    if conn.dialect.name != "sqlite":
+        return
     info = conn.info
-    if info.get("sqlite_dirty"):
+    if info.get("sqlite_dirty") and info.get("sqlite_outer_guarded"):
         return
     sql = statement.lstrip()[:24].upper()
+    if sql.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER")):
+        if not conn.in_nested_transaction():
+            info["sqlite_outer_guarded"] = True
+        info["sqlite_dirty"] = True
     # Treat unfamiliar statements inside our BEGIN conservatively too. A write can
     # start with a comment or a WITH clause.
-    if sql.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER")) or (
-        info.get("sqlite_deferred_outer")
-        and not sql.startswith(("SELECT", "SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT"))
+    elif info.get("sqlite_deferred_outer") and not sql.startswith(
+        ("SELECT", "SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT")
     ):
         info["sqlite_dirty"] = True
 
 
 def _release_sqlite_snapshot(conn: Connection, _cursor, statement: str, _params, context, _many) -> None:
+    if conn.dialect.name != "sqlite":
+        return
     info = conn.info
     if not info.get("sqlite_deferred_outer"):
         return
@@ -201,36 +215,43 @@ def _release_sqlite_snapshot(conn: Connection, _cursor, statement: str, _params,
     if info["sqlite_sp_depth"] == 0 and not info["sqlite_dirty"]:
         # Release only our empty BEGIN. A lingering reader can block a writer or keep
         # a stale WAL snapshot. Leave the caller's SQLAlchemy transaction in place.
-        info["sqlite_deferred_outer"] = False
+        _clear_sqlite_savepoint_state(info)
         conn.exec_driver_sql("ROLLBACK")
 
 
-def _install_sqlite_savepoint_guard(engine: Engine) -> None:
-    # Execution-option engines inherit listeners from their parent.
-    if engine.dialect.name != "sqlite" or _begin_before_savepoint in engine.dispatch.savepoint:
+def _install_sqlite_savepoint_guard() -> None:
+    # A data-directory rebind replaces the engine before a service can see its first savepoint.
+    if event.contains(Engine, "savepoint", _begin_before_savepoint):
         return
-    event.listen(engine, "savepoint", _begin_before_savepoint)
-    event.listen(engine, "before_cursor_execute", _track_sqlite_writes)
-    event.listen(engine, "after_cursor_execute", _release_sqlite_snapshot)
-    event.listen(engine, "commit", _reset_sqlite_transaction)
-    event.listen(engine, "rollback", _reset_sqlite_transaction)
-    event.listen(engine, "reset", _reset_sqlite_connection)
+    event.listen(Engine, "savepoint", _begin_before_savepoint)
+    event.listen(Engine, "before_cursor_execute", _track_sqlite_writes)
+    event.listen(Engine, "after_cursor_execute", _release_sqlite_snapshot)
+    event.listen(Engine, "commit", _reset_sqlite_transaction)
+    event.listen(Engine, "rollback", _reset_sqlite_transaction)
+    event.listen(Engine, "reset", _reset_sqlite_connection)
 
 
-_install_sqlite_savepoint_guard(base.engine.sync_engine)
+_install_sqlite_savepoint_guard()
 
 
 async def _ensure_sqlite_begin(session: AsyncSession) -> None:
-    """Start a physical transaction for a write after a read-only preview."""
-    if session.get_bind().dialect.name != "sqlite" or not session.in_transaction() or session.in_nested_transaction():
+    """Require a physical outer transaction before writing under a SQLite savepoint."""
+    if session.get_bind().dialect.name != "sqlite" or not session.in_transaction():
         return
     conn = await session.connection()
+    if session.in_nested_transaction():
+        # A savepoint opened before this module loaded cannot be retrofitted with a BEGIN.
+        require(conn.info.get("sqlite_outer_guarded"), "unsafe_nested_transaction",
+                "SQLite 嵌套保存点缺少受保护的外层物理事务，拒绝写入以避免释放保存点时提前提交。", status=409)
+        return
     raw = await conn.get_raw_connection()
     if not raw.driver_connection.in_transaction:
         await conn.exec_driver_sql("BEGIN")
 
 
 async def _sqlite_writer(session: AsyncSession, scope) -> None:
+    if session.in_nested_transaction():
+        await _ensure_sqlite_begin(session)
     # SQLite ignores FOR UPDATE. Acquire its writer slot before taking the process mutex:
     # a caller may already hold this slot because of a quota preview's audit insert.
     stmt = update(TallyTenantPolicy).where(scope).values(updated_at=TallyTenantPolicy.updated_at)
@@ -267,9 +288,7 @@ class SqlTenantPlatformService:
 
     def __init__(self, session: AsyncSession):
         self.session = session
-        bind = session.get_bind()
-        self._dialect = bind.dialect.name
-        _install_sqlite_savepoint_guard(bind.engine)
+        self._dialect = session.get_bind().dialect.name
 
     def _columns(self, table, value: _Sealed) -> Json:
         """Project the sealed fields duplicated in the SQL indexes and ledger columns."""
