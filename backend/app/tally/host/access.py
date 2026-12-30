@@ -64,7 +64,7 @@ class LogStatusLiteral:
     value: str
 
 
-_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|\W|_|$)|[A-Z]?[a-z]+|\d+|[^\W\d_a-zA-Z]+")
+_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|\d+|[^\W\d_a-zA-Z]+")
 
 
 def _canonical(value: str) -> str:
@@ -91,13 +91,12 @@ def _status_rules(statuses):
         exact.add(value)
         if _exact_only(value):
             continue
+        left = r"(?<![a-z0-9])" if value[0].isascii() and value[0].isalnum() else ""
+        right = r"(?![a-z0-9])" if value[-1].isascii() and value[-1].isalnum() else ""
+        patterns.append(re.compile(left + re.escape(value) + right))
         parts = re.findall(r"[a-z0-9]+", value)
         if len(parts) >= 2 and re.search(r"[_-]", value):
             patterns.append(re.compile(r"[_-]".join(re.escape(part) for part in parts)))
-        elif re.search(r"[^a-z0-9]", value):
-            left = r"(?<![a-z0-9])" if value[0].isascii() and value[0].isalnum() else ""
-            right = r"(?![a-z0-9])" if value[-1].isascii() and value[-1].isalnum() else ""
-            patterns.append(re.compile(left + re.escape(value) + right))
         # Only clean codes can be matched as words. A trailing dot in "Closed." is significant.
         if re.fullmatch(r"[a-z0-9_\-\s]+", value):
             words = _words(raw)

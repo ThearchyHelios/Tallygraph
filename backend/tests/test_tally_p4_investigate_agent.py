@@ -695,6 +695,7 @@ async def test_last_seed_repair_cannot_cross_wall_deadline(monkeypatch, expire_a
     "qa_RestrictedReversal928", "qaRestrictedReversal928", "status_OPEN", "review_Closed.",
     "traceAb123x", "traceABCDEFGHx", "复核_已撤回", "check_保留", "review_hidden_event",
     "hit_BCount", "hit_bcount", "reviewHit_B", "reviewhit_b", "reviewHitB", "hit-BCount", "openCheck", "isOpen",
+    "状态OPEN待确认", "OPEN订单", "status_OpEn", "状态OPENCount", "isOPEN订单",
     "casecobaltlinequarantine846", "qarestrictedreversal928", "reviewhiddenevent", "P", "1", "01", "2026",
 ])
 async def test_status_in_hypothesis_label_requires_public_repair(label):

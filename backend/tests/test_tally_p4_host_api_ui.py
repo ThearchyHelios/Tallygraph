@@ -37,7 +37,8 @@ ROOT = "v2/investigations/v4"
 START, END, KNOWN = "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "2026-01-02T02:00:00Z"
 TABLE = "private_log"
 EMBEDDED_STATUSES = ("hit_BCount", "hit_bcount", "reviewHit_B", "reviewhit_b", "reviewHitB",
-                     "hit-BCount", "openCheck", "isOpen")
+                     "hit-BCount", "openCheck", "isOpen", "状态OPEN待确认", "OPEN订单", "status_OpEn",
+                     "状态OPENCount", "isOPEN订单")
 
 
 def approved_graph(*args, **kwargs):
