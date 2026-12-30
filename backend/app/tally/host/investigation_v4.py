@@ -27,10 +27,9 @@ from ..tse.executor_v2 import PlanExecutor
 from ..tse.log_connector import ReadOnlyLogConnector
 from ..v2_contracts import (
     INVESTIGATION_EDITION_V4, BudgetConsumption, HypothesisInstance, InvestigationBudget,
-    InvestigationPlanV4, LogSourceBinding, MaterialUpdateRecord, seal_investigation_plan,
+    InvestigationPlanV4, LogSourceBinding, MaterialUpdateRecord,
 )
 from . import access, actions, agent, amendments, learning_turn, records, service
-from .investigate_agent import AutonomousInvestigationAgent, DualModelInvestigationClient
 from .investigate_prompts import AnomalySummary
 
 
@@ -278,10 +277,11 @@ async def _admit(s, p, q, hypotheses, private):
                     "unmatched_template", "不得省略模板前提。")
 
 
-def _model_steps(plan, receipts):
-    """W3 reserves the final step indices. Replace its transport receipts with
-    the replayable W1 meter at those same indices before sealing the record.
-    """
+def _model_steps(plan: InvestigationPlanV4, receipts: list[Json]):
+    """Reconstruct the ordered model steps from private receipts at seal and replay."""
+    require(len(receipts) == plan.consumed.model_calls_used
+            == sum(step.action_kind == "llm_propose" for step in plan.steps),
+            "model_receipt_mismatch", "模型回执与调用次数不一致。", status=409)
     pending = iter(receipts)
     return [
         build_model_step(step_index=step.step_index, round_number=step.round_number,
@@ -295,20 +295,13 @@ def _model_steps(plan, receipts):
 async def _autonomous(agent_runner, planner, connector, plan, bindings):
     result = await agent_runner.run_autonomous_loop(plan, bindings=bindings, connector=connector, planner=planner)
     receipts = agent_runner.agent_trace["model_call_receipts"]
-    steps = _model_steps(result, receipts)
-    # A transport stop (e.g. no more model calls) does not make a
-    # planner decision. Keep a resumable plan if deterministic work remains.
+    require(result.steps == _model_steps(result, receipts),
+            "model_receipt_mismatch", "模型回执不完整。", status=409)
     last = planner.last or plan
     require(result.probes == last.probes, "deadline", "超时回执不能成为机制结论。", status=409)
-    if last.stopping_reason:
-        result = result.model_copy(update={"stopping_reason": last.stopping_reason,
-                                           "stopping_explanation": last.stopping_explanation})
-    elif result.stopping_reason in ("budget_exhausted", "evidence_unavailable"):
-        c, b = result.consumed, result.budget
-        if (c.rounds_used < b.max_rounds and c.queries_used < b.max_queries and c.rows_read < b.max_rows
-                and c.wall_ms < b.max_wall_ms):
-            result = result.model_copy(update={"stopping_reason": None, "stopping_explanation": ""})
-    return seal_investigation_plan({**result.wire(), "steps": steps}), receipts
+    require(result.consumed.queries_used == len(result.probes),
+            "receipt_mismatch", "读取回执与日志探测不符。", status=409)
+    return result, receipts
 
 
 async def _rounds(planner, connector, plan, bindings, rounds, update=None, binding_id=None):
@@ -419,9 +412,7 @@ async def _replay(s, row, graph):
     require(plan.release_id == row.release_id and plan.investigation_id in graph
             and row.body["method_manifest"] == actions.method_manifest("investigation", row.body)
             and plan.consumed.queries_used == len(plan.probes)
-            and plan.consumed.rows_read == sum(pr.coverage_proof.scanned_rows for pr in plan.probes)
-            and len(stored["model_call_receipts"]) == plan.consumed.model_calls_used
-            == sum(step.action_kind == "llm_propose" for step in plan.steps),
+            and plan.consumed.rows_read == sum(pr.coverage_proof.scanned_rows for pr in plan.probes),
             "scope_mismatch", "调查发布、方法或用量不一致。", status=409)
     root = graph[plan.investigation_id].body["investigation"]
     original_cutoff = datetime.fromisoformat(root["known_at"])
@@ -476,6 +467,12 @@ async def _start(s, p, q, planner, connector, uid, private):
     runner = None
     hypotheses = q.hypotheses
     if q.consent:
+        # Loading offline routes must not initialize provider transports.
+        from .investigate_agent import (
+            AutonomousInvestigationAgent,
+            DualModelInvestigationClient,
+        )
+
         provider = await learning_turn.check_destination(s, q.consent)
         require(q.budget.max_model_calls > 0 and q.rounds >= q.budget.max_rounds,
                 "invalid_budget", "自主模式按完整调查预算执行，须授权模型调用。")
