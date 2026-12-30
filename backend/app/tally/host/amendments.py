@@ -21,7 +21,7 @@ from ..tae.mechanisms import MechanismTemplateRegistry
 from ..tsm.diff_v4 import preview_amendment_impact
 from ..tsm.graph import Scoped
 from ..v2_contracts import (
-    INVESTIGATION_EDITION_V4, InvestigationPlanV4, KnowledgeDiffChange, KnowledgeDiffPreview,
+    InvestigationPlanV4, KnowledgeDiffChange, KnowledgeDiffPreview,
     MechanismTemplate, ModelingAmendmentProposal, compute_knowledge_diff_digest,
 )
 from . import access, learn_eligibility, learn_signing, learning, learning_turn, records
@@ -320,15 +320,16 @@ async def submit_amendment(s, p, proposal_id: str, request: SubmitAmendment):
 
 
 async def _template_identifiers(s):
-    # Templates are workspace-wide. Include historical snapshot-only columns too.
-    private = set()
+    """Shared templates must be safe against every live investigation, even without a citation."""
+    private, origins = await records.investigation_vocabulary(s)
+    # Include historical snapshot-only columns too.
     for model in (DataSource, SourceSnapshot):
         for uid, schema in await s.execute(select(model.id, model.schema_cache)):
             private.add(uid)
             for name, meta in ((schema or {}).get("tables") or {}).items():
                 private.add(name)
                 private.update(c["name"] for c in meta.get("columns", []))
-    return private
+    return private, origins
 
 
 def _check_template(template, private):
@@ -338,22 +339,15 @@ def _check_template(template, private):
     ])
 
 
-async def _origin_identifiers(s, original):
-    require(original.body.get("edition") == INVESTIGATION_EDITION_V4, "wrong_origin", "请选择调查原件。")
-    plan = original.body["investigation"]
-    private = access.investigation_identifiers(plan, await records.materials(s, original))
-    private.update([original.id, original.release_id, plan["subject"]])
-    return private
-
-
 async def register_mechanism_template(s, p, template: MechanismTemplate):
     await access.validate_actor(s, p)
     access.manager(p)
-    private = await _template_identifiers(s)
-    if template.origin_investigation_id:
-        uid = template.origin_investigation_id
-        original = (await records.load(s, p, uid))[uid]
-        private.update(await _origin_identifiers(s, original))
+    uid = template.origin_investigation_id
+    if uid:
+        # Citing an origin still requires the builder's own access to the full record.
+        await records.load(s, p, uid)
+    private, origins = await _template_identifiers(s)
+    require(not uid or uid in origins, "wrong_origin", "请选择调查原件。")
     approved = MechanismTemplateRegistry().register(template.model_copy(update={
         "approved_by": access.identity(p), "approved_at": utcnow(),
     }))
@@ -370,19 +364,22 @@ async def register_mechanism_template(s, p, template: MechanismTemplate):
 
 async def _registry(s, p):
     await access.validate_actor(s, p)
-    private = await _template_identifiers(s)
-    origins = {}
+    private, origins = await _template_identifiers(s)
     registry = MechanismTemplateRegistry()
     for row in await s.scalars(select(TallyMechanismTemplate).execution_options(populate_existing=True)):
         template = MechanismTemplate.model_validate(row.body)
         require(template.template_id == row.template_id and row.actor_id == template.approved_by
                 and digest(row.body) == row.fingerprint, "template_mismatch", "模板校验失败。", status=409)
-        # Shared templates grant no access to the originating investigation.
-        # Only compare tokens against its verified host material.
-        uid = template.origin_investigation_id
-        if uid and uid not in origins:
-            origins[uid] = await _origin_identifiers(s, await records.original(s, uid))
-        _check_template(template, private | origins[uid] if uid else private)
+        # A citation can expire and a once-public label can collide with new
+        # evidence. In either case exclude just that template from list and match.
+        if template.origin_investigation_id and template.origin_investigation_id not in origins:
+            continue
+        try:
+            _check_template(template, private)
+        except Refusal as exc:
+            if exc.code != "private_label":
+                raise
+            continue
         registry.register(template)
     return registry
 

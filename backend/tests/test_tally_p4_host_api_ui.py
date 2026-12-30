@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from datetime import timedelta
 from unittest.mock import patch
 
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.data import engine, tally_readonly
 from app.db.base import new_id
@@ -15,7 +17,7 @@ from app.db.models_tally import (
     TallyMaterial, TallyRecord,
 )
 from app.tally.contracts import Refusal, digest
-from app.tally.host import access, agent, learn_completeness, learning, records, reports, service
+from app.tally.host import access, actions, agent, learn_completeness, learning, records, reports, service
 from app.tally.host.investigate_agent import DualModelInvestigationClient
 from app.tally.v2_contracts import INVESTIGATION_EDITION_V4, ExecutionRequestV2, KnowledgeDiffPreview
 from tests import test_tally_p2_host_bitemporal_ui as phase2
@@ -382,6 +384,81 @@ class InvestigationHost(phase2.PhaseTwoFixture):
         with self.assertRaises(Refusal):
             await self.post(ROOT, **self.request_v4())
 
+    async def test_unlinked_templates_screen_every_investigation_even_for_a_separate_reader(self):
+        from app.main import tally_refusal
+
+        path = "v2/mechanisms"
+        origin = await self.post(ROOT, **self.request_v4())
+        material = (await self.s.get(TallyMaterial, origin["id"])).content
+        event = next(iter(material["events"].values()))[0]
+        tokens = [event["event_id"], event["source_origin_id"], event["coordinate"][0],
+                  origin["investigation"]["subject"], "log_A", event["source_id"], TABLE, "private_event",
+                  self.release.row.id, origin["id"]]
+        template = dict(applicable_metric_kinds=["ratio"], preconditions=["时间一致"],
+                        discriminating_predictions=["出现对应事件"], failure_conditions=["观察到相反事件"])
+        author = User(username="template-builder", role="builder", kind="person")
+        user = User(username="template-reader", role="user", kind="person")
+        self.s.add_all([author, user])
+        await self.s.commit()
+        builder_app, builder = await self.api_client(await access.resolve_person(self.s, uid=author.id))
+        reader_app, reader = await self.api_client(await access.resolve_person(self.s, uid=user.id))
+        for app in (builder_app, reader_app):
+            app.add_exception_handler(Refusal, tally_refusal)
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("business DB opened")), \
+                patch.object(engine, "stream_tally_query", side_effect=AssertionError("business query")):
+            for client in (builder, reader):
+                assert (await client.get(f"{ROOT}/{origin['id']}")).status_code == 404
+            for i, token in enumerate(tokens):
+                with self.subTest(token=token):
+                    response = await builder.post(path, json=dict(template, template_id=f"unsafe{i}", name=token))
+                    assert response.status_code == 422 and response.json()["code"] == "private_label"
+            safe = dict(template, template_id="independent", name="配对检查")
+            assert (await builder.post(path, json=dict(safe, origin_investigation_id=origin["id"]))).status_code == 404
+            assert (await builder.post(path, json=safe)).status_code == 200
+            # Simulate unlinked templates approved before the workspace-wide screen.
+            with patch("app.tally.host.amendments._check_template"):
+                for i, token in enumerate(tokens[:5]):
+                    await self.post(path, **template, template_id=f"legacy{i}", name=token)
+            for params in ({}, dict(metric_kind="ratio", active_preconditions=template["preconditions"])):
+                items = (await reader.get(path, params=params)).raise_for_status().json()["templates"]
+                assert [item["template_id"] for item in items] == ["independent"]
+                assert all(token not in json.dumps(items) for token in tokens)
+
+    async def test_expired_template_origin_leaves_independent_matches_usable_after_maintenance(self):
+        path = "v2/mechanisms"
+        origin = await self.post(ROOT, **self.request_v4())
+        template = dict(preconditions=["时间一致"], discriminating_predictions=["出现对应事件"],
+                        failure_conditions=["观察到相反事件"])
+        await self.post(path, **template, template_id="linked", name="配对检查", applicable_metric_kinds=["ratio"],
+                        origin_investigation_id=origin["id"])
+        await self.post(path, **template, template_id="standalone", name="独立检查",
+                        applicable_metric_kinds=["count"])
+        assert len((await self.client.get(path)).raise_for_status().json()["templates"]) == 2
+        expiry = (await self.s.get(TallyRecord, origin["id"])).expires_at
+        with patch.object(records, "utcnow", return_value=expiry):
+            items = (await self.client.get(path)).raise_for_status().json()["templates"]
+            assert [item["template_id"] for item in items] == ["standalone"]
+        await self.s.commit()
+        sessions = async_sessionmaker(self.s.bind, expire_on_commit=False)
+        with patch.object(actions, "SessionLocal", sessions), patch.object(actions, "_last_cleanup", None):
+            await actions.maintenance(expiry + timedelta(seconds=1))
+        self.s = await self.enterAsyncContext(sessions())
+        _, self.client = await self.api_client(self.actor)
+        assert await self.s.get(TallyRecord, origin["id"]) is None
+        assert await self.s.get(TallyMaterial, origin["id"]) is None
+        params = dict(metric_kind="count", active_preconditions=template["preconditions"])
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("business DB opened")):
+            for query in ({}, params, dict(params, metric_kind="ratio")):
+                items = (await self.client.get(path, params=query)).raise_for_status().json()["templates"]
+                expected = [] if query.get("metric_kind") == "ratio" else ["standalone"]
+                assert [item["template_id"] for item in items] == expected
+        q = self.request_v4(**params)
+        q["hypotheses"][0].update(origin="mechanism_template", mechanism_template_id="standalone",
+                                  required_prerequisites=template["preconditions"])
+        investigation = await self.post(ROOT, **q)
+        assert investigation["investigation"]["hypotheses"][0]["mechanism_template_id"] == "standalone"
+        assert (await self.post(f"{ROOT}/{investigation['id']}/verify"))["verified"]
+
     async def test_transitive_label_and_source_admission(self):
         self.release = await phase3.PhaseThree.parent(self, [self.release])
         for name in ("private_amount", "testPrivateStaffLabel", "private_origin", self.source_id, "SELECT x FROM y"):
@@ -429,10 +506,12 @@ class InvestigationHost(phase2.PhaseTwoFixture):
             historical = await self.post(ROOT, **seed)
             await self.post("v2/mechanisms", **template, template_id="prior", name=event["event_id"])
         with patch.object(tally_readonly, "batch", side_effect=AssertionError("reader opened a business DB")):
-            for path in (f"{ROOT}/{historical['id']}", f"records/{historical['id']}", "v2/mechanisms"):
+            for path in (f"{ROOT}/{historical['id']}", f"records/{historical['id']}"):
                 with self.assertRaises(Refusal) as denied:
                     await self.client.get(path)
                 assert denied.exception.code == "private_label"
+            visible = (await self.client.get("v2/mechanisms")).raise_for_status().json()["templates"]
+            assert [item["template_id"] for item in visible] == ["clean"]
 
     async def test_definition_defect_origin_requires_hold_before_formal_reporting(self):
         original = await self.post(ROOT, **self.request_v4())

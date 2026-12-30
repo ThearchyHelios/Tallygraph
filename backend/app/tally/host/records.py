@@ -12,7 +12,7 @@ from app.db.models_tally import TallyAction, TallyDelivery, TallyDependencyEdge,
 from .. import editions
 from ..contracts import Json, digest, require
 from ..v2_contracts import INVESTIGATION_EDITION_V4
-from . import native
+from . import access, native
 from .access import authorize, current_sources, descriptor, identity, presented_descriptor, validate_actor
 
 
@@ -30,17 +30,21 @@ def statements_of(result):
 async def original(s: AsyncSession, uid: str) -> TallyRecord:
     row = await s.get(TallyRecord, uid)
     require(row, "record_unavailable", "原件不存在或无权访问。", status=404)
+    action = await s.get(TallyAction, row.action_id, populate_existing=True)
+    return _checked_original(row, action)
+
+
+def _checked_original(row: TallyRecord, action: TallyAction | None) -> TallyRecord:
     data = row.body
     require(digest(data) == row.fingerprint and data["id"] == row.id and data["action"] == row.action_id
             and data["release"] == row.release_id and data["kind"] == row.kind and data["parents"] == row.parents
             and data["actor_id"] == row.actor_id and data["run_id"] == row.run_id and row.purpose == data["purpose"]
             and data["expires_at"] == row.expires_at.isoformat(), "record_mismatch", "原件身份校验失败。", status=409)
-    action = await s.get(TallyAction, row.action_id, populate_existing=True)
     require(action and action.state == "committed" and data["attempt"] == action.attempt
             and action.actor_id == row.actor_id, "uncommitted", "原件尚未提交。", status=409)
     if action.kind == "investigation_v4" or data.get("edition") == INVESTIGATION_EDITION_V4:
         require(action.kind == "investigation_v4" and row.kind == "investigation"
-                and data.get("edition") == INVESTIGATION_EDITION_V4 and action.result_id == uid
+                and data.get("edition") == INVESTIGATION_EDITION_V4 and action.result_id == row.id
                 and action.release_id == row.release_id and action.consumed.get("record_fingerprint") == row.fingerprint,
                 "record_mismatch", "调查原件与提交回执不一致。", status=409)
     if (action.reserved.get("full_results") or "committed_result_digest" in data
@@ -55,9 +59,39 @@ async def original(s: AsyncSession, uid: str) -> TallyRecord:
 async def materials(s: AsyncSession, record: TallyRecord) -> Json:
     stored = await s.get(TallyMaterial, record.id)
     require(stored and stored.expires_at > utcnow(), "material_expired", "原始材料已到期或不可用。", status=410)
+    return _checked_content(record, stored)
+
+
+def _checked_content(record: TallyRecord, stored: TallyMaterial) -> Json:
     require(record.body.get("material_hash") == stored.content_hash == digest(stored.content),
             "evidence_corrupt", "原始材料校验失败。", status=409)
     return stored.content
+
+
+async def investigation_vocabulary(s: AsyncSession):
+    """Return private identifiers and live origin IDs, without exporting any raw evidence."""
+    private, origins = set(), set()
+    now = utcnow()
+    query = (select(TallyRecord, TallyAction, TallyMaterial)
+             .join(TallyMaterial, TallyMaterial.record_id == TallyRecord.id)
+             .outerjoin(TallyAction, TallyAction.id == TallyRecord.action_id)
+             .where(TallyRecord.kind == "investigation", TallyRecord.expires_at > now, TallyMaterial.expires_at > now)
+             .execution_options(populate_existing=True, yield_per=16))
+    rows = await s.stream(query)
+    try:
+        async for record, action, stored in rows:
+            if (record.body.get("edition") != INVESTIGATION_EDITION_V4
+                    and not (action and action.kind == "investigation_v4")):
+                continue
+            _checked_original(record, action)
+            material = _checked_content(record, stored)
+            plan = record.body["investigation"]
+            origins.add(record.id)
+            private.update((record.id, record.release_id, plan["investigation_id"], plan["subject"]))
+            private.update(access.investigation_identifiers(plan, material))
+    finally:
+        await rows.close()
+    return private, origins
 
 
 async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = False,
