@@ -12,7 +12,16 @@ import re
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal, Protocol, Self, runtime_checkable
 
-from pydantic import AwareDatetime, ConfigDict, Field, StrictBool, StrictInt, StringConstraints, model_validator
+from pydantic import (
+    AwareDatetime,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from ..contracts import Contract, Json, Key, Label, Member, digest
 
@@ -118,12 +127,19 @@ def _require_unique(items: list[Any], field_name: str) -> None:
 
 
 def _require_canonical_relpath(path: str, field_name: str) -> None:
-    """Reject non-canonical, dot-segment, empty-segment, backslash, or root-escaped paths."""
-    if not path or path != path.strip() or "\\" in path or path.startswith("/") or path.endswith("/"):
+    """Reject non-canonical, dot-segment, empty/whitespace-only, control-char, or root-escaped paths."""
+    if (
+        not path
+        or path != path.strip()
+        or "\\" in path
+        or path.startswith("/")
+        or path.endswith("/")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+    ):
         raise ValueError(f"{field_name} 必须为规范化的相对 POSIX 路径。")
     segments = path.split("/")
-    if any(seg in ("", ".", "..") for seg in segments):
-        raise ValueError(f"{field_name} 不允许包含空段、'.' 或 '..' 路径段。")
+    if any(seg in ("", ".", "..") or not seg.strip() for seg in segments):
+        raise ValueError(f"{field_name} 不允许包含空段、空白段、'.' 或 '..' 路径段。")
     if posixpath.normpath(path) != path or path == ".":
         raise ValueError(f"{field_name} 必须为规范化路径。")
 
@@ -554,6 +570,14 @@ class SemanticExchangeEnvelope(Contract):
     payload: Json
     losses: list[LossDisclosure] = Field(default_factory=list, max_length=64)
     envelope_digest: str
+
+    @field_validator("payload", mode="before")
+    @classmethod
+    def _validate_raw_payload(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            raise ValueError("payload 必须为 JSON 对象。")
+        _validate_json_value(value, "payload")
+        return value
 
     @model_validator(mode="after")
     def _validate(self) -> Self:

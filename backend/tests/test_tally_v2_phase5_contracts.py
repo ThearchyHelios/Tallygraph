@@ -413,6 +413,28 @@ def test_semantic_exchange_equivalence_and_loss_disclosure_invariants():
     reloaded = SemanticExchangeEnvelope.model_validate(ws_env.wire())
     assert reloaded.payload == {"metrics": 7, " metrics ": 41, "nested": {" k ": " v "}}
 
+    # Raw payload validation MUST reject NaN, inf, -inf, and nested non-string dict keys before serialization.
+    for bad_payload in (
+        {"limit": float("nan")},
+        {"limit": float("inf")},
+        {"limit": -float("inf")},
+        {"metrics": {1: 7, "1": 41}},
+    ):
+        with pytest.raises(ValidationError):
+            seal_exchange_envelope(
+                exchange_id="ex_bad",
+                format="dbt_metricflow_v1",
+                format_version="0.214.0",
+                direction="export",
+                tenant_id="tenant_a",
+                space_id="space_01",
+                source_definition_digest=SHA_A,
+                equivalence="full_equivalent",
+                executable_in_tse=True,
+                payload=bad_payload,
+                losses=[],
+            )
+
     scoped_loss = LossDisclosure(
         element_path="facts.sales.effective_window",
         feature="bitemporal_cutoff",
@@ -498,7 +520,13 @@ def test_frozen_core_manifest_and_blind_acceptance_receipt():
             core_roots=["backend/app/tally"],
             files=list(reversed(manifest_t0.files)),
         )
-    for bad_path in ("backend/app/tally/./contracts.py", "backend/app/tally//contracts.py", "backend/app/tally/"):
+    for bad_path in (
+        "backend/app/tally/./contracts.py",
+        "backend/app/tally//contracts.py",
+        "backend/app/tally/",
+        "backend/app/tally/ /contracts.py",
+        "backend/app/tally/\x00/contracts.py",
+    ):
         with pytest.raises(ValidationError):
             FrozenCoreFileHash(relative_path=bad_path, sha256=SHA_A, byte_size=10)
     with pytest.raises(ValidationError):
