@@ -102,6 +102,33 @@ test('binds both manifest seals to the receipt and escapes only the receipt path
   assert.throws(() => client.verifyBlindReceipt('..'))
 })
 
+test('actionKey falls back cleanly when crypto.randomUUID is unavailable in non-secure HTTP contexts', async t => {
+  const server = await createServer({
+    root: fileURLToPath(new URL('../../../', import.meta.url)),
+    server: { middlewareMode: true, watch: null, hmr: false },
+    optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const { actionKey } = await server.ssrLoadModule('/src/pages/tally/api.ts')
+  const origDesc = Object.getOwnPropertyDescriptor(globalThis, 'crypto')
+  t.after(() => {
+    if (origDesc) Object.defineProperty(globalThis, 'crypto', origDesc)
+  })
+  const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+  assert.match(actionKey(), uuidV4)
+  Object.defineProperty(globalThis, 'crypto', {
+    configurable: true,
+    value: { getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto) },
+  })
+  const lanKey1 = actionKey()
+  const lanKey2 = actionKey()
+  assert.match(lanKey1, uuidV4)
+  assert.match(lanKey2, uuidV4)
+  assert.notEqual(lanKey1, lanKey2)
+  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: undefined })
+  assert.match(actionKey(), /^tg-[a-z0-9]+-[a-z0-9]+-[a-z0-9]+$/)
+})
+
 test('deduplicates disclosures only within an identical feature, severity, reason and element', () => {
   const scoped = { element_path: 'alpha', feature: 'criterion', severity: 'scoped', reason: '范围有限', affected_operations: ['C01'] }
   const losses = [scoped, { ...scoped, affected_operations: ['C04', 'C01'] }, { ...scoped, severity: 'blocking' },
