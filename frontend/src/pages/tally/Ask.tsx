@@ -1,10 +1,11 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Link, useLocation } from 'react-router-dom'
-import { Search } from 'lucide-react'
+import { useLocation } from 'react-router-dom'
+import { ArrowRight, Clock3, MessageSquareText, Search } from 'lucide-react'
 import { useAuth, usePrincipal } from '../../store/auth'
 import { ApiError } from '../../api/http'
-import { actionKey, send, useJob, useRemote, type Data, type Plan, type Release, type Result } from './api'
+import { actionKey, send, short, useJob, useRemote, type Data, type Plan, type Release, type Result } from './api'
 import { ErrorLine, Field, Raw } from './common'
+import { LifecycleStepper, StatusPill } from './ui/primitives'
 import {
   account, available, contextKey, current, decisionBody, executionBody, executionFields, hasPath, readPreview, reviewedRequest,
   type Pending, type Planned, type Preview, type Question, type QuestionContext, type SegmentId,
@@ -25,11 +26,8 @@ export function SemanticQuestion(props: Input) {
   const actor = account(principal)
   const location = useLocation()
   const key = contextKey(actor, location.key, props)
-  return <section className="tg-panel tg-stack">
-    <div className="tg-line">
-      <h2>{props.previous ? '沿用这次问数的条件追问' : '用已发布的业务定义问数'}</h2>
-      {!props.previous && <Link to="/tally" className="tg-link tg-actions">直接填写查询条件</Link>}
-    </div>
+  return <section className="tg-panel tg-stack tg-ask">
+    <h2><MessageSquareText size={18} aria-hidden /> {props.previous ? '沿用这次问数的条件追问' : '用已发布的业务定义问数'}</h2>
     {actor ? <QuestionForm key={key} {...props} actor={actor} username={principal!.username!} /> :
       <p role="status" className="tg-warn">请先登录。问数和复核须由同一登录账号完成。</p>}
   </section>
@@ -45,7 +43,7 @@ function Value({ value }: { value: unknown }) {
 }
 
 function Meaning({ preview }: { preview: Preview }) {
-  return <div className="tg-stack">
+  return <div className="tg-stack tg-meaning">
     <h3>核对最终执行条件</h3>
     <div className="tg-note">
       {preview.summary.map((line, i) => <p key={i} style={literal}>{line}</p>)}
@@ -69,32 +67,36 @@ function Confirm({ pending, name, decide }: {
   const [whole, affirm] = useState(false)
   const { preview } = pending
   const all = preview.segments.every(s => ids.has(s.id))
-  return <fieldset className="tg-stack">
-    <legend>逐段核对用途 · {ids.size} / {preview.segments.length}</legend>
+  return <fieldset className="tg-stack tg-confirm">
+    <legend>逐段核对用途 <span role="status">
+      <StatusPill tone={all ? 'good' : 'accent'}>已核对 {ids.size} / {preview.segments.length} 段</StatusPill>
+    </span></legend>
     <div className="tg-note">
       <p style={literal}>{preview.text}</p>
       <p className="tg-meta">{name}（{preview.release_id}） · 第 {preview.version} 版 · {preview.learned ? '学习定义' : '手工定义'} ·
         日期依据 {preview.today}（{preview.zone}） · 待本人复核</p>
     </div>
-    {preview.segments.map((segment, i) => <div className="tg-path tg-tight" key={segment.id}>
-      <p><b>第 {i + 1} 段</b>　「<span style={literal}>{segment.quote}</span>」</p>
-      <dl className="tg-grid-list">
-        <dt>用途</dt><dd style={literal}>{segment.use}</dd>
-        <dt>含义</dt><dd><Value value={segment.meaning} /></dd>
-        <dt>作用位置</dt><dd><Value value={segment.destination} /></dd>
-      </dl>
-      <label className="tg-pick"><input type="checkbox" checked={ids.has(segment.id)} onChange={e => {
-        const next = new Set(ids)
-        if (e.target.checked) next.add(segment.id)
-        else next.delete(segment.id)
-        mark(next)
-        affirm(false)
-      }} />我已核对第 {i + 1} 段的用途与含义</label>
-    </div>)}
+    <ol className="tg-segments">
+      {preview.segments.map((segment, i) => <li className="tg-segment" key={segment.id}>
+        <h3 className="tg-line">第 {i + 1} 段 <mark style={literal}>{segment.quote}</mark></h3>
+        <dl>
+          <div><dt>用途</dt><dd style={literal}>{segment.use}</dd></div>
+          <div><dt>含义</dt><dd><Value value={segment.meaning} /></dd></div>
+          <div><dt>作用位置</dt><dd><Value value={segment.destination} /></dd></div>
+        </dl>
+        <label className="tg-pick"><input type="checkbox" checked={ids.has(segment.id)} onChange={e => {
+          const next = new Set(ids)
+          if (e.target.checked) next.add(segment.id)
+          else next.delete(segment.id)
+          mark(next)
+          affirm(false)
+        }} />我已核对第 {i + 1} 段的用途与含义</label>
+      </li>)}
+    </ol>
     <Meaning preview={preview} />
     <label className="tg-pick"><input type="checkbox" disabled={!all} checked={whole}
       onChange={e => affirm(e.target.checked)} />我已逐项核对完整执行条件，确认没有遗漏或误读我的限制。</label>
-    <div className="tg-line">
+    <div className="tg-action-bar">
       <button type="button" className="btn btn-primary" disabled={!all || !whole}
         onClick={() => decide('accept', ids, whole)}>确认并生成计划</button>
       <button type="button" className="btn" onClick={() => decide('reject', ids, whole)}>拒绝本次提议</button>
@@ -105,17 +107,26 @@ function Confirm({ pending, name, decide }: {
 function PlannedQuery({ reviewed, execute }: { reviewed: Planned; execute: () => void }) {
   const { preview, plan } = reviewed
   const partial = plan.status === 'partial'
-  return <div className="tg-stack">
-    <h3>本次复核后的查询计划</h3>
+  const executable = hasPath(plan)
+  return <div className="tg-stack tg-reviewed">
+    <div className="tg-line">
+      <h3>本次复核后的查询计划</h3>
+      <StatusPill tone={!executable ? 'danger' : partial ? 'caution' : 'good'}>
+        {!executable ? '路径受限' : partial ? '部分材料不足' : '可执行'}
+      </StatusPill>
+    </div>
     <div className="tg-note">{preview.summary.map((line, i) => <p key={i} style={literal}>{line}</p>)}</div>
     <Raw title="核对复核后的请求与来源计划" data={{ request: reviewed.request,
       selected: plan.selected, windows: plan.windows, needs: plan.needs, choices: plan.choices }} />
     {partial && <p className="tg-warn">部分材料不足。请核对来源计划，决定是否只取可用部分。</p>}
     {plan.choices.flatMap(c => c.checks?.filter((v: Data) => v.state === 'violated')
       .map((v: Data, i: number) => <p key={c.key + i} className="tg-warn">{v.message}</p>))}
-    {hasPath(plan) ?
-      <div><button type="button" className="btn btn-primary" onClick={execute}>
-        {partial ? '接受上述限制并取可用部分' : '按复核后的请求执行计算'}</button></div> :
+    {executable ? <div className="tg-action-bar">
+      <span className="tg-meta">计划 {short(plan.plan_id)} · 执行路径 {plan.selected}</span>
+      <button type="button" className="btn btn-primary" onClick={execute}>
+        {partial ? '接受上述限制并取可用部分' : '按复核后的请求执行计算'}<ArrowRight size={15} aria-hidden />
+      </button>
+    </div> :
       <p className="tg-warn">本次计划没有可执行的路径。</p>}
   </div>
 }
@@ -245,22 +256,30 @@ function QuestionForm({ releases, previous, initial = '', initialRelease = '', s
   })
 
   return <fieldset className="tg-stack" disabled={job.busy} aria-busy={job.busy}>
-    {previous ? <p>沿用记录 <code>{previous}</code> · {releases[0]?.name}，请复核继承的期间和限制。</p> :
-      <Field label="正式发布"><select className="field" value={selected}
+    <LifecycleStepper label="问数进度" steps={[
+      { id: 'question', label: '提问与模型授权', state: review ? 'done' : 'current' },
+      { id: 'review', label: '逐段语义核对', state: !review ? 'upcoming' : review.stage === 'pending' ? 'current' : 'done' },
+      { id: 'plan', label: '复核计划并执行', state: review?.stage === 'planned' ? 'current' : 'upcoming' },
+    ]} />
+    {previous && <p>沿用记录 <code>{previous}</code> · {releases[0]?.name}，请复核继承的期间和限制。</p>}
+    <Field label="业务问题"><textarea className="field" rows={3} value={text} maxLength={1000}
+      placeholder="写明要看的指标、时间范围和比较对象"
+      onChange={e => { reset(); edit(e.target.value) }} /></Field>
+    <div className="tg-ask-options">
+      {!previous && <Field label="正式发布"><select className="field" value={selected}
         onChange={e => { reset(); select(e.target.value) }}>
         <option value="">在授权目录中自动匹配</option>
         {choices.map(r => <option key={r.release_id} value={r.release_id}>
           {r.name} · {r.learned ? '学习定义' : '手工定义'} · v{r.version}</option>)}
       </select></Field>}
+      <Field label="允许使用的模型"><select className="field" value={provider}
+        onChange={e => { reset(); choose(e.target.value) }}>
+        <option value="">{providers.length ? '选择接入' : '请先在设置中启用真实模型'}</option>
+        {providers.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model} · {p.host}</option>)}
+      </select></Field>
+    </div>
     {(!choices.length || selected && !choices.some(r => r.release_id === selected)) &&
       <p className="tg-warn">当前定义不可用于问数，请刷新目录或重新选择。</p>}
-    <Field label="业务问题"><textarea className="field" rows={3} value={text} maxLength={1000}
-      onChange={e => { reset(); edit(e.target.value) }} /></Field>
-    <Field label="允许使用的模型"><select className="field" value={provider}
-      onChange={e => { reset(); choose(e.target.value) }}>
-      <option value="">{providers.length ? '选择接入' : '请先在设置中启用真实模型'}</option>
-      {providers.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model} · {p.host}</option>)}
-    </select></Field>
     <p className="tg-meta">当前账号　{username}　来源范围　{scope.length
       ? scope.map((id, i) => names?.[i] ? names[i] + '（' + id + '）' : id).join('、')
       : previous ? '沿用原记录，由服务端复核' : '当前授权目录'}</p>
@@ -269,10 +288,10 @@ function QuestionForm({ releases, previous, initial = '', initialRelease = '', s
       我有权将本次问题、授权目录{previous && '和追问所需的原记录条件'}交给 {model.host} 提出候选。由我本人复核。</label>}
     <ErrorLine message={models.error || job.error} />
     {notice && <p role="status" className="tg-warn" style={literal}>{notice}</p>}
-    {!review && <div><button className="btn" type="button" disabled={!canStart} onClick={start}>
+    {!review && <div><button className="btn btn-primary" type="button" disabled={!canStart} onClick={start}>
       <Search size={14} aria-hidden /> 核对问题和计算范围</button></div>}
     {review && <>
-      <p className="tg-meta">本次有效至 {new Date(review.expires).toLocaleString('zh-CN')}（本机时间）</p>
+      <p className="tg-meta"><Clock3 size={14} aria-hidden /> 本次有效至 {new Date(review.expires).toLocaleString('zh-CN')}（本机时间）</p>
       {review.stage === 'pending' ? <Confirm pending={review}
         name={choices.find(r => r.release_id === review.preview.release_id)!.name} decide={decide} /> :
         <PlannedQuery reviewed={review} execute={execute} />}

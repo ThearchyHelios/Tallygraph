@@ -1,17 +1,19 @@
 import { Probe } from './Probe'
 import { TemporalRecord, TrustBadge } from './Temporal'
 import { SemanticQuestion } from './Ask'
-import { Fragment, useState } from 'react'
+import { Fragment, useId, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { CheckCircle2, ChevronRight, FileCheck2, ListRestart, RotateCcw, ShieldCheck } from 'lucide-react'
+import { Bell, CheckCircle2, ChevronRight, FileCheck2, FileSearch, GitBranch, ListRestart, RotateCcw, ShieldCheck, Undo2 } from 'lucide-react'
 import { actionKey, change, fmt, metric, operations, refKinds, send, short, stamp, tiers, useJob,
   type Data, type Options, type Result } from './api'
+import { ClaimLimits } from './DiscoveryEvidence'
 import { Definition, ErrorLine, Field, PlanView, Raw, Table } from './common'
 import { Summary, StateTable, Views } from './Views'
 import { Inquiry, InvestigationResult, type Done } from './Inquiry'
 import { Correction, Issue, Report } from './Report'
 import { RegisterWatch } from './Watch'
 import { SaveWorkflow } from './Workflow'
+import { AuditDrawer, StatusPill } from './ui/primitives'
 
 function Followup({ result, onDone }: { result: Result; onDone: Done }) {
   const { release: r, analysis: a } = result
@@ -145,26 +147,165 @@ function Review({ checked, result }: { checked: Verification; result: Result }) 
   if (checked.id !== result.id || checked.verified !== true) {
     return <p role="alert" className="tg-note">未能确认这份原件的核验结果。</p>
   }
-  return <div role="status" className="tg-stack">
+  return <div role="status" className="tg-stack tg-verification">
     {result.analysis ? <>
-      <p>分项核验 · {checked.edition}　未重新查询业务源。</p>
-      <dl className="tg-grid-list">
-        {(Object.keys(levelLabels) as (keyof typeof levelLabels)[]).map(key => {
-          const level = checked.levels?.[key]
-          const status = level?.status
-          return <Fragment key={key}>
-            <dt>{levelLabels[key]}</dt>
-            <dd>{status && levelStatus[status] && level?.reason
-              ? <><strong className={status === 'verified' ? 'tg-positive' : status === 'not_applicable' ? '' : 'tg-warn'}>
-                {levelStatus[status]}</strong>　{level.reason}</>
-              : '未返回该项核验结果'}</dd>
-          </Fragment>
-        })}
-      </dl>
+      <div className="tg-line">
+        <StatusPill tone="good" icon={<CheckCircle2 size={14} aria-hidden />}>原件回放核验通过</StatusPill>
+        <span className="tg-meta">{checked.edition} · 未重新查询业务源</span>
+      </div>
+      <details className="tg-details"><summary>分项核验结果</summary>
+        <dl className="tg-grid-list">
+          {(Object.keys(levelLabels) as (keyof typeof levelLabels)[]).map(key => {
+            const level = checked.levels?.[key]
+            const status = level?.status
+            return <Fragment key={key}>
+              <dt>{levelLabels[key]}</dt>
+              <dd>{status && levelStatus[status] && level?.reason
+                ? <><strong className={status === 'verified' ? 'tg-positive' : status === 'not_applicable' ? '' : 'tg-warn'}>
+                  {levelStatus[status]}</strong>　{level.reason}</>
+                : '未返回该项核验结果'}</dd>
+            </Fragment>
+          })}
+        </dl>
+      </details>
     </> : <p className="tg-positive"><CheckCircle2 size={14} aria-hidden /> {reviewScope(checked.scope, result.kind)}
       {' '}{checked.edition}。未重新查询业务源。</p>}
     {!!checked.checks?.length && <p className="tg-meta">{checked.checks.map(k => reviewLabels[k] || k).join(' · ')}</p>}
   </div>
+}
+
+function AuditEvidence({ result }: { result: Result }) {
+  const r = result.release
+  return <AuditDrawer title="原件与审计证据" subtitle={r.name + ' · v' + r.version}>
+    <AuditContents result={result} />
+  </AuditDrawer>
+}
+
+function publicReceipt(receipt: Data) {
+  return {
+    execution_id: receipt.execution_id,
+    query_id: receipt.query_id,
+    query: receipt.query,
+    attempt: receipt.attempt,
+    node: receipt.node,
+    started: receipt.started,
+    ended: receipt.ended,
+    elapsed_ms: receipt.elapsed_ms,
+    row_count: receipt.row_count,
+    truncated: receipt.truncated,
+    snapshot: receipt.snapshot,
+    statement_hash: receipt.statement_hash,
+    compiled_hash: receipt.compiled_hash,
+    content: receipt.content,
+  }
+}
+
+function publicClaim(claim: Data) {
+  return { id: claim.id, kind: claim.kind, method: claim.method, status: claim.status, limit: claim.limit }
+}
+
+function publicViewSummary(views: Record<string, Data>) {
+  return Object.fromEntries(Object.entries(views).map(([op, view]) => [op, {
+    method: view?.method,
+    unit: view?.unit,
+    groups: view?.groups,
+    players: view?.players,
+    components: view?.components,
+    total: view?.total,
+    totals: view?.totals,
+    positive: view?.positive,
+    negative: view?.negative,
+    offset: view?.offset,
+    unassigned: view?.unassigned,
+    numeric_error: view?.numeric_error,
+    complete: view?.complete,
+    visited: view?.visited,
+    unsupported: view?.unsupported,
+    cutoff_ties: view?.cutoff_ties,
+  }]))
+}
+
+function AuditContents({ result }: { result: Result }) {
+  const r = result.release
+  const points = Object.values(result.observations)
+  return <>
+    <Definition release={r} />
+    <dl className="tg-grid-list">
+      <dt>分析记录</dt><dd><code>{result.id}</code></dd>
+      <dt>动作</dt><dd><code>{result.action_id}</code></dd>
+      <dt>内容校验</dt><dd><code>{result.fingerprint}</code></dd>
+      <dt>留存至</dt><dd>{stamp(result.expires_at)}</dd>
+      <dt>模型修订</dt><dd><code>{r.model_revision}</code></dd>
+      <dt>绑定修订</dt><dd><code>{r.binding_revision}</code></dd>
+      {result.replay?.fingerprint && <><dt>复核方法</dt><dd>{result.replay.edition} <code>{result.replay.fingerprint}</code></dd></>}
+    </dl>
+    {result.replay?.manifest && <Raw title="计算方法与依赖版本" data={result.replay.manifest} />}
+    {result.run_id && <Link className="tg-link" to={'/runs/' + result.run_id}>打开工作流运行</Link>}
+    {points.map(pt => <div className="tg-path" key={pt.id}>
+      <div className="tg-line"><b>{pt.window.start} · {pt.window.zone}</b>
+        <span className="tg-meta">{pt.receipts.length} 份查询回执</span>
+        <Link className="tg-link" to={'/tally/records/' + pt.id}>观测 {short(pt.id)} <ChevronRight size={13} aria-hidden /></Link>
+      </div>
+      <Raw title="执行坐标、期间覆盖与查询回执" data={{
+        coordinate: pt.coordinate,
+        coverage: pt.coverage,
+        fingerprint: pt.fingerprint,
+        receipts: pt.receipts.map(publicReceipt),
+      }} />
+    </div>)}
+    {result.analysis && <>
+      <Raw title="声明及其适用范围" data={result.analysis.claims.map(publicClaim)} />
+      <Raw title="核对方法、原始分量与引用" data={publicViewSummary(result.analysis.views)} />
+    </>}
+    {result.plan && <PlanView plan={result.plan} />}
+  </>
+}
+
+function NextSteps({ result, enabled, builder, onDone, onRefresh }: {
+  result: Result; enabled: boolean; builder: boolean; onDone: Done; onRefresh: () => void
+}) {
+  const id = useId()
+  const [active, setActive] = useState<string>()
+  const [visited, setVisited] = useState<string[]>([])
+  if (!result.owned) return null
+  const r = result.release, analysis = !!result.analysis
+  const raw = result.kind === 'observation'
+  const actions = [
+    { label: '沿用原观测', Icon: ListRestart, show: enabled && analysis, content: <Followup result={result} onDone={onDone} /> },
+    { label: '单点调查', Icon: FileSearch, show: enabled && (raw || analysis) && r.uses.includes('investigation')
+        && r.operations.includes('C09') && Object.keys(r.hypotheses ?? {}).length > 0,
+      content: <Inquiry result={result} onDone={onDone} /> },
+    { label: '出具报告', Icon: FileCheck2, show: enabled && !raw && !result.report && r.uses.includes('report'),
+      content: <Issue result={result} onDone={onDone} /> },
+    { label: '创建监控', Icon: Bell, show: enabled && analysis && r.uses.includes('monitor'),
+      content: <RegisterWatch result={result} /> },
+    { label: '保存工作流', Icon: GitBranch, show: builder && enabled && analysis && r.uses.includes('workflow'),
+      content: <SaveWorkflow result={result} /> },
+    { label: '更正或撤回', Icon: Undo2,
+      show: !result.notices.some(n => n.record_id === result.id && n.kind !== 'reviewed' && !n.details.operations?.length),
+      content: <Correction result={result} refresh={onRefresh} /> },
+  ].filter(action => action.show)
+  if (!actions.length) return null
+  return <section className="tg-next-steps">
+    <div className="tg-action-bar" role="group" aria-label="下一步">
+      <strong>下一步</strong>
+      {actions.map(({ label, Icon }, index) => <button key={label} type="button" className="tg-chip"
+        aria-expanded={active === label} aria-controls={id + index} onClick={() => {
+          if (!visited.includes(label)) setVisited([...visited, label])
+          setActive(active === label ? undefined : label)
+        }}>
+        <Icon size={14} aria-hidden />{label}
+      </button>)}
+    </div>
+    {actions.map(({ label, content }, index) => <div key={label} id={id + index} hidden={active !== label}
+      className="tg-action-tool" ref={container => {
+        // These tools load data on native toggle. Retain mounted forms so switching preserves drafts.
+        const panel = container?.querySelector('details')
+        if (panel && panel.open !== (active === label)) panel.open = active === label
+      }}>
+      {visited.includes(label) && content}
+    </div>)}
+  </section>
 }
 
 export function ResultView({ result, builder, onDone, onRefresh, askRefresh }: {
@@ -179,24 +320,31 @@ export function ResultView({ result, builder, onDone, onRefresh, askRefresh }: {
   const enabled = r.active && !r.paused && !result.notices.some(n => n.kind !== 'reviewed')
   const raw = result.kind === 'observation'
   return <div className="tg-stack">
-    <section className="tg-panel tg-stack">
-      <div className="tg-line">
-        <div><div className="tg-meta">{r.basis} · v{r.version} · {stamp(result.created_at)}</div>
-          <h2>{r.name}</h2></div>
-        {result.tier && <span className={'tg-pill ' + (result.tier === 'formal' ? 'good' : 'caution')}>
-          {result.tier === 'formal' ? '正式出具' : tiers[result.tier]}</span>}
+    <section className="tg-section-card tg-result-header" aria-label="结果概览">
+      <header className="tg-result-heading">
+        <div>
+          <div className="tg-meta">{r.basis} · v{r.version} · <time dateTime={result.created_at}>{stamp(result.created_at)}</time></div>
+          <div className="tg-line">
+            <h2>{r.name}</h2>
+            <TrustBadge label={result.trust_label ?? r.trust_label} />
+            {result.tier && <StatusPill tone={result.tier === 'formal' ? 'good' : 'caution'}>
+              {result.tier === 'formal' ? '正式出具' : tiers[result.tier]}
+            </StatusPill>}
+          </div>
+        </div>
         <div className="tg-actions">
           {result.analysis && <Link className="btn btn-xs btn-ghost" to={'/tally?from=' + result.id}><RotateCcw size={13} aria-hidden /> 修改条件</Link>}
-          <button type="button" className="btn btn-xs btn-ghost" disabled={verify.busy || result.replay?.available === false}
+          <AuditEvidence result={result} />
+          <button type="button" className="btn btn-xs btn-primary" disabled={verify.busy || result.replay?.available === false}
             onClick={() => void verify.run(async () => {
               setChecked(undefined)
               setChecked(await send<Verification>('/records/' + result.id + '/verify'))
             })}>
-            <ShieldCheck size={14} aria-hidden /> 核验原件
+            <ShieldCheck size={14} aria-hidden /> {verify.busy ? '核验中…' : '一键离线核验'}
           </button>
         </div>
-      </div>
-      {result.trust_label && <p className="tg-note"><TrustBadge label={result.trust_label} /> {result.trust_label}</p>}
+      </header>
+      {result.trust_label && !/^L[123]$/.test(result.trust_label) && <p className="tg-meta">{result.trust_label}</p>}
       {result.replay?.available === false && <p className="tg-note">当前环境缺少原版方法或依赖，仍可查看封存的原件。</p>}
       {result.excluded_corrections?.map(entry => <p className="tg-warn" key={entry.id}>
         <strong>已排除的历史更正</strong>　{entry.reason}　事件编号 <code>{entry.id}</code>
@@ -214,6 +362,7 @@ export function ResultView({ result, builder, onDone, onRefresh, askRefresh }: {
       {checked && !verify.error && <Review checked={checked} result={result} />}
       <ErrorLine message={verify.error} />
       {(result.analysis || raw) && <Summary result={result} />}
+      {result.analysis && <ClaimLimits analysis={result.analysis} />}
     </section>
     {result.analysis && <Views result={result} />}
     {raw && <section className="tg-panel"><StateTable point={points[0]} r={r} /></section>}
@@ -243,49 +392,15 @@ export function ResultView({ result, builder, onDone, onRefresh, askRefresh }: {
         {x.label}　{fmt(x.concentration)}　{ x.members } 个成员</p>)}
       {ep.axis_search.rejected.map((x: Data) => <p key={x.axis}>{x.label} · {x.reason}</p>)}
     </section>)}
+    <NextSteps result={result} enabled={enabled} builder={builder} onDone={onDone} onRefresh={onRefresh} />
     {r.learned && builder && (result.analysis?.views.C06 || result.analysis?.views.C05) &&
       <Probe key={`probe:${result.id}`} uid={result.id} enabled={enabled} />}
     {r.learned && result.analysis && <Revision key={`revision:${result.id}`} result={result} builder={builder} onDone={onDone} />}
     {result.analysis && enabled && r.uses.includes('explore') && !r.needs_types &&
       <SemanticQuestion key={JSON.stringify([result.id, result.fingerprint, askRefresh])}
         releases={[r]} previous={result.id} scope={result.request.source_ids} onDone={onDone} />}
-    {result.analysis && result.owned && enabled && <Followup result={result} onDone={onDone} />}
-    {(result.analysis || raw) && enabled && <Inquiry result={result} onDone={onDone} />}
-    {result.owned && enabled && !raw && !result.report && r.uses.includes('report') && <Issue result={result} onDone={onDone} />}
-    {result.owned && enabled && result.analysis && r.uses.includes('monitor') && <RegisterWatch result={result} />}
-    {builder && result.owned && enabled && result.analysis && r.uses.includes('workflow') && <SaveWorkflow result={result} />}
-    <details className="tg-panel tg-details">
-      <summary><FileCheck2 size={15} aria-hidden /> 口径、原件与执行证据</summary>
-      <div className="tg-stack">
-        <Definition release={r} />
-        <dl className="tg-grid-list">
-          <dt>分析记录</dt><dd><code>{result.id}</code></dd>
-          <dt>动作</dt><dd><code>{result.action_id}</code></dd>
-          <dt>内容校验</dt><dd><code>{result.fingerprint}</code></dd>
-          <dt>留存至</dt><dd>{stamp(result.expires_at)}</dd>
-          <dt>模型修订</dt><dd><code>{r.model_revision}</code></dd>
-          <dt>绑定修订</dt><dd><code>{r.binding_revision}</code></dd>
-          {result.replay?.fingerprint && <><dt>复核方法</dt><dd>{result.replay.edition} <code>{result.replay.fingerprint}</code></dd></>}
-        </dl>
-        {result.replay?.manifest && <Raw title="计算方法与依赖版本" data={result.replay.manifest} />}
-        {result.run_id && <Link className="tg-link" to={'/runs/' + result.run_id}>打开工作流运行</Link>}
-        {points.map(pt => <div className="tg-path" key={pt.id}>
-          <div className="tg-line"><b>{pt.window.start} · {pt.window.zone}</b>
-            <span className="tg-meta">{pt.receipts.length} 份查询回执</span>
-            <Link className="tg-link" to={'/tally/records/' + pt.id}>观测 {short(pt.id)} <ChevronRight size={13} aria-hidden /></Link>
-          </div>
-          <Raw title="执行坐标、期间覆盖与查询回执" data={{ coordinate: pt.coordinate, coverage: pt.coverage, fingerprint: pt.fingerprint, receipts: pt.receipts, sources: pt.sources }} />
-        </div>)}
-        {result.analysis && <Raw title="声明及其适用范围" data={result.analysis.claims} />}
-        {result.plan && <PlanView plan={result.plan} />}
-      </div>
-    </details>
-    {result.owned && !result.notices.some(n => n.record_id === result.id && n.kind !== 'reviewed' && !n.details.operations?.length)
-      && <Correction result={result} refresh={onRefresh} />}
   </div>
 }
-
-
 
 function Revision({ result, builder, onDone }: {result: Result; builder: boolean; onDone: Done}) {
   const navigate = useNavigate()

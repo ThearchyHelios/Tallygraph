@@ -30,8 +30,8 @@ export const RECORDS_SHOWN = 3
  * 断了、手点重试）用同一个键，服务端认得出是同一件事、不会多存一版；勾选或草稿变了才换一个。
  */
 export const newRequestId = () =>
-  typeof crypto !== 'undefined' && 'randomUUID' in crypto
-    ? crypto.randomUUID()
+  typeof globalThis.crypto?.randomUUID === 'function'
+    ? globalThis.crypto.randomUUID()
     : `patch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 
 /** span 是引用在段落原文里的 [start, end)：切成「前 / 引用 / 后」三段高亮 */

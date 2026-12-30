@@ -1,4 +1,10 @@
 /* The workbench uses the same theme, inputs and focus palette as the host. */
+@import './ui/tokens.css';
+@import './styles/charts.css';
+@import './styles/workbench.css';
+@import './styles/ops.css';
+@import './styles/governance.css';
+
 .tg-root {
   display: flex; flex-direction: column; height: 100%; min-width: 0; min-height: 0;
   color: var(--text); background: var(--bg); font-size: 0.8125rem; line-height: 1.55;
@@ -65,9 +71,9 @@
 .tg-toggles label:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
 .tg-root input[type=checkbox] { accent-color: var(--accent-solid); width: 14px; height: 14px; flex-shrink: 0; }
 .tg-root .tg-pill { border-radius: 99px; line-height: 1.4; padding: 3px 10px; color: var(--text-dim); }
-.tg-root .tg-positive, .tg-pill.good { color: var(--ok); }
-.tg-root .tg-negative, .tg-root .tg-error { color: var(--err); }
-.tg-root .tg-warn, .tg-pill.caution { color: var(--warn); }
+.tg-root .tg-positive, .tg-pill.good { color: var(--tg-ink-ok); }
+.tg-root .tg-negative, .tg-root .tg-error { color: var(--tg-ink-err); }
+.tg-root .tg-warn, .tg-pill.caution { color: var(--tg-ink-warn); }
 .tg-error { display: flex; align-items: center; gap: 8px; background: var(--bg-elev); padding: 12px; border-radius: 6px; overflow-wrap: anywhere; }
 .tg-filter { display: grid; grid-template-columns: 1fr .8fr 36px; gap: 5px; min-width: 0; }
 .tg-filter input { grid-column: 1 / -1; }
@@ -155,9 +161,9 @@
 .tg-v4-entry { border-top: 1px solid var(--border); padding-top: 14px; }
 .tg-v4-list .tg-link { font-family: ui-monospace, monospace; font-size: .75rem; }
 .tg-v4 .tg-pill.tg-v4-direction { border-color: currentColor; }
-.tg-v4 .tg-pill[data-direction=supported] { color: var(--ok); }
-.tg-v4 .tg-pill[data-direction=refuted] { color: var(--err); }
-.tg-v4 .tg-pill[data-direction=conflicted], .tg-v4-pause h3 { color: var(--warn); }
+.tg-v4 .tg-pill[data-direction=supported] { color: var(--tg-ink-ok); }
+.tg-v4 .tg-pill[data-direction=refuted] { color: var(--tg-ink-err); }
+.tg-v4 .tg-pill[data-direction=conflicted], .tg-v4-pause h3 { color: var(--tg-ink-warn); }
 .tg-v4-pause { border-inline-start: 3px solid var(--warn); }
 .tg-v4-coverage { display: grid; gap: 5px; }
 .tg-v4-timeline { list-style: none; margin: 0 0 0 6px; padding: 0; }

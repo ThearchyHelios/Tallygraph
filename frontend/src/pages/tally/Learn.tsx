@@ -1,14 +1,31 @@
-import { useEffect, useState } from 'react'
+import { createContext, useContext, useEffect, useId, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
+import { BookOpen, Bot, FileCheck2, Layers, RefreshCw, Server, ShieldCheck } from 'lucide-react'
 import { ApiError } from '../../api/http'
 import { actionKey, read, send, useJob, useRemote, type Data } from './api'
 import { ErrorLine, Field, Raw } from './common'
 import { BeginRecovery, Progress, RecentActions, Recovery } from './LearnProgress'
 import { LearnRegistration } from './LearnRegistration'
 import { ExecutionSummary } from './ExecutionSummary'
-import { historical, registrationView } from './LearnSelection'
+import { historical, registrationView, type Registration } from './LearnSelection'
 import { LearnTrial, Types } from './LearnTrial'
 import type { Sources } from './Sources'
+import { LifecycleStepper, SectionCard, StatusPill } from './ui/primitives'
+
+// Keep the parent journey in sync with the current study without moving any study data out of Learn.
+export const DefinitionReviewContext = createContext<((reviewing: boolean) => void) | null>(null)
+
+const studySteps = ['选源启动', 'AI 盲态学习与澄清', '审核包登记', '实库试算', '提交双步审批']
+
+function studyStep(item?: Data, registration?: Registration) {
+  if (!item) return 0
+  if (!registration || item.progress.status === 'interview') return 1
+  if (registration.re_review_required) return 2
+  if (item.progress.can_submit === true && item.trial?.feedback) return 4
+  if (registration.status === 'confirmed' || item.progress.status === 'trial') return 3
+  if (registration.actions.includes('register')) return 2
+  return item.progress.observation_allowed ? 3 : 1
+}
 
 const learningModes: Record<string, string> = {
   openai_tools_strict: '已声明 OpenAI 严格原生工具调用。每次调用均按严格参数结构核对。',
@@ -23,23 +40,30 @@ export function ModelChoice({ providers, value, change, learning = false }: {
   providers: Data[]; value: Data; change: (v: Data) => void; learning?: boolean
 }) {
   const selected = providers.find(p => p.id === value.provider && p.destination === value.destination)
-  return <div className="tg-stack">
-    <Field label="允许使用的模型"><select className="field" value={selected?.id || ''} onChange={e => {
-      const p = providers.find(p => p.id === e.target.value)
-      change({ provider: p?.id, destination: p?.destination, approved: false })
-    }}>
-      <option value="">{providers.length ? '选择接入' : '请先在设置中启用真实模型'}</option>
-      {providers.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model} · {p.host}</option>)}
-    </select></Field>
-    {learning && selected?.learning_output && <p className="tg-note">
+  const group = useId()
+  return <fieldset className="tg-stack tg-gov-models">
+    <legend>允许使用的模型</legend>
+    {providers.length ? <div className="tg-gov-grid">
+      {providers.map(p => <label key={p.id} className="tg-gov-provider">
+        <input type="radio" name={group} value={p.id} checked={selected === p}
+          onChange={() => change({ provider: p.id, destination: p.destination, approved: false })} />
+        <span><strong>{p.name}</strong><bdi>{p.model}</bdi><small><Server size={12} aria-hidden /> {p.host}</small></span>
+        <Bot size={17} aria-hidden />
+      </label>)}
+    </div> : <p role="status">请先在设置中启用真实模型</p>}
+    {learning && selected?.learning_output && <p className="tg-gov-banner"
+      data-tone={selected.learning_output.status === 'unsupported' ? 'caution' : 'accent'}>
       {selected.learning_output.status === 'unsupported' ? '输出协议与当前模型不匹配，请在模型接入设置中重新声明。' :
         learningModes[selected.learning_output.format] ?? '此接入未声明严格输出能力，结果须通过本地校验。'}
     </p>}
-    {selected && <label className="tg-pick"><input type="checkbox" checked={!!value.approved}
+    {selected && <div className="tg-gov-heading">
+      <label className="tg-pick"><input type="checkbox" checked={!!value.approved}
       onChange={e => change({ ...value, approved: e.target.checked })} />
       {learning ? '我有权并同意将本次材料、历次回答、问题、已有规则、所选表的目录及所选发布指标的业务信息交给 ' + selected.host :
-        '我有权将本次材料、问题、目录及必要的受限探查摘要交给 ' + selected.host + '，允许模型在只读范围内探查'}</label>}
-  </div>
+        '我有权将本次材料、问题、目录及必要的受限探查摘要交给 ' + selected.host + '，允许模型在只读范围内探查'}</label>
+      <button className="tg-link" type="button" onClick={() => change({ approved: false })}>清除选择</button>
+    </div>}
+  </fieldset>
 }
 
 export { scopeText } from './LearnExecution'
@@ -75,19 +99,19 @@ function nextAttempt(path: string, body: Data, actions: Data[], recovery: Return
 }
 
 function Explanation({ value, title, definition }: { value: Data; title: string; definition?: string }) {
-  return <>
-    <strong>{title} · 实际执行条件</strong>
-    {definition ? <p>{definition}</p> : <ExecutionSummary rule={value} />}
-    <p>候选引文　「{value.quote}」</p>
-  </>
+  return <article className="tg-gov-card tg-stack">
+    <div className="tg-line"><StatusPill tone="accent">{title}</StatusPill><strong>实际执行条件</strong></div>
+    {definition ? <p><bdi>{definition}</bdi></p> : <ExecutionSummary rule={value} />}
+    <blockquote className="tg-gov-quote"><small>候选引文</small><bdi>{value.quote}</bdi></blockquote>
+  </article>
 }
 
 function StudySources({ tables }: { tables: Record<string, Data> }) {
   return <details className="tg-details">
     <summary>核对授权资料表、来源与批次</summary>
-    <dl className="tg-grid-list">
-      {Object.entries(tables).map(([key, table]) => <div key={key} style={{ display: 'contents' }}>
-        <dt>{key}</dt>
+    <dl className="tg-gov-grid">
+      {Object.entries(tables).map(([key, table]) => <div key={key} className="tg-gov-card">
+        <dt><StatusPill>{key}</StatusPill></dt>
         <dd>{table.name} · {table.table}<br />来源 <code>{table.source_id}</code>
           <br />批次 <code>{table.snapshot_id || '未固定'}</code></dd>
       </div>)}
@@ -100,23 +124,24 @@ function Proposal({ item, confirmed }: { item: Data; confirmed: boolean }) {
   const registration = registrationView(item)
   const batch = item.control?.batch
   const name = (id: string) => item.tables[id].name + ' · ' + item.tables[id].table
-  return <section className="tg-stack">
+  return <SectionCard title={prop.name} icon={<BookOpen size={18} aria-hidden />}
+    badge={prop.unit && <StatusPill>{prop.unit}</StatusPill>}>
     <div>
-      <h2>{prop.name} · {prop.unit}</h2>
       {prop.fact ? <p>明细　{name(prop.fact.table)} · 按 {prop.fact.day} 归期（{item.zone}） · 身份 {prop.fact.keys.join('、')}</p>
         : <p>仅引用已发布指标 · 按依赖版本核对（{item.zone}）</p>}
       <p>核对依据　{batch ? batch.control_table + ' · 每日批次总数' : prop.roster ? name(prop.roster.table) + ' · ' + [prop.roster.day, ...prop.roster.keys].join('、') : prop.fact ? '尚缺' : '沿用各项已登记的核对依据'}</p>
       {item.published_metrics && <div className="tg-line">
         {Object.entries<Data>(item.published_metrics).map(([tag, m]) =>
-          <span className="tg-pick" key={tag}>{tag} · {m.name} · v{m.version} · {m.assurance_level}</span>)}
+          <StatusPill key={tag}>{tag} · {m.name} · v{m.version} · {m.assurance_level}</StatusPill>)}
       </div>}
     </div>
-    {prop.variants.map((v: Data, i: number) => <div className="tg-note" key={i}>
-      <Explanation value={v} definition={registration?.options.find(o => registration.confirmed_option
-        ? o.id === registration.confirmed_option : o.index === i)?.label} title={confirmed ? '登记执行稿' : '候选解释 ' + (i + 1)} />
-    </div>)}
-    {prop.unresolved.map((v: string, i: number) => <p className="tg-warn" key={i}>{v}</p>)}
-  </section>
+    <div className="tg-gov-grid">
+      {prop.variants.map((v: Data, i: number) =>
+        <Explanation key={i} value={v} definition={registration?.options.find(o => registration.confirmed_option
+          ? o.id === registration.confirmed_option : o.index === i)?.label} title={confirmed ? '登记执行稿' : '候选解释 ' + (i + 1)} />)}
+    </div>
+    {prop.unresolved.map((v: string, i: number) => <p className="tg-gov-banner" data-tone="caution" key={i}>{v}</p>)}
+  </SectionCard>
 }
 
 export function Learn({ sources, refresh, reload, review }: {
@@ -218,6 +243,13 @@ export function Learn({ sources, refresh, reload, review }: {
     }
   }
   const registration = item && registrationView(item)
+  const step = studyStep(item, registration)
+  const reviewing = step >= 2
+  const notifyReview = useContext(DefinitionReviewContext)
+  useEffect(() => {
+    notifyReview?.(reviewing)
+    return () => notifyReview?.(false)
+  }, [notifyReview, reviewing])
   const current = item && JSON.stringify([item.id, item.revision, registration?.issue_id,
     registration?.version, registration?.receipt?.head, registration?.receipt?.registration_id])
   const register = (body: Data) => run(async () => {
@@ -246,21 +278,29 @@ export function Learn({ sources, refresh, reload, review }: {
     }) : await request('/learning', begin)
     show(next)
   })
-  return <fieldset className="tg-stack" disabled={job.busy} aria-busy={job.busy}>
-    <div className="tg-line"><h2>从业务资料学习</h2>
-      <select className="field" aria-label="继续建模" value={item?.id || ''} onChange={e => restore(e.target.value)}>
-        <option value="">新建任务</option>
-        {item && !tasks.some(t => t.id === item.id) &&
-          <option value={item.id}>{item.proposal?.name || '待澄清'} · 第 {item.revision} 版</option>}
-        {tasks.map(t => <option key={t.id} value={t.id}>{t.name} · 第 {t.revision} 版</option>)}
-      </select>
-      {item && <button className="btn" onClick={() => restore(item.id)}>读取最新进度</button>}
-      <button className="btn" onClick={() => { setAcknowledged(''); checkActions(true); reload() }}>更新操作记录</button>
+  return <fieldset className="tg-stack tg-gov-study" disabled={job.busy} aria-busy={job.busy} aria-label="AI 业务学习">
+    <div className="tg-section-card tg-gov-study-head">
+      <div className="tg-line"><h2><Bot size={19} aria-hidden /> 从业务资料学习</h2>
+        <select className="field" aria-label="继续建模" value={item?.id || ''} onChange={e => restore(e.target.value)}>
+          <option value="">新建任务</option>
+          {item && !tasks.some(t => t.id === item.id) &&
+            <option value={item.id}>{item.proposal?.name || '待澄清'} · 第 {item.revision} 版</option>}
+          {tasks.map(t => <option key={t.id} value={t.id}>{t.name} · 第 {t.revision} 版</option>)}
+        </select>
+        {item && <button className="btn" onClick={() => restore(item.id)}>读取最新进度</button>}
+        <button className="btn" onClick={() => { setAcknowledged(''); checkActions(true); reload() }}>
+          <RefreshCw size={14} aria-hidden />更新操作记录
+        </button>
+      </div>
+      <LifecycleStepper label="AI 学习流程" steps={studySteps.map((label, i) => ({
+        id: label, label, state: item && historical(item) ? 'upcoming' : i === step ? 'current'
+          : i < step && (i !== 2 || registration?.status === 'confirmed') ? 'done' : 'upcoming',
+      }))} />
     </div>
     <ErrorLine message={index.error || catalog.error || job.error} />
     <RecentActions actions={actions} latest={item ? last : actions[0]} restore={restore} />
     {checking && !index.error && <p role="status">正在读取操作记录…</p>}
-    {active && <p className="tg-warn" role="status">操作 {active.action} 正在处理，请稍后更新操作记录。</p>}
+    {active && <p className="tg-gov-banner" data-tone="caution" role="status">操作 {active.action} 正在处理，请稍后更新操作记录。</p>}
     {!checking && !active && !!unsaved.length && <BeginRecovery actions={unsaved} selected={beginChoice}
       select={id => { setAcknowledged(''); pickBegin(id) }} />}
     {!item && catalog.data?.releases.some((r: Data) => r.learned) && <details className="tg-details">
@@ -271,50 +311,54 @@ export function Learn({ sources, refresh, reload, review }: {
         .map((r: Data) => <button className="btn" key={r.release_id}
           onClick={() => revise(r.release_id)}>修订 {r.name} · v{r.version}</button>)}</div>
     </details>}
-    {!item && <Field label="业务日期所属时区（IANA，需使用已归期的日期列）">
-      <input className="field" value={zone} onChange={e => { setAcknowledged(''); setMetrics([]); pickZone(e.target.value); changeConsent({ ...consent, approved: false }) }} /></Field>}
-    {!item && <label className="tg-pick"><input type="checkbox" checked={observedOnly}
-      onChange={e => { setObservedOnly(e.target.checked); changeConsent({ ...consent, approved: false }) }} />
-      只探索可见记录，保留所有未决项。本任务不能转为正式登记或送审。</label>}
-    {item?.observed_only && <p>本任务只探索可见记录。待证事项仍然有效，结果不能送审或发布。</p>}
-    {!item && published.length > 0 && <fieldset className="tg-toggles">
-      <legend>引用已发布指标（同一时区，可单独选择或与明细合用）</legend>
-      {published.map(r => <label key={r.release_id}>
-        <input type="checkbox" checked={available.includes(r.release_id)}
-          disabled={available.length >= 32 && !available.includes(r.release_id)}
+    {!item && <SectionCard title="选择学习来源" icon={<Layers size={17} aria-hidden />}
+      badge={<StatusPill tone={selected.length > 12 ? 'danger' : 'accent'}>已选 {selected.length} / 12 张表 · {available.length} 个指标</StatusPill>}>
+      <Field label="业务日期所属时区（IANA，需使用已归期的日期列）">
+        <input className="field" value={zone} onChange={e => { setAcknowledged(''); setMetrics([]); pickZone(e.target.value); changeConsent({ ...consent, approved: false }) }} /></Field>
+      <label className="tg-pick"><input type="checkbox" checked={observedOnly}
+        onChange={e => { setObservedOnly(e.target.checked); changeConsent({ ...consent, approved: false }) }} />
+        只探索可见记录，保留所有未决项。本任务不能转为正式登记或送审。</label>
+      {published.length > 0 && <fieldset className="tg-toggles">
+        <legend>引用已发布指标（同一时区，可单独选择或与明细合用）</legend>
+        {published.map(r => <label key={r.release_id}>
+          <input type="checkbox" checked={available.includes(r.release_id)}
+            disabled={available.length >= 32 && !available.includes(r.release_id)}
+            onChange={e => {
+              setMetrics(e.target.checked ? [...available, r.release_id] : available.filter(id => id !== r.release_id))
+              changeConsent({ ...consent, approved: false })
+            }} />
+          {r.name} · v{r.version} · {r.trust_label}
+        </label>)}
+      </fieldset>}
+      <fieldset className="tg-toggles"><legend>{observedOnly ? '选择本次探索的数据来源' : '选择明细和按日控制表或独立应报清单'}</legend>
+        {tables.map(t => <label key={t.id}><input type="checkbox" checked={picked.includes(t.id)}
           onChange={e => {
-            setMetrics(e.target.checked ? [...available, r.release_id] : available.filter(id => id !== r.release_id))
+            select(e.target.checked ? [...picked, t.id] : picked.filter(k => k !== t.id))
             changeConsent({ ...consent, approved: false })
           }} />
-        {r.name} · v{r.version} · {r.trust_label}
-      </label>)}
-    </fieldset>}
-    {!item && <fieldset className="tg-toggles"><legend>{observedOnly ? '选择本次探索的数据来源' : '选择明细和按日控制表或独立应报清单'}</legend>
-      {tables.map(t => <label key={t.id}><input type="checkbox" checked={picked.includes(t.id)}
-        onChange={e => {
-          select(e.target.checked ? [...picked, t.id] : picked.filter(k => k !== t.id))
-          changeConsent({ ...consent, approved: false })
-        }} />
-        {t.name} · {t.table}</label>)}
-      {!tables.length && !published.length && <span>请先在数据目录接入只读表，或选择有已发布指标的时区。</span>}
-    </fieldset>}
-    {stale && <p className="tg-warn">版本或来源已变更，请先读取最新进度，核对内容后再继续。</p>}
+          {t.name} · {t.table}</label>)}
+        {!tables.length && !published.length && <span>请先在数据目录接入只读表，或选择有已发布指标的时区。</span>}
+      </fieldset>
+    </SectionCard>}
+    {item?.observed_only && <p className="tg-gov-banner" data-tone="caution">本任务只探索可见记录。待证事项仍然有效，结果不能送审或发布。</p>}
+    {stale && <p className="tg-gov-banner" data-tone="caution" role="alert">版本或来源已变更，请先读取最新进度，核对内容后再继续。</p>}
     {item && !stale && <>
       <Progress item={item} />
       {uncertain && !checking && !active && <Recovery action={uncertain} checked={acknowledged === uncertain.action} setAcknowledged={setAcknowledged} />}
-      {item.base && <div className="tg-note">修订 {item.base.name}
+      {item.base && <div className="tg-gov-card tg-stack"><strong>修订 {item.base.name}</strong>
         <ExecutionSummary rule={item.base.rule} label={item.base.rule.meaning} />
         <Raw title="原批准规则及本地映射" data={item.base} /></div>}
-      {item.lead && <p className="tg-warn">调查待核问题，仅供追问　{item.lead}</p>}
-      <details className="tg-details"><summary>查阅原始材料与历次回答</summary>
-        <h3>原始材料</h3>
-        <p style={{ whiteSpace: 'pre-wrap' }}>{item.materials}</p>
-        {item.answers?.map((a: Data) => <div key={a.action}>
-          <h3>第 {a.revision} 版补充线索</h3>
-          {a.scope && <p>适用范围　{a.scope}</p>}
-          <p style={{ whiteSpace: 'pre-wrap' }}>{a.response}</p>
-          <p>这条补充不会改写原文或代替登记签认。</p>
-        </div>)}
+      {item.lead && <p className="tg-gov-banner" data-tone="caution">调查待核问题，仅供追问　{item.lead}</p>}
+      <details className="tg-details tg-gov-card"><summary>查阅原始材料与历次回答</summary>
+        <ol className="tg-gov-timeline">
+          <li><h3>原始材料</h3><p className="tg-gov-prose">{item.materials}</p></li>
+          {item.answers?.map((a: Data) => <li key={a.action}>
+            <h3>第 {a.revision} 版补充线索</h3>
+            {a.scope && <p>适用范围　{a.scope}</p>}
+            <p className="tg-gov-prose">{a.response}</p>
+            <small>这条补充不会改写原文或代替登记签认。</small>
+          </li>)}
+        </ol>
       </details>
       {item.based_on && <p className="tg-note">复用自第 {item.based_on.signed_revision} 版登记。请重新核对期间、清单及口径。原登记撤回后，此任务须重新核实依据。</p>}
       {item.progress?.reusable && registration?.receipt?.registration_id && <div className="tg-line">
@@ -334,13 +378,14 @@ export function Learn({ sources, refresh, reload, review }: {
       <Raw title="模型、工具调用与证据位置" data={{ audit: item.audit, probes: item.probes, locations: item.locations }} />
       {!historical(item) && <p>以下自由补充仅用于提出新候选。文字不能代替签认、撤回或恢复登记。提交新材料后须按新版本重新核对。</p>}
     </>}
-    {(!item || !historical(item)) && <>
+    {(!item || !historical(item)) && <SectionCard title={item ? '补充材料与授权' : '业务资料与模型授权'}
+      icon={<ShieldCheck size={18} aria-hidden />}>
       <Field label={item ? '补充新材料（单独提交给模型）' : '业务资料与希望建立的概念'}>
         <textarea className="field" maxLength={item ? 6000 : 24000} value={text} rows={6}
           onChange={e => { if (!item) setAcknowledged(''); edit(e.target.value) }} />
       </Field>
       {!stale && <ModelChoice providers={providers} value={consent} change={changeConsent} learning />}
-      {approved && <fieldset className="tg-stack" onChange={() => { if (!item) setAcknowledged('') }}>
+      {approved && <fieldset className="tg-stack tg-gov-card" onChange={() => { if (!item) setAcknowledged('') }}>
         <legend>另行授权本轮模型使用数据（可选）</legend>
         <label className="tg-pick"><input type="checkbox" checked={shareTrial} onChange={e => shareResults(e.target.checked)} />
           允许读取试算比较结论、失败类别与缺口数量，不含明细样件</label>
@@ -365,15 +410,16 @@ export function Learn({ sources, refresh, reload, review }: {
         {!item && text && text.trim().length < 5 && <p className="tg-warn">请至少填写 5 个字。</p>}
         {job.busy && <span role="status">正在处理本次请求…</span>}
       </div>
-    </>}
+    </SectionCard>}
   </fieldset>
 }
 
 export function Compiled({ program }: {program: Data}) {
   const { rule, evidence } = program
-  return <div className="tg-note"><strong>已编译的执行条件</strong>
+  return <div className="tg-gov-card tg-stack"><strong><FileCheck2 size={15} aria-hidden /> 已编译的执行条件</strong>
     <ExecutionSummary rule={rule} label={rule.meaning} />
-    <p>原文　{rule.quote}</p><p>送审说明　{evidence.basis}</p>
+    <blockquote className="tg-gov-quote"><small>原文</small><bdi>{rule.quote}</bdi></blockquote>
+    <p>送审说明　{evidence.basis}</p>
     <Types domains={program.domains} />
     {program.roster && <p>独立应报依据　{program.sources[program.roster.table].table} · 按 {program.roster.day} 与 {program.roster.keys.join('、')} 核对</p>}
     <Raw title="知识来源、逐项计入与试算依据" data={program} />
