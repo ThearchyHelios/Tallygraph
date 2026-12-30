@@ -1,4 +1,10 @@
 /* The workbench uses the same theme, inputs and focus palette as the host. */
+@import './ui/tokens.css';
+@import './styles/charts.css';
+@import './styles/workbench.css';
+@import './styles/ops.css';
+@import './styles/governance.css';
+
 .tg-root {
   display: flex; flex-direction: column; height: 100%; min-width: 0; min-height: 0;
   color: var(--text); background: var(--bg); font-size: 0.8125rem; line-height: 1.55;
