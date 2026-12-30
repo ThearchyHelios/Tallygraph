@@ -10,8 +10,13 @@ export const submitDraft = (path: string, body: unknown, key: string) =>
   request<Data>('/tally' + path, { method: 'POST', body: JSON.stringify(body), headers: { 'Idempotency-Key': key } })
 export const actionKey = () => crypto.randomUUID()
 // The SDK includes /api in its paths. The application transport adds it.
-export const investigations = createTallyClient(<T>(path: string, init?: RequestInit) =>
-  request<T>(path.replace(/^\/api\//, '/'), init))
+export const investigations = createTallyClient(<T>(path: string, init?: RequestInit) => {
+  const route = path.replace(/^\/api\//, '/')
+  // Signed exchange envelopes must survive inline verification byte-for-byte.
+  if (route === '/tally/v2/exchange/export' || route === '/tally/v2/exchange/import')
+    return request<T>(route, { ...init, preserveRawJson: true })
+  return request<T>(route, init)
+})
 export const investigationEdition = 'tae.investigation/4.0.0'
 
 // Use the same authenticated SDK transport for platform actions.

@@ -115,22 +115,35 @@ async def _scan_routes(s: AsyncSession, *targets: dict[str, str]) -> list[Cutove
 
     # SQLite can store invalid UTF-8 as TEXT. Defer decoding until inside the per-row guard.
     r = TallyCutoverRoute
-    body_type = LargeBinary if s.get_bind().dialect.name == "sqlite" else Text
-    query = select(
-        r.entry_id, r.tenant_id, r.space_id, r.object_id, r.purpose, r.writer_authority,
-        r.release_id, r.revision, r.actor_id, r.entry_digest, cast(r.body, body_type).label("raw_body"),
-    )
+    columns = (r.id, r.entry_id, r.tenant_id, r.space_id, r.object_id, r.purpose,
+               r.writer_authority, r.release_id, r.actor_id, r.entry_digest, r.revision)
+    sqlite = s.get_bind(mapper=r).dialect.name == "sqlite"
+    if sqlite:
+        columns = tuple(cast(col, LargeBinary).label(col.key) for col in columns)
+    query = select(*columns, cast(r.body, LargeBinary if sqlite else Text).label("raw_body"))
     entries = []
     for row in (await s.execute(query)).mappings():
         indexed = dict(row)
-        raw = indexed.pop("raw_body")
+        damaged = False
+        # Keep the remaining coordinates and the sealed copy usable for matching.
+        for key, value in indexed.items():
+            if isinstance(value, (bytes, bytearray, memoryview)):
+                try:
+                    decoded = bytes(value).decode("utf-8")
+                    indexed[key] = int(decoded) if key == "revision" else decoded
+                    if key == "revision" and str(indexed[key]) != decoded:
+                        raise ValueError
+                except (UnicodeDecodeError, ValueError, TypeError):
+                    indexed[key] = None
+                    damaged = True
+        indexed.pop("id")
         try:
-            if isinstance(raw, (bytes, bytearray, memoryview)):
-                raw = bytes(raw).decode("utf-8")
-            body = json.loads(raw)
-        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+            body = json.loads(indexed.pop("raw_body"))
+        except (ValueError, TypeError, RecursionError):
             body = None
         if matches(indexed) or (isinstance(body, dict) and matches(body)):
+            if damaged:
+                raise _corrupt()
             entries.append(_verified(indexed, body))
     return entries
 

@@ -96,6 +96,19 @@ test('shows scoped limits, routes, governance and merged operation losses withou
   expect(posts()).toEqual([])
 })
 
+test('renders screened loss paths and distinct public aliases without exposing model sources', async () => {
+  const physical = 'p_0b09055381_parcel_sla'
+  responses['exchange/records'] = { records: [{
+    ...record, payload: { source_payload: { models: [{ name: physical, tableReference: { table: physical } }] } },
+    losses: ['models[0]', 'losses[1]', 'DailyActivity'].map(element_path =>
+      ({ ...loss, element_path, feature: 'missing_primary', reason: '模型需要完整、可核实的主键。' })),
+  }] }
+  await mount()
+  expect(container.innerHTML).not.toContain(physical)
+  for (const label of ['models[0]', 'losses[1]', 'DailyActivity', 'blocking', 'missing_primary', '模型需要完整、可核实的主键。', 'C01'])
+    expect(container.textContent).toContain(label)
+})
+
 test.each([{ builder: true }, { admin: true }])('only the current tsm2 assignment can be rolled back by %j', async role => {
   const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
   await mount(role)

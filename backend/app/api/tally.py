@@ -1,6 +1,7 @@
 """TallyGraph. The HTTP transport does not calculate claims or select a service identity."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -912,6 +913,10 @@ async def import_semantic_exchange(body: ImportExchange, s: Session, p: Platform
     return await _save_exchange(s, p, body)
 
 
+def _exchange_mismatch() -> Refusal:
+    return Refusal("exchange_mismatch", "语义交换信封或摘要不一致。", status=409)
+
+
 def _verify_exchange(raw: Json, row: TallyExchangeRecord | None = None) -> SemanticExchangeEnvelope:
     try:
         envelope = SemanticExchangeEnvelope.model_validate(raw)
@@ -927,7 +932,7 @@ def _verify_exchange(raw: Json, row: TallyExchangeRecord | None = None) -> Seman
         _screen_exchange(envelope)
         return envelope
     except (Refusal, ValueError, TypeError, KeyError, OverflowError) as exc:
-        raise Refusal("exchange_mismatch", "语义交换信封或摘要不一致。", status=409) from exc
+        raise _exchange_mismatch() from exc
 
 
 @router.post("/v2/exchange/verify", tags=["TallyGraph 5.0"])
@@ -935,7 +940,8 @@ async def verify_semantic_exchange(body: Json, s: Session, p: PlatformActor) -> 
     if set(body) == {"exchange_id"}:
         require(isinstance(body["exchange_id"], str), "invalid_exchange", "请提供交换编号。")
         stmt = blind_acceptance.artifact_query(s, TallyExchangeRecord, None, None)
-        match = (await s.execute(stmt.where(TallyExchangeRecord.exchange_id == body["exchange_id"]))).one_or_none()
+        stmt = stmt.where(TallyExchangeRecord.exchange_id == body["exchange_id"])
+        match = (await blind_acceptance.read_artifacts(s, stmt, _exchange_mismatch())).one_or_none()
         require(match and match[0].exchange_id == body["exchange_id"]
                 and blind_acceptance.scope_allows(p, match[1], owner=match[0].actor_id),
                 "exchange_not_found", "找不到可访问的语义交换。", status=404)
@@ -947,17 +953,72 @@ async def verify_semantic_exchange(body: Json, s: Session, p: PlatformActor) -> 
             "envelope_digest": envelope.envelope_digest, "auto_published": envelope.auto_published}
 
 
+def _exchange_physical_names(payload: Json) -> set[str]:
+    """Imported traces and exports retain physical references even after a source is retired."""
+    source = (json.loads(payload["source_payload_json"]) if "source_payload_json" in payload
+              else payload.get("source_payload", payload))
+    if not isinstance(source, dict):
+        raise ValueError("Invalid exchange source")
+
+    def rows(value):
+        return (item for item in value if isinstance(item, dict)) if isinstance(value, list) else ()
+
+    references = []
+    for model in (*rows(source.get("models")), *rows(source.get("semantic_models"))):
+        references.extend((model.get("sourceId"), model.get("model")))
+        for field in ("tableReference", "node_relation"):
+            relation = model.get(field)
+            if isinstance(relation, dict):
+                references.extend(relation.values())
+        for field in ("columns", "entities", "dimensions", "measures"):
+            expr = "expression" if field == "columns" else "expr"
+            references.extend(col.get(expr, col.get("name")) for col in rows(model.get(field)))
+    names = {part for ref in references if isinstance(ref, str) for part in ref.split(".")}
+    companion = source.get("tsm")
+    if isinstance(companion, dict) and "definition" in companion:
+        names.update(access._physical_names(DefinitionGraph.model_validate(companion["definition"])))
+    return names
+
+
+def _exchange_preview(envelope: SemanticExchangeEnvelope, catalog: set[str]) -> Json:
+    record = envelope.model_dump(mode="json", exclude={"payload"})
+    if not envelope.losses:
+        return record
+    try:
+        private = catalog | _exchange_physical_names(envelope.payload)
+    except (ValueError, TypeError, KeyError):
+        # Unsupported definitions can still be sealed. Only show structural paths in that case.
+        private = None
+    for index, loss in enumerate(record["losses"]):
+        if private is not None:
+            try:
+                access.check_labels(private, [loss["element_path"]])
+                continue
+            except Refusal:
+                pass
+        loss["element_path"] = f"losses[{index}]"
+    return record
+
+
 @router.get("/v2/exchange/records", tags=["TallyGraph 5.0"])
 async def list_exchange_records(s: Session, p: PlatformActor, tenant_id: Key | None = None,
                                 space_id: Key | None = None) -> Json:
     if tenant_id is not None and space_id is not None:
         await blind_acceptance.require_scope(s, p, tenant_id, space_id)
     stmt = blind_acceptance.artifact_query(s, TallyExchangeRecord, tenant_id, space_id)
-    # Listing grants access to disclosures, never the underlying external model.
-    return {"records": [
-        _verify_exchange(row.body, row).model_dump(mode="json", exclude={"payload"})
-        for row, policy in await s.execute(stmt) if blind_acceptance.scope_allows(p, policy, owner=row.actor_id)
-    ]}
+    rows = await blind_acceptance.read_artifacts(s, stmt, _exchange_mismatch())
+    envelopes = [_verify_exchange(row.body, row) for row, policy in rows
+                 if blind_acceptance.scope_allows(p, policy, owner=row.actor_id)]
+    # A public alias can collide with a different source or a later catalog entry.
+    identifiers = set()
+    if any(envelope.losses for envelope in envelopes):
+        for source_id, schema in await s.execute(select(DataSource.id, DataSource.schema_cache)):
+            identifiers.add(source_id)
+            tables = (schema or {}).get("tables", {})
+            identifiers.update(tables)
+            for table in tables.values():
+                identifiers.update(column["name"] for column in table.get("columns", ()))
+    return {"records": [_exchange_preview(envelope, identifiers) for envelope in envelopes]}
 
 
 _P5_REPO_ROOT = Path(__file__).resolve().parents[3]

@@ -244,14 +244,26 @@ def gateway(*answers, model=DEEPSEEK, hint="none", content=False):
         payload = json.loads(request.content)
         raw = request.content.decode().casefold()
         assert not any(text in raw for text in (*PRIVATE, KEY, "authorization", "private_rule", "private_object"))
-        assert payload["model"] == model and payload["tool_choice"] == "required"
-        assert payload["parallel_tool_calls"] is False and len(payload["tools"]) == 1
+        assert payload["model"] == model
+        json_body = "tools" not in payload
+        if json_body:
+            assert local and requests and not {"parallel_tool_calls", "tool_choice", "response_format"} & payload.keys()
+            function = next(p["tools"][0]["function"] for p in reversed(requests) if "tools" in p)
+            instruction, schema = payload["messages"][0]["content"].rsplit("\nSchema: ", 1)
+            assert "[TOOL_REQUEST]" not in instruction and "tool_calls" not in instruction
+            assert json.loads(schema) == function["parameters"]
+        else:
+            assert payload["parallel_tool_calls"] is False and len(payload["tools"]) == 1
+            function = payload["tools"][0]["function"]
+            if payload["tool_choice"] != "required":
+                assert requests and payload["tool_choice"] == {
+                    "type": "function", "function": {"name": function["name"]},
+                }
         assert not {"thinking", "reasoning_effort", "chat_template_kwargs"} & payload.keys()
         if hint == "none":
             assert "enable_thinking" not in payload
         else:
             assert payload["enable_thinking"] is False
-        function = payload["tools"][0]["function"]
         assert function["strict"] is False and function["parameters"]["additionalProperties"] is False
         Draft202012Validator.check_schema(function["parameters"])
         requests.append(payload)
@@ -259,8 +271,8 @@ def gateway(*answers, model=DEEPSEEK, hint="none", content=False):
         if callable(answer):
             return await answer(request)
         arguments = answer if isinstance(answer, str) else json.dumps(answer)
-        message = dict(role="assistant", content=arguments if content else " \n ")
-        if not content:
+        message = dict(role="assistant", content=arguments if content or json_body else " \n ")
+        if not (content or json_body):
             message["tool_calls"] = [dict(
                 index=0, type="function", id="call_" + KEY,
                 function=dict(name=function["name"], arguments=arguments),
@@ -269,7 +281,7 @@ def gateway(*answers, model=DEEPSEEK, hint="none", content=False):
             message["reasoning_content"] = "Authorization: Bearer " + KEY + " raw_table secret_col"
         return httpx.Response(200, json={
             "model": model, "id": "chatcmpl-1", "object": "chat.completion",
-            "choices": [{"index": 0, "message": message, "finish_reason": "stop" if content else "tool_calls"}],
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop" if content or json_body else "tool_calls"}],
             "usage": {"prompt_tokens": 110, "completion_tokens": 45, "total_tokens": 155},
         })
 
@@ -648,6 +660,7 @@ async def test_qwen_framing_then_schema_repair_stays_inside_budget(limit, valid)
     assert all(r["http_status"] == 200 for r in receipts)
     assert all(r["messages"][1] == requests[0]["messages"][1] for r in requests)
     assert "Invalid call format" in requests[1]["messages"][0]["content"]
+    assert all("tools" not in r for r in requests[1:])
     if limit > 2:
         system = requests[2]["messages"][0]["content"]
         assert "hypotheses.0.predictions.0.target_role violates pattern" in system
@@ -656,11 +669,59 @@ async def test_qwen_framing_then_schema_repair_stays_inside_budget(limit, valid)
         assert token not in json.dumps([requests, receipts], ensure_ascii=False)
 
 
-@pytest.mark.parametrize("expire_at", ["validation", "admission"])
-async def test_last_seed_repair_cannot_cross_wall_deadline(monkeypatch, expire_at):
+async def dropped_tool_call(request):
+    message = dict(role="assistant", content="", tool_calls=[])
+    return httpx.Response(200, json=dict(model=QWEN, choices=[dict(message=message, finish_reason="stop")]))
+
+
+def bare_competitor():
     invalid = proposals()
-    invalid["hypotheses"][0]["predictions"][0]["target_role"] = "营业额"
-    agent, requests = gateway("not JSON", invalid, proposals(), model=QWEN)
+    invalid["hypotheses"][0]["predictions"][0]["discriminates_against"] = "H_B"
+    return invalid
+
+
+@pytest.mark.parametrize("limit", [2, 3, 6])
+async def test_qwen_dropped_tool_after_schema_repair(limit):
+    agent, requests = gateway(bare_competitor(), dropped_tool_call, proposals(), model=QWEN)
+    items = await seed(agent, InvestigationBudget(max_model_calls=limit))
+    receipts = agent.agent_trace["model_call_receipts"]
+    assert len(items) == (2 if limit >= 3 else 0)
+    assert [r["status"] for r in receipts] == ["schema_validation", "json_syntax", "ok"][:limit]
+    assert [r["http_status"] for r in receipts] == [200, 200, 200][:limit]
+    assert [r.get("tool_choice") for r in requests] == ["required", "required", None][:limit]
+    assert requests[0]["tools"] == requests[1]["tools"]
+    assert all('["hyp_b"]' in r["messages"][0]["content"] for r in requests)
+    if limit >= 3:
+        assert receipts[2]["channel"] == "content"
+
+
+async def test_named_choice_after_framing_error_on_native_gateway():
+    agent, requests = gateway("not JSON", proposals())
+    assert len(await seed(agent, InvestigationBudget(max_model_calls=2))) == 2
+    assert requests[1]["tool_choice"] == {"type": "function", "function": {"name": "propose_hypotheses"}}
+    assert requests[1]["tools"] == requests[0]["tools"]
+
+
+@pytest.mark.parametrize("problem", ["schema", "private", "duplicate"])
+async def test_qwen_body_repair_retains_schema_public_and_hypothesis_checks(problem):
+    bad = proposals()
+    if problem == "schema":
+        bad = bare_competitor()
+    elif problem == "private":
+        bad["hypotheses"][0]["label"] = bindings()["log_A"].table
+    else:
+        bad["hypotheses"][0]["predictions"][0]["prediction_id"] = "P_B"
+    agent, requests = gateway(bare_competitor(), dropped_tool_call, bad, model=QWEN)
+    assert await seed(agent, InvestigationBudget(max_model_calls=6)) == []
+    assert len(requests) == 3 and "tools" not in requests[-1]
+    assert agent.agent_trace["model_call_receipts"][-1]["status"] == "schema_validation"
+
+
+@pytest.mark.parametrize("expire_at", ["validation", "admission"])
+@pytest.mark.parametrize("schema_first", [False, True])
+async def test_last_seed_repair_cannot_cross_wall_deadline(monkeypatch, expire_at, schema_first):
+    errors = [bare_competitor(), dropped_tool_call]
+    agent, requests = gateway(*(errors if schema_first else reversed(errors)), proposals(), model=QWEN)
     request = agent.client.request
 
     async def timed_request(prompt, *, meter, validate, **kwargs):

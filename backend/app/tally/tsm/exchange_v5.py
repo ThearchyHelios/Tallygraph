@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Callable
 from typing import Any
 
@@ -893,6 +894,41 @@ class _Draft:
         return graph
 
 
+def _public_model_losses(payload: Json, losses: list[LossDisclosure], *, wren: bool) -> list[LossDisclosure]:
+    """Replace physical path components from either reader without changing the imported graph."""
+    collection = "models" if wren else "semantic_models"
+    models = payload.get(collection)
+    if not losses or not isinstance(models, list):
+        return losses
+
+    def folded(value: str) -> str:
+        return unicodedata.normalize("NFKC", value).casefold()
+
+    paths = {}
+    for index, model in enumerate(models):
+        if not isinstance(model, dict):
+            continue
+        relation = model.get("tableReference" if wren else "node_relation")
+        references = [model.get("sourceId" if wren else "model")]
+        if isinstance(relation, dict):
+            references.extend(relation.values())
+        for field in (("columns",) if wren else ("entities", "dimensions", "measures")):
+            columns = model.get(field)
+            if isinstance(columns, list):
+                references.extend(col.get("expression" if wren else "expr", col.get("name"))
+                                  for col in columns if isinstance(col, dict))
+        for reference in references:
+            if isinstance(reference, str):
+                for part in folded(reference).split("."):
+                    paths.setdefault(part, f"{collection}[{index}]")
+
+    public = []
+    for loss in losses:
+        path = ".".join(paths.get(folded(part), part) for part in loss.element_path.split("."))
+        public.append(loss if path == loss.element_path else loss.model_copy(update={"element_path": path[:256]}))
+    return public
+
+
 def _read_metricflow(payload: Json, space_id: str) -> DefinitionGraph:
     _obj(payload, "$", "format_version semantic_models metrics project_configuration meta description")
     draft = _Draft()
@@ -1192,6 +1228,10 @@ class _Adapter:
         self, payload: Json, *, exchange_id: str, tenant_id: str, space_id: str,
     ) -> SemanticExchangeEnvelope:
         ids = dict(exchange_id=exchange_id, tenant_id=tenant_id, space_id=space_id)
+        return self._import(payload, ids)
+
+    def _import(self, payload: Json, ids: Json, *, legacy_paths: bool = False) -> SemanticExchangeEnvelope:
+        space_id = ids["space_id"]
         depth = _check_json(payload)
         if not isinstance(payload, dict) or payload.get("format_version") != self.format_version:
             raise Refusal("unsupported_format_version", "缺少或不支持此交换格式版本。")
@@ -1226,6 +1266,8 @@ class _Adapter:
             losses = [exc.loss]
         except (ValueError, KeyError, TypeError, Refusal):
             losses = [_loss("$", "invalid_candidate", "外部声明未通过类型、引用或作用域校验。")]
+        if not legacy_paths and "tsm" not in payload:
+            losses = _public_model_losses(payload, losses, wren=wren)
         return _envelope(self, "import", ids, source_digest, result, losses)
 
     def verify_exchange_offline(self, envelope: SemanticExchangeEnvelope | Json) -> SemanticExchangeEnvelope:
@@ -1301,6 +1343,10 @@ def verify_exchange_offline(envelope: SemanticExchangeEnvelope | Json) -> Semant
             # Re-import binds both the source digest and the exact trace
             # encoding. Duplicate keys and noncanonical strings cannot replay.
             replay = adapter.import_definition(source, **ids)
+            if replay.envelope_digest != env.envelope_digest and isinstance(adapter, _Adapter):
+                # Old imports sealed the original path. Require exact whole-envelope
+                # reproduction of that format too, never trust a supplied loss path.
+                replay = adapter._import(source, ids, legacy_paths=True)
         elif isinstance(adapter, _Adapter) and "refused_digest" in env.payload["tsm"]:
             replay = adapter._opaque(ids, env.source_definition_digest)
         else:
