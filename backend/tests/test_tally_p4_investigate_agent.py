@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -118,7 +119,8 @@ class Connector:
             window_start=START, window_end=END, known_at=KNOWN, late_minutes=binding.late_minutes,
             watermark_utc=KNOWN if self.closed else None, obligation_proven=True, visibility_proven=True,
             closed_watermark_proven=self.closed, detection_capability_proven=True, absent_refutation_allowed=self.closed,
-            scanned_rows=min(row_budget, 3), matched_events=len(events), support_events=roles.count("support"),
+            scanned_rows=min(row_budget, max(3, len(events))), matched_events=len(events),
+            support_events=roles.count("support"),
             refute_events=roles.count("refute"), truncated=False, statement_digest=digest(["statement", key]),
         )
         proof = LogCoverageProof(**coverage, proof_digest=compute_log_coverage_digest(**coverage),
@@ -375,6 +377,40 @@ async def test_conflict_redirect_retains_both_directions_even_after_support():
     assert len(connector.calls) == 2
 
 
+async def test_supported_redirect_is_refused_before_another_query():
+    class SupportRedirectPlanner(Planner):
+        def advance(self, plan, **kwargs):
+            advanced = super().advance(plan, **kwargs)
+            if kwargs["probe_result"].binding_id != "log_A":
+                return advanced
+            prediction = advanced.hypotheses[0].predictions[0]
+            redirect = InvestigationRedirect(
+                redirect_id="support_redirect", at_round=1, from_hypothesis_id="H_A", to_hypothesis_id="H_B",
+                trigger_prediction_id="P_A", trigger_evidence_direction="supported",
+                trigger_evidence_refs=prediction.support_refs, reason="Switch on support.",
+                redirect_digest=digest(["support", prediction.prediction_id]),
+            )
+            # This is contract-valid evidence, but not permission for an autonomous pivot.
+            return seal_investigation_plan({
+                **advanced.wire(), "redirects": [redirect], "stopping_reason": None, "stopping_explanation": "",
+            })
+
+    agent, requests = gateway(SELECT_A, SELECT_B)
+    connector = Connector(first=("support",), closed=False)
+    with pytest.raises(Refusal) as exc:
+        await run(agent, initial(InvestigationBudget()), connector, planner=SupportRedirectPlanner())
+    assert exc.value.code == "investigation_invalid"
+    assert connector.calls == [("log_A", 50_000)] and len(requests) == 1
+
+
+async def test_explicit_refutation_can_redirect_without_closed_absence_coverage():
+    connector = Connector(first=("refute",), closed=False)
+    result = await run(AutonomousInvestigationAgent(), initial(InvestigationBudget()), connector)
+    redirect, = result.redirects
+    assert redirect.trigger_evidence_direction == "refuted" and redirect.trigger_evidence_refs
+    assert not redirect.trigger_coverage_proof_id and result.stopping_reason == "confirmed"
+
+
 @pytest.mark.parametrize("valid", [True, False])
 async def test_supported_defect_pauses_only_dependents_and_requests_cited_draft(valid):
     patch = {"counterexample_ref_id": "support_H_A" if valid else "invented",
@@ -450,6 +486,79 @@ async def test_deadline_cancels_inflight_work_and_charges_only_attempts(wait_on)
     )
     assert len(requests) == 1 and len(connector.calls) == int(wait_on == "probe")
     assert [s.action_kind for s in result.steps] == ["llm_propose"]
+
+
+async def test_deadline_includes_validation_and_sealing_of_precomputed_large_second_probe():
+    source = Connector()
+    source.roles["log_B"] = ("support",) * 2_000
+    large = await source.probe(bindings()["log_B"], subject="unit-1", window_start=START, window_end=END,
+                               known_at=KNOWN, row_budget=49_997)
+
+    class CachedConnector(Connector):
+        async def probe(self, binding, **kwargs):
+            if binding.binding_id == "log_B":
+                self.calls.append((binding.binding_id, kwargs["row_budget"]))
+                return large
+            return await super().probe(binding, **kwargs)
+
+    plan = initial(InvestigationBudget(max_wall_ms=1000), wall_ms=960)
+    connector = CachedConnector()
+    result = await run(AutonomousInvestigationAgent(), plan, connector)
+    assert connector.calls == [("log_A", 50_000), ("log_B", 49_997)]
+    assert result.stopping_reason == "budget_exhausted"
+    assert result.consumed == BudgetConsumption(rounds_used=2, queries_used=2, rows_read=2003, wall_ms=1000)
+    assert len(result.probes[-1].events) == 2_000
+
+
+@pytest.mark.parametrize("first", [("support",), ()])
+async def test_slow_synchronous_advance_cannot_confirm_or_start_a_new_round(first):
+    class DelayedPlanner(Planner):
+        def advance(self, plan, **kwargs):
+            time.sleep(0.160)
+            return super().advance(plan, **kwargs)
+
+    plan = initial(InvestigationBudget(max_wall_ms=1000), wall_ms=920)
+    connector = Connector(first=first)
+    result = await run(AutonomousInvestigationAgent(), plan, connector, planner=DelayedPlanner())
+    assert result.stopping_reason == "budget_exhausted"
+    assert result.consumed == BudgetConsumption(rounds_used=1, queries_used=1, rows_read=3, wall_ms=1000)
+    assert connector.calls == [("log_A", 50_000)]
+
+
+@pytest.mark.parametrize("prior,reason", [(0, "confirmed"), (920, "budget_exhausted")])
+async def test_final_seal_elapsed_time_is_charged_before_return(monkeypatch, prior, reason):
+    delayed = False
+
+    def seal(payload):
+        nonlocal delayed
+        result = seal_investigation_plan(payload)
+        if result.stopping_reason == "confirmed" and not delayed:
+            delayed = True
+            time.sleep(0.160)
+        return result
+
+    monkeypatch.setattr("app.tally.host.investigate_agent.seal_investigation_plan", seal)
+    plan = initial(InvestigationBudget(max_wall_ms=1000), wall_ms=prior)
+    result = await run(AutonomousInvestigationAgent(), plan, Connector(first=("support",)))
+    assert delayed and result.stopping_reason == reason
+    assert min(1000, prior + 160) <= result.consumed.wall_ms <= 1000
+
+
+async def test_expired_validation_keeps_read_without_starting_planner_advance():
+    class SlowVerification(Connector):
+        def verify_coverage(self, proof):
+            time.sleep(0.160)
+            return super().verify_coverage(proof)
+
+    class NoAdvance(Planner):
+        def advance(self, plan, **kwargs):
+            pytest.fail("An expired round must not start a planner advance")
+
+    plan = initial(InvestigationBudget(max_wall_ms=1000), wall_ms=920)
+    result = await run(AutonomousInvestigationAgent(), plan, SlowVerification(), planner=NoAdvance())
+    assert result.stopping_reason == "budget_exhausted" and result.consumed.wall_ms == 1000
+    assert result.steps[-1].probe_result_id == result.probes[-1].probe_id
+    assert result.hypotheses[0].status == "active" and not result.redirects
 
 
 async def test_model_budget_zero_and_no_fabricated_seed():
@@ -555,6 +664,39 @@ async def test_private_identifier_in_public_label_stops_before_http(label):
     agent, requests = gateway()
     assert await seed(agent, InvestigationBudget(), anomaly={**ANOMALY, "public_labels": [label]}) == []
     assert not requests and agent.agent_trace["proposal_status"] == "unsafe_context"
+
+
+@pytest.mark.parametrize("label", [
+    "RawEventLogCount", "perEventCodeKey", "PER_EVENTCODEKEY_TOTAL", "rawEVENTlogX", "raw_event_log_count",
+])
+async def test_embedded_alphanumeric_identifiers_block_dispatch(label):
+    authorized = bindings()
+    authorized["log_A"].table = "RawEventLog"
+    authorized["log_B"].event_id_column = "EventCodeKey"
+    agent, requests = gateway(proposals())
+    items = await agent.propose_initial_hypotheses(
+        anomaly={**ANOMALY, "public_labels": [label]}, release_id="rel",
+        bindings=authorized, budget=InvestigationBudget(),
+    )
+    assert not requests and not items
+    assert agent.agent_trace["proposal_status"] == "unsafe_context"
+
+
+async def test_safe_labels_and_public_binding_ids_survive_identifier_check():
+    authorized = bindings()
+    authorized["log_A"].table = "RawEventLog"
+    authorized["log_B"].event_id_column = "EventCodeKey"
+    labels = ["RawEventCount", "PublicEventCode"]
+    agent, requests = gateway(proposals())
+    items = await agent.propose_initial_hypotheses(
+        anomaly={**ANOMALY, "public_labels": labels}, release_id="rel",
+        bindings=authorized, budget=InvestigationBudget(),
+    )
+    assert len(items) == 2
+    context = json.loads(requests[0]["messages"][1]["content"])
+    assert context["anomaly"]["public_labels"] == labels
+    assert [b["binding_id"] for b in context["bindings"]] == ["log_A", "log_B"]
+    assert all(name not in json.dumps(requests).casefold() for name in ("raweventlog", "eventcodekey"))
 
 
 async def test_authorization_is_pinned_across_model_await():

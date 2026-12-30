@@ -35,13 +35,18 @@ from . import learn_output
 T = TypeVar("T")
 
 
+class _DeadlineElapsed(Exception):
+    """A synchronous part of a round consumed its remaining wall time."""
+
+
 class _Meter:
     """One absolute deadline, including repair attempts and any prior consumption."""
 
-    def __init__(self, budget: InvestigationBudget, used: BudgetConsumption):
+    def __init__(self, budget: InvestigationBudget, used: BudgetConsumption, *, started: float | None = None):
         self.budget = InvestigationBudget.model_validate(budget.wire())
         self.loop = asyncio.get_running_loop()
-        self.deadline = self.loop.time() + (budget.max_wall_ms - used.wall_ms) / 1000
+        start = self.loop.time() if started is None else started
+        self.deadline = start + (budget.max_wall_ms - used.wall_ms) / 1000
         self.initial_calls = used.model_calls_used
         self.receipts: list[Json] = []
 
@@ -56,6 +61,10 @@ class _Meter:
     @property
     def calls_left(self) -> int:
         return self.budget.max_model_calls - self.initial_calls - len(self.receipts)
+
+    def check_deadline(self) -> None:
+        if not self.remaining:
+            raise _DeadlineElapsed
 
 
 class DualModelInvestigationClient:
@@ -237,6 +246,21 @@ def _seal(plan: InvestigationPlanV4, **updates) -> InvestigationPlanV4:
     return seal_investigation_plan({**plan.wire(), **updates})
 
 
+def _charge_final_seal(plan: InvestigationPlanV4, meter: _Meter) -> InvestigationPlanV4:
+    """Include the completed seal in terminal usage. The caller checks the deadline again after re-sealing."""
+    elapsed = meter.wall_ms
+    if plan.consumed.wall_ms < elapsed < meter.budget.max_wall_ms:
+        return _seal(plan, consumed=plan.consumed.model_copy(update={"wall_ms": elapsed}))
+    return plan
+
+
+def _check_redirects(plan: InvestigationPlanV4) -> None:
+    # The contract verifies the actual refutation/coverage or both sides of a
+    # conflict. It also permits supported triggers for non-autonomous callers.
+    require(all(r.trigger_evidence_direction in ("refuted", "conflicted") for r in plan.redirects),
+            "investigation_invalid", "自主调查仅可因反证或证据冲突改向。")
+
+
 def _stop(
     plan: InvestigationPlanV4, meter: _Meter, calls: list[Json], reason: StoppingReason, explanation: str, *,
     targets: list[Key] | None = None, attempted_query: bool = False,
@@ -250,8 +274,40 @@ def _stop(
         rounds_used=rounds, model_calls_used=used.model_calls_used + len(calls),
         queries_used=used.queries_used + int(attempted_query), rows_read=used.rows_read, wall_ms=meter.wall_ms,
     )
-    return _seal(plan, steps=plan.steps + steps, consumed=consumed,
-                 stopping_reason=reason, stopping_explanation=explanation)
+    stopped = _seal(plan, steps=plan.steps + steps, consumed=consumed,
+                    stopping_reason=reason, stopping_explanation=explanation)
+    stopped = _charge_final_seal(stopped, meter)
+    if not meter.remaining and (reason != "budget_exhausted" or consumed.wall_ms < meter.budget.max_wall_ms):
+        return _seal(stopped, consumed=consumed.model_copy(update={"wall_ms": meter.budget.max_wall_ms}),
+                     stopping_reason="budget_exhausted", stopping_explanation="调查已达时间上限。")
+    return stopped
+
+
+def _expired_probe(
+    plan: InvestigationPlanV4, meter: _Meter, calls: list[Json], target: EvidencePrediction, result: LogProbeResult,
+    amendment_calls: list[Json],
+) -> InvestigationPlanV4:
+    """Keep the verified read and its cost, without adopting a decision completed after the deadline."""
+    used = plan.consumed
+    number = used.rounds_used + 1
+    targets = [target.hypothesis_id]
+    steps = plan.steps + _llm_steps(plan, calls, targets, executed=True, round_number=number)
+    fields = dict(
+        step_index=len(steps), round_number=number, action_kind="log_probe", target_hypothesis_ids=targets,
+        discriminating_prediction_ids=[target.prediction_id], executed=True, probe_result_id=result.probe_id,
+        outcome_summary="已取得日志回执，调查时限内未能完成判定。",
+    )
+    steps.append(InvestigationStep(**fields, step_digest=digest([fields, result.receipt_digest])))
+    if amendment_calls:
+        steps.extend(_llm_steps(plan.model_copy(update={"steps": steps}), amendment_calls, targets,
+                                executed=True, round_number=number))
+    consumed = BudgetConsumption(
+        rounds_used=number, model_calls_used=meter.initial_calls + len(meter.receipts), queries_used=used.queries_used + 1,
+        rows_read=used.rows_read + result.coverage_proof.scanned_rows, wall_ms=meter.budget.max_wall_ms,
+    )
+    return _seal(plan, steps=steps, probes=plan.probes + [result], consumed=consumed,
+                 plan_revision=plan.plan_revision + 1, parent_plan_revision=plan.plan_revision,
+                 stopping_reason="budget_exhausted", stopping_explanation="调查已达时间上限。")
 
 
 def _advance(
@@ -264,12 +320,17 @@ def _advance(
     number = used.rounds_used + 1
     pending = _llm_steps(plan, calls, targets, executed=False, round_number=number)
     prepared = _seal(plan, steps=plan.steps + pending) if pending else plan
+    meter.check_deadline()
     advanced = planner.advance(prepared, probe_result=result)
+    meter.check_deadline()
     advanced = InvestigationPlanV4.model_validate(advanced.wire())
+    meter.check_deadline()
+    _check_redirects(advanced)
     require(advanced.budget == plan.budget and advanced.investigation_id == plan.investigation_id
             and advanced.release_id == plan.release_id and advanced.subject == plan.subject
             and advanced.window_start == plan.window_start and advanced.window_end == plan.window_end
             and advanced.known_at == plan.known_at and advanced.probes == plan.probes + [result]
+            and advanced.redirects[:len(plan.redirects)] == plan.redirects
             and advanced.steps[:len(prepared.steps)] == prepared.steps
             and advanced.consumed.rounds_used == number,
             "investigation_invalid", "调查推进未按授权范围追加本轮日志回执。")
@@ -354,9 +415,9 @@ class AutonomousInvestigationAgent:
         self._seed = summary, release_id
         return items or []
 
-    def _start(self, plan: InvestigationPlanV4) -> _Meter:
+    def _start(self, plan: InvestigationPlanV4, started: float) -> _Meter:
         if self._meter is None:
-            self._meter = _Meter(plan.budget, plan.consumed)
+            self._meter = _Meter(plan.budget, plan.consumed, started=started)
         else:
             require(self._seed is not None, "investigation_invalid", "本调查已运行。")
             summary, release_id = self._seed
@@ -431,8 +492,11 @@ class AutonomousInvestigationAgent:
         self, initial_plan: InvestigationPlanV4, *, bindings: dict[Key, LogSourceBinding],
         connector: LogEvidenceConnector, planner: InvestigationPlanner,
     ) -> InvestigationPlanV4:
+        started = asyncio.get_running_loop().time()
         plan = InvestigationPlanV4.model_validate(initial_plan.wire())
-        meter = self._start(plan)
+        meter = self._start(plan, started)
+        if plan.stopping_reason is None:
+            _check_redirects(plan)
         bindings = _authorized_bindings(bindings)
         budget = meter.budget
         first_call = 0
@@ -446,6 +510,8 @@ class AutonomousInvestigationAgent:
                 return _stop(plan, meter, meter.receipts[first_call:], "budget_exhausted", "调查预算不足以继续。")
             step = planner.select_next_action(plan)
             menu = _menu(plan, step, bindings)
+            if not meter.remaining:
+                return _stop(plan, meter, meter.receipts[first_call:], "budget_exhausted", "调查已达时间上限。")
             if not menu:
                 return _stop(plan, meter, meter.receipts[first_call:], "evidence_unavailable", "无可执行的授权预测。")
             target = await self._choose(plan, bindings, menu, meter)
@@ -469,16 +535,25 @@ class AutonomousInvestigationAgent:
                              targets=targets, attempted_query=True)
 
             result = _validate_probe(result, plan, binding, row_budget, connector)
-            previous = plan
-            plan = _advance(plan, planner, result, meter, calls, targets)
-            if not result.events and not result.coverage_proof.absent_refutation_allowed:
-                active = next(h for h in plan.hypotheses if h.hypothesis_id == target.hypothesis_id)
-                prediction = next(p for p in active.predictions if p.prediction_id == target.prediction_id)
-                require(active.status == "active" and prediction.direction == "unobserved"
-                        and plan.redirects == previous.redirects,
-                        "investigation_invalid", "缺少闭环覆盖，不得因空结果证伪或改向。")
-                return _seal(plan, stopping_reason="evidence_unavailable",
-                             stopping_explanation="覆盖条件未闭合，未见事件不能证伪或确认预测。")
-            if plan.stopping_reason == "definition_amendment_required":
-                return await self._amend(plan, bindings, meter)
+            try:
+                # asyncio.timeout_at cannot interrupt validation, planning or sealing.
+                meter.check_deadline()
+                advanced = _advance(plan, planner, result, meter, calls, targets)
+                meter.check_deadline()
+                if not result.events and not result.coverage_proof.absent_refutation_allowed:
+                    active = next(h for h in advanced.hypotheses if h.hypothesis_id == target.hypothesis_id)
+                    prediction = next(p for p in active.predictions if p.prediction_id == target.prediction_id)
+                    require(active.status == "active" and prediction.direction == "unobserved"
+                            and advanced.redirects == plan.redirects,
+                            "investigation_invalid", "缺少闭环覆盖，不得因空结果证伪或改向。")
+                    advanced = _seal(advanced, stopping_reason="evidence_unavailable",
+                                     stopping_explanation="覆盖条件未闭合，未见事件不能证伪或确认预测。")
+                if advanced.stopping_reason == "definition_amendment_required":
+                    advanced = await self._amend(advanced, bindings, meter)
+                if advanced.stopping_reason is not None:
+                    advanced = _charge_final_seal(advanced, meter)
+                meter.check_deadline()
+            except _DeadlineElapsed:
+                return _expired_probe(plan, meter, calls, target, result, meter.receipts[first_call:])
+            plan = advanced
         return plan

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from unicodedata import normalize
 
@@ -52,14 +51,12 @@ def check_public(value: Json, bindings: dict[Key, LogSourceBinding]) -> None:
         for part in (getattr(binding, field) or "").split(".")
         if part
     }
-    # Match compound names even when surrounded by other text. For simple
-    # words (especially "id") avoid rejecting unrelated words that contain them.
-    if names:
-        pattern = re.compile("|".join(
-            re.escape(name) if not name.isalnum() else rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])"
-            for name in names
-        ))
-        if any(pattern.search(text) for text in _strings(value)):
+    # A label can join an identifier to other words or switch between camel
+    # and snake case. Inspect only values, keeping schema field names out.
+    compact_names = {name.replace("_", "") for name in names} - {""}
+    for text in _strings(value):
+        compact = text.replace("_", "")
+        if any(name in text for name in names) or any(name in compact for name in compact_names):
             raise ValueError("Private identifier")
 
 
