@@ -412,6 +412,25 @@ async def test_unscoped_chat_finds_nondefault_attribution_writer_before_q1(sessi
     assert (audit.tenant_id, audit.space_id, audit.body["refusal_code"]) == ("TenantA", "workspace", code)
 
 
+@pytest.mark.parametrize("other_tenants", [(), ("TenantB", "TenantC")])
+async def test_unscoped_chat_rejects_altered_writer_column_before_q1(session, other_tenants):
+    metric = SimpleNamespace(key=SCOPE["object_id"], dimensions=[])
+    for tenant in (*other_tenants, "TenantA"):
+        await cutover.set_cutover_route(session, ADMIN, entry(
+            tenant_id=tenant, purpose="attribution", enabled_surfaces=["chat_attribution"]).wire())
+    # Leave the sealed body and digest intact, even with other valid writers in the registry.
+    await session.execute(update(TallyCutoverRoute).where(
+        TallyCutoverRoute.tenant_id == "TenantA"
+    ).values(writer_authority="legacy"))
+    await session.commit()
+    with patch.object(turn_attribution, "_resolve_candidate_metric_for_turn", return_value=metric), patch.object(
+        turn_attribution, "_collect_turn_query_evidence", side_effect=AssertionError("legacy scope lookup")
+    ), patch.object(attribution, "run_autonomous_attribution", side_effect=AssertionError("Q1 reached")) as funnel:
+        with refused("cutover_corrupt", 409):
+            await turn_attribution.execute_turn_attribution(session, turn=SimpleNamespace(meta={}))
+        funnel.assert_not_awaited()
+
+
 async def test_unscoped_chat_never_picks_an_arbitrary_owner_to_audit(session):
     scope = dict(surface="chat_attribution", object_id=SCOPE["object_id"], purpose="attribution")
     assert await cutover.enforce_object_cutover_any_scope(session, **scope, p=ADMIN) is None

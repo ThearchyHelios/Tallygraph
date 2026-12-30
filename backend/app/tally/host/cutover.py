@@ -434,10 +434,12 @@ async def enforce_object_cutover_any_scope(
 ) -> CutoverRouteDecision | None:
     """Legacy metrics may lack both scope columns. Never infer permission from a missing default route."""
     if tenant_id is None or space_id is None:
-        active = (await s.execute(select(TallyCutoverRoute.tenant_id, TallyCutoverRoute.space_id).where(
+        rows = await s.scalars(select(TallyCutoverRoute).where(
             TallyCutoverRoute.object_id == object_id, TallyCutoverRoute.purpose == purpose,
-            TallyCutoverRoute.writer_authority == "tsm2",
-        ).limit(2))).all()
+        ).execution_options(populate_existing=True))
+        # A changed authority column must never hide a sealed writer from the legacy guard.
+        entries = [_verified(row) for row in rows]
+        active = [entry for entry in entries if entry.writer_authority == "tsm2"]
         if len(active) > 1:
             # No unambiguous owner for an audit event. None of these writers permits a legacy query.
             raise _denied("cutover_active")
