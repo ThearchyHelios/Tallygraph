@@ -420,3 +420,9 @@ from app.db.models_tally_v5 import (  # noqa: E402, F401
     TallyPlatformJob,
     TallyTenantPolicy,
 )
+
+# Register outer-layer Batch Multi-Metric x Cross-DB Modeling tables on Base.metadata.
+from app.db.models_tally_batch import (  # noqa: E402, F401
+    TallyModelingBatch,
+    TallyModelingBatchItem,
+)
