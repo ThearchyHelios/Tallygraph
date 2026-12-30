@@ -1049,3 +1049,49 @@ async def list_blind_receipts(s: Session, p: Actor, tenant_id: Key | None = None
 @router.post("/v2/blind-acceptance/receipts/{receipt_id}/verify", tags=["TallyGraph 5.0"])
 async def verify_blind_receipt(receipt_id: Key, s: Session, p: Actor) -> Json:
     return await blind_acceptance.verify_stored_blind_receipt_offline(s, p, receipt_id)
+
+
+def _batch_modeling():
+    from app.tally.host import batch_modeling
+
+    return batch_modeling
+
+
+@router.get("/v2/batch-modeling/catalog", tags=["TallyGraph Batch"])
+async def batch_catalog(s: Session, p: PlatformManager) -> Json:
+    return await _batch_modeling().catalog_overview(s, p)
+
+
+@router.post("/v2/batch-modeling/retrieve", tags=["TallyGraph Batch"])
+async def batch_retrieve(body: Json, s: Session, p: PlatformManager) -> Json:
+    return await _checked_v2(_batch_modeling().retrieve_tables(s, p, body))
+
+
+@router.post("/v2/batch-modeling/batches", tags=["TallyGraph Batch"])
+async def batch_create(body: Json, s: Session, p: PlatformManager) -> Json:
+    return await _checked_v2(_batch_modeling().create_batch(s, p, body))
+
+
+@router.get("/v2/batch-modeling/batches", tags=["TallyGraph Batch"])
+async def batch_list(s: Session, p: PlatformManager) -> Json:
+    return await _batch_modeling().list_batches(s, p)
+
+
+@router.get("/v2/batch-modeling/batches/{batch_id}", tags=["TallyGraph Batch"])
+async def batch_detail(batch_id: str, s: Session, p: PlatformManager) -> Json:
+    return await _batch_modeling().get_batch(s, p, batch_id)
+
+
+@router.patch("/v2/batch-modeling/batches/{batch_id}/items/{item_id}", tags=["TallyGraph Batch"])
+async def batch_edit(batch_id: str, item_id: str, body: Json, s: Session, p: PlatformManager) -> Json:
+    return await _checked_v2(_batch_modeling().update_item(s, p, batch_id, item_id, body))
+
+
+@router.post("/v2/batch-modeling/batches/{batch_id}/items/{item_id}/link-release", tags=["TallyGraph Batch"])
+async def batch_link(batch_id: str, item_id: str, body: Json, s: Session, p: PlatformManager) -> Json:
+    return await _checked_v2(_batch_modeling().link_release(s, p, batch_id, item_id, body))
+
+
+@router.post("/v2/batch-modeling/batches/{batch_id}/launch", tags=["TallyGraph Batch"])
+async def batch_launch(batch_id: str, body: Json, s: Session, p: PlatformManager) -> Json:
+    return await _checked_v2(_batch_modeling().launch_wave(s, p, batch_id, body))
