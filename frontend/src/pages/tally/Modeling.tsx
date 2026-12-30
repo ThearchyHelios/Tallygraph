@@ -1,12 +1,13 @@
-import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useEffect, useRef, useState } from 'react'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Bot, CheckCircle2, CircleDashed, CircleX, ClipboardCheck, Code2, Download, FilePlus2,
-  GitBranch, History, Layers, Play, SearchX, SquarePen, Table2,
+  GitBranch, History, Layers, Network, Play, SearchX, SquarePen, Table2,
 } from 'lucide-react'
 import { actionKey, submitDraft, operations, read, send, short, stamp, useJob, useRemote, uses, type Catalog, type Data, type Release } from './api'
 import { ErrorLine, Field, Raw } from './common'
 import { Learn, Compiled, DefinitionReviewContext } from './Learn'
+import { BatchModeling } from './BatchModeling'
 import { FromAsset, TableBuilder, type Sources } from './Sources'
 import { EmptyState, FilterBar, LifecycleStepper, SectionCard, StatusPill, type PillTone } from './ui/primitives'
 
@@ -207,6 +208,7 @@ function Versions({ releases, admin, reload, revise, busy }: {
 
 const tabs = [
   { id: 'learn', label: 'AI 业务学习', icon: Bot },
+  { id: 'batch', label: '批量跨库建模', icon: Network },
   { id: 'table', label: '从表建模', icon: Table2 },
   { id: 'assets', label: '原生资产', icon: Layers },
   { id: 'editor', label: '定义编辑', icon: Code2 },
@@ -216,6 +218,17 @@ const tabs = [
 
 export function Modeling({ catalog, refresh, reload }: { catalog: Catalog; refresh: number; reload: () => void }) {
   const [tab, setTab] = useState('learn')
+  const [batchId, setBatchId] = useState('')
+  const [params] = useSearchParams()
+  const location = useLocation()
+  const activeTab = useRef<HTMLButtonElement>(null)
+  // Following a study link can revisit the very same study from another tab.
+  useEffect(() => {
+    if (params.get('study')) setTab('learn')
+  }, [params, location.key])
+  useEffect(() => {
+    activeTab.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  }, [tab])
   const [reviewing, setReviewing] = useState(false)
   const navigate = useNavigate()
   const [text, setText] = useState('')
@@ -265,27 +278,30 @@ export function Modeling({ catalog, refresh, reload }: { catalog: Catalog; refre
     }
   })
   const open = drafts.data?.drafts.filter(x => !x.reviews.published && !x.reviews.reject) ?? []
+  const review = (id: string) => { setDraft(id); setTab('review'); reload() }
   const chosen = (key: string) => { setTab(key); job.clear(); if (key === 'review' && !draft) setDraft(open[0]?.id || '') }
   const step = tab === 'versions' ? 3 : tab === 'review' ? 2 : tab === 'editor' || (tab === 'learn' && reviewing) ? 1 : 0
   return <div className="tg-stack tg-gov">
     <div className="tg-gov-journey">
       <LifecycleStepper label="建模与发布流程" steps={[
-        { id: 'source', label: '选择来源与建模', detail: 'AI 学习、表或资产' },
+        { id: 'source', label: '选择来源与建模', detail: 'AI 学习、批量跨库、表或资产' },
         { id: 'definition', label: '核对定义与影响', detail: '审核包或定义清单' },
         { id: 'review', label: '双步签审', detail: drafts.data ? `${open.length} 份草案待审核` : '业务定义与本地绑定' },
         { id: 'versions', label: '已发布版本管理', detail: '查询、修订与启停' },
       ].map((s, i) => ({ ...s, state: i === step ? 'current' : i < step ? 'done' : 'upcoming' }))} />
-      <div className="tg-tabs" role="group" aria-label="建模方式">
+      <div className="tg-tabs tg-batch-tabs" role="group" aria-label="建模方式">
         {tabs.map(({ id, label, icon: Icon }) =>
-          <button key={id} aria-pressed={id === tab} type="button" onClick={() => chosen(id)}>
+          <button key={id} ref={id === tab ? activeTab : undefined} aria-pressed={id === tab} type="button" onClick={() => chosen(id)}>
             <Icon size={15} aria-hidden />{label}{id === 'review' && ' · ' + open.length}
           </button>)}
       </div>
     </div>
     <ErrorLine message={job.error || source.error || drafts.error || versions.error || current.error} />
     {tab === 'learn' && source.data && <DefinitionReviewContext.Provider value={setReviewing}>
-      <Learn sources={source.data} refresh={refresh} reload={reload} review={id => { setDraft(id); setTab('review'); reload() }} />
+      <Learn sources={source.data} refresh={refresh} reload={reload} review={review} />
     </DefinitionReviewContext.Provider>}
+    {tab === 'batch' && <BatchModeling catalog={catalog} refresh={refresh} review={review}
+      initialId={batchId} onSelect={setBatchId} />}
     {tab === 'table' && source.data && <TableBuilder sources={source.data.sources} load={load} />}
     {tab === 'assets' && source.data && <FromAsset sources={source.data} load={load} />}
     {(tab === 'table' || tab === 'assets') && <p className="tg-meta">没有合适的来源时，先到<Link to="/data" className="tg-link">数据目录</Link>接入表格或同步结构。</p>}
