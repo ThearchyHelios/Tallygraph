@@ -5,10 +5,11 @@ into its caller's session. HTTP commands commit at the host boundary.
 """
 from __future__ import annotations
 
+import json
 from typing import Annotated
 
 from pydantic import Field, StrictBool, StrictInt, StringConstraints, ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import LargeBinary, Text, cast, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import SessionTransactionOrigin
@@ -34,6 +35,7 @@ from ..v2_contracts.phase5_platform import (
     seal_cutover_decision,
     seal_cutover_entry,
 )
+from ..v2_contracts.tsm_ir import DefinitionGraph
 from . import access
 
 
@@ -90,15 +92,47 @@ def _columns(entry: CutoverRegistryEntry) -> Json:
                 entry_digest=entry.entry_digest)
 
 
-def _verified(row: TallyCutoverRoute) -> CutoverRegistryEntry:
+def _corrupt() -> Refusal:
+    return Refusal("cutover_corrupt", "路由登记内容或摘要不一致，已阻止执行。", status=409, fallback_blocked=True)
+
+
+def _verified(indexed: Json, body: object) -> CutoverRegistryEntry:
+    if not isinstance(body, dict):
+        raise _corrupt()
     try:
-        entry = CutoverRegistryEntry.model_validate(row.body)
-        # Check the exact stored wire as well as the indexed scope and revision.
-        if row.body == entry.wire() and all(getattr(row, key) == value for key, value in _columns(entry).items()):
-            return entry
-    except ValidationError:
-        pass
-    raise Refusal("cutover_corrupt", "路由登记内容或摘要不一致，已阻止执行。", status=409, fallback_blocked=True)
+        entry = CutoverRegistryEntry.model_validate(body)
+    except (ValueError, TypeError):
+        raise _corrupt() from None
+    if body != entry.wire() or indexed != _columns(entry):
+        raise _corrupt()
+    return entry
+
+
+async def _scan_routes(s: AsyncSession, *targets: dict[str, str]) -> list[CutoverRegistryEntry]:
+    """Match each complete target against either copy, then verify both copies of every candidate."""
+    def matches(fields: Json) -> bool:
+        return any(all(fields.get(k) == v for k, v in target.items()) for target in targets)
+
+    # SQLite can store invalid UTF-8 as TEXT. Defer decoding until inside the per-row guard.
+    r = TallyCutoverRoute
+    body_type = LargeBinary if s.get_bind().dialect.name == "sqlite" else Text
+    query = select(
+        r.entry_id, r.tenant_id, r.space_id, r.object_id, r.purpose, r.writer_authority,
+        r.release_id, r.revision, r.actor_id, r.entry_digest, cast(r.body, body_type).label("raw_body"),
+    )
+    entries = []
+    for row in (await s.execute(query)).mappings():
+        indexed = dict(row)
+        raw = indexed.pop("raw_body")
+        try:
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                raw = bytes(raw).decode("utf-8")
+            body = json.loads(raw)
+        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+            body = None
+        if matches(indexed) or (isinstance(body, dict) and matches(body)):
+            entries.append(_verified(indexed, body))
+    return entries
 
 
 def _guard_originals(s: AsyncSession) -> None:
@@ -140,6 +174,23 @@ async def _actor_allowed(s: AsyncSession, actor_id: str, tenant_id: str, space_i
             and actor_id in policy.allowed_actor_ids)
 
 
+def _verify_release_coordinates(release: TallyRelease) -> None:
+    if not isinstance(release.manifest, dict) or "definition" not in release.manifest:
+        return
+    try:
+        d = access.definition(release)
+        if isinstance(d, DefinitionGraph):
+            signed = (d.space_id, d.object_id)
+        else:
+            signed = (d.binding.space_id, d.model.object_id)
+    except (Refusal, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
+        raise Refusal("cutover_corrupt", "发布清单或坐标不一致，已阻止执行。",
+                      status=409, fallback_blocked=True) from None
+    require((release.space_id, release.object_id) == signed,
+            "cutover_corrupt", "发布清单空间或对象标识与索引不一致，已阻止执行。",
+            status=409, fallback_blocked=True)
+
+
 async def _release_refusal(s: AsyncSession, entry: CutoverRegistryEntry) -> FallbackRefusalCode | None:
     pair = (await s.execute(select(TallyRelease, TallyHead).join(
         TallyHead, TallyHead.family == TallyRelease.family
@@ -147,6 +198,7 @@ async def _release_refusal(s: AsyncSession, entry: CutoverRegistryEntry) -> Fall
     if pair is None:
         return "release_unavailable"
     release, head = pair
+    _verify_release_coordinates(release)
     if (not isinstance(release.manifest, dict) or release.id != entry.release_id or head.family != release.family
             or head.release_id != release.id or head.paused):
         return "release_unavailable"
@@ -183,9 +235,11 @@ def _audit(s: AsyncSession, actor_id: str, receipt: CutoverRegistryEntry | Cutov
         code = receipt.refusal.code if receipt.refusal else None
         metadata = dict(decision_digest=receipt.decision_digest, revision=receipt.registry_revision,
                         writer_authority=receipt.resolved_authority)
+    # Seal at the index precision so MySQL DATETIME(0) cannot round into the next second.
     event = seal_audit_event(event_id="evt_" + new_id(), tenant_id=receipt.tenant_id, space_id=receipt.space_id,
                              actor_id=actor_id, surface=surface, category="cutover", action=action, outcome=outcome,
-                             refusal_code=code, metadata=dict(metadata, purpose=receipt.purpose), recorded_at=utcnow())
+                             refusal_code=code, metadata=dict(metadata, purpose=receipt.purpose),
+                             recorded_at=utcnow().replace(microsecond=0))
     s.add(TallyAuditEvent(event_id=event.event_id, tenant_id=event.tenant_id, space_id=event.space_id,
                           actor_id=event.actor_id, surface=event.surface, category=event.category, action=event.action,
                           outcome=event.outcome, recorded_at=event.recorded_at, event_digest=event.event_digest,
@@ -203,10 +257,11 @@ class SqlCutoverRouter:
     ) -> CutoverRegistryEntry | None:
         if not _in_scope(self.session, tenant_id, space_id):
             raise _denied("tenant_mismatch")
-        row = await self.session.scalar(select(TallyCutoverRoute).where(
-            TallyCutoverRoute.tenant_id == tenant_id, *_object_scope(space_id, object_id, purpose)
-        ).execution_options(populate_existing=True))
-        return _verified(row) if row else None
+        scope = dict(tenant_id=tenant_id, space_id=space_id, object_id=object_id, purpose=purpose)
+        entries = await _scan_routes(self.session, scope)
+        if len(entries) > 1:
+            raise _corrupt()
+        return entries[0] if entries else None
 
     async def set_entry(self, entry: CutoverRegistryEntry) -> CutoverRegistryEntry:
         _guard_originals(self.session)
@@ -280,10 +335,9 @@ class SqlCutoverRouter:
             entry = await self.get_entry(q.tenant_id, q.space_id, q.object_id, q.purpose)
             if entry is None:
                 # A different tenant's active binding cannot authorize a local legacy fallback.
-                if await s.scalar(select(TallyCutoverRoute.id).where(
-                    *_object_scope(q.space_id, q.object_id, q.purpose),
-                    TallyCutoverRoute.tenant_id != q.tenant_id, TallyCutoverRoute.writer_authority == "tsm2"
-                ).limit(1)):
+                scope = dict(space_id=q.space_id, object_id=q.object_id, purpose=q.purpose)
+                entries = await _scan_routes(s, scope)
+                if any(e.tenant_id != q.tenant_id and e.writer_authority == "tsm2" for e in entries):
                     code = "tenant_mismatch"
             elif entry.writer_authority == "tsm2":
                 if q.surface not in entry.enabled_surfaces:
@@ -346,17 +400,16 @@ async def list_cutover_routes(
         if space_id is not None and space_id != s.info["space_id"]:
             raise _denied("tenant_mismatch")
         space_id = s.info["space_id"]
-    query = select(TallyCutoverRoute).execution_options(populate_existing=True)
+    scope = {}
     if tenant_id is not None:
-        query = query.where(TallyCutoverRoute.tenant_id == tenant_id)
+        scope["tenant_id"] = tenant_id
     if space_id is not None:
-        query = query.where(TallyCutoverRoute.space_id == space_id)
-    rows = await s.scalars(query.order_by(TallyCutoverRoute.tenant_id, TallyCutoverRoute.space_id,
-                                          TallyCutoverRoute.object_id, TallyCutoverRoute.purpose))
+        scope["space_id"] = space_id
+    entries = await _scan_routes(s, scope)
+    entries.sort(key=lambda e: (e.tenant_id, e.space_id, e.object_id, e.purpose))
     result = []
     permissions = {}
-    for row in rows:
-        entry = _verified(row)
+    for entry in entries:
         workspace = (entry.tenant_id, entry.space_id)
         if workspace not in permissions:
             permissions[workspace] = await _actor_allowed(s, access.identity(p), *workspace)
@@ -427,18 +480,21 @@ async def enforce_surface_cutover(
     return decision
 
 
+async def verified_object_routes(
+    s: AsyncSession, *, object_id: str, purpose: CutoverPurpose,
+) -> list[CutoverRegistryEntry]:
+    """An altered index must not hide a sealed writer from a legacy caller."""
+    return await _scan_routes(s, dict(object_id=object_id, purpose=purpose))
+
+
 async def enforce_object_cutover_any_scope(
     s: AsyncSession, *, surface: CutoverSurface, object_id: str, purpose: CutoverPurpose,
     tenant_id: str | None = None, space_id: str | None = None, unmapped_filters: list[str] | None = None,
     p: Principal | None = None,
 ) -> CutoverRouteDecision | None:
     """Legacy metrics may lack both scope columns. Never infer permission from a missing default route."""
+    entries = await verified_object_routes(s, object_id=object_id, purpose=purpose)
     if tenant_id is None or space_id is None:
-        rows = await s.scalars(select(TallyCutoverRoute).where(
-            TallyCutoverRoute.object_id == object_id, TallyCutoverRoute.purpose == purpose,
-        ).execution_options(populate_existing=True))
-        # A changed authority column must never hide a sealed writer from the legacy guard.
-        entries = [_verified(row) for row in rows]
         active = [entry for entry in entries if entry.writer_authority == "tsm2"]
         if len(active) > 1:
             # No unambiguous owner for an audit event. None of these writers permits a legacy query.
@@ -462,24 +518,26 @@ async def enforce_release_cutover(
 ) -> CutoverRouteDecision | None:
     """Guard a Tally writer using the release's actual scope, never caller-supplied object coordinates."""
     release = await s.get(TallyRelease, release_id, populate_existing=True)
-    if release:
-        match = _object_scope(release.space_id, release.object_id, purpose)
-    else:
-        match = (TallyCutoverRoute.release_id == release_id, TallyCutoverRoute.purpose == purpose)
-    rows = (await s.execute(select(TallyCutoverRoute.tenant_id, TallyCutoverRoute.space_id,
-                                   TallyCutoverRoute.object_id).where(*match).limit(2))).all()
-    if not rows:
+    targets = [dict(release_id=release_id)]
+    if release is not None:
+        _verify_release_coordinates(release)
+        targets.append(dict(space_id=release.space_id, object_id=release.object_id, purpose=purpose))
+    # Verify release links before filtering by purpose, since purpose itself may have changed.
+    entries = await _scan_routes(s, *targets)
+    scopes = {(e.tenant_id, e.space_id, e.object_id) for e in entries if e.purpose == purpose}
+    if not scopes:
         return None
     # Older releases have no tenant column. An unscoped request can only resolve an unambiguous binding.
     tenant_id = s.info.get("tenant_id")
     if tenant_id is None and release and isinstance(release.manifest, dict):
         tenant_id = release.manifest.get("tenant_id")
-    if tenant_id is None:
-        if len(rows) != 1:
-            raise _denied("tenant_mismatch")
-        tenant_id = rows[0].tenant_id
+    if tenant_id is not None:
+        scopes = {scope for scope in scopes if scope[0] == tenant_id}
+    if len(scopes) != 1:
+        raise _denied("tenant_mismatch")
+    tenant_id, space_id, object_id = scopes.pop()
     return await enforce_surface_cutover(
-        s, p=p, tenant_id=tenant_id, space_id=rows[0].space_id, object_id=rows[0].object_id,
+        s, p=p, tenant_id=tenant_id, space_id=space_id, object_id=object_id,
         surface=surface, purpose=purpose, expected_authority="tsm2", expected_release_id=release_id,
     )
 

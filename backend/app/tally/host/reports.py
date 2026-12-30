@@ -17,7 +17,7 @@ from .. import editions
 from ..contracts import Contract, Json, Label, Member, Operation, Refusal, digest, require
 from ..tae.analysis import claim
 from ..v2_contracts import DefinitionGraph, INVESTIGATION_EDITION_V4
-from . import actions, correction, investigation, records, service, versions
+from . import actions, correction, cutover, investigation, records, service, versions
 from .access import authorize, event, identity, presented_descriptor, resolve_person, signer
 
 EDITION = "tally.report/1"
@@ -132,9 +132,12 @@ async def issue(s: AsyncSession, p: Principal, q: Issue, *, active_run: str | No
     intent = digest([q.points, EDITION, active_run] if active_run else [q.points, EDITION])
     if done := await actions.existing(s, p, "report", q.key, intent):
         await records.ensure_unpaused(s, [done, *q.points])
+        existing = await records.original(s, done)
+        await cutover.enforce_release_cutover(s, p, existing.release_id, surface="weekly_report", purpose="report")
         return done
     first = (await records.load(s, p, q.points[0], active_run=active_run))[q.points[0]]
     rel = await authorize(s, p, first.release_id, purpose="report")
+    await cutover.enforce_release_cutover(s, p, first.release_id, surface="weekly_report", purpose="report")
     action = await actions.reserve(s, p, rel, kind="report", purpose="report", key=q.key, intent=intent, vector={},
                                    budget={"queries": 0, "points": len(q.points), "timeout_s": 180})
     async with actions.dispatch(s, p, action) as work:
@@ -238,6 +241,7 @@ async def deliver(s: AsyncSession, p: Principal, uid: str, q: Delivery) -> Json:
         require(row.kind == "report" and row.actor_id == identity(p), "not_report", "请选择本人出具的报告。")
         await records.ensure_unpaused(s, [uid, *row.parents])
         rel = await authorize(s, p, row.release_id, purpose="report")
+        await cutover.enforce_release_cutover(s, p, row.release_id, surface="weekly_report", purpose="report")
         report = row.body["report"]
         require(report["tier"] != "withheld" and not any(n["kind"] != "reviewed"
                 for n in await records.notices(s, graph, p=p)), "withheld", "该报告已暂停出具，禁止导出或分发。")

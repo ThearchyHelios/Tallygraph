@@ -410,8 +410,7 @@ async def register_mechanism_template(body: RegisterTemplate, s: Session, p: Act
 
 @router.post("/plan")
 async def plan(body: QueryInput, s: Session, p: Actor) -> Json:
-    planned = await service.prepare(s, p, body)
-    return records.public_plan(planned.plan, builder=p.at_least("builder"), definition=planned.release.d)
+    return await gateway.plan(s, p, body)
 
 
 @router.post("/execute")
