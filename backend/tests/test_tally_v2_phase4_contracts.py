@@ -624,12 +624,180 @@ def test_full_investigation_envelope_redirect_and_r1_hardening_invariants():
     with pytest.raises(ValidationError):
         seal_investigation_plan(bad_llm)
 
-    # 7) Round-1 redirect cannot be triggered by a Round-2 probe
+    # 7) Round-1 redirect cannot be triggered by a Round-2 probe (even if a Round-1 non-log_probe step carries probe_a)
     bad_timing = _baseline_plan_raw()
     bad_timing["steps"][0]["round_number"] = 2
     bad_timing["redirects"][0]["at_round"] = 1
     with pytest.raises(ValidationError):
         seal_investigation_plan(bad_timing)
+
+    with pytest.raises(ValidationError):
+        InvestigationStep(
+            step_index=0,
+            round_number=1,
+            action_kind="human_clarify",
+            target_hypothesis_ids=["h_a"],
+            executed=True,
+            probe_result_id="probe_a",
+            outcome_summary="非法绑定探测。",
+            step_digest=digest(["step", "bad", "probe_a"]),
+        )
+
+    # 7b) expected_outcome='absent' cannot do a proof-only Round-1 refutation while actual refuting probe is Round 2
+    bad_absent_redir = _baseline_plan_raw()
+    bad_absent_redir["hypotheses"][0]["predictions"][0]["expected_outcome"] = "absent"
+    ev_forbid = LogEventMatch(
+        event_id="ev_a_forbid",
+        stream_digest=digest(["src_log_a2", "events_a2", "ev_a_forbid"]),
+        binding_id="log_a",
+        source_id="src_log_a2",
+        source_origin_id="orig_log_a2",
+        subject="unit_01",
+        status="forbidden",
+        role="refute",
+        start_utc=T0 + timedelta(hours=1),
+        end_utc=T0 + timedelta(hours=2),
+        known_at_utc=T0 + timedelta(hours=3),
+        coordinate=("q_a2", 0),
+    )
+    cp_a2 = _coverage_proof(
+        proof_id="cov_probe_a2",
+        binding_id="log_a",
+        source_id="src_log_a2",
+        source_origin_id="orig_log_a2",
+        scanned_rows=2,
+        matched_events=1,
+        support_events=0,
+        refute_events=1,
+    )
+    probe_a2 = _probe_result(
+        probe_id="probe_a2",
+        binding_id="log_a",
+        subject="unit_01",
+        events=[ev_forbid],
+        coverage_proof=cp_a2,
+    )
+    ref_a2 = EvidenceRef(
+        ref_id="ref_a2",
+        kind="log_probe",
+        record_id="probe_a2",
+        source_origin_id="orig_log_a2",
+        independent_of_fact_sources=True,
+        evidence_digest=probe_a2.receipt_digest,
+        captured_at=KNOWN,
+    )
+    bad_absent_redir["probes"].append(probe_a2.wire())
+    bad_absent_redir["consumed"]["queries_used"] = 3
+    bad_absent_redir["consumed"]["rows_read"] = 20
+    bad_absent_redir["steps"].append(
+        InvestigationStep(
+            step_index=2,
+            round_number=2,
+            action_kind="log_probe",
+            target_hypothesis_ids=["h_a"],
+            discriminating_prediction_ids=["pred_a"],
+            executed=True,
+            probe_result_id="probe_a2",
+            outcome_summary="第2轮检出违禁事件。",
+            step_digest=digest(["step", 2, "probe_a2"]),
+        ).wire()
+    )
+    bad_absent_redir["hypotheses"][0]["predictions"][0]["refute_refs"] = [ref_a2.wire()]
+    bad_absent_redir["hypotheses"][0]["predictions"][0]["distinct_independent_origins"] = 1
+    with pytest.raises(ValidationError):
+        seal_investigation_plan(bad_absent_redir)
+
+    # 7c) Conflicted redirect MUST cite BOTH support and refute refs available by at_round
+    bad_conf_redir = _baseline_plan_raw()
+    ev_a_sup = LogEventMatch(
+        event_id="ev_a_sup",
+        stream_digest=digest(["src_log_a", "events_a", "ev_a_sup"]),
+        binding_id="log_a",
+        source_id="src_log_a",
+        source_origin_id="orig_log_a",
+        subject="unit_01",
+        status="fault",
+        role="support",
+        start_utc=T0 + timedelta(hours=1),
+        end_utc=T0 + timedelta(hours=2),
+        known_at_utc=T0 + timedelta(hours=3),
+        coordinate=("q_a", 0),
+    )
+    cp_a_sup = _coverage_proof(
+        proof_id="cov_probe_a",
+        binding_id="log_a",
+        scanned_rows=2,
+        matched_events=1,
+        support_events=1,
+        refute_events=0,
+    )
+    probe_a_sup = _probe_result(
+        probe_id="probe_a",
+        binding_id="log_a",
+        subject="unit_01",
+        events=[ev_a_sup],
+        coverage_proof=cp_a_sup,
+        overlap_minutes="60",
+    )
+    ref_a_sup = EvidenceRef(
+        ref_id="ref_a_sup",
+        kind="log_probe",
+        record_id="probe_a",
+        source_origin_id="orig_log_a",
+        independent_of_fact_sources=True,
+        evidence_digest=probe_a_sup.receipt_digest,
+        captured_at=KNOWN,
+    )
+    bad_conf_redir["probes"][0] = probe_a_sup.wire()
+    bad_conf_redir["probes"].append(probe_a2.wire())
+    bad_conf_redir["consumed"]["queries_used"] = 3
+    bad_conf_redir["consumed"]["rows_read"] = 20
+    bad_conf_redir["steps"].append(
+        InvestigationStep(
+            step_index=2,
+            round_number=2,
+            action_kind="log_probe",
+            target_hypothesis_ids=["h_a"],
+            discriminating_prediction_ids=["pred_a"],
+            executed=True,
+            probe_result_id="probe_a2",
+            outcome_summary="第2轮检出反驳事件。",
+            step_digest=digest(["step", 2, "probe_a2_conf"]),
+        ).wire()
+    )
+    bad_conf_redir["hypotheses"][0]["status"] = "conflicted"
+    bad_conf_redir["hypotheses"][0]["predictions"][0]["direction"] = "conflicted"
+    bad_conf_redir["hypotheses"][0]["predictions"][0]["coverage_proof"] = None
+    bad_conf_redir["hypotheses"][0]["predictions"][0]["support_refs"] = [ref_a_sup.wire()]
+    bad_conf_redir["hypotheses"][0]["predictions"][0]["refute_refs"] = [ref_a2.wire()]
+    bad_conf_redir["hypotheses"][0]["predictions"][0]["distinct_independent_origins"] = 2
+    bad_conf_redir["stopping_reason"] = "conflict_requires_review"
+    bad_conf_redir["redirects"][0] = InvestigationRedirect(
+        redirect_id="redir_conf_bad",
+        at_round=1,
+        from_hypothesis_id="h_a",
+        to_hypothesis_id="h_b",
+        trigger_prediction_id="pred_a",
+        trigger_evidence_direction="conflicted",
+        trigger_evidence_refs=[ref_a_sup],
+        reason="只引用支持单边即声称冲突改向。",
+        redirect_digest=digest(["redir_conf_bad", "h_a", "h_b"]),
+    ).wire()
+    with pytest.raises(ValidationError):
+        seal_investigation_plan(bad_conf_redir)
+    # Citing both sides at round 2 (after probe_a2 ran) succeeds cleanly
+    bad_conf_redir["redirects"][0] = InvestigationRedirect(
+        redirect_id="redir_conf_ok",
+        at_round=2,
+        from_hypothesis_id="h_a",
+        to_hypothesis_id="h_b",
+        trigger_prediction_id="pred_a",
+        trigger_evidence_direction="conflicted",
+        trigger_evidence_refs=[ref_a_sup, ref_a2],
+        reason="第2轮形成正反双方冲突证据后改向。",
+        redirect_digest=digest(["redir_conf_ok", "h_a", "h_b"]),
+    ).wire()
+    assert seal_investigation_plan(bad_conf_redir).redirects[0].redirect_id == "redir_conf_ok"
 
     # 8) Under-reported queries_used < len(probes) must fail closed
     under_reported = _baseline_plan_raw()

@@ -803,6 +803,8 @@ class InvestigationStep(Contract):
             raise ValueError("discriminating_prediction_ids 不得重复。")
         if self.probe_result_id is not None and not self.executed:
             raise ValueError("未执行步骤不得绑定 probe_result_id。")
+        if self.probe_result_id is not None and self.action_kind != "log_probe":
+            raise ValueError("仅 action_kind='log_probe' 步骤允许绑定 probe_result_id。")
         if self.action_kind == "log_probe" and self.executed and self.probe_result_id is None:
             raise ValueError("已执行的 log_probe 步骤必须绑定 probe_result_id。")
         return self
@@ -1358,14 +1360,15 @@ class _InvestigationPlanBody(Contract):
             if step.probe_result_id is not None:
                 if step.probe_result_id not in probe_map:
                     raise ValueError(f"步骤 {idx} 引用了不存在的探测 {step.probe_result_id}。")
-                if step.probe_result_id not in probe_round or step.round_number < probe_round[step.probe_result_id]:
-                    probe_round[step.probe_result_id] = step.round_number
+                if step.executed and step.action_kind == "log_probe":
+                    if step.probe_result_id not in probe_round or step.round_number < probe_round[step.probe_result_id]:
+                        probe_round[step.probe_result_id] = step.round_number
 
         for probe_id in probe_map:
             if probe_id not in probe_round:
-                raise ValueError(f"探测 {probe_id} 必须由至少一条已执行的调查步骤产出。")
+                raise ValueError(f"探测 {probe_id} 必须由至少一条已执行的 log_probe 步骤产出。")
 
-        # Redirects cross-verification including step-to-probe timing
+        # Redirects cross-verification including step-to-probe timing and directional trigger completeness
         seen_redirects: set[str] = set()
         for red in self.redirects:
             if red.redirect_id in seen_redirects:
@@ -1380,10 +1383,19 @@ class _InvestigationPlanBody(Contract):
                 raise ValueError(f"改向 {red.redirect_id} 的触发预测不属于 from_hypothesis_id。")
             if pred.direction != red.trigger_evidence_direction:
                 raise ValueError(f"改向 {red.redirect_id} 的触发方向与预测实际方向不一致。")
-            pred_ref_wires = {r.ref_id: r.wire() for r in pred.support_refs + pred.refute_refs}
+            sup_ref_wires = {r.ref_id: r.wire() for r in pred.support_refs}
+            ref_ref_wires = {r.ref_id: r.wire() for r in pred.refute_refs}
+            pred_ref_wires = {**sup_ref_wires, **ref_ref_wires}
+            cited_sup = False
+            cited_ref = False
             for tref in red.trigger_evidence_refs:
-                if pred_ref_wires.get(tref.ref_id) != tref.wire():
+                tw = tref.wire()
+                if pred_ref_wires.get(tref.ref_id) != tw:
                     raise ValueError(f"改向 {red.redirect_id} 引用的触发证据 {tref.ref_id} 不属于对应预测。")
+                if sup_ref_wires.get(tref.ref_id) == tw:
+                    cited_sup = True
+                if ref_ref_wires.get(tref.ref_id) == tw:
+                    cited_ref = True
                 if tref.kind == "log_probe" and probe_round[tref.record_id] > red.at_round:
                     raise ValueError(
                         f"改向 {red.redirect_id} 发生于第 {red.at_round} 轮，早于触发探测 {tref.record_id} 的执行轮次 {probe_round[tref.record_id]}。"
@@ -1398,6 +1410,23 @@ class _InvestigationPlanBody(Contract):
                     raise ValueError(
                         f"改向 {red.redirect_id} 发生于第 {red.at_round} 轮，早于触发探测 {trig_probe.probe_id} 的执行轮次 {probe_round[trig_probe.probe_id]}。"
                     )
+            if red.trigger_evidence_direction == "conflicted":
+                if not (cited_sup and cited_ref):
+                    raise ValueError(f"冲突改向 {red.redirect_id} 必须同时引用触发预测的支持与反驳双方证据。")
+            elif red.trigger_evidence_direction == "supported":
+                if not cited_sup:
+                    raise ValueError(f"支持触发改向 {red.redirect_id} 必须引用触发预测的支持证据。")
+            elif red.trigger_evidence_direction == "refuted" and not cited_ref:
+                if red.trigger_coverage_proof_id is None or pred.expected_outcome != "present":
+                    raise ValueError(
+                        f"无反驳证据引用的证伪改向 {red.redirect_id} 仅允许用于 expected_outcome='present' 且闭环零支持的覆盖证明。"
+                    )
+                trig_probe = proof_to_probe[red.trigger_coverage_proof_id]
+                p_start = _to_utc(pred.window_start, "pred.window_start")
+                p_end = _to_utc(pred.window_end, "pred.window_end")
+                in_sup = sum(1 for e in trig_probe.events if e.role == "support" and _event_overlaps(e, p_start, p_end))
+                if in_sup != 0:
+                    raise ValueError(f"证伪改向 {red.redirect_id} 引用的覆盖证明窗口内存在支持事件。")
 
         # Material updates
         seen_updates: set[str] = set()
