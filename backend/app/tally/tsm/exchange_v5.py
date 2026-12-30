@@ -22,10 +22,20 @@ from ..v2_contracts.phase5_platform import (
     compute_exchange_digest,
     seal_exchange_envelope,
 )
-from ..v2_contracts.tsm_ir import AnalysisPolicyV2, DefinitionGraph, PredicateExpr
+from ..v2_contracts.tsm_ir import AnalysisPolicyV2, DefinitionGraph, NumericPolicy, PredicateExpr
 from .binding import Calendar
 
 _ALL_OPS = tuple(AnalysisPolicyV2().allowed)
+# These labels narrow the operations named in a disclosure. Every changed
+# field is blocking, including newly introduced fields with no label here.
+_POLICY_OPERATIONS = {
+    "policy.entry": ("C06", "C08"),
+    "policy.ratio": ("C06", "C08"),
+    "policy.compare": ("C04", "C05", "C06", "C07", "C08", "C10"),
+    "policy.unequal_months": ("C04", "C05", "C06", "C07", "C08", "C10"),
+    "policy.direction": ("C04",),
+    "policy.max_groups": ("C02", "C03", "C05", "C06", "C07", "C08"),
+}
 _MAX_JSON_DEPTH = 16  # Frozen SemanticExchangeEnvelope.payload, root at zero.
 _AGGS = {"sum", "count", "min", "max", "distinct", "avg"}
 _MF_AGG = {"distinct": "count_distinct", "avg": "average"}
@@ -321,25 +331,50 @@ def _filter(graph: DefinitionGraph, oid: str) -> PredicateExpr | None:
     return _and(graph.evaluation_scope.population, graph.facts[op.fact_id].population, op.where)
 
 
-def _losses(graph: DefinitionGraph, *, wren: bool) -> list[LossDisclosure]:
+def _standalone_policy(graph: DefinitionGraph) -> AnalysisPolicyV2:
+    """The only native policy evidence is an ordered, additive ratio at the root."""
+    root = graph.formulas.get(graph.output)
+    if root and root.op == "divide":
+        n, d = root.inputs
+        if n != d and graph.is_linear_additive(n) and graph.is_linear_additive(d):
+            return AnalysisPolicyV2(ratio=(n, d))
+    return AnalysisPolicyV2()
+
+
+def _policy_losses(graph: DefinitionGraph, policy: AnalysisPolicyV2, numeric: NumericPolicy) -> list[LossDisclosure]:
+    """Diff complete wire declarations, including absent fields and list order."""
     losses = []
+    for prefix, source, restored in (
+        ("policy", graph.policy.wire(), policy.wire()),
+        ("numeric", graph.numeric.wire(), numeric.wire()),
+    ):
+        for field in sorted(source.keys() | restored.keys()):
+            if field in source and field in restored and source[field] == restored[field]:
+                continue
+            path = f"{prefix}.{field}"
+            operations = _POLICY_OPERATIONS.get(path, _ALL_OPS)
+            if path == "policy.allowed":
+                # A subset changes authorization. Reordering and duplicate
+                # entries also fail exact wire equality, even with the same set.
+                before, after = source.get(field, []), restored.get(field, [])
+                changed = set(before) ^ set(after)
+                operations = tuple(op for op in _ALL_OPS if op in changed) or tuple(
+                    op for op in _ALL_OPS if op in before
+                    and (before.count(op) != after.count(op) or before.index(op) != after.index(op))
+                )
+            losses.append(_loss(path, f"nonportable_policy_{field}",
+                                "独立核心无法原样恢复该策略字段，禁止静默改用导入默认值。", *operations))
+    return losses
+
+
+def _losses(graph: DefinitionGraph, *, wren: bool) -> list[LossDisclosure]:
+    # Check before projecting, including staged inputs that cannot be read
+    # independently of TSE and graphs with other blocking losses.
+    losses = _policy_losses(graph, _standalone_policy(graph), NumericPolicy())
 
     def scoped(path, feature, reason, *ops):
         losses.append(_loss(path, feature, reason, *ops, scoped=True))
 
-    # These restrictions must survive without a companion. A default SQL
-    # aggregation cannot enforce a TSM refusal, comparison or disclosure gate.
-    policy = graph.policy
-    if policy.compare != "difference":
-        losses.append(_loss("policy.compare", "comparison_mode_policy",
-                            "独立核心不能保留指定比较口径，禁止改用绝对差。", "C04"))
-    if policy.min_group_size > 1:
-        losses.append(_loss("policy.min_group_size", "min_group_size_policy",
-                            "独立核心不能保证总体及分组的最小样本量。", *_ALL_OPS))
-    excluded = [op for op in _ALL_OPS if op not in policy.allowed]
-    if excluded:
-        losses.append(_loss("policy.allowed", "allowed_operations_policy",
-                            "独立核心会重新开放受限操作，禁止扩大授权。", *excluded))
     for collection, bindings in (("facts", graph.binding.facts), ("relations", graph.binding.relations)):
         for key, binding in sorted(bindings.items()):
             if binding.snapshot_id is not None:
@@ -355,8 +390,6 @@ def _losses(graph: DefinitionGraph, *, wren: bool) -> list[LossDisclosure]:
         losses.append(_loss("rule_layers", "rule_layers", "时段规则和覆盖优先级不能展开成静态筛选。", "C01", "C10"))
     if graph.binding.calendar != Calendar():
         scoped("binding.calendar", "business_calendar", "业务日、切日与闭账由 TSE 解析。", "C04", "C10")
-    if graph.numeric.mode != "strict_exact":
-        scoped("numeric", "numeric_policy", "筛选前的舍入精度由 TSE 统一控制。", "C01", "C04")
     if graph.assurance.effective_rosters():
         path = "assurance.roster" if graph.assurance.roster else "assurance.rosters"
         scoped(path, "roster", "独立清单与完整性证明保留在 TSE。", "C01", "C05", "C06")
@@ -438,8 +471,7 @@ def _source(graph: DefinitionGraph, fid: str) -> str:
     """Revision feeds must never appear as directly aggregatable source tables."""
     fb = graph.binding.facts[fid]
     table = _table(fb.table, "binding.facts.table")
-    if (fb.known_at_column or fb.cancelled_column or fb.revision_column or
-            fb.day_kind != "business_date" or graph.numeric.mode != "strict_exact"):
+    if fb.known_at_column or fb.cancelled_column or fb.revision_column or fb.day_kind != "business_date":
         # Logical input slot. A host must bind it to the TSE-effective rows.
         return "tse_effective_" + digest([graph.wire(), fid])[:24]
     return table
@@ -457,9 +489,7 @@ def _node_relation(table: str) -> Json:
 
 def _check_core(source: DefinitionGraph, core: DefinitionGraph) -> None:
     """Check ordered nodes and input scopes independently of all TSM metadata."""
-    if (source.policy.compare != core.policy.compare or source.policy.min_group_size != core.policy.min_group_size
-            or set(source.policy.allowed) != set(core.policy.allowed)):
-        raise _Blocked("policy", "core_mismatch", "外部核心更改了比较口径、样本量门槛或操作范围。")
+    _draft_wire(core)  # A standalone re-import must fit in a draft envelope.
     if (source.output != core.output or source.operands.keys() != core.operands.keys()
             or source.formulas.keys() != core.formulas.keys()):
         raise _Blocked("metrics", "core_mismatch", "外部核心无法独立还原原计算图。")
@@ -857,10 +887,9 @@ class _Draft:
             "binding": {"facts": self.bindings, "relations": self.relations, "uses": ["explore"]},
             "operands": self.operands, "formulas": self.formulas, "provenance": self.provenance,
         })
-        if data["op"] == "divide":
-            n, d = data["inputs"]
-            if n != d and graph.is_linear_additive(n) and graph.is_linear_additive(d):
-                graph = DefinitionGraph.model_validate({**graph.wire(), "policy": {"ratio": [n, d]}})
+        policy = _standalone_policy(graph)
+        if graph.policy != policy:
+            graph = DefinitionGraph.model_validate({**graph.wire(), "policy": policy.wire()})
         return graph
 
 
@@ -1145,10 +1174,13 @@ class _Adapter:
                 payload = _wren(graph, self.format_version, models_only=True)
             elif not blockers:
                 projected = self._project(graph, self.format_version)
-                staged = {"bitemporal_cutoff", "revision_chain", "cancellation", "business_day", "numeric_policy"}
+                staged = {"bitemporal_cutoff", "revision_chain", "cancellation", "business_day"}
                 if not any(loss.feature in staged for loss in losses):
-                    _check_core(graph, self._read(projected, space_id))
-                payload = projected
+                    core = self._read(projected, space_id)
+                    _check_core(graph, core)
+                    losses.extend(_policy_losses(graph, core.policy, core.numeric))
+                if not any(loss.severity == "blocking" for loss in losses):
+                    payload = projected
         except _Blocked as exc:
             losses.append(exc.loss)
         except (TypeError, KeyError, ValueError):

@@ -23,7 +23,7 @@ from app.tally.v2_contracts.phase5_platform import (
     SemanticExchangeEnvelope,
     compute_exchange_digest,
 )
-from app.tally.v2_contracts.tsm_ir import AnalysisPolicyV2, DefinitionGraph, PredicateExpr
+from app.tally.v2_contracts.tsm_ir import AnalysisPolicyV2, DefinitionGraph, NumericPolicy, PredicateExpr
 
 MF = "dbt_metricflow_v1"
 WREN = "wren_mdl_v1"
@@ -70,7 +70,16 @@ def _graph(op="sum", *, formula=None, branch=False):
 
 
 def _export(fmt, graph):
-    return export_semantic_definition(fmt, graph, **IDS)
+    envelope = export_semantic_definition(fmt, graph, **IDS)
+    if envelope.equivalence == "full_equivalent":
+        # Exercise the public standalone importer for every full export in this
+        # suite. Compare to the original input, independently of the companion.
+        source = graph if isinstance(graph, DefinitionGraph) else DefinitionGraph.model_validate(graph)
+        core = {k: v for k, v in envelope.payload.items() if k != "tsm"}
+        recovered = _draft(_import(fmt, core))
+        assert recovered.policy.wire() == source.policy.wire()
+        assert recovered.numeric.wire() == source.numeric.wire()
+    return envelope
 
 
 def _import(fmt, payload):
@@ -135,7 +144,8 @@ def test_full_lossless_roundtrip_and_independent_core(fmt, op, formula):
     core = _draft(plain)
     assert plain.equivalence == "scoped_equivalent"
     assert all(op.missing == "skip" for op in core.operands.values())
-    assert core.policy == graph.policy
+    assert core.policy.wire() == graph.policy.wire()
+    assert core.numeric.wire() == graph.numeric.wire()
     assert core.operands["a"].op == op
     assert core.operands["a"].measure_term == graph.operands["a"].measure_term
     assert core.unit == graph.unit
@@ -647,6 +657,28 @@ def test_generated_core_must_independently_match_the_graph(fmt, monkeypatch):
     _blocked(_export(fmt, _graph(formula="divide")), "core_mismatch")
 
 
+@both
+def test_actual_standalone_reader_must_restore_both_policies(fmt, monkeypatch):
+    adapter = get_exchange_adapter(fmt)
+    read = adapter._read
+
+    def changed_defaults(payload, space_id):
+        core = read(payload, space_id)
+        core.policy.max_groups = 8
+        core.numeric.rounding = "HALF_UP"
+        return core
+
+    # Simulate a format-specific reader diverging from the common defaults.
+    monkeypatch.setattr(type(adapter), "_read", staticmethod(changed_defaults))
+    exported = _export(fmt, _graph())
+    assert exported.equivalence == "roundtrip_only"
+    _blocked(exported)
+    assert {(item.element_path, item.feature) for item in exported.losses if item.severity == "blocking"} == {
+        ("policy.max_groups", "nonportable_policy_max_groups"),
+        ("numeric.rounding", "nonportable_policy_rounding"),
+    }
+
+
 def test_standalone_wren_typed_model_and_boolean_scope():
     source = {
         "format_version": "0.9.0", "catalog": "c", "schema": "s", "relationships": [],
@@ -719,29 +751,34 @@ def test_snapshot_pins_are_tse_duties_and_preserved_on_roundtrip(fmt, kind, key)
 
 
 @both
-@pytest.mark.parametrize("change,feature", [
-    ({"compare": "relative"}, "comparison_mode_policy"),
-    ({"compare": "percentage_points"}, "comparison_mode_policy"),
-    ({"min_group_size": 8}, "min_group_size_policy"),
-    ({"allowed": ["C01", "C04"]}, "allowed_operations_policy"),
+@pytest.mark.parametrize("field,value,operations", [
+    ("compare", "relative", ["C04", "C05", "C06", "C07", "C08", "C10"]),
+    ("compare", "percentage_points", ["C04", "C05", "C06", "C07", "C08", "C10"]),
+    ("min_group_size", 8, AnalysisPolicyV2().allowed),
+    ("max_groups", 8, ["C02", "C03", "C05", "C06", "C07", "C08"]),
+    ("max_groups", 6000, ["C02", "C03", "C05", "C06", "C07", "C08"]),
+    ("allowed", ["C01", "C04"], ["C02", "C03", "C05", "C06", "C07", "C08", "C09", "C10"]),
+    ("unequal_months", "daily_rate", ["C04", "C05", "C06", "C07", "C08", "C10"]),
+    ("unequal_months", "reject", ["C04", "C05", "C06", "C07", "C08", "C10"]),
+    ("entry", "entry_net", ["C06", "C08"]),
+    ("direction", "higher", ["C04"]),
+    ("direction", "lower", ["C04"]),
 ])
-def test_nonportable_policy_cannot_be_reset_by_removing_companion(fmt, change, feature):
+def test_nonportable_policy_cannot_be_reset_by_removing_companion(fmt, field, value, operations):
     raw = _graph().wire()
-    raw["policy"].update(change)
-    if change.get("compare") == "percentage_points":
+    raw["policy"][field] = value
+    if value == "percentage_points":
         raw["display_format"] = "percent"
     graph = DefinitionGraph.model_validate(raw)
     exported = _export(fmt, graph)
+    feature = f"nonportable_policy_{field}"
     assert exported.equivalence == "roundtrip_only"
     _blocked(exported, feature)
     _blocked(_import(fmt, exported.payload), feature)
     _blocked(_import(fmt, _core(fmt, graph)))
     assert exported.payload["tsm"]["definition"]["policy"] == graph.policy.wire()
     loss = next(item for item in exported.losses if item.feature == feature)
-    if "allowed" in change:
-        assert set(loss.affected_operations) == set(AnalysisPolicyV2().allowed) - set(change["allowed"])
-    elif "compare" in change:
-        assert "C04" in loss.affected_operations
+    assert loss.element_path == f"policy.{field}" and loss.affected_operations == operations
 
 
 @both
@@ -756,7 +793,7 @@ def test_relative_change_cannot_be_released_as_absolute_difference(fmt):
     assert compare(baseline, current, initial)["value"] == "10"
     graph.policy.compare = "relative"
     assert compare(graph, current, initial)["value"] == "20"
-    _blocked(_export(fmt, graph), "comparison_mode_policy")
+    _blocked(_export(fmt, graph), "nonportable_policy_compare")
 
 
 @both
@@ -768,17 +805,30 @@ def test_independent_policy_restrictions_are_all_disclosed(fmt):
     exported = _export(fmt, raw)
     _blocked(exported)
     assert {loss.feature: loss.severity for loss in exported.losses} == {
-        "comparison_mode_policy": "blocking", "min_group_size_policy": "blocking",
-        "allowed_operations_policy": "blocking", "missing_value_policy": "blocking",
+        "nonportable_policy_compare": "blocking", "nonportable_policy_min_group_size": "blocking",
+        "nonportable_policy_allowed": "blocking", "missing_value_policy": "blocking",
         "snapshot_pin_externalized": "scoped",
     }
     assert not exported.payload["metrics"]
 
 
 @both
-def test_standard_policy_operations_compared_as_sets_and_standalone_scope_disclosed(fmt):
+@pytest.mark.parametrize("ordering", ["reverse", "duplicate"])
+def test_operation_list_must_match_the_standalone_wire_exactly(fmt, ordering):
     raw = _graph().wire()
-    raw["policy"]["allowed"].reverse()
+    if ordering == "reverse":
+        raw["policy"]["allowed"].reverse()
+    else:
+        raw["policy"]["allowed"].append("C01")
+    exported = _export(fmt, raw)
+    assert exported.equivalence == "roundtrip_only"
+    _blocked(exported, "nonportable_policy_allowed")
+    assert exported.payload["tsm"]["definition"]["policy"]["allowed"] == raw["policy"]["allowed"]
+
+
+@both
+def test_standard_standalone_policy_scope_disclosed(fmt):
+    raw = _graph().wire()
     exported = _export(fmt, raw)
     assert exported.equivalence == "full_equivalent"
     assert _draft(_import(fmt, exported.payload)).policy.allowed == raw["policy"]["allowed"]
@@ -858,3 +908,87 @@ def test_deep_candidate_is_blocked_without_losing_standalone_source():
     imported = _import(MF, source)
     _blocked(imported, "draft_depth")
     assert imported.payload["source_payload"] == source
+
+
+@both
+@pytest.mark.parametrize("settings", [
+    {"rounding": "HALF_UP"},
+    {"mode": "bounded_decimal", "decimal_scale": 0},
+    {"mode": "bounded_decimal", "decimal_scale": 6, "rounding": "HALF_UP"},
+])
+def test_numeric_policy_blocks_each_nonportable_wire_field(fmt, settings):
+    raw = _graph(formula="divide").wire()
+    raw["numeric"].update(settings)
+    graph = DefinitionGraph.model_validate(raw)
+    assert graph.numeric != NumericPolicy()
+    exported = _export(fmt, graph)
+    assert exported.equivalence == "roundtrip_only"
+    expected = {(f"numeric.{key}", f"nonportable_policy_{key}") for key in settings}
+    assert {(item.element_path, item.feature) for item in exported.losses} == expected
+    assert all(item.severity == "blocking" and item.affected_operations == AnalysisPolicyV2().allowed
+               for item in exported.losses)
+    assert exported.payload["tsm"]["definition"]["numeric"] == graph.numeric.wire()
+    _blocked(exported)
+    imported = _import(fmt, exported.payload)
+    _blocked(imported)
+    assert imported.losses == exported.losses
+    _blocked(_import(fmt, _core(fmt, graph)))
+
+
+@both
+def test_all_changes_block_even_when_projection_would_use_tse_staging(fmt):
+    graph = _graph(formula="divide")
+    graph.binding.facts["f"].known_at_column = "seen"
+    graph.policy = AnalysisPolicyV2(
+        ratio=("a", "b"), allowed=["C01", "C04"], entry="entry_net", compare="relative",
+        unequal_months="daily_rate", min_group_size=8, max_groups=8, direction="higher",
+    )
+    graph.numeric = NumericPolicy(mode="bounded_decimal", decimal_scale=6, rounding="HALF_UP")
+    exported = _export(fmt, graph)
+    _blocked(exported)
+    expected = {}
+    for prefix, declared, standalone in (
+        ("policy", graph.policy.wire(), AnalysisPolicyV2(ratio=("a", "b")).wire()),
+        ("numeric", graph.numeric.wire(), NumericPolicy().wire()),
+    ):
+        for key, value in declared.items():
+            if value != standalone[key]:
+                expected[f"{prefix}.{key}"] = f"nonportable_policy_{key}"
+    assert {loss.element_path: loss.feature for loss in exported.losses if loss.severity == "blocking"} == expected
+    assert any(loss.feature == "bitemporal_cutoff" for loss in exported.losses)
+    assert exported.equivalence == "roundtrip_only" and not exported.payload["metrics"]
+
+
+@both
+def test_unequal_month_policy_changes_the_actual_comparison(fmt):
+    def point(value, start, end, days):
+        return {"id": start, "kind": "actual", "scope": "same", "release": "r", "coverage": {},
+                "parent": {"value": value}, "window": {"start": start, "end": end, "days": days}}
+
+    current = point(308, "2026-02-01", "2026-03-01", 28)
+    initial = point(310, "2026-01-01", "2026-02-01", 31)
+    graph = _graph()
+    assert compare(_draft(_import(fmt, _core(fmt, graph))), current, initial)["value"] == "-2"
+    graph.policy.unequal_months = "daily_rate"
+    assert compare(graph, current, initial)["value"] == "1"
+    _blocked(_export(fmt, graph), "nonportable_policy_unequal_months")
+    graph.policy.unequal_months = "reject"
+    with pytest.raises(Refusal) as exc:
+        compare(graph, current, initial)
+    assert exc.value.code == "calendar_mismatch"
+    _blocked(_export(fmt, graph), "nonportable_policy_unequal_months")
+
+
+@both
+def test_standalone_ratio_inference_cannot_change_wire_policy(fmt):
+    graph = _graph(formula="divide")
+    assert _export(fmt, graph).equivalence == "full_equivalent"
+    graph.policy.ratio = None
+    _blocked(_export(fmt, graph), "nonportable_policy_ratio")
+    # A ratio proved algebraically in TSM need not be the external root's two
+    # direct additive inputs. The standalone reader cannot restore that proof.
+    raw = _graph(formula="divide").wire()
+    raw["formulas"]["product"] = {"node_id": "product", "label": "Product", "op": "multiply", "inputs": ["a", "b"]}
+    raw["formulas"]["square"] = {"node_id": "square", "label": "Square", "op": "multiply", "inputs": ["b", "b"]}
+    raw["formulas"]["result"]["inputs"] = ["product", "square"]
+    _blocked(_export(fmt, DefinitionGraph.model_validate(raw)), "nonportable_policy_ratio")
