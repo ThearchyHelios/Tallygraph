@@ -9,14 +9,15 @@ from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, time
 from typing import TypeVar, get_args
+from weakref import WeakValueDictionary
 
 from pydantic import ConfigDict, Field, StrictInt, TypeAdapter, ValidationError
-from sqlalchemy import func, insert, or_, select, update
+from sqlalchemy import func, insert, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal
-from app.cluster.mutex import lock
+from app.cluster.mutex import advisory_key
 from app.db.base import new_id, utcnow
 from app.db.models_tally_v5 import TallyAuditEvent, TallyPlatformJob, TallyTenantPolicy
 
@@ -43,6 +44,9 @@ _Sealed = TypeVar("_Sealed", TenantWorkspacePolicy, IdempotentJobReceipt, AuditM
 _KEY = TypeAdapter(Key)
 _SOURCES = TypeAdapter(list[RefId])
 _ACTIVE = ("queued", "running")
+_SQLITE_WRITERS: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakValueDictionary()
+_MYSQL_ADMISSION = "tally_p5_job_admission"
+_POLICY_TRANSACTION = "tally_p5_policy_transaction"
 _ACCESS = ("cross_tenant_denied", "actor_not_allowed", "source_not_allowed")
 _PRIVATE = re.compile(
     r"(?<![a-z0-9])(?:sk-|bearer\b|basic\s+\S+|(?:select|insert|delete|update|alter|create|drop|truncate|merge)\b"
@@ -144,28 +148,53 @@ def _access_limits(
     return limits
 
 
+async def _sqlite_writer(session: AsyncSession, scope) -> None:
+    # SQLite ignores FOR UPDATE. Acquire its writer slot before taking the process mutex:
+    # a caller may already hold this slot because of a quota preview's audit insert.
+    stmt = update(TallyTenantPolicy).where(scope).values(updated_at=TallyTenantPolicy.updated_at)
+    await session.execute(stmt.execution_options(synchronize_session=False))
+
+
 @asynccontextmanager
 async def _admission_lock(session: AsyncSession, tenant_id: str, space_id: str) -> AsyncIterator[None]:
-    """Protect current reads through insert, even when authentication already opened a transaction."""
-    async with lock("tally-platform:" + digest([tenant_id, space_id])):
-        if session.get_bind().dialect.name != "mysql":
+    """Use only the request connection, including when the pool is fully occupied."""
+    dialect = session.get_bind().dialect.name
+    if dialect == "sqlite":
+        await _sqlite_writer(session, _scope(TallyTenantPolicy, tenant_id, space_id))
+        async with _SQLITE_WRITERS.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
             yield
-            return
-        # InnoDB can lock the same empty index gap for distinct workspaces. Serialize across
-        # connections before either locking read. GET_LOCK is connection-owned, independent of isolation.
-        conn = await session.connection()
-        name = "tally-platform-jobs:" + digest(conn.engine.url.database)[:40]
-        acquired = await conn.scalar(select(func.get_lock(name, 10)))
-        require(acquired == 1, "job_admission_busy", "任务登记繁忙，请重试。", status=503)
-        try:
+        return
+    if dialect == "postgresql":
+        key = advisory_key("tally-platform:" + digest([tenant_id, space_id]))
+        await session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": key})
+        yield
+        return
+
+    # Acquire before touching the ledger. A preview may already have opened an InnoDB
+    # REPEATABLE READ snapshot. Finish that snapshot only after owning the named lock.
+    conn = await session.connection()
+    acquired = await conn.scalar(select(func.get_lock(_MYSQL_ADMISSION, 10)))
+    require(acquired == 1, "job_admission_busy", "任务登记繁忙，请重试。", status=503)
+    try:
+        # A policy provisioned in this transaction and its first jobs form one caller-owned
+        # unit. Its policy write already excludes other writers until commit or rollback.
+        provisioning = session.info.get(_POLICY_TRANSACTION) is session.sync_session.get_transaction()
+        owns_commit = not provisioning and not session.in_nested_transaction()
+        if owns_commit:
+            await conn.exec_driver_sql("COMMIT AND CHAIN")
+        with session.no_autoflush:
             yield
-        finally:
-            if not conn.closed and not conn.invalidated:
-                await asyncio.shield(conn.scalar(select(func.release_lock(name))))
+        if owns_commit:
+            # Keep this physical connection checked out until RELEASE_LOCK. Session.commit()
+            # would return it to the pool while it still owned the named lock.
+            await conn.exec_driver_sql("COMMIT")
+    finally:
+        if not conn.closed and not conn.invalidated:
+            await asyncio.shield(conn.scalar(select(func.release_lock(_MYSQL_ADMISSION))))
 
 
 class SqlTenantPlatformService:
-    """Flush to the supplied transaction. Keep the policy lock through admission and insertion."""
+    """Tenant ledger. Standalone MySQL reservations commit under the connection-owned lock."""
 
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -195,9 +224,7 @@ class SqlTenantPlatformService:
         stmt = select(TallyTenantPolicy).where(scope).execution_options(populate_existing=True)
         if lock:
             if self._dialect == "sqlite":
-                # SQLite ignores FOR UPDATE. Acquire the writer transaction before reading any counters.
-                await self.session.execute(update(TallyTenantPolicy).where(scope).values(
-                    updated_at=TallyTenantPolicy.updated_at).execution_options(synchronize_session=False))
+                await _sqlite_writer(self.session, scope)
             stmt = stmt.with_for_update()
         row = await self.session.scalar(stmt)
         return self._read(row, TenantWorkspacePolicy, "policy_corrupt") if row else None
@@ -223,6 +250,8 @@ class SqlTenantPlatformService:
                 raise Refusal("policy_revision_conflict", "租户策略已存在。", status=409) from None
         await self._emit(policy.tenant_id, policy.space_id, actor_id, "quota", "upsert_policy", "succeeded",
                          utcnow(), metadata={"revision": policy.revision})
+        if self._dialect == "mysql":
+            self.session.info[_POLICY_TRANSACTION] = self.session.sync_session.get_transaction()
         return policy
 
     async def get_policy(self, tenant_id: str, space_id: str) -> TenantWorkspacePolicy | None:
@@ -241,8 +270,8 @@ class SqlTenantPlatformService:
 
     async def record_audit(self, event: AuditMetricEvent) -> AuditMetricEvent:
         event = _verified(AuditMetricEvent, event, "audit_corrupt")
-        self.session.add(TallyAuditEvent(**self._columns(TallyAuditEvent, event), body=event.wire()))
-        await self.session.flush()
+        stmt = insert(TallyAuditEvent).values(**self._columns(TallyAuditEvent, event), body=event.wire())
+        await self.session.execute(stmt.execution_options(autoflush=False))
         return event
 
     async def _emit(
@@ -264,7 +293,9 @@ class SqlTenantPlatformService:
         rows = await self.session.scalars(stmt.execution_options(populate_existing=True))
         return [self._read(row, AuditMetricEvent, "audit_corrupt") for row in rows]
 
-    async def _usage(self, policy: TenantWorkspacePolicy, now: datetime, requested_rows: int) -> TenantQuotaUsage:
+    async def _usage(
+        self, policy: TenantWorkspacePolicy, now: datetime, requested_rows: int, *, settlement: bool = False,
+    ) -> TenantQuotaUsage:
         day = now.date()
         during_day = TallyPlatformJob.created_at.between(
             datetime.combine(day, time.min, UTC), datetime.combine(day, time.max, UTC)
@@ -273,7 +304,7 @@ class SqlTenantPlatformService:
             _scope(TallyPlatformJob, policy.tenant_id, policy.space_id),
             or_(TallyPlatformJob.state.in_(_ACTIVE), during_day),
         )
-        if self._dialect == "mysql":
+        if settlement and self._dialect == "mysql":
             # A consistent read might still see an older REPEATABLE READ snapshot after the policy lock.
             stmt = stmt.with_for_update()
         active = queries = calls = 0
@@ -325,11 +356,13 @@ class SqlTenantPlatformService:
         now: datetime | None = None,
     ) -> TenantQuotaDecision:
         sources = _check_request(requested_rows, requested_model_calls, source_ids)
-        policy = await self._policy(tenant_id, space_id, lock=True)
-        if policy is None:
-            raise Refusal("unknown_tenant_policy", "租户空间策略不存在。", status=404)
-        return await self._decide(policy, actor_id, sources, requested_rows, requested_model_calls,
-                                  caller_tenant_id, _instant(now))
+        # A preview is observational. Its audit insert must not flush pending policy or job writes.
+        with self.session.no_autoflush:
+            policy = await self.get_policy(tenant_id, space_id)
+            if policy is None:
+                raise Refusal("unknown_tenant_policy", "租户空间策略不存在。", status=404)
+            return await self._decide(policy, actor_id, sources, requested_rows, requested_model_calls,
+                                      caller_tenant_id, _instant(now))
 
     async def _job(self, tenant_id: str, space_id: str, *criteria, lock: bool) -> IdempotentJobReceipt | None:
         stmt = select(TallyPlatformJob).where(_scope(TallyPlatformJob, tenant_id, space_id), *criteria)
@@ -367,21 +400,21 @@ class SqlTenantPlatformService:
                 and idempotency_key == idempotency_key.strip() and "\x00" not in idempotency_key,
                 "invalid_job_request", "任务类型或操作编号无效。")
 
-        # Check current grants even on replay. Keep this row locked until the caller commits.
-        policy = await self._policy(tenant_id, space_id, lock=True)
-        if policy is None and require_policy:
-            raise Refusal("unknown_tenant_policy", "租户空间策略不存在。", status=404)
-        denied = _access_limits(policy, actor_id, sources, caller_tenant_id) if policy else []
-        if policy is None and caller_tenant_id is not None and caller_tenant_id != tenant_id:
-            denied.append("cross_tenant_denied")
-        if denied:
-            await self._emit(tenant_id, space_id, actor_id, "access_denied", "check_quota", "refused",
-                             _instant(now), refusal_code=denied[0])
-            raise Refusal(denied[0], "无权在该租户空间执行任务。", status=403)
-
-        key = (TallyPlatformJob.kind == kind, TallyPlatformJob.idempotency_key == idempotency_key)
         async with _admission_lock(self.session, tenant_id, space_id):
-            previous = await self._job(tenant_id, space_id, *key, lock=True)
+            # Recheck grants on replay. PostgreSQL also fences policy revisions and job transitions.
+            policy = await self._policy(tenant_id, space_id, lock=self._dialect == "postgresql")
+            if policy is None and require_policy:
+                raise Refusal("unknown_tenant_policy", "租户空间策略不存在。", status=404)
+            denied = _access_limits(policy, actor_id, sources, caller_tenant_id) if policy else []
+            if policy is None and caller_tenant_id is not None and caller_tenant_id != tenant_id:
+                denied.append("cross_tenant_denied")
+            if denied:
+                await self._emit(tenant_id, space_id, actor_id, "access_denied", "check_quota", "refused",
+                                 _instant(now), refusal_code=denied[0])
+                raise Refusal(denied[0], "无权在该租户空间执行任务。", status=403)
+
+            key = (TallyPlatformJob.kind == kind, TallyPlatformJob.idempotency_key == idempotency_key)
+            previous = await self._job(tenant_id, space_id, *key, lock=False)
             if previous:
                 return self._retry(previous, request_digest)
 
@@ -409,13 +442,13 @@ class SqlTenantPlatformService:
                 async with savepoint:
                     await self.session.execute(insert(TallyPlatformJob).values(**values, body=job.wire()))
             except IntegrityError:
-                previous = await self._job(tenant_id, space_id, *key, lock=True)
+                previous = await self._job(tenant_id, space_id, *key, lock=False)
                 if previous is None:
                     raise
                 return self._retry(previous, request_digest)
-        await self._emit(tenant_id, space_id, actor_id, "job", "reserve_job", "succeeded", stamp,
-                         metadata={"job_id": job.job_id, "kind": kind})
-        return job
+            await self._emit(tenant_id, space_id, actor_id, "job", "reserve_job", "succeeded", stamp,
+                             metadata={"job_id": job.job_id, "kind": kind})
+            return job
 
     async def _check_settlement(
         self, policy: TenantWorkspacePolicy, held: IdempotentJobReceipt, final: IdempotentJobReceipt,
@@ -426,7 +459,7 @@ class SqlTenantPlatformService:
         extra_queries = final.queries_charged - held.queries_charged
         extra_calls = final.model_calls_charged - held.model_calls_charged
         if extra_queries > 0 or extra_calls > 0:
-            usage = await self._usage(policy, held.created_at.astimezone(UTC), 0)
+            usage = await self._usage(policy, held.created_at.astimezone(UTC), 0, settlement=True)
             require(extra_queries <= 0 or usage.daily_queries_used + extra_queries <= policy.max_daily_queries,
                     "max_daily_queries", "当日查询次数超出配额。", status=429)
             require(extra_calls <= 0 or usage.daily_model_calls_used + extra_calls <= policy.max_model_calls_per_day,

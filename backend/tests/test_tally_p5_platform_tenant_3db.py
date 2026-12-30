@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 from app.api.deps import Principal
+from app.cluster import mutex
 from app.data import engine, tally_readonly
+from app.db import base
 from app.db.base import Base
 from app.db.models_identity import Group, GroupMember, User
 from app.db.models_tally_v5 import TallyAuditEvent, TallyPlatformJob, TallyTenantPolicy
@@ -25,9 +28,10 @@ from app.tally.v2_contracts import (
     seal_job_receipt,
     seal_tenant_policy,
 )
-from sqlalchemy import select, update
+from sqlalchemy import event as sql_event
+from sqlalchemy import func, select, update
 from sqlalchemy.engine import Engine
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
 from test_tally_p2_tse_temporal_multifact import db as db  # noqa: PLC0414 - shared three-engine fixture
 
@@ -170,6 +174,8 @@ async def test_each_limit_denies_admission_and_emits_only_refusal(service, limit
     is_limit = denied.startswith("max_")
     with _refused(denied, 429 if is_limit else 403):
         await service.reserve_job(**(RESERVE | request_changes))
+    if service.session.get_bind().dialect.name == "mysql":
+        assert await service.session.scalar(select(func.is_free_lock("tally_p5_job_admission"))) == 1
     assert await service.list_jobs(**SCOPE) == before
     events = [e for e in await service.list_audit_events(**SCOPE) if e.outcome == "refused"]
     assert len(events) == 2
@@ -240,6 +246,8 @@ async def test_single_charge_across_retries_commit_and_utc_rollover(service, ses
         assert await ledger.get_job(**key) == running
         with _refused("idempotency_conflict"):
             await ledger.reserve_job(**(RESERVE | {"request_digest": digest(["different"])}))
+        if session.get_bind().dialect.name == "mysql":
+            assert await session.scalar(select(func.is_free_lock("tally_p5_job_admission"))) == 1
         today = (await ledger.check_quota(**(QUOTA | {"now": NOW.astimezone(offset)}))).usage
         assert (today.day_utc, today.daily_queries_used, today.daily_model_calls_used) == ("2026-05-03", 1, 2)
         tomorrow = (await ledger.check_quota(**(QUOTA | {"now": NEXT}))).usage
@@ -758,3 +766,109 @@ async def test_already_started_transactions_reserve_both_tenants(sessions, monke
             assert job.tenant_id == scope["tenant_id"] and not job.deduplicated
             assert await ledger.list_jobs(**scope) == [job]
             assert len([e for e in await ledger.list_audit_events(**scope) if e.action == "reserve_job"]) == 1
+
+
+async def test_authenticated_reservations_fit_two_connection_pool(sessions, monkeypatch):
+    """Both requests hold a connection before admission. There is no third slot for a lock."""
+    monkeypatch.setenv("AGENTLAB_AUTH_MODE", "local")
+    actor = Principal(username="actor", user_id="actor", role="user", verified=True, mode="local", via="session")
+    scopes = [SCOPE, SCOPE | {"tenant_id": "tenanta"}]
+    async with sessions.begin() as session:
+        session.add(User(id=actor.user_id, username=actor.username, role=actor.role))
+        for scope in scopes:
+            await SqlTenantPlatformService(session).upsert_policy(_policy(**scope))
+
+    bind = sessions.kw["bind"]
+    limited = create_async_engine(bind.url, pool_size=2, max_overflow=0, pool_timeout=1,
+                                  execution_options=bind.get_execution_options())
+    factory = async_sessionmaker(limited, expire_on_commit=False)
+    if limited.dialect.name == "postgresql":
+        # Exercise the production path where the old cluster mutex shared the request pool.
+        monkeypatch.setattr(mutex, "settings", SimpleNamespace(db_dialect="postgresql"))
+        monkeypatch.setattr(base, "session_engine", lambda: limited)
+    connections = []
+
+    @sql_event.listens_for(limited.sync_engine, "checkout")
+    def checkout(connection, *_):
+        connections.append(id(connection))
+
+    authenticated = asyncio.Barrier(2)
+
+    async def reserve(scope):
+        async with factory() as session:
+            await host.access.validate_actor(session, actor)
+            await asyncio.wait_for(authenticated.wait(), timeout=5)
+            data = {k: v for k, v in (RESERVE | scope).items() if k not in ("now", "actor_id")}
+            return IdempotentJobReceipt.model_validate(await host.reserve_platform_job(session, actor, data))
+
+    try:
+        results = await asyncio.gather(*(reserve(scope) for scope in scopes), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        assert len(connections) == len(set(connections)) == 2
+        assert limited.pool.checkedout() == 0
+    finally:
+        await limited.dispose()
+    async with sessions() as session:
+        ledger = SqlTenantPlatformService(session)
+        assert len({job.job_id for job in results}) == 2
+        for scope, job in zip(scopes, results, strict=True):
+            assert await ledger.list_jobs(**scope) == [job]
+
+
+@pytest.mark.parametrize("synchronize", [True, False], ids=["after_quota", "parallel"])
+async def test_check_quota_then_reserve_in_same_transaction(sessions, synchronize):
+    """Audit an allowed preview, then reserve with no commit or rollback by the caller in between."""
+    scopes = [SCOPE, SCOPE | {"tenant_id": "tenanta"}]
+    async with sessions.begin() as session:
+        for scope in scopes:
+            await SqlTenantPlatformService(session).upsert_policy(_policy(**scope, max_concurrent_jobs=1))
+        assert await session.scalar(select(TallyPlatformJob)) is None
+
+    ready = asyncio.Barrier(2)
+
+    async def reserve(scope):
+        async with sessions() as session:
+            ledger = SqlTenantPlatformService(session)
+            connection = await session.connection()
+            queries = []
+
+            def capture(_conn, _cursor, sql, *_):
+                queries.append(sql.lower())
+
+            sql_event.listen(connection.sync_connection, "before_cursor_execute", capture)
+            try:
+                preview = await ledger.check_quota(**(QUOTA | scope))
+                assert preview.allowed and preview.usage.active_jobs == 0
+                assert session.in_transaction()
+                preview_sql = list(queries)
+                queries.clear()
+                # SQLite holds its single writer slot for the audit insert until commit.
+                if synchronize and connection.dialect.name != "sqlite":
+                    await asyncio.wait_for(ready.wait(), timeout=5)
+                job = await ledger.reserve_job(**(RESERVE | scope))
+            finally:
+                sql_event.remove(connection.sync_connection, "before_cursor_execute", capture)
+            if connection.dialect.name == "mysql":
+                assert "get_lock(" in queries[0] and "release_lock(" in queries[-1]
+                assert all("for update" not in q and "lock in share mode" not in q for q in queries)
+                assert queries[-2] == "commit"
+            await session.commit()
+            assert all("for update" not in q and "lock in share mode" not in q for q in preview_sql)
+            writes = [q for q in preview_sql if not q.startswith("select")]
+            assert len(writes) == 1 and writes[0].startswith("insert") and "tally_audit_events" in writes[0]
+            return job
+
+    results = await asyncio.gather(*(reserve(scope) for scope in scopes), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    assert len({job.job_id for job in results}) == 2
+    async with sessions() as session:
+        ledger = SqlTenantPlatformService(session)
+        for scope, job in zip(scopes, results, strict=True):
+            assert await ledger.list_jobs(**scope) == [job]
+            audits = await ledger.list_audit_events(**scope)
+            assert [e.action for e in audits].count("check_quota") == 2
+            assert [e.action for e in audits].count("reserve_job") == 1
