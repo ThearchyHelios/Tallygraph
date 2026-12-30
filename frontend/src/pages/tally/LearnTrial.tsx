@@ -1,14 +1,16 @@
 import { useState } from 'react'
+import { AlertTriangle, Calculator, FileCheck2, ScanSearch } from 'lucide-react'
 import { actionKey, submitDraft, periodText, send, type Data } from './api'
 import { Field, Raw, Table } from './common'
 import { Instant, TrustBadge } from './Temporal'
 import { registrationView, type Option } from './LearnSelection'
+import { SectionCard, StatusPill } from './ui/primitives'
 
 export function Types({ domains }: { domains?: Data }) {
   if (!domains) return null
   const labels: Data = { number: '精确数值', identity: '身份', text: '文本', boolean: '布尔', date: '业务日', code: '编码' }
-  return <p>字段解释　{Object.entries(domains).map(([k, v]) =>
-    k + '（' + v.physical + ' → ' + labels[v.kind] + '）').join('、')}</p>
+  return <div className="tg-gov-chips"><span>字段解释</span>{Object.entries(domains).map(([k, v]) =>
+    <StatusPill key={k}>{k}（{v.physical} → {labels[v.kind] ?? '待核对'}）</StatusPill>)}</div>
 }
 
 const pairLabels: Record<string, string> = {
@@ -35,10 +37,10 @@ function Comparison({ feedback: f, confirmed }: { feedback: Data; confirmed: boo
   const names = f.results.map((_: Data, i: number) => nameOf(i, confirmed))
   if (f.prior) names.push(nameOf('prior', confirmed))
   return <>
-    {f.comparisons?.map((pair: Data, i: number) => <div key={i} className="tg-path">
+    {f.comparisons?.map((pair: Data, i: number) => <div key={i} className="tg-gov-card">
       <div className="tg-line">
         <b>{nameOf(pair.a, confirmed)} → {nameOf(pair.b, confirmed)}</b>
-        <span className="tg-pill">{pairLabels[pair.status] || '待核对'}</span>
+        <StatusPill tone={pair.status === 'same_observed' ? 'neutral' : 'caution'}>{pairLabels[pair.status] || '待核对'}</StatusPill>
         {pair.totals && <b>{pair.totals.join(' → ')}</b>}
       </div>
       {pair.rule_changes?.length > 0 && <p>规则写法不同的部分　{pair.rule_changes.join('、')}</p>}
@@ -62,9 +64,11 @@ function Comparison({ feedback: f, confirmed }: { feedback: Data; confirmed: boo
 }
 
 function Result({ result: r, name }: { result: Data; name: string }) {
-  if (r.issue) return <div className="tg-note">
-    <b>{name}</b>
-    <p className="tg-warn">{r.issue.message}</p>
+  if (r.issue) return <div className="tg-gov-banner" data-tone="caution">
+    <div className="tg-line"><b>{name}</b>
+      <StatusPill tone="caution" icon={<AlertTriangle size={13} aria-hidden />}>核对未通过</StatusPill>
+    </div>
+    <p>{r.issue.message}</p>
     {r.issue.proof && <p>应报 {r.issue.proof.expected} · 实收 {r.issue.proof.observed}</p>}
     {Object.entries(gapLabels).map(([key, label]) => r.issue.proof?.differences?.[key] > 0 &&
       <p key={key}>{label}　{r.issue.proof.differences[key]}
@@ -72,21 +76,25 @@ function Result({ result: r, name }: { result: Data; name: string }) {
           (v: string | string[]) => Array.isArray(v) ? v.join(' · ') : v).join('，')}</span>}</p>)}
     <Raw title="核对失败原因与待补材料" data={r.issue} />
   </div>
-  if (r.proof.assurance && r.proof.qualified == null) return <div className="tg-note tg-stack">
-    <div className="tg-line"><b>{name}　{r.display}</b><TrustBadge label={r.proof.assurance.achieved_level} /></div>
+  if (r.proof.assurance && r.proof.qualified == null) return <div className="tg-gov-result">
+    <div className="tg-line"><b>{name}</b><strong>{r.display}</strong><TrustBadge label={r.proof.assurance.achieved_level} /></div>
     {Object.values<Data>(r.proof.assurance.fact_proofs ?? {}).map(p => <div key={p.fact_id}>
       <p>事实 {p.fact_id} · 实收 {p.raw_row_count} 条 · 已核实空日 {p.verified_empty_days.length} 天</p>
       {p.join_proofs.map((j: Data) => <p key={j.edge_id}>角色 {j.role} · 匹配 {j.joined_rows - j.unmatched_rows} 条 · 未匹配 {j.unmatched_rows} 条</p>)}
     </div>)}
   </div>
-  return <div className="tg-note">
-    <div className="tg-line"><b>{name}　{r.display}</b>
+  return <div className="tg-gov-result">
+    <div className="tg-line"><b>{name}</b><strong>{r.display}</strong>
       <span>{r.inputs.left.value}{r.inputs.right && ' ÷ ' + r.inputs.right.value}</span></div>
     <p>{r.proof.expected == null ? '无独立清单' : '应报 ' + r.proof.expected} · 实收 {r.proof.observed} · 实际计入 {r.proof.qualified.left}
       {r.inputs.right && ' / ' + r.proof.qualified.right} 条</p>
     {r.proof.assurance?.verified_empty_days?.length > 0 &&
       <p>已核实零业务日　{r.proof.assurance.verified_empty_days.join('、')}</p>}
-    {r.proof.batch && <p>每日控制数覆盖 {r.proof.batch.received} / {r.proof.batch.days} 天 · {r.proof.batch.matched ? '逐日相符' : '存在差异，按探索结果处理'}</p>}
+    {r.proof.batch && <div className="tg-line">每日控制数覆盖 {r.proof.batch.received} / {r.proof.batch.days} 天
+      <StatusPill tone={r.proof.batch.matched ? 'good' : 'caution'}>
+        {r.proof.batch.matched ? '逐日相符' : '存在差异，按探索结果处理'}
+      </StatusPill>
+    </div>}
     {r.proof.zeros && <p>总体 {r.proof.population} · 各项均无资格 {r.proof.ineligible} · 各输入实际零值 {Object.values(r.proof.zeros).join(' / ')}</p>}
     <Types domains={r.types} />
   </div>
@@ -119,10 +127,10 @@ function Explore({ item, option, version, blocked, submit }: {
   const columns = Object.keys(item.tables[table]?.columns || {})
   const ready = start && end && start < end && (!table || (day && count && day !== count)) &&
     pending.every(u => retained.includes(u.id)) && (!pending.length || !table)
-  return <fieldset className="tg-stack" disabled={blocked}>
+  return <fieldset className="tg-stack tg-gov-card" disabled={blocked}>
     <legend>确认探索范围</legend>
-    <p>当前没有独立应报清单。只计算可见记录，不能据此送审或发布。</p>
-    <div className="tg-line">
+    <p className="tg-gov-banner" data-tone="caution">当前没有独立应报清单。只计算可见记录，不能据此送审或发布。</p>
+    <div className="tg-dates">
       <Field label="起日"><input type="date" className="field" value={start} onChange={e => { from(e.target.value); sign(false) }} /></Field>
       <Field label="截止日（不含）"><input type="date" className="field" value={end} onChange={e => { until(e.target.value); sign(false) }} /></Field>
     </div>
@@ -140,7 +148,7 @@ function Explore({ item, option, version, blocked, submit }: {
       <option value="">只看实收</option>
       {choices.map(k => <option key={k} value={k}>{k} · {item.tables[k].table}</option>)}
     </select></Field>}
-    {table && <div className="tg-line">
+    {table && <div className="tg-dates">
       <Field label="控制表业务日"><select className="field" value={day} onChange={e => { date(e.target.value); sign(false) }}>
         <option value="">请选择日期列</option>{columns.map(c => <option key={c}>{c}</option>)}
       </select></Field>
@@ -185,12 +193,8 @@ function ScopedTrial({ item, run, manual, review, blocked, uncertain }: Props) {
   const confirmed = view?.status === 'confirmed'
   const period = view?.period
   const trial = verification?.trial_basis === true || sameOperation
-  return <section className="tg-path tg-stack" aria-label="试算与人工选择">
-    <div className="tg-line">
-      <h2>同批试算</h2>
-      {f?.period && <span>{periodText(f.period)} · {item.zone}</span>}
-      <span className="tg-pill">仅供核对</span>
-    </div>
+  return <SectionCard label="试算与人工选择" title="同批试算" icon={<Calculator size={18} aria-hidden />}
+    subtitle={f?.period && `${periodText(f.period)} · ${item.zone}`} badge={<StatusPill>仅供核对</StatusPill>}>
     {item.inquiry && <details className="tg-details">
       <summary>本轮取证与判断依据</summary>
       {(item.inquiry.decisions || []).map((d: Data) => <p key={d.id}>{d.position} · {
@@ -199,8 +203,8 @@ function ScopedTrial({ item, run, manual, review, blocked, uncertain }: Props) {
       }</p>)}
       <Raw title="对照结果、有效范围与失效条件" data={item.inquiry} />
     </details>}
-    {verification?.inventory && <div className="tg-note">
-      <strong>材料及列位置反查</strong>
+    {verification?.inventory && <div className="tg-gov-banner" data-tone={verification.inventory.error ? 'caution' : 'neutral'}>
+      <strong><ScanSearch size={15} aria-hidden /> 材料及列位置反查</strong>
       {verification.inventory.error
         ? <p className="tg-warn">无法核对本版原件清单，请重新核实。</p>
         : <>
@@ -213,14 +217,16 @@ function ScopedTrial({ item, run, manual, review, blocked, uncertain }: Props) {
     {f && <>
       {f.as_of && <p>试算知识时点　{f.as_of}</p>}
       {item.observation?.decision?.retained?.length > 0 &&
-        <p className="tg-warn">仅为当前假设下的条件试算。下列事项仍未解决，不能据此做正式判断。{item.proposal.unresolved.join(' · ')}</p>}
-      {f.results.map((r: Data, i: number) => <div className="tg-stack" key={i}>
-        <strong>{levelNames[verification?.levels?.[i]] || '完整性未核定'}</strong>
-        <Result result={r} name={nameOf(i, confirmed)} />
-      </div>)}
-      {f.prior && <Result result={f.prior} name="原发布同批复算" />}
+        <p className="tg-gov-banner" data-tone="caution">仅为当前假设下的条件试算。下列事项仍未解决，不能据此做正式判断。{item.proposal.unresolved.join(' · ')}</p>}
+      <div className="tg-gov-grid">
+        {f.results.map((r: Data, i: number) => <article className="tg-stack tg-gov-card" key={i}>
+          <strong>{levelNames[verification?.levels?.[i]] || '完整性未核定'}</strong>
+          <Result result={r} name={nameOf(i, confirmed)} />
+        </article>)}
+        {f.prior && <article className="tg-gov-card"><Result result={f.prior} name="原发布同批复算" /></article>}
+      </div>
       <Comparison feedback={f} confirmed={confirmed} />
-      {alarm && <div className="tg-note">
+      {alarm && <div className="tg-gov-banner" data-tone={alarm.status === 'matched' ? 'neutral' : 'caution'}>
         <strong>与现有报表核对</strong>
         <p>{item.reported?.source} · {item.reported?.version} · {item.reported?.position}　
           {item.reported?.value} {item.reported?.unit}（原值）</p>
@@ -238,13 +244,13 @@ function ScopedTrial({ item, run, manual, review, blocked, uncertain }: Props) {
       {item.progress.observation_allowed && view.options.length === 1 &&
         <Explore key={[item.id, item.revision, view.version].join("/")} item={item} option={view.options[0]} version={view.version} blocked={!!blocked}
           submit={body => run(() => manual(path + '/trial', body))} />}
-      {trial && confirmed && period && <div className="tg-line">
+      {trial && confirmed && period && <div className="tg-action-bar">
         <button className="btn" disabled={blocked} onClick={() => run(() =>
           manual(path + '/trial', { revision: item.revision, period: { start: period.start, end: period.end } }))}>
           按登记期间重新试算</button>
         <p>{period.start} 至 {period.end}（不含截止日） · {item.zone}</p>
       </div>}
-      {trial && !confirmed && <details className="tg-details" open={!f}>
+      {trial && !confirmed && <details className="tg-details tg-gov-card" open={!f}>
         <summary>手动诊断试算</summary>
         <div className="tg-stack">
           <p>仅供核对候选。{extended ? '请指定试算期间。' : '留空取实收和应报的完整日期范围，超过 3660 天须指定期间。'}试算会更新本版记录，不能替代登记。</p>
@@ -279,7 +285,7 @@ function ScopedTrial({ item, run, manual, review, blocked, uncertain }: Props) {
       {item.progress.can_submit === true && !blocked && !uncertain && f &&
         <Decision item={item} run={run} review={review} />}
     </>}
-  </section>
+  </SectionCard>
 }
 
 function Decision({ item, run, review }: Pick<Props, 'item' | 'run' | 'review'>) {
@@ -298,8 +304,8 @@ function Decision({ item, run, review }: Pick<Props, 'item' | 'run' | 'review'>)
   const path = '/learning/' + item.id
   const decision = { revision: item.revision, basis, independent: independent && item.progress.registration.assurance_level === 'L3',
     continuity, readers: readers.split(/[,，]/).map(v => v.trim()).filter(Boolean), index: 0 }
-  return <section className="tg-path tg-stack" aria-label="选择解释并送审" onChange={() => preview(undefined)}>
-    <h2>核对执行稿与送审</h2>
+  return <section className="tg-gov-banner" data-tone="accent" aria-label="选择解释并送审" onChange={() => preview(undefined)}>
+    <h2><FileCheck2 size={18} aria-hidden /> 核对执行稿与送审</h2>
     <strong><TrustBadge label={item.trust_label} /> {item.trust_label}</strong>
     <p>本次送审对应第 {item.revision} 版、{periodText(f.period)} 的试算。提交后，业务定义与本地绑定仍需分别审核。</p>
     <p>{registrationView(item)?.options.find(o => o.id === item.progress.registration.confirmed_option)?.label}</p>

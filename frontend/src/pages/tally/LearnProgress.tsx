@@ -1,6 +1,8 @@
+import { Activity, AlertTriangle, CircleHelp, Clock3, Gauge } from 'lucide-react'
 import { periodText, short, type Data } from './api'
 import { Raw, Table } from './common'
 import { currentInterview, registrationView } from './LearnSelection'
+import { SectionCard, StatusPill, type PillTone } from './ui/primitives'
 
 const counters: Record<string, string> = {
   turns: '学习轮次', steps: '模型步骤', interviews: '访谈', reads: '读取', queries: '查询', rows: '读取行数',
@@ -16,6 +18,9 @@ const uncertainty: Record<string, string> = {
 }
 const statuses: Record<string, string> = {
   unknown: '结果未知', failed: '已失败', active: '处理中', saved: '已保存', abandoned: '已放弃',
+}
+const statusTones: Record<string, PillTone> = {
+  unknown: 'caution', failed: 'danger', active: 'accent', saved: 'good', abandoned: 'neutral',
 }
 const kinds: Record<string, string> = {
   begin: '首次学习', answer: '提交答复', trial: '手动试算', propose: '提议',
@@ -52,17 +57,26 @@ function Resources({ data }: { data: Data }) {
   const rows = Object.keys(counters).filter(k =>
     used[k] != null || data.limits?.[k] != null || data.remaining?.[k] != null ||
     (unknownFlags[k] && used[unknownFlags[k]]))
-  return <>
-    {!!rows.length && <Table title="学习任务累计用量" headers={['任务用量', '已用', '剩余', '上限']}>
-      {rows.map(k => <tr key={k}>
-        <th scope="row">{counters[k]}</th>
-        <td>{measurement(used, k)}</td>
-        <td>{measurement(data.remaining || {}, k)}</td>
-        <td>{measurement(data.limits || {}, k)}</td>
-      </tr>)}
-    </Table>}
+  const exhausted = rows.filter(k => data.remaining?.[k] === 0 && data.limits?.[k] > 0)
+  if (!rows.length && !missing.length && !metrics?.counts) return null
+  return <div className="tg-gov-banner" data-tone={missing.length || exhausted.length ? 'caution' : 'neutral'}>
+    <div className="tg-gov-heading">
+      <h3><Gauge size={16} aria-hidden /> 学习任务累计用量</h3>
+      {!!exhausted.length && <StatusPill tone="caution">额度用尽 · {exhausted.map(k => counters[k]).join('、')}</StatusPill>}
+    </div>
     {!!missing.length && <p className="tg-warn">{missing.join(' · ')}。已记录用量仅供核对。</p>}
-    {metrics?.counts && <div className="tg-stack">
+    {!!rows.length && <details className="tg-details" open={!!exhausted.length}>
+      <summary>查看已用、剩余与上限 · {rows.length} 项</summary>
+      <Table title="学习任务累计用量" headers={['任务用量', '已用', '剩余', '上限']}>
+        {rows.map(k => <tr key={k}>
+          <th scope="row">{counters[k]}</th>
+          <td>{measurement(used, k)}</td>
+          <td className={exhausted.includes(k) ? 'tg-warn' : undefined}>{measurement(data.remaining || {}, k)}</td>
+          <td>{measurement(data.limits || {}, k)}</td>
+        </tr>)}
+      </Table>
+    </details>}
+    {metrics?.counts && <div>
       <p>确认派发 {metrics.denominator} 步，纠错 {metrics.counts.correction} 步。
         {typeof metrics.shares?.correction === 'number'
           ? '纠错占比 ' + (100 * metrics.shares.correction).toFixed(1) + '%。' : '纠错占比暂不可算。'}</p>
@@ -71,13 +85,14 @@ function Resources({ data }: { data: Data }) {
         自动试算 {metrics.counts.automatic_trial} 步</p>
       <small>同一步可能同时纠错、取证。另有 {metrics.dispatch_unknown} 步派发不明、{metrics.unclassified} 步无法分类。</small>
     </div>}
-  </>
+  </div>
 }
 
 function ActionDetail({ action }: { action: Data }) {
   return <dl className="tg-grid-list">
-    <dt>操作</dt><dd>{kinds[action.usage?.kind] || '学习操作'} · {statuses[action.status] || '待核对'}</dd>
-    <dt>操作编号</dt><dd>{action.action}</dd>
+    <dt>操作</dt><dd className="tg-line">{kinds[action.usage?.kind] || '学习操作'}
+      <StatusPill tone={statusTones[action.status]}>{statuses[action.status] || '待核对'}</StatusPill></dd>
+    <dt>操作编号</dt><dd><code>{action.action}</code></dd>
     <dt>任务版本</dt><dd>{action.saved_study ? '第 ' + action.revision + ' 版' : '尚未保存'}</dd>
     <dt>本轮用量</dt><dd>{usageText(action)}</dd>
   </dl>
@@ -87,33 +102,34 @@ export function RecentActions({ actions, latest, restore }: {
   actions: Data[]; latest?: Data; restore: (id: string) => void
 }) {
   if (!actions.length) return null
-  return <>
+  return <div className="tg-section-card tg-gov-recent">
     {latest && <section className="tg-stack" aria-label="最近一轮明细">
-      <h3>最近一轮明细</h3>
+      <h3><Clock3 size={16} aria-hidden /> 最近一轮明细</h3>
       <ActionDetail action={latest} />
     </section>}
     <details className="tg-details">
       <summary>我的最近操作 · {actions.length}</summary>
-      <Table title="按任务核对最近操作和用量" headers={['任务', '版本', '操作', '操作编号', '状态', '本轮用量']}>
-        {actions.map(a => <tr key={a.action}>
-          <th scope="row">{a.saved_study && a.study ? <button className="tg-link" onClick={() => restore(a.study)}>
-            读取 {short(a.study)}</button> : '未保存'}</th>
-          <td>{a.saved_study ? a.revision : '—'}</td>
-          <td>{kinds[a.usage?.kind] || '学习操作'}</td>
-          <td><code>{a.action}</code></td>
-          <td className={a.status === 'unknown' ? 'tg-warn' : ''}>{statuses[a.status] || '待核对'}</td>
-          <td style={{ whiteSpace: 'normal', minWidth: '16rem' }}>{usageText(a)}</td>
-        </tr>)}
-      </Table>
+      <ol className="tg-gov-timeline" aria-label="按任务核对最近操作和用量">
+        {actions.map(a => <li key={a.action}>
+          <div className="tg-line">
+            <strong>{kinds[a.usage?.kind] || '学习操作'}</strong>
+            <StatusPill tone={statusTones[a.status]}>{statuses[a.status] || '待核对'}</StatusPill>
+            {a.saved_study && a.study ? <button type="button" className="tg-link" onClick={() => restore(a.study)}>
+              读取 {short(a.study)} · 第 {a.revision} 版</button> : '未保存'}
+          </div>
+          <p>{usageText(a)}</p>
+          <small>操作编号 <code>{a.action}</code></small>
+        </li>)}
+      </ol>
     </details>
-  </>
+  </div>
 }
 
 export function BeginRecovery({ actions, selected, select }: {
   actions: Data[]; selected: string; select: (id: string) => void
 }) {
-  return <fieldset className="tg-stack">
-    <legend>未保存且结果未知的首次请求</legend>
+  return <fieldset className="tg-gov-banner tg-gov-recovery" data-tone="caution">
+    <legend><AlertTriangle size={16} aria-hidden /> 未保存且结果未知的首次请求</legend>
     <p>请逐项核对操作编号和已记录用量。恢复时须使用原材料、时区、资料表和授权设置。页面不会从操作记录取回材料。</p>
     {actions.map(a => <label key={a.action} className="tg-pick">
       <input type="radio" name="begin_recovery" value={a.action} checked={selected === a.action}
@@ -130,8 +146,8 @@ export function BeginRecovery({ actions, selected, select }: {
 export function Recovery({ action, checked, setAcknowledged, begin = false }: {
   action: Data; checked: boolean; setAcknowledged: (id: string) => void; begin?: boolean
 }) {
-  return <section className="tg-note tg-stack" aria-label="核对未确认的操作">
-    <p className="tg-warn" role="alert">这次操作结果未知，可能已发生调用。请先核对操作记录与用量。</p>
+  return <section className="tg-gov-banner tg-gov-recovery" data-tone="caution" aria-label="核对未确认的操作">
+    <p className="tg-warn" role="alert"><AlertTriangle size={16} aria-hidden /> 这次操作结果未知，可能已发生调用。请先核对操作记录与用量。</p>
     <ActionDetail action={action} />
     <label className="tg-pick"><input type="checkbox" checked={checked}
       onChange={e => setAcknowledged(e.target.checked ? action.action : '')} />
@@ -246,19 +262,18 @@ export function Progress({ item }: { item: Data }) {
   const interview = currentInterview(item)
   const impact = interview?.impact
   const submit = !!registrationView(item) && p.can_submit === true
-  return <section className="tg-note tg-stack" aria-label="学习进度">
-    <div className="tg-line" role="status">
-      <h3>第 {item.revision} 版</h3>
-      {p && <span className={submit ? 'tg-pill' : 'tg-pill caution'}>{stages[p.status] || '学习进度'}</span>}
-    </div>
+  return <SectionCard label="学习进度" title={`学习进度 · 第 ${item.revision} 版`} icon={<Activity size={18} aria-hidden />}
+    tone={submit ? 'good' : p?.status === 'budget' ? 'warn' : 'accent'}
+    badge={p && <span role="status"><StatusPill tone={submit ? 'good' : 'caution'}>{stages[p.status] || '学习进度'}</StatusPill></span>}>
     {p && <dl className="tg-grid-list">
       <dt>送审</dt><dd>{submit ? '可提交待审副本，正式使用仍需审核' : '本版暂不可送审'}</dd>
       {p.reason && <><dt>当前情况</dt><dd>{p.reason}</dd></>}
       {p.impact && <><dt>业务影响</dt><dd>{p.impact}</dd></>}
       {p.resume && <><dt>如何继续</dt><dd>{p.resume}</dd></>}
     </dl>}
-    {interview && <div role="status">
-      <strong>{interview.question}</strong>
+    {interview && <div role="status" className="tg-gov-banner" data-tone="accent">
+      <h3><CircleHelp size={16} aria-hidden /> 请澄清当前问题</h3>
+      <strong><bdi>{interview.question}</bdi></strong>
       {impact && <p>{periodText(impact.period)}，候选 {impact.a + 1} 与 {impact.b + 1} 的结果值
         {impact.value_changed ? '不同' : '相同'}。按业务日和对象逐条核对，有 {impact.changed_rows} 条明细不同。
         计入资格变化 {impact.eligibility} 条，输入值变化 {impact.values} 条，两类可能重叠。
@@ -267,7 +282,7 @@ export function Progress({ item }: { item: Data }) {
     <Effort effort={p?.effort} />
     <Tasks data={item.learning_tasks} />
     {p && Object.entries({ open: '待确认', conflicts: '冲突', facts: '已知事实', actions: '本轮操作' })
-      .map(([key, label]) => p[key]?.length > 0 && <details key={key} className="tg-details" open={key === 'conflicts'}>
+      .map(([key, label]) => p[key]?.length > 0 && <details key={key} className="tg-details tg-gov-card" open={key === 'conflicts'}>
         <summary>{label} · {p[key].length}</summary>
         {p[key].map((v: string | Data, i: number) => {
           if (typeof v === 'string') return <p key={i}>{v}</p>
@@ -280,5 +295,5 @@ export function Progress({ item }: { item: Data }) {
     {p?.checks?.length > 0 && <Raw title="核对学习建议、取证与后续动作" data={p.checks} />}
     {p?.manual && <Raw title="核对本次手动试算依据" data={p.manual} />}
     {item.resources && <Resources data={item.resources} />}
-  </section>
+  </SectionCard>
 }
