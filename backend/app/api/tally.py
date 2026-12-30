@@ -1,11 +1,15 @@
 """TallyGraph. The HTTP transport does not calculate claims or select a service identity."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Query
+from fastapi.concurrency import run_in_threadpool
+from pydantic import ConfigDict
 from pydantic import Field, StrictInt
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal, current_principal
@@ -15,10 +19,13 @@ from app.db.models import DataSource, SemanticMetric
 from app.db.models_tally import (
     TallyAction, TallyDelivery, TallyDraft, TallyEvent, TallyHead, TallyRecord,
 )
+from app.db.models_tally_v5 import TallyExchangeRecord
 from app.tally.contracts import (
     AnalysisOptions, Contract, Json, Key, Label, Member, Operation, Refusal, Search, require,
 )
 from app.tally.host import learn_completeness, learn_library, learn_preflight, learn_registration
+from app.tally.host import access, blind_acceptance
+from app.tally.v2_contracts.phase5_platform import ExchangeFormat, SemanticExchangeEnvelope, compute_exchange_digest
 from app.tally.v2_contracts import (
     INVESTIGATION_EDITION_V4, AnalysisGoal, BiTemporalAttributionResult, KnowledgeDiffPreview, MechanismTemplate,
 )
@@ -731,3 +738,254 @@ async def revise_learned(uid: str, body: revision.Revise, s: Session, p: Actor) 
 @router.post("/records/{uid}/restate")
 async def restate_learned(uid: str, body: revision.Restatement, s: Session, p: Actor) -> Json:
     return await revision.restate(s, p, uid, body)
+
+
+# Phase 5. Resolve the three independent services only when their routes are used.
+def _p5_cutover():
+    from app.tally.host import cutover
+
+    return cutover
+
+
+def _p5_platform():
+    from app.tally.host import platform_v5
+
+    return platform_v5
+
+
+def _p5_exchange():
+    from app.tally.tsm import exchange_v5
+
+    return exchange_v5
+
+
+async def _p5_actor(s: Session, p: Actor) -> Principal:
+    with s.no_autoflush:
+        await access.validate_actor(s, p)
+    return p
+
+
+PlatformActor = Annotated[Principal, Depends(_p5_actor)]
+
+
+async def _p5_manager(p: PlatformActor) -> Principal:
+    access.manager(p)
+    return p
+
+
+PlatformManager = Annotated[Principal, Depends(_p5_manager)]
+
+
+@router.get("/v2/platform/cutover", tags=["TallyGraph 5.0"])
+async def list_cutover_routes(s: Session, p: PlatformActor, tenant_id: Key | None = None,
+                              space_id: Key | None = None) -> Json:
+    routes = await _p5_cutover().list_cutover_routes(s, p, tenant_id=tenant_id, space_id=space_id)
+    return {"routes": routes}
+
+
+@router.post("/v2/platform/cutover", tags=["TallyGraph 5.0"])
+async def set_cutover_route(body: Json, s: Session, p: PlatformManager) -> Json:
+    return await _checked_v2(_p5_cutover().set_cutover_route(s, p, body))
+
+
+@router.post("/v2/platform/cutover/resolve", tags=["TallyGraph 5.0"])
+async def resolve_cutover_route(body: Json, s: Session, p: PlatformActor) -> Json:
+    return await _checked_v2(_p5_cutover().resolve_cutover_route(s, p, body))
+
+
+@router.post("/v2/platform/cutover/rollback", tags=["TallyGraph 5.0"])
+async def rollback_cutover_route(body: Json, s: Session, p: PlatformManager) -> Json:
+    return await _checked_v2(_p5_cutover().rollback_cutover_route(s, p, body))
+
+
+@router.get("/v2/platform/tenants/policies", tags=["TallyGraph 5.0"])
+async def list_tenant_policies(s: Session, p: PlatformActor, tenant_id: Key | None = None,
+                               space_id: Key | None = None) -> Json:
+    tenant_id = blind_acceptance.session_tenant(s, tenant_id)
+    policies = await _p5_platform().list_tenant_policies(s, p, tenant_id=tenant_id, space_id=space_id)
+    return {"policies": policies}
+
+
+@router.post("/v2/platform/tenants/policies", tags=["TallyGraph 5.0"])
+async def upsert_tenant_policy(body: Json, s: Session, p: PlatformManager) -> Json:
+    blind_acceptance.session_tenant(s, body.get("tenant_id"))
+    return await _checked_v2(_p5_platform().upsert_tenant_policy(s, p, body))
+
+
+@router.post("/v2/platform/tenants/quota-check", tags=["TallyGraph 5.0"])
+async def check_tenant_quota(body: Json, s: Session, p: PlatformActor) -> Json:
+    blind_acceptance.session_tenant(s, body.get("tenant_id"))
+    return await _checked_v2(_p5_platform().check_tenant_quota(s, p, body))
+
+
+@router.post("/v2/platform/jobs/reserve", tags=["TallyGraph 5.0"])
+async def reserve_platform_job(body: Json, s: Session, p: PlatformManager) -> Json:
+    blind_acceptance.session_tenant(s, body.get("tenant_id"))
+    return await _checked_v2(_p5_platform().reserve_platform_job(s, p, body))
+
+
+@router.post("/v2/platform/jobs/{job_id}/cancel", tags=["TallyGraph 5.0"])
+async def cancel_platform_job(job_id: Key, body: Json, s: Session, p: PlatformManager) -> Json:
+    blind_acceptance.session_tenant(s, body.get("tenant_id"))
+    return await _checked_v2(_p5_platform().cancel_platform_job(s, p, job_id, body))
+
+
+@router.get("/v2/platform/audit", tags=["TallyGraph 5.0"])
+async def list_platform_audit(s: Session, p: PlatformActor, tenant_id: Key, space_id: Key,
+                              limit: int = Query(100, ge=1, le=200)) -> Json:
+    blind_acceptance.session_tenant(s, tenant_id)
+    events = await _p5_platform().list_platform_audit(s, p, tenant_id=tenant_id, space_id=space_id, limit=limit)
+    return {"events": events}
+
+
+class ExchangeRequest(Contract):
+    # External payload keys, including whitespace, must survive transport verbatim.
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+    exchange_id: Key
+    tenant_id: Key
+    space_id: Key
+    format: ExchangeFormat
+
+
+class ExportExchange(ExchangeRequest):
+    definition: Json
+
+
+class ImportExchange(ExchangeRequest):
+    payload: Json
+
+
+def _screen_exchange(envelope: SemanticExchangeEnvelope) -> None:
+    def text_fields(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                yield key + "="
+                yield from text_fields(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from text_fields(child)
+        elif isinstance(value, str):
+            yield value
+
+    access.check_labels((), text_fields(envelope.payload))
+    access.check_labels((), [envelope.format_version] +
+                        [text for loss in envelope.losses for text in (loss.element_path, loss.feature, loss.reason)])
+
+
+async def _save_exchange(s: AsyncSession, p: Principal, request: ExportExchange | ImportExchange) -> Json:
+    await blind_acceptance.require_scope(s, p, request.tenant_id, request.space_id)
+    adapter = _p5_exchange()
+    options = dict(exchange_id=request.exchange_id, tenant_id=request.tenant_id, space_id=request.space_id)
+    try:
+        if isinstance(request, ExportExchange):
+            direction = "export"
+            result = adapter.export_semantic_definition(request.format, request.definition, **options)
+        else:
+            direction = "import"
+            result = adapter.import_semantic_payload(request.format, request.payload, **options)
+        envelope = SemanticExchangeEnvelope.model_validate(result)
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
+        raise Refusal("invalid_exchange", "无法核对交换格式或定义。") from exc
+    require(envelope.format == request.format and envelope.direction == direction and not envelope.auto_published
+            and all(getattr(envelope, key) == value for key, value in options.items()),
+            "exchange_mismatch", "语义交换归属或治理状态不匹配。", status=409)
+    _screen_exchange(envelope)
+    s.add(TallyExchangeRecord(
+        **options, format=request.format, actor_id=identity(p), direction=direction, equivalence=envelope.equivalence,
+        executable_in_tse=envelope.executable_in_tse, source_definition_digest=envelope.source_definition_digest,
+        body=envelope.wire(), envelope_digest=envelope.envelope_digest,
+    ))
+    try:
+        await s.commit()
+    except IntegrityError as exc:
+        await s.rollback()
+        raise Refusal("exchange_conflict", "语义交换编号已存在。", status=409) from exc
+    return envelope.wire()
+
+
+@router.post("/v2/exchange/export", tags=["TallyGraph 5.0"])
+async def export_semantic_exchange(body: ExportExchange, s: Session, p: PlatformManager) -> Json:
+    return await _save_exchange(s, p, body)
+
+
+@router.post("/v2/exchange/import", tags=["TallyGraph 5.0"])
+async def import_semantic_exchange(body: ImportExchange, s: Session, p: PlatformManager) -> Json:
+    return await _save_exchange(s, p, body)
+
+
+def _verify_exchange(raw: Json, row: TallyExchangeRecord | None = None) -> SemanticExchangeEnvelope:
+    try:
+        envelope = SemanticExchangeEnvelope.model_validate(raw)
+        if compute_exchange_digest(raw) != envelope.envelope_digest:
+            raise ValueError
+        if row is not None and any(getattr(row, key) != getattr(envelope, key) for key in (
+            "exchange_id", "tenant_id", "space_id", "format", "direction", "equivalence", "executable_in_tse",
+            "source_definition_digest", "envelope_digest",
+        )):
+            raise ValueError
+        if _p5_exchange().verify_exchange_offline(envelope) != envelope:
+            raise ValueError
+        _screen_exchange(envelope)
+        return envelope
+    except (Refusal, ValueError, TypeError, KeyError, OverflowError) as exc:
+        raise Refusal("exchange_mismatch", "语义交换信封或摘要不一致。", status=409) from exc
+
+
+@router.post("/v2/exchange/verify", tags=["TallyGraph 5.0"])
+async def verify_semantic_exchange(body: Json, s: Session, p: PlatformActor) -> Json:
+    if set(body) == {"exchange_id"}:
+        require(isinstance(body["exchange_id"], str), "invalid_exchange", "请提供交换编号。")
+        stmt = blind_acceptance.artifact_query(s, TallyExchangeRecord, None, None)
+        match = (await s.execute(stmt.where(TallyExchangeRecord.exchange_id == body["exchange_id"]))).one_or_none()
+        require(match and match[0].exchange_id == body["exchange_id"]
+                and blind_acceptance.scope_allows(p, match[1], owner=match[0].actor_id),
+                "exchange_not_found", "找不到可访问的语义交换。", status=404)
+        envelope = _verify_exchange(match[0].body, match[0])
+    else:
+        envelope = _verify_exchange(body["envelope"] if set(body) == {"envelope"} else body)
+        await blind_acceptance.require_scope(s, p, envelope.tenant_id, envelope.space_id)
+    return {"verified": True, "scope": "offline", "exchange_id": envelope.exchange_id,
+            "envelope_digest": envelope.envelope_digest, "auto_published": envelope.auto_published}
+
+
+@router.get("/v2/exchange/records", tags=["TallyGraph 5.0"])
+async def list_exchange_records(s: Session, p: PlatformActor, tenant_id: Key | None = None,
+                                space_id: Key | None = None) -> Json:
+    if tenant_id is not None and space_id is not None:
+        await blind_acceptance.require_scope(s, p, tenant_id, space_id)
+    stmt = blind_acceptance.artifact_query(s, TallyExchangeRecord, tenant_id, space_id)
+    # Listing grants access to disclosures, never the underlying external model.
+    return {"records": [
+        _verify_exchange(row.body, row).model_dump(mode="json", exclude={"payload"})
+        for row, policy in await s.execute(stmt) if blind_acceptance.scope_allows(p, policy, owner=row.actor_id)
+    ]}
+
+
+_P5_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+@router.post("/v2/blind-acceptance/snapshot", tags=["TallyGraph 5.0"])
+async def snapshot_frozen_core(body: Json, p: PlatformManager) -> Json:
+    require(set(body) <= {"git_commit", "core_roots"} and "git_commit" in body,
+            "invalid_core_snapshot", "只能指定提交版本和仓库内的冻结路径。")
+    manifest = await run_in_threadpool(
+        blind_acceptance.FrozenCoreBlindRunner().snapshot_frozen_core, str(_P5_REPO_ROOT),
+        git_commit=body["git_commit"], core_roots=body.get("core_roots", ["backend/app/tally"]),
+    )
+    return manifest.wire()
+
+
+@router.post("/v2/blind-acceptance/receipts", tags=["TallyGraph 5.0"])
+async def save_blind_receipt(body: Json, s: Session, p: Actor) -> Json:
+    return await blind_acceptance.save_blind_receipt(s, p, body)
+
+
+@router.get("/v2/blind-acceptance/receipts", tags=["TallyGraph 5.0"])
+async def list_blind_receipts(s: Session, p: Actor, tenant_id: Key | None = None,
+                              space_id: Key | None = None) -> Json:
+    return {"receipts": await blind_acceptance.list_blind_receipts(s, p, tenant_id=tenant_id, space_id=space_id)}
+
+
+@router.post("/v2/blind-acceptance/receipts/{receipt_id}/verify", tags=["TallyGraph 5.0"])
+async def verify_blind_receipt(receipt_id: Key, s: Session, p: Actor) -> Json:
+    return await blind_acceptance.verify_stored_blind_receipt_offline(s, p, receipt_id)

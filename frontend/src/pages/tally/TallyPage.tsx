@@ -9,6 +9,7 @@ import { ErrorLine } from './common'
 import { QueryForm, exampleQuery } from './QueryForm'
 import { ResultView } from './ResultView'
 import { CompositeDiscovery } from './CompositeDiscovery'
+import { PlatformCutover } from './PlatformCutover'
 import { History } from './History'
 import { Modeling } from './Modeling'
 import { Inbox } from './Report'
@@ -74,6 +75,7 @@ export default function TallyPage() {
     { to: 'watches', title: '监控', icon: Bell },
     { to: 'inbox', title: '报告交付', icon: Mail },
     ...(data?.builder ? [{ to: 'models', title: '建模与发布', icon: Layers }] : []),
+    { to: 'platform', title: '平台切换', icon: GitBranch },
   ]
   const active = section === 'records' ? (investigation ? 'investigation-v4' : 'history') : section === 'ask' ? '' : section || ''
   useEffect(() => { scroll.current?.scrollTo(0, 0) }, [location.pathname])
@@ -100,6 +102,7 @@ export default function TallyPage() {
         {data && section === 'records' && legacy && <ResultView key={legacy.id} result={legacy}
           builder={data.builder} onDone={done} onRefresh={reload} askRefresh={epoch} />}
         {data && section === 'discovery' && <CompositeDiscovery releases={releases} key={epoch} />}
+        {data && section === 'platform' && <PlatformCutover key={epoch} catalog={data} onRefresh={reload} />}
         {data && section === 'history' && <History onDone={done} refresh={epoch} />}
         {data && section === 'investigations' && <InquiryDesk releases={data.releases} onDone={done} />}
         {data && section === 'ask' && (releases.length ?

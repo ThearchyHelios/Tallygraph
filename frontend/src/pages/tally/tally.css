@@ -169,3 +169,8 @@
 @container (max-width: 620px) {
   .tg-v4-split { grid-template-columns: minmax(0, 1fr); }
 }
+
+.tg-p5 :is(article, li) { overflow-wrap: anywhere; }
+.tg-p5 .tg-table .tg-p5-surfaces { min-width: 12rem; max-width: 19rem; white-space: normal; text-align: start; }
+.tg-p5-stage { padding-block: 5px; }
+.tg-p5-stage strong { min-width: 7rem; }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createTallyClient } from '@agentlab/sdk'
+import type { BlindAcceptanceReceiptV5, CutoverRegistryEntryV5 } from '@agentlab/sdk'
 import { get, post, request } from '../../api/http'
 import { errorMessage } from '../../lib/errors'
 
@@ -12,6 +13,22 @@ export const actionKey = () => crypto.randomUUID()
 export const investigations = createTallyClient(<T>(path: string, init?: RequestInit) =>
   request<T>(path.replace(/^\/api\//, '/'), init))
 export const investigationEdition = 'tae.investigation/4.0.0'
+
+// Use the same authenticated SDK transport for platform actions.
+export function rollbackRoute(entry: CutoverRegistryEntryV5) {
+  const { tenant_id, space_id, object_id, purpose, entry_id, revision } = entry
+  return investigations.rollbackCutoverRoute({ tenant_id, space_id, object_id, purpose, entry_id, expected_revision: revision })
+}
+
+export async function verifyReceipt(receipt: BlindAcceptanceReceiptV5) {
+  const proof = await investigations.verifyBlindReceipt(receipt.receipt_id)
+  if (proof.verified !== true || proof.scope !== 'offline' || proof.receipt_id !== receipt.receipt_id
+      || proof.case_id !== receipt.case_id || proof.receipt_digest !== receipt.receipt_digest
+      || proof.frozen_core_digest !== receipt.frozen_core_digest_before || proof.accepted !== receipt.accepted
+      || proof.generality_zero_core_edits !== receipt.generality_zero_core_edits)
+    throw new Error('复核结果与当前回执不一致，请刷新后重试。')
+  return proof
+}
 export type Data = Record<string, any>
 export type Period = { start: string; end: string }
 export type Cap = 'C01' | 'C02' | 'C03' | 'C04' | 'C05' | 'C06' | 'C07' | 'C08' | 'C09' | 'C10'

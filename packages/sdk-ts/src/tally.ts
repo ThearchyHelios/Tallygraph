@@ -785,6 +785,228 @@ export interface TallyResult extends Json {
   notices: Json[]
 }
 
+/** Phase 5 platform data. Digests and routing authority are assigned by the host. */
+export interface TenantScopeV5 {
+  tenant_id: string
+  space_id: string
+}
+type PlatformEditionV5 = 'tally.platform/5.0.0'
+type CutoverSurfaceV5 = 'chat_attribution' | 'canvas_workflow' | 'monitoring_watch'
+  | 'weekly_report' | 'gateway_mcp_a2a' | 'harness_diagnostics'
+type WriterAuthorityV5 = 'legacy' | 'tsm2'
+export interface CutoverScopeV5 extends TenantScopeV5 {
+  object_id: string
+  purpose: 'query' | 'compare' | 'attribution' | 'investigation' | 'workflow' | 'monitor' | 'report' | 'gateway'
+}
+export interface CutoverRegistryEntryV5 extends CutoverScopeV5 {
+  edition: PlatformEditionV5
+  entry_id: string
+  writer_authority: WriterAuthorityV5
+  release_id: string | null
+  revision: number
+  enabled_surfaces: CutoverSurfaceV5[]
+  forbid_silent_fallback: boolean
+  rollback_routing_only: true
+  previous_authority: WriterAuthorityV5 | null
+  updated_at: string
+  updated_by: string
+  entry_digest: string
+}
+export type SetCutoverRouteV5 = CutoverRegistryEntryV5 | (CutoverScopeV5 & {
+  entry_id?: string
+  revision?: number
+  previous_authority?: WriterAuthorityV5 | null
+  enabled_surfaces: CutoverSurfaceV5[]
+  rollback_routing_only?: true
+} & (
+  | { writer_authority: 'tsm2'; release_id: string; forbid_silent_fallback?: true }
+  | { writer_authority: 'legacy'; release_id?: string | null; forbid_silent_fallback?: boolean }
+))
+export interface CutoverRouteDecisionV5 extends CutoverScopeV5 {
+  edition: PlatformEditionV5
+  decision_id: string
+  surface: CutoverSurfaceV5
+  resolved_authority: WriterAuthorityV5
+  release_id: string | null
+  registry_revision: number
+  allowed: boolean
+  fallback_blocked: true
+  refusal: (Omit<CutoverScopeV5, 'tenant_id'> & {
+    code: 'cutover_active' | 'unmapped_filter_dropped' | 'unauthorized_cutover_object'
+      | 'release_unavailable' | 'tenant_mismatch'
+    surface: CutoverSurfaceV5
+    reason: string
+    unmapped_filters: string[]
+    fallback_blocked: true
+  }) | null
+  decided_at: string
+  decision_digest: string
+}
+
+export interface TenantWorkspacePolicyV5 extends TenantScopeV5 {
+  edition: PlatformEditionV5
+  allowed_source_ids: string[]
+  allowed_actor_ids: string[]
+  max_concurrent_jobs: number
+  max_daily_queries: number
+  max_rows_per_query: number
+  max_model_calls_per_day: number
+  allow_cross_tenant_read: false
+  allow_cross_tenant_template_share: false
+  revision: number
+  policy_digest: string
+}
+export interface QuotaRequestV5 extends TenantScopeV5 {
+  source_ids?: string[]
+  requested_rows?: number
+  requested_model_calls?: number
+  caller_tenant_id?: string
+}
+export interface TenantQuotaDecisionV5 extends TenantScopeV5 {
+  allowed: boolean
+  violated_limits: ('max_concurrent_jobs' | 'max_daily_queries' | 'max_rows_per_query' | 'max_model_calls_per_day'
+    | 'source_not_allowed' | 'actor_not_allowed' | 'cross_tenant_denied')[]
+  policy_digest: string
+  usage: TenantScopeV5 & {
+    day_utc: string
+    active_jobs: number
+    daily_queries_used: number
+    daily_model_calls_used: number
+    requested_rows: number
+  }
+}
+export interface IdempotentJobReceiptV5 extends TenantScopeV5 {
+  edition: PlatformEditionV5
+  job_id: string
+  actor_id: string
+  kind: 'learning' | 'query' | 'analysis' | 'investigation' | 'exchange' | 'blind_acceptance'
+  idempotency_key: string
+  request_digest: string
+  state: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  attempt: number
+  deduplicated: boolean
+  queries_charged: number
+  rows_charged: number
+  model_calls_charged: number
+  result_record_id: string | null
+  created_at: string
+  updated_at: string
+  cancelled_at: string | null
+  cancel_reason: string | null
+  failure_code: string | null
+  receipt_digest: string
+}
+export interface AuditMetricEventV5 extends TenantScopeV5 {
+  edition: PlatformEditionV5
+  event_id: string
+  actor_id: string
+  surface: CutoverSurfaceV5
+  category: 'cutover' | 'quota' | 'job' | 'exchange' | 'blind_acceptance' | 'access_denied'
+  action: string
+  outcome: 'allowed' | 'refused' | 'succeeded' | 'failed' | 'cancelled'
+  latency_ms: number
+  queries_count: number
+  rows_count: number
+  model_calls_count: number
+  refusal_code: string | null
+  metadata: Record<string, string | number | boolean | null>
+  recorded_at: string
+  event_digest: string
+}
+export interface LossDisclosureV5 {
+  element_path: string
+  feature: string
+  severity: 'info' | 'scoped' | 'blocking'
+  reason: string
+  affected_operations: TallyOperation[]
+}
+export interface ExchangeRequestV5 extends TenantScopeV5 {
+  exchange_id: string
+  format: 'dbt_metricflow_v1' | 'wren_mdl_v1'
+}
+export interface SemanticExchangeEnvelopeV5 extends ExchangeRequestV5 {
+  edition: PlatformEditionV5
+  format_version: string
+  direction: 'export' | 'import'
+  source_definition_digest: string
+  equivalence: 'full_equivalent' | 'scoped_equivalent' | 'roundtrip_only' | 'unsupported'
+  executable_in_tse: boolean
+  auto_published: false
+  no_silent_numeric_drift: true
+  payload: Json
+  losses: LossDisclosureV5[]
+  envelope_digest: string
+}
+export type ExchangePreviewV5 = Omit<SemanticExchangeEnvelopeV5, 'payload'>
+export interface FrozenCoreManifestV5 {
+  edition: PlatformEditionV5
+  git_commit: string
+  captured_at: string
+  core_roots: string[]
+  files: { relative_path: string; sha256: string; byte_size: number }[]
+  core_digest: string
+  manifest_digest: string
+}
+type DatabaseDialectV5 = 'sqlite' | 'postgresql' | 'mysql'
+type BlindStageV5 = 'learn' | 'query_compare' | 'multidim_discover' | 'investigate_redirect'
+  | 'amend_restate' | 'cutover_parity' | 'exchange_roundtrip'
+export interface BlindEnterpriseCaseSpecV5 extends TenantScopeV5 {
+  case_id: string
+  unseen_domain_tag: string
+  database_dialects: DatabaseDialectV5[]
+  required_stages: BlindStageV5[]
+  expected_refusal_controls: string[]
+  frozen_core_digest: string
+}
+export interface BlindAcceptanceReceiptV5 extends TenantScopeV5 {
+  edition: PlatformEditionV5
+  receipt_id: string
+  case_id: string
+  frozen_core_digest_before: string
+  frozen_core_digest_after: string
+  frozen_manifest_digest_before: string
+  frozen_manifest_digest_after: string
+  generality_zero_core_edits: boolean
+  database_dialects_verified: DatabaseDialectV5[]
+  stages: {
+    stage: BlindStageV5
+    passed: boolean
+    offline_verify_passed: boolean
+    zero_business_db_opens_on_verify: boolean
+    masking_clean: boolean
+    record_ids: string[]
+    detail: string
+  }[]
+  refusal_controls_verified: string[]
+  correctness_floor_violations: number
+  historical_tags_replayed: string[]
+  accepted: boolean
+  executed_at: string
+  receipt_digest: string
+}
+export interface BlindVerificationV5 {
+  verified: true
+  scope: 'offline'
+  receipt_id: string
+  case_id: string
+  accepted: boolean
+  generality_zero_core_edits: boolean
+  frozen_core_digest: string
+  receipt_digest: string
+}
+
+/** Combine repeated disclosures without mutating the signed envelope or hiding distinct severities. */
+export function distinctExchangeLosses(losses: LossDisclosureV5[]): LossDisclosureV5[] {
+  const result = new Map<string, LossDisclosureV5>()
+  for (const loss of losses) {
+    const key = JSON.stringify([loss.element_path, loss.feature, loss.severity, loss.reason])
+    const existing = result.get(key)
+    const operations = new Set([...(existing?.affected_operations ?? []), ...loss.affected_operations])
+    result.set(key, { ...loss, affected_operations: [...operations] })
+  }
+  return [...result.values()]
+}
+
 function segment(id: string) {
   if (!id || id === '.' || id === '..' || id.includes('/')) throw new Error('Expected a single TallyGraph identifier')
   return encodeURIComponent(id)
@@ -797,6 +1019,13 @@ export function createTallyClient(requestJson: <T>(path: string, init?: RequestI
   const record = (id: string) => '/records/' + segment(id)
   const investigation = (id: string) => '/v2/investigations/v4/' + segment(id)
   const amendment = (id: string) => '/v2/amendments/' + segment(id)
+  const scopedList = <T>(path: string, { tenant_id, space_id, limit }: Partial<TenantScopeV5> & { limit?: number }) => {
+    const query = new URLSearchParams()
+    if (tenant_id !== undefined) query.set('tenant_id', tenant_id)
+    if (space_id !== undefined) query.set('space_id', space_id)
+    if (limit !== undefined) query.set('limit', String(limit))
+    return requestJson<T>(root + '/v2' + path + (query.size ? '?' + query : ''))
+  }
   return {
     buildReviewPacket: (study: string, body: TallyPacketRequest) =>
       post<TallyReviewPacket>('/learning/' + segment(study) + '/review-packet', body),
@@ -856,6 +1085,47 @@ export function createTallyClient(requestJson: <T>(path: string, init?: RequestI
     },
     registerMechanismTemplate: (body: TallyTemplateRegistration) =>
       post<TallyMechanismTemplate & { approved_by: string }>('/v2/mechanisms', body),
+    listCutoverRoutes: (scope: Partial<TenantScopeV5> = {}) =>
+      scopedList<{ routes: CutoverRegistryEntryV5[] }>('/platform/cutover', scope),
+    setCutoverRoute: (body: SetCutoverRouteV5) =>
+      post<CutoverRegistryEntryV5>('/v2/platform/cutover', body),
+    resolveCutoverRoute: (body: CutoverScopeV5 & {
+      surface: CutoverSurfaceV5; authorized?: boolean; unmapped_filters?: string[]
+    }) => post<CutoverRouteDecisionV5>('/v2/platform/cutover/resolve', body),
+    rollbackCutoverRoute: (body: CutoverScopeV5 & { entry_id?: string; expected_revision?: number; revision?: number }) =>
+      post<CutoverRegistryEntryV5>('/v2/platform/cutover/rollback', body),
+    listTenantPolicies: (scope: Partial<TenantScopeV5> = {}) =>
+      scopedList<{ policies: TenantWorkspacePolicyV5[] }>('/platform/tenants/policies', scope),
+    upsertTenantPolicy: (body: TenantScopeV5 & Partial<TenantWorkspacePolicyV5>) =>
+      post<TenantWorkspacePolicyV5>('/v2/platform/tenants/policies', body),
+    checkTenantQuota: (body: QuotaRequestV5) =>
+      post<TenantQuotaDecisionV5>('/v2/platform/tenants/quota-check', body),
+    reservePlatformJob: (body: QuotaRequestV5 & Pick<IdempotentJobReceiptV5, 'kind' | 'idempotency_key' | 'request_digest'>) =>
+      post<IdempotentJobReceiptV5>('/v2/platform/jobs/reserve', body),
+    cancelPlatformJob: (id: string, body: TenantScopeV5 & { reason: string }) =>
+      post<IdempotentJobReceiptV5>('/v2/platform/jobs/' + segment(id) + '/cancel', body),
+    listPlatformAudit: (scope: TenantScopeV5 & { limit?: number }) =>
+      scopedList<{ events: AuditMetricEventV5[] }>('/platform/audit', scope),
+    exportSemanticExchange: (body: ExchangeRequestV5 & { definition: Json }) =>
+      post<SemanticExchangeEnvelopeV5>('/v2/exchange/export', body),
+    importSemanticExchange: (body: ExchangeRequestV5 & { payload: Json }) =>
+      post<SemanticExchangeEnvelopeV5>('/v2/exchange/import', body),
+    verifySemanticExchange: (input: string | { exchange_id: string } | { envelope: SemanticExchangeEnvelopeV5 }
+      | SemanticExchangeEnvelopeV5) => post<{
+        verified: true; scope: 'offline'; exchange_id: string; envelope_digest: string; auto_published: false
+      }>('/v2/exchange/verify', typeof input === 'string' ? { exchange_id: input } : input),
+    listExchangeRecords: (scope: Partial<TenantScopeV5> = {}) =>
+      scopedList<{ records: ExchangePreviewV5[] }>('/exchange/records', scope),
+    snapshotFrozenCore: (body: { git_commit: string; core_roots?: string[] }) =>
+      post<FrozenCoreManifestV5>('/v2/blind-acceptance/snapshot', body),
+    saveBlindReceipt: (body: {
+      spec: BlindEnterpriseCaseSpecV5; manifest_before: FrozenCoreManifestV5; manifest_after: FrozenCoreManifestV5
+      receipt: BlindAcceptanceReceiptV5
+    }) => post<BlindAcceptanceReceiptV5>('/v2/blind-acceptance/receipts', body),
+    listBlindReceipts: (scope: Partial<TenantScopeV5> = {}) =>
+      scopedList<{ receipts: BlindAcceptanceReceiptV5[] }>('/blind-acceptance/receipts', scope),
+    verifyBlindReceipt: (id: string) =>
+      post<BlindVerificationV5>('/v2/blind-acceptance/receipts/' + segment(id) + '/verify', {}),
     versions: (request: { old: string; new: string; mode: 'restate' | 'ordered' | 'symmetric' }, key: string) =>
       post<TallyResult>('/versions', { request, key }),
   }
