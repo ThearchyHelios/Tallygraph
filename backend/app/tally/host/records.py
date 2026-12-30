@@ -70,6 +70,16 @@ def _checked_content(record: TallyRecord, stored: TallyMaterial) -> Json:
 
 async def investigation_vocabulary(s: AsyncSession):
     """Return private identifiers and live origin IDs, without exporting any raw evidence."""
+    return await _investigation_vocabulary(s, None)
+
+
+async def sealed_source_vocabulary(s: AsyncSession, source_ids: set[str]) -> set:
+    """Screen new public text against live log evidence while allowing reuse of the same subject and release."""
+    private, _ = await _investigation_vocabulary(s, source_ids)
+    return private
+
+
+async def _investigation_vocabulary(s: AsyncSession, source_ids: set[str] | None):
     private, origins = set(), set()
     now = utcnow()
     query = (select(TallyRecord, TallyAction, TallyMaterial)
@@ -86,8 +96,11 @@ async def investigation_vocabulary(s: AsyncSession):
             _checked_original(record, action)
             material = _checked_content(record, stored)
             plan = record.body["investigation"]
-            origins.add(record.id)
-            private.update((record.id, record.release_id, plan["investigation_id"], plan["subject"]))
+            if source_ids is None:
+                origins.add(record.id)
+                private.update((record.id, record.release_id, plan["investigation_id"], plan["subject"]))
+            elif not any(b.get("source_id") in source_ids for b in material["bindings"].values()):
+                continue
             private.update(access.investigation_identifiers(plan, material))
     finally:
         await rows.close()

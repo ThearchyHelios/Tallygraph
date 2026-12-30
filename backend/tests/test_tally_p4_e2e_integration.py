@@ -53,7 +53,8 @@ from app.tally.tse.executor_v2 import PlanExecutor
 from app.tally.tse.log_connector import ReadOnlyLogConnector
 from app.tally.tsm import graph
 from app.tally.v2_contracts import INVESTIGATION_EDITION_V4, KnowledgeDiffPreview
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from tests import test_tally_p2_host_bitemporal_ui as phase2
 from tests import test_tally_p3_e2e_integration as phase3
@@ -278,6 +279,106 @@ async def test_autonomous_redirect_and_reader_replay(signed, db, monkeypatch, mo
     ):
         assert value not in json.dumps(view)
     assert len(calls) == 3
+
+
+async def assert_private_before_read(t, path, body):
+    before = set(await t.s.scalars(select(TallyRecord.id)))
+    app_engine = t.s.get_bind()
+    reads = []
+
+    def observe(conn, cursor, sql, *args):
+        if conn.engine is not app_engine and "SELECT" in sql.upper():
+            reads.append(conn.dialect.name)
+
+    event.listen(Engine, "before_cursor_execute", observe)
+    try:
+        with phase3.offline(t.s):
+            response = await t.client.post(path, json=body)
+    finally:
+        event.remove(Engine, "before_cursor_execute", observe)
+    assert (response.status_code, response.json().get("code"), reads) == (422, "private_label", [])
+    assert set(await t.s.scalars(select(TallyRecord.id))) == before
+
+
+async def test_sealed_source_labels_precede_fresh_probes(signed, db):
+    t = signed
+    neutral = "CobaltLineQuarantine846"
+    start = db.stamp("2026-01-01 00:00:00")
+    end = db.stamp("2026-01-02 00:00:00")
+    await db.execute(f"INSERT INTO {{returns_n}} VALUES ('neutral-event','unit-1','{neutral}',{start},{end},{end})")
+    seed = request(t)
+    origin = await t.post(ROOT, **seed)
+    plan, _ = await replay(t, origin)
+    assert {(e.event_id, e.role, e.status) for e in plan.probes[1].events} == {
+        ("hidden-event", "support", "hit_B"),
+        ("neutral-event", "neutral", neutral),
+    }
+    with phase3.offline(t.s):
+        other = new_id()
+        assert not await records.sealed_source_vocabulary(t.s, {other})
+        names = await records.sealed_source_vocabulary(t.s, {other, t.source_id})
+        assert {"hidden-event", access.LogStatusLiteral(neutral)} <= names
+        assert names.isdisjoint({origin["id"], plan.investigation_id, plan.subject, plan.release_id})
+        expiry = (await t.s.get(TallyRecord, origin["id"])).expires_at
+        with patch.object(records, "utcnow", return_value=expiry):
+            assert not await records.sealed_source_vocabulary(t.s, {t.source_id})
+
+    for label in ("hidden-event", neutral, "case_" + neutral):
+        for rounds in (None, 1):
+            body = dict(deepcopy(seed), key=new_id())
+            if rounds is not None:
+                body["rounds"] = rounds
+            body["hypotheses"][0]["label"] = label
+            await assert_private_before_read(t, ROOT, body)
+
+    for label in ("Scope narrowed", "Exhibit B"):
+        body = dict(deepcopy(seed), key=new_id())
+        body["bindings"]["log_B"]["window_statuses"] = ["OPEN"]
+        body["hypotheses"][0]["label"] = label
+        repeat, _ = await replay(t, await t.post(ROOT, **body))
+        assert repeat.hypotheses[0].label == label and repeat.stopping_reason == "confirmed"
+
+    # A value first visible at a later cutoff must still fail the post-read check.
+    later = dict(deepcopy(seed), key=new_id(), known_at=phase2.AFTER)
+    later["hypotheses"][0]["label"] = "late-event"
+    with phase3.business_connections(t.s) as opened:
+        response = await t.client.post(ROOT, json=later)
+    assert opened and response.status_code == 422 and response.json()["code"] == "private_label"
+
+
+async def test_sealed_source_labels_precede_model_and_update_reads(signed, monkeypatch):
+    t = signed
+    # The one-round parent never observed B. Only a different live seal knows its event ID.
+    parent = await t.post(ROOT, **request(t, rounds=1))
+    await replay(t, await t.post(ROOT, **request(t)))
+    rid = parent["release_id"]
+    update = dict(
+        update_id=new_id(),
+        kind="late_arriving_evidence",
+        base_release_id=rid,
+        target_release_id=rid,
+        prior_known_at=host.KNOWN,
+        new_known_at=phase2.AFTER,
+        preserves_prior_comparison=True,
+        triggers_recomputation="hypothesis_update_only",
+        summary="Check hidden-event",
+    )
+    await assert_private_before_read(t, f"{ROOT}/{parent['id']}/advance", dict(key=new_id(), material_update=update))
+
+    unsafe = models.proposals()
+    unsafe["hypotheses"][0]["label"] = "hidden-event"
+    replies = [unsafe] + [models.proposals(), models.SELECT_A, models.SELECT_B] * 2
+    body, calls = await consented(t, monkeypatch, answers=replies)
+    for changes in ({"metric_name": "hidden-event"}, {"public_labels": ["hidden-event"]}):
+        anomaly = dict(body["anomaly"], **changes)
+        await assert_private_before_read(t, ROOT, dict(body, key=new_id(), anomaly=anomaly))
+    assert not calls
+    await assert_private_before_read(t, ROOT, body)
+    assert [name for name, _, _ in calls] == ["propose_hypotheses"]
+    for _ in range(2):
+        result = await t.post(ROOT, **dict(body, key=new_id()))
+        plan, receipts = await replay(t, result)
+        assert plan.stopping_reason == "confirmed" and len(receipts) == 3
 
 
 async def test_repaired_seed_and_deterministic_resume_keep_each_call_once(signed, monkeypatch):
