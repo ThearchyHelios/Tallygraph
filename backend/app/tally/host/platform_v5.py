@@ -12,7 +12,8 @@ from typing import TypeVar, get_args
 from weakref import WeakValueDictionary
 
 from pydantic import ConfigDict, Field, StrictInt, TypeAdapter, ValidationError
-from sqlalchemy import insert, or_, select, text, update
+from sqlalchemy import event, insert, or_, select, text, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -146,6 +147,31 @@ def _access_limits(
     return limits
 
 
+def _begin_before_savepoint(conn: Connection, _name: str | None) -> None:
+    # The driver may have started a transaction for a write since the last read.
+    if not conn.connection.driver_connection.in_transaction:
+        conn.exec_driver_sql("BEGIN")
+
+
+async def _ensure_sqlite_begin(session: AsyncSession, *, reading: bool = False) -> None:
+    """A first SAVEPOINT in SQLite's legacy mode otherwise commits on RELEASE."""
+    if session.get_bind().dialect.name != "sqlite" or session.in_nested_transaction():
+        return
+    if not reading and not session.in_transaction():
+        return  # The first DML starts the transaction itself.
+    conn = await session.connection()
+    raw = await conn.get_raw_connection()
+    if raw.driver_connection.in_transaction:
+        return
+    if reading:
+        # A BEGIN before SELECT would pin a stale snapshot and block concurrent admissions.
+        # Defer it until the first SAVEPOINT on just this caller's connection.
+        if not event.contains(conn.sync_connection, "savepoint", _begin_before_savepoint):
+            event.listen(conn.sync_connection, "savepoint", _begin_before_savepoint)
+    else:
+        await conn.exec_driver_sql("BEGIN")
+
+
 async def _sqlite_writer(session: AsyncSession, scope) -> None:
     # SQLite ignores FOR UPDATE. Acquire its writer slot before taking the process mutex:
     # a caller may already hold this slot because of a quota preview's audit insert.
@@ -205,6 +231,7 @@ class SqlTenantPlatformService:
         return value
 
     async def _policy(self, tenant_id: str, space_id: str, *, lock: bool) -> TenantWorkspacePolicy | None:
+        await _ensure_sqlite_begin(self.session, reading=True)
         scope = _scope(TallyTenantPolicy, tenant_id, space_id)
         stmt = select(TallyTenantPolicy).where(scope).execution_options(populate_existing=True)
         if lock:
@@ -215,6 +242,7 @@ class SqlTenantPlatformService:
     async def upsert_policy(
         self, policy: TenantWorkspacePolicy, *, actor_id: str = "system", require_grant: bool = False,
     ) -> TenantWorkspacePolicy:
+        await _ensure_sqlite_begin(self.session)
         policy = _verified(TenantWorkspacePolicy, policy, "policy_corrupt")
         tenant_id, space_id = policy.tenant_id, policy.space_id
         creating = policy.revision == 1
@@ -239,11 +267,13 @@ class SqlTenantPlatformService:
             return policy
 
     async def get_policy(self, tenant_id: str, space_id: str) -> TenantWorkspacePolicy | None:
+        await _ensure_sqlite_begin(self.session, reading=True)
         return await self._policy(tenant_id, space_id, lock=False)
 
     async def list_policies(
         self, *, tenant_id: str | None = None, space_id: str | None = None
     ) -> list[TenantWorkspacePolicy]:
+        await _ensure_sqlite_begin(self.session, reading=True)
         stmt = select(TallyTenantPolicy).order_by(TallyTenantPolicy.tenant_id, TallyTenantPolicy.space_id)
         if tenant_id is not None:
             stmt = stmt.where(TallyTenantPolicy.tenant_id == _scope_key(tenant_id))
@@ -253,6 +283,7 @@ class SqlTenantPlatformService:
         return [self._read(row, TenantWorkspacePolicy, "policy_corrupt") for row in rows]
 
     async def record_audit(self, event: AuditMetricEvent) -> AuditMetricEvent:
+        await _ensure_sqlite_begin(self.session)
         event = _verified(AuditMetricEvent, event, "audit_corrupt")
         stmt = insert(TallyAuditEvent).values(**self._columns(TallyAuditEvent, event), body=event.wire())
         await self.session.execute(stmt.execution_options(autoflush=False))
@@ -271,6 +302,7 @@ class SqlTenantPlatformService:
     async def list_audit_events(
         self, tenant_id: str, space_id: str, *, limit: int = 100
     ) -> list[AuditMetricEvent]:
+        await _ensure_sqlite_begin(self.session, reading=True)
         require(type(limit) is int and limit >= 0, "invalid_limit", "条数必须是非负整数。")
         stmt = (select(TallyAuditEvent).where(_scope(TallyAuditEvent, tenant_id, space_id))
                 .order_by(TallyAuditEvent.recorded_at.desc(), TallyAuditEvent.event_id.desc()).limit(limit))
@@ -340,6 +372,7 @@ class SqlTenantPlatformService:
         requested_rows: int = 0, requested_model_calls: int = 0, caller_tenant_id: str | None = None,
         now: datetime | None = None,
     ) -> TenantQuotaDecision:
+        await _ensure_sqlite_begin(self.session, reading=True)
         sources = _check_request(requested_rows, requested_model_calls, source_ids)
         # A preview is observational. Its audit insert must not flush pending policy or job writes.
         with self.session.no_autoflush:
@@ -352,6 +385,7 @@ class SqlTenantPlatformService:
     async def _job(
         self, tenant_id: str, space_id: str, *criteria, lock: bool, shared: bool = False,
     ) -> IdempotentJobReceipt | None:
+        await _ensure_sqlite_begin(self.session, reading=True)
         stmt = select(TallyPlatformJob).where(_scope(TallyPlatformJob, tenant_id, space_id), *criteria)
         if lock:
             stmt = stmt.with_for_update(read=shared)
@@ -359,12 +393,14 @@ class SqlTenantPlatformService:
         return self._read(row, IdempotentJobReceipt, "job_corrupt") if row else None
 
     async def get_job(self, tenant_id: str, space_id: str, job_id: str) -> IdempotentJobReceipt:
+        await _ensure_sqlite_begin(self.session, reading=True)
         job = await self._job(tenant_id, space_id, TallyPlatformJob.job_id == job_id, lock=False)
         if job is None or job.job_id != job_id:
             raise Refusal("unknown_job", "任务不存在或不可用。", status=404)
         return job
 
     async def list_jobs(self, tenant_id: str, space_id: str) -> list[IdempotentJobReceipt]:
+        await _ensure_sqlite_begin(self.session, reading=True)
         stmt = (select(TallyPlatformJob).where(_scope(TallyPlatformJob, tenant_id, space_id))
                 .order_by(TallyPlatformJob.created_at.desc(), TallyPlatformJob.job_id.desc()))
         rows = await self.session.scalars(stmt.execution_options(populate_existing=True))
@@ -382,6 +418,7 @@ class SqlTenantPlatformService:
         source_ids: list[str] | None = None, now: datetime | None = None, caller_tenant_id: str | None = None,
         require_policy: bool = False,
     ) -> IdempotentJobReceipt:
+        await _ensure_sqlite_begin(self.session)
         sources = _check_request(requested_rows, requested_model_calls, [] if source_ids is None else source_ids)
         require(kind in get_args(PlatformJobKind) and isinstance(idempotency_key, str)
                 and idempotency_key == idempotency_key.strip() and "\x00" not in idempotency_key,
@@ -459,6 +496,7 @@ class SqlTenantPlatformService:
         self, tenant_id: str, space_id: str, job_id: str, state: PlatformJobState, now: datetime | None,
         *, actor_id: str | None = None, require_owner: bool = False, **changes,
     ) -> IdempotentJobReceipt:
+        await _ensure_sqlite_begin(self.session)
         async with _admission_lock(self.session, tenant_id, space_id):
             policy = await self._policy(tenant_id, space_id, lock=True)
             if require_owner:

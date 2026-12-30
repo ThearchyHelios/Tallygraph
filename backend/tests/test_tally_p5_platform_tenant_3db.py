@@ -864,7 +864,7 @@ async def test_check_quota_then_reserve_in_same_transaction(sessions, synchroniz
             await session.commit()
             assert all("for update" not in q and "for share" not in q and "lock in share mode" not in q
                        for q in preview_sql)
-            writes = [q for q in preview_sql if not q.startswith("select")]
+            writes = [q for q in preview_sql if not q.startswith("select") and q != "begin"]
             assert len(writes) == 1 and writes[0].startswith("insert") and "tally_audit_events" in writes[0]
             return job
 
@@ -898,6 +898,40 @@ async def test_rollback_after_cancel_and_conflicting_retry_restores_job(service,
         assert await reader.list_jobs(**SCOPE) == [original]
         events = await reader.list_audit_events(**SCOPE)
         assert [e.action for e in events if e.category == "job"] == ["reserve_job"]
+
+
+async def test_outer_rollback_restores_job_after_released_cancellation_savepoint(sessions):
+    async with sessions.begin() as session:
+        ledger = SqlTenantPlatformService(session)
+        policy = await ledger.upsert_policy(_policy())
+        original = await ledger.reserve_job(**RESERVE, requested_model_calls=2)
+
+    key = {**SCOPE, "job_id": original.job_id}
+    statements = []
+    with _refused("idempotency_conflict"):
+        async with sessions.begin() as session:
+            connection = await session.connection()
+
+            @sql_event.listens_for(connection.sync_connection, "before_cursor_execute")
+            def trace(_conn, _cursor, sql, *_):
+                statements.append(sql.split()[0].upper())
+
+            ledger = SqlTenantPlatformService(session)
+            assert await ledger.get_policy(**SCOPE) == policy
+            async with session.begin_nested():
+                cancelled = await ledger.cancel_job(**key, reason="stop", now=NEXT)
+                assert cancelled.state == "cancelled"
+            await ledger.reserve_job(**(RESERVE | {"request_digest": digest(["changed"])}))
+
+    async with sessions() as session:
+        reader = SqlTenantPlatformService(session)
+        restored = await reader.get_job(**key)
+        assert restored == original
+        assert (restored.state, restored.queries_charged, restored.model_calls_charged) == ("queued", 1, 2)
+        assert all(event.action != "cancel_job" for event in await reader.list_audit_events(**SCOPE))
+        if session.get_bind().dialect.name == "sqlite":
+            assert statements.count("BEGIN") == 1
+            assert statements.index("BEGIN") < statements.index("SAVEPOINT") < statements.index("RELEASE")
 
 
 async def test_rollback_discards_successful_reservation_against_committed_policy(service, sessions):
