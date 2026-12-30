@@ -18,7 +18,15 @@ from app.tally.tse.log_connector import (
 )
 from app.tally.tse.pushdown import SQL
 from app.tally.tsm.binding import Calendar
-from app.tally.v2_contracts import LogEvidenceConnector, LogSourceBinding
+from app.tally.v2_contracts import (
+    EvidencePrediction,
+    HypothesisInstance,
+    InvestigationStep,
+    LogEvidenceConnector,
+    LogSourceBinding,
+    seal_investigation_plan,
+)
+from pydantic import ValidationError
 from sqlalchemy import text
 from test_tally_p2_tse_temporal_multifact import ACTOR
 from test_tally_p2_tse_temporal_multifact import db as db  # noqa: PLC0414 - re-export the shared pytest fixture
@@ -272,7 +280,9 @@ async def test_unresolved_local_knowledge_clock_after_wall_cutoff_fails_closed(d
 async def test_valid_future_local_revision_stays_out_of_the_visible_chain(db):
     first = datetime(2026, 1, 9, 19)
     last = first + 60 * MINUTE
-    later = last + 10 * MINUTE + TICK
+    cutoff = last + 10 * MINUTE
+    # SQLite's ISO text can place the cancellation a single nanosecond after the cutoff.
+    later = cutoff.isoformat() + ".000000001" if db.dialect == "sqlite" else cutoff + TICK
     binding = await _logs(
         db,
         _row(start=first, end=last, known=first),
@@ -284,9 +294,100 @@ async def test_valid_future_local_revision_stays_out_of_the_visible_chain(db):
     )
     early = await connector.probe(binding, **REQUEST)
     assert early.support_count == 1 and early.events[0].revision == "1"
-    assert early.coverage_proof.scanned_rows == 1 and not early.coverage_proof.truncated
+    assert early.coverage_proof.scanned_rows == 2 and not early.coverage_proof.truncated
+    short = await connector.probe(binding, **(REQUEST | {"row_budget": 1}))
+    assert short.support_count == 1 and short.events[0].revision == "1"
+    assert short.coverage_proof.scanned_rows == 1 and short.coverage_proof.truncated
     corrected = await connector.probe(binding, **(REQUEST | {"known_at": DEADLINE + TICK}))
     assert not corrected.events and corrected.coverage_proof.scanned_rows == 2
+
+
+def _seal_probe_plan(probes, *, max_rows, rows_read):
+    predictions = [
+        EvidencePrediction(
+            prediction_id=f"p{i}",
+            hypothesis_id="activity",
+            subject=probe.subject,
+            target_role="site",
+            window_start=probe.coverage_proof.window_start,
+            window_end=probe.coverage_proof.window_end,
+            expected_outcome="present",
+            log_binding_id=probe.binding_id,
+            direction="refuted",
+            coverage_proof=probe.coverage_proof,
+        )
+        for i, probe in enumerate(probes)
+    ]
+    hypothesis = HypothesisInstance(
+        hypothesis_id="activity",
+        label="Activity",
+        proposition="The unit logged activity in each window.",
+        origin="driver_edge",
+        status="refuted",
+        subject="unit",
+        metric_release_id="release",
+        predictions=predictions,
+    )
+    steps = [
+        InvestigationStep(
+            step_index=i,
+            round_number=1,
+            action_kind="log_probe",
+            target_hypothesis_ids=[hypothesis.hypothesis_id],
+            discriminating_prediction_ids=[predictions[i].prediction_id],
+            executed=True,
+            probe_result_id=probe.probe_id,
+            step_digest=digest([i, probe.probe_id]),
+        )
+        for i, probe in enumerate(probes)
+    ]
+    return seal_investigation_plan(
+        {
+            "investigation_id": "metered_logs",
+            "plan_revision": 1,
+            "release_id": hypothesis.metric_release_id,
+            "subject": hypothesis.subject,
+            "window_start": START,
+            "window_end": END,
+            "known_at": probes[0].coverage_proof.known_at,
+            "budget": {"max_rows": max_rows},
+            "consumed": {"rounds_used": 1, "queries_used": len(probes), "rows_read": rows_read},
+            "hypotheses": [hypothesis],
+            "steps": steps,
+            "probes": probes,
+        }
+    )
+
+
+async def test_future_local_rows_count_against_the_sealed_investigation_budget(db):
+    first = datetime(2026, 1, 9, 19)
+    last = first + 60 * MINUTE
+    cutoff = END + 7 * MINUTE  # 20:07 in New York
+    rows = [_row(str(i), start=first, end=last, known=last + i * MINUTE) for i in range(8, 12)]
+    binding = await _logs(db, *rows, kind="datetime")
+    binding.late_minutes = 7
+    executor = await db.executor()
+    executor.meter = AsyncMock()
+    connector = ReadOnlyLogConnector(executor, calendar=Calendar(zone="America/New_York"), watermark_utc=cutoff)
+    probes = [
+        await connector.probe(binding, **(REQUEST | {"window_start": start, "known_at": cutoff, "row_budget": 4}))
+        for start in (START, START + 30 * MINUTE)
+    ]
+    for probe in probes:
+        assert not probe.events and not probe.coverage_proof.truncated
+        assert verify_probe_offline(probe.wire()) == probe
+    metered = [call.kwargs["rows"] for call in executor.meter.received.await_args_list]
+    scanned = [p.coverage_proof.scanned_rows for p in probes]
+    assert metered == [4, 4]
+    assert scanned == metered
+    total = sum(scanned)
+    assert total == 8
+    for underreported in (0, 4):
+        with pytest.raises(ValidationError, match="rows_read 不得小于"):
+            _seal_probe_plan(probes, max_rows=4, rows_read=underreported)
+    with pytest.raises(ValidationError, match=r"rows_read 超出 budget\.max_rows"):
+        _seal_probe_plan(probes, max_rows=4, rows_read=total)
+    assert _seal_probe_plan(probes, max_rows=8, rows_read=total).consumed.rows_read == 8
 
 
 async def test_executor_ceiling_and_protocol_budget_share_one_lookahead(db):
@@ -381,7 +482,7 @@ async def test_offsets_civil_clocks_and_business_dates_at_cutoff(db, kind):
     binding = await _logs(db, _row(start=stamp(0), end=stamp(2), known=stamp(1)), kind=kind)
     connector = ReadOnlyLogConnector(await db.executor(), calendar=calendar)
     earlier = await connector.probe(binding, **(REQUEST | {"known_at": START + day - TICK}))
-    assert not earlier.events and earlier.coverage_proof.scanned_rows == 0
+    assert not earlier.events and earlier.coverage_proof.scanned_rows == (1 if kind == "datetime" else 0)
     at_cut = await connector.probe(binding, **(REQUEST | {"known_at": START + day}))
     (event,) = at_cut.events
     assert event.start_utc == START and event.end_utc == END and event.known_at_utc == START + day

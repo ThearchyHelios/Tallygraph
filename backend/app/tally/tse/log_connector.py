@@ -97,9 +97,11 @@ async def _scan(
         types = await database.verify_table(batch, binding.table, set(columns))
         b = SQL(dialect)
         known = binding.known_at_column
-        local_clock = False
+        cutoff = instant_key(known_at, calendar)
         failures = []
         if dialect == "sqlite":
+            # SQLite stores both instants and local clocks as text.
+            local_clock = binding.time_kind == "datetime"
             driver = await engine._driver(batch.checked_connection(sid, dialect))
 
             def key(value):
@@ -110,13 +112,14 @@ async def _scan(
                     raise
 
             await driver.create_function("tg_log_known", 1, key, deterministic=True)
-            visible = func("TG_LOG_KNOWN", b.col(known)) <= b.bind(key(known_at), "timestamp")
+            visible = func("TG_LOG_KNOWN", b.col(known)) <= b.bind(cutoff, "timestamp")
         elif storage(types[known]) == "date":
+            local_clock = False
             visible = b.col(known) <= b.bind(business_day(known_at, calendar).isoformat(), "date")
         else:
             database.validate_knowledge_type(dialect, types[known])
             visible = b.visible(known, known_at, calendar, types[known])
-            local_clock = not native_instant(dialect, types[known]) and calendar.zone != "UTC"
+            local_clock = not native_instant(dialect, types[known])
 
         # Prioritize missing clocks so even a short read sees them. Order
         # visible chains by the same unpadded identity returned to Python.
@@ -128,7 +131,7 @@ async def _scan(
         if binding.revision_column:
             order.append(fields[binding.revision_column])
         query = sql.select(*fields.values()).from_(b.table(binding.table))
-        if local_clock:
+        if local_clock and calendar.zone != "UTC":
             # A later wall time may be ambiguous or nonexistent. Prioritize
             # likely visible rows but validate the entire bounded read in UTC.
             order.insert(1, visible.desc())
@@ -141,29 +144,32 @@ async def _scan(
         )
         records = []
         scanned = 0
+        truncated = False
         known_index = columns.index(known)
         async with dispatch.stream(statement) as cursor:
             async for values in cursor:
                 clock = _clock(database._wire(values[known_index], types[known], dialect), calendar)
-                at = instant(clock, calendar)
+                is_visible = instant_key(clock, calendar) <= cutoff
                 if scanned == row_budget:
                     # The lookahead is metered by the reader, never used as
                     # evidence. Withhold a chain split by the budget boundary.
-                    if at <= known_at:
+                    if is_visible:
                         next_id = database._wire(values[0], types[identity], dialect)
                         while records and records[-1]["row"][identity] == next_id:
                             records.pop()
-                    return records, row_budget, True, statement.statement_digest
+                    truncated = True
+                    break
+                # Charge every inspected row, even when its clock excludes it from evidence.
                 snapshot.budget.take()
                 scanned += 1
-                if at > known_at:
+                if not is_visible:
                     continue
                 row = {
                     c: clock if c == known else database._wire(v, types[c], dialect)
                     for c, v in zip(columns, values, strict=True)
                 }
                 records.append({"row": row, "query_id": statement.statement_digest, "index": len(records)})
-    return records, len(records), False, statement.statement_digest
+    return records, scanned, truncated, statement.statement_digest
 
 
 def _matches(
