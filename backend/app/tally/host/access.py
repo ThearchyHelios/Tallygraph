@@ -58,22 +58,79 @@ _PRIVATE_TEXT = re.compile(
 )
 
 
+@dataclass(frozen=True)
+class LogStatusLiteral:
+    """Keep status values distinct from physical names when merging investigation vocabularies."""
+    value: str
+
+
+_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|\d+|[^\W\d_a-zA-Z]+")
+
+
+def _canonical(value: str) -> str:
+    return unicodedata.normalize("NFKC", value).strip().casefold()
+
+
+def _words(raw: str) -> tuple[str, ...]:
+    # Preserve camel-case and digit boundaries before folding case.
+    return tuple(word.casefold() for word in _WORD_RE.findall(unicodedata.normalize("NFKC", raw)))
+
+
+def _exact_only(value: str) -> bool:
+    # Single characters and numbers are also common parts of IDs, subjects and dates.
+    return len(value) <= 1 or value.isdigit()
+
+
+def _status_rules(statuses):
+    """Index complete values, punctuation-sensitive patterns and word sequences by length."""
+    exact, patterns, sequences = set(), [], {}
+    for raw in statuses:
+        value = _canonical(raw)
+        if not value:
+            continue
+        exact.add(value)
+        if _exact_only(value):
+            continue
+        left = r"(?<![a-z0-9])" if value[0].isascii() and value[0].isalnum() else ""
+        right = r"(?![a-z0-9])" if value[-1].isascii() and value[-1].isalnum() else ""
+        patterns.append(re.compile(left + re.escape(value) + right))
+        parts = re.findall(r"[a-z0-9]+", value)
+        if len(parts) >= 2 and re.search(r"[_-]", value):
+            patterns.append(re.compile(r"[_-]".join(re.escape(part) for part in parts)))
+        # Only clean codes can be matched as words. A trailing dot in "Closed." is significant.
+        if re.fullmatch(r"[a-z0-9_\-\s]+", value):
+            words = _words(raw)
+            if sum(map(len, words)) >= 2:
+                sequences.setdefault(len(words), set()).add(words)
+    return exact, patterns, sequences
+
+
 def check_labels(identifiers, labels):
     """Check every public label against the whole bound catalog, including other tables."""
-    def canonical(value):
-        return unicodedata.normalize("NFKC", value).strip().casefold()
-
-    private = {canonical(name) for name in identifiers if name}
-    private.update(name.rsplit(".", 1)[-1] for name in tuple(private) if "." in name)
+    private, statuses = set(), set()
+    for name in identifiers:
+        if isinstance(name, LogStatusLiteral):
+            statuses.add(name.value)
+        elif name and (value := _canonical(name)):
+            private.add(value)
+            if "." in value and (suffix := value.rsplit(".", 1)[-1]):
+                private.add(suffix)
     # A quoted, qualified or non-ASCII identifier can span more than one token.
     compound = {name for name in private if not re.fullmatch(r"[a-z0-9_$]+", name)}
+    exact, patterns, sequences = _status_rules(statuses)
     for label in labels:
         if label:
-            text = canonical(label)
+            text = _canonical(label)
             require(not _PRIVATE_TEXT.search(text), "private_label", "业务名称、单位或展示标签不能包含查询语句或连接信息。")
             tokens = re.findall(r"[a-z0-9_$]+", text)
             require(text not in private and private.isdisjoint(tokens) and not any(name in text for name in compound),
                     "private_label", "业务名称、单位或展示标签不能包含物理字段名或表名。")
+            if statuses:
+                words = _words(label) if sequences else ()
+                require(text not in exact and not any(pattern.search(text) for pattern in patterns)
+                        and not any(words[i:i + size] in candidates for size, candidates in sequences.items()
+                                    for i in range(len(words) - size + 1)),
+                        "private_label", "调查说明或模板中不能包含日志状态值。")
 
 
 async def catalog_identifiers(s, tables, *, whole_sources=False):
@@ -728,19 +785,29 @@ async def investigation_catalog(s, p, rel, *, historical=True):
     return private, {t["source_id"] for t in tables}, {r.row.family: r.head.generation for r in children.values()}
 
 
+def investigation_menu_tokens(bindings):
+    """Selectors for consented model calls must not become reader-facing prose."""
+    tokens = set()
+    for binding in bindings:
+        tokens.add(binding["binding_id"])
+        for field in ("support_statuses", "refute_statuses", "window_statuses", "response_statuses"):
+            tokens.update(LogStatusLiteral(value) for value in binding[field])
+    return tokens
+
+
 def investigation_identifiers(plan, material):
     """Recover the private vocabulary of a sealed probe without consulting a business source."""
-    names = set()
+    names = investigation_menu_tokens(material["bindings"].values())
     for binding in material["bindings"].values():
         names.update(value for key, value in binding.items()
-                     if key.endswith("_column") or key in ("binding_id", "source_id", "source_origin_id",
-                                                         "table", "snapshot_id"))
+                     if key.endswith("_column") or key in ("source_id", "source_origin_id", "table", "snapshot_id"))
     for probe in plan["probes"]:
         proof = probe["coverage_proof"]
         names.update((proof["statement_digest"], proof["source_id"], proof["source_origin_id"]))
-        for event in material["events"][probe["probe_id"]]:
-            names.update((event["event_id"], event["source_id"], event["source_origin_id"],
-                          event["coordinate"][0], event["stream_digest"]))
+    for events in material["events"].values():
+        for event in events:
+            names.update((event["event_id"], LogStatusLiteral(event["status"]), event["source_id"],
+                          event["source_origin_id"], event["coordinate"][0], event["stream_digest"]))
     return names
 
 
@@ -751,8 +818,14 @@ def check_investigation_labels(identifiers, labels):
     def compact(value):
         return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", value).casefold())
 
-    names = {compact(part) for name in identifiers if name for part in name.split(".")}
+    names = {compact(part) for name in identifiers if isinstance(name, str) for part in name.split(".")}
     names = {name for name in names if len(name) >= 4}
+    # Short status words such as OPEN can occur across ordinary word boundaries after compaction.
+    for name in identifiers:
+        if isinstance(name, LogStatusLiteral) and not _exact_only(_canonical(name.value)):
+            code = compact(name.value)
+            if len(code) >= 8 or (len(code) >= 5 and re.search(r"[a-z]", code) and re.search(r"[0-9]", code)):
+                names.add(code)
     for label in labels:
         if label:
             text = compact(label)

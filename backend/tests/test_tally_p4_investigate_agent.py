@@ -322,6 +322,11 @@ async def test_dual_model_closed_absence_redirect_then_confirm(model, hint, cont
     assert [r["tools"][0]["function"]["name"] for r in requests] == [
         "propose_hypotheses", "choose_next_step", "choose_next_step",
     ]
+    for request in requests:
+        function = request["tools"][0]["function"]["name"]
+        system = request["messages"][0]["content"]
+        assert "native tool_calls" in system
+        assert ('[TOOL_REQUEST]{"name":"' + function + '"' in system) == (model == QWEN)
     proposal, first, second = [json.loads(r["messages"][1]["content"]) for r in requests]
     assert proposal["anomaly"]["delta"] == -41.25
     assert proposal["anomaly"]["public_labels"] == ANOMALY["public_labels"]
@@ -347,7 +352,7 @@ async def test_dual_model_closed_absence_redirect_then_confirm(model, hint, cont
     assert result.consumed == BudgetConsumption(rounds_used=2, model_calls_used=3, queries_used=2,
                                                 rows_read=6, wall_ms=result.consumed.wall_ms)
     receipts = agent.agent_trace["model_call_receipts"]
-    assert len(receipts) == 3 and all(r["status"] == "ok" for r in receipts)
+    assert len(receipts) == 3 and all(r["status"] == "ok" and r["http_status"] == 200 for r in receipts)
     assert all(r["has_reasoning"] == (hint == "enable_thinking") for r in receipts)
     assert all(r["channel"] == ("content" if content else "tool_calls") for r in receipts)
     assert result.causal_boundary.unknown_mechanisms_retained
@@ -622,9 +627,101 @@ async def test_max_hypotheses_rejects_whole_excess_set_and_repairs_once():
     assert requests[0]["tools"][0]["function"]["parameters"]["properties"]["hypotheses"]["maxItems"] == 1
 
 
+@pytest.mark.parametrize("limit,valid", [(2, True), (3, True), (6, False)])
+async def test_qwen_framing_then_schema_repair_stays_inside_budget(limit, valid):
+    async def xml(request):
+        message = dict(role="assistant", content="<tool_call>private_event</tool_call>")
+        return httpx.Response(200, json=dict(model=QWEN, choices=[dict(message=message, finish_reason="stop")]))
+
+    invalid = proposals()
+    predictions = invalid["hypotheses"][0]["predictions"]
+    predictions[0]["target_role"] = "营业额"
+    predictions.append(dict(predictions[0], prediction_id="P_repeat"))
+    agent, requests = gateway(xml, invalid, proposals() if valid else invalid, model=QWEN)
+    items = await seed(agent, InvestigationBudget(max_model_calls=limit))
+    receipts = agent.agent_trace["model_call_receipts"]
+    assert len(items) == (2 if valid and limit > 2 else 0)
+    assert len(requests) == len(receipts) == min(3, limit)
+    final = "ok" if valid else "schema_validation"
+    assert [r["status"] for r in receipts] == ["json_syntax", "schema_validation", final][:limit]
+    assert [r["repair"] for r in receipts] == [False, True, True][:limit]
+    assert all(r["http_status"] == 200 for r in receipts)
+    assert all(r["messages"][1] == requests[0]["messages"][1] for r in requests)
+    assert "Invalid call format" in requests[1]["messages"][0]["content"]
+    if limit > 2:
+        system = requests[2]["messages"][0]["content"]
+        assert "hypotheses.0.predictions.0.target_role violates pattern" in system
+        assert "metric_role" in system and "at most once" in system
+    for token in ("private_event", "营业额", "P_repeat"):
+        assert token not in json.dumps([requests, receipts], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("expire_at", ["validation", "admission"])
+async def test_last_seed_repair_cannot_cross_wall_deadline(monkeypatch, expire_at):
+    invalid = proposals()
+    invalid["hypotheses"][0]["predictions"][0]["target_role"] = "营业额"
+    agent, requests = gateway("not JSON", invalid, proposals(), model=QWEN)
+    request = agent.client.request
+
+    async def timed_request(prompt, *, meter, validate, **kwargs):
+        # Advance only this investigation's clock, without sleeping or changing the event loop.
+        late = SimpleNamespace(time=lambda: meter.deadline + 0.001)
+
+        def timed_validate(args):
+            result = validate(args)
+            assert len(requests) == 3
+            if expire_at == "validation":
+                meter.loop = late
+            return result
+
+        result = await request(prompt, meter=meter, validate=timed_validate, **kwargs)
+        if expire_at == "admission":
+            assert result
+            meter.loop = late
+        else:
+            assert result is None
+        return result
+
+    monkeypatch.setattr(agent.client, "request", timed_request)
+    assert await seed(agent, InvestigationBudget(max_model_calls=6, max_wall_ms=1000)) == []
+    assert agent.agent_trace["proposal_status"] == "budget_exhausted"
+    receipts = agent.agent_trace["model_call_receipts"]
+    assert [r["repair"] for r in receipts] == [False, True, True]
+    assert [r["http_status"] for r in receipts] == [200, 200, 200]
+
+
+@pytest.mark.parametrize("label", [
+    "review_hit_B", "review_hit-B", "case_CobaltLineQuarantine846", "caseCobaltLineQuarantine846",
+    "qa_RestrictedReversal928", "qaRestrictedReversal928", "status_OPEN", "review_Closed.",
+    "traceAb123x", "traceABCDEFGHx", "复核_已撤回", "check_保留", "review_hidden_event",
+    "hit_BCount", "hit_bcount", "reviewHit_B", "reviewhit_b", "reviewHitB", "hit-BCount", "openCheck", "isOpen",
+    "状态OPEN待确认", "OPEN订单", "status_OpEn", "状态OPENCount", "isOPEN订单",
+    "casecobaltlinequarantine846", "qarestrictedreversal928", "reviewhiddenevent", "P", "1", "01", "2026",
+])
+async def test_status_in_hypothesis_label_requires_public_repair(label):
+    authorized = bindings()
+    authorized["log_B"].refute_statuses.extend([
+        "CobaltLineQuarantine846", "RestrictedReversal928", "OPEN", "Closed.", "AB123", "abcdefgh",
+        "已撤回", "保留", "hidden-event", "P", "1", "01", "2026", "20260109",
+    ])
+    invalid, safe = proposals(), proposals()
+    invalid["hypotheses"][0]["label"] = label
+    safe["hypotheses"][0]["label"] = "Scope narrowed"
+    safe["hypotheses"][1]["label"] = "Exhibit B"
+    safe["hypotheses"][0]["proposition"] = "Check P_A for unit-1 and unit-01 on 2026-01-09."
+    agent, requests = gateway(invalid, safe)
+    items = await agent.propose_initial_hypotheses(
+        anomaly=ANOMALY, release_id="rel", bindings=authorized, budget=InvestigationBudget(max_model_calls=2),
+    )
+    assert [h.label for h in items] == ["Scope narrowed", "Exhibit B"]
+    assert len(requests) == 2
+    assert [r["status"] for r in agent.agent_trace["model_call_receipts"]] == ["schema_validation", "ok"]
+
+
 @pytest.mark.parametrize("issue", [
     "unknown_binding", "private_column", "private_table", "key", "invented_evidence",
-    "same_predictions", "self_reference", "missing_competitor", "duplicate_id",
+    "same_predictions", "self_reference", "missing_competitor", "duplicate_id", "repeated_binding",
+    "binding_label", "status_proposition",
 ])
 async def test_invalid_proposal_never_replayed_or_accepted(issue):
     invalid = proposals()
@@ -636,6 +733,12 @@ async def test_invalid_proposal_never_replayed_or_accepted(issue):
         a["proposition"] = "Read SECRET_COL before choosing."
     elif issue == "private_table":
         a["label"] = "from raw_table"
+    elif issue == "binding_label":
+        a["label"] = "Review log_A"
+    elif issue == "status_proposition":
+        a["proposition"] = "Observe reject_B in the interval."
+    elif issue == "repeated_binding":
+        a["predictions"].append(dict(pred, prediction_id="P_other", expected_outcome="absent"))
     elif issue == "key":
         a["proposition"] = "Authorization: Bearer " + KEY
     elif issue == "invented_evidence":
@@ -770,7 +873,19 @@ async def test_transport_error_does_not_retry_or_copy_headers_to_trace():
     assert len(requests) == 1
     assert agent.agent_trace["proposal_status"] == "transport_error"
     assert agent.agent_trace["model_call_receipts"][0]["status"] == "transport_error"
+    assert "http_status" not in agent.agent_trace["model_call_receipts"][0]
     assert KEY not in json.dumps(agent.agent_trace) and "authorization" not in json.dumps(agent.agent_trace).lower()
+
+
+async def test_http_failure_records_numeric_status_only_without_repair():
+    async def unavailable(request):
+        return httpx.Response(503, text=KEY)
+
+    agent, requests = gateway(unavailable)
+    assert await seed(agent, InvestigationBudget()) == []
+    receipt, = agent.agent_trace["model_call_receipts"]
+    assert len(requests) == 1 and receipt["http_status"] == 503
+    assert receipt["status"] == "transport_error" and KEY not in json.dumps(receipt)
 
 
 async def test_revalidate_seal_before_any_dispatch():

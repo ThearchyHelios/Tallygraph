@@ -466,6 +466,7 @@ async def get_investigation_v4(s, p, uid):
 async def _start(s, p, q, planner, connector, uid, private):
     runner = None
     hypotheses = q.hypotheses
+    menu = access.investigation_menu_tokens(b.wire() for b in q.bindings.values())
     if q.consent:
         # Loading offline routes must not initialize provider transports.
         from .investigate_agent import (
@@ -476,9 +477,8 @@ async def _start(s, p, q, planner, connector, uid, private):
         provider = await learning_turn.check_destination(s, q.consent)
         require(q.budget.max_model_calls > 0 and q.rounds >= q.budget.max_rounds,
                 "invalid_budget", "自主模式按完整调查预算执行，须授权模型调用。")
-        # Only the public menu, never source IDs or private table/column metadata.
-        labels = [v for k, b in q.bindings.items() for v in (
-            k, *b.support_statuses, *b.refute_statuses, *b.window_statuses, *b.response_statuses)]
+        # The authorized menu is for tool selection only, never public hypothesis prose.
+        labels = [token.value if isinstance(token, access.LogStatusLiteral) else token for token in menu]
         if q.anomaly:
             labels.extend([q.anomaly.metric_name, *q.anomaly.public_labels])
         access.check_investigation_labels(private, labels)
@@ -489,7 +489,7 @@ async def _start(s, p, q, planner, connector, uid, private):
             hypotheses = await runner.propose_initial_hypotheses(
                 anomaly=q.anomaly, release_id=q.release_id, bindings=q.bindings, budget=q.budget,
             )
-    await _admit(s, p, q, hypotheses, private)
+    await _admit(s, p, q, hypotheses, private | menu)
     plan = planner.initialize(investigation_id=uid, release_id=q.release_id, anchor_record_id=q.anchor_record_id,
                               subject=q.subject, window_start=q.window_start, window_end=q.window_end,
                               known_at=q.known_at, budget=q.budget, hypotheses=hypotheses)
