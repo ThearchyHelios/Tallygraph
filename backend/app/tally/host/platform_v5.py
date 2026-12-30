@@ -2,22 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, time
 from typing import TypeVar, get_args
 
 from pydantic import ConfigDict, Field, StrictInt, TypeAdapter, ValidationError
-from sqlalchemy import event, or_, select, update
+from sqlalchemy import func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal
+from app.cluster.mutex import lock
 from app.db.base import new_id, utcnow
 from app.db.models_tally_v5 import TallyAuditEvent, TallyPlatformJob, TallyTenantPolicy
 
-from ..contracts import Contract, Json, Key, Label, Refusal, require
+from ..contracts import Contract, Json, Key, Label, Refusal, digest, require
 from ..v2_contracts import (
     AuditCategory,
     AuditMetricEvent,
@@ -26,6 +29,7 @@ from ..v2_contracts import (
     PlatformJobKind,
     PlatformJobState,
     QuotaLimitCode,
+    RefId,
     TenantQuotaDecision,
     TenantQuotaUsage,
     TenantWorkspacePolicy,
@@ -37,12 +41,19 @@ from . import access
 
 _Sealed = TypeVar("_Sealed", TenantWorkspacePolicy, IdempotentJobReceipt, AuditMetricEvent)
 _KEY = TypeAdapter(Key)
+_SOURCES = TypeAdapter(list[RefId])
 _ACTIVE = ("queued", "running")
 _ACCESS = ("cross_tenant_denied", "actor_not_allowed", "source_not_allowed")
 _PRIVATE = re.compile(
     r"(?<![a-z0-9])(?:sk-|bearer\b|basic\s+\S+|(?:select|insert|delete|update|alter|create|drop|truncate|merge)\b"
+    r"|(?:show|describe|desc|explain|call|exec(?:ute)?|pragma|grant|revoke)(?=\s|/\*|\()"
+    r"|(?:(?:private|session|access)[\W_]*key|credential|cookie)\b"
     r"|(?:passw(?:or)?d|pwd|(?:access[_ -]?)?token|(?:client[_ -]?)?secret|api[_ -]?key|authorization)\b)"
 )
+_SENSITIVE_NAMES = {
+    "privatekey", "secret", "password", "passwd", "pwd", "token", "apikey", "authorization",
+    "credential", "cookie", "accesskey", "clientsecret", "sessionkey", "accesstoken",
+}
 
 
 def _screen(event: AuditMetricEvent) -> None:
@@ -50,8 +61,9 @@ def _screen(event: AuditMetricEvent) -> None:
         for item in (key, value):
             if isinstance(item, str):
                 text = unicodedata.normalize("NFKC", item).casefold()
-                require(not access._PRIVATE_TEXT.search(text) and not _PRIVATE.search(text),
-                        "unsafe_audit_metadata", "审计元数据不得包含凭证、连接信息或查询语句。")
+                name = re.sub(r"[\W_]+", "", text)
+                if name in _SENSITIVE_NAMES or access._PRIVATE_TEXT.search(text) or _PRIVATE.search(text):
+                    raise Refusal("unsafe_audit_metadata", "审计元数据不得包含凭证、连接信息或查询语句。")
 
 
 def _verified(model: type[_Sealed], value: _Sealed | Json, code: str) -> _Sealed:
@@ -107,9 +119,16 @@ def _scope(table, tenant_id: str, space_id: str):
     return (table.tenant_id == _scope_key(tenant_id)) & (table.space_id == _scope_key(space_id))
 
 
-def _check_request(requested_rows: int, requested_model_calls: int) -> None:
+def _check_request(requested_rows: int, requested_model_calls: int, source_ids: list[str]) -> list[str]:
     require(all(type(n) is int and n >= 0 for n in (requested_rows, requested_model_calls)),
             "invalid_quota_request", "请求行数和模型调用次数必须为非负整数。")
+    try:
+        sources = _SOURCES.validate_python(source_ids, strict=True)
+    except ValidationError:
+        raise Refusal("invalid_quota_request", "来源标识无效。") from None
+    require(sources == source_ids and all("\x00" not in sid for sid in sources),
+            "invalid_quota_request", "来源标识无效。")
+    return sources
 
 
 def _access_limits(
@@ -125,21 +144,24 @@ def _access_limits(
     return limits
 
 
-async def _prepare_admission(session: AsyncSession) -> None:
-    """Avoid InnoDB next-key locks on empty job ranges shared by unrelated workspaces."""
-    if session.get_bind().dialect.name != "mysql":
-        return
-
-    def read_committed(_, transaction, connection):
-        # Only set the next transaction, never a pool-wide setting or an already active transaction.
-        if not transaction.nested:
-            connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-
-    event.listen(session.sync_session, "after_begin", read_committed)
-    try:
-        await session.connection()
-    finally:
-        event.remove(session.sync_session, "after_begin", read_committed)
+@asynccontextmanager
+async def _admission_lock(session: AsyncSession, tenant_id: str, space_id: str) -> AsyncIterator[None]:
+    """Protect current reads through insert, even when authentication already opened a transaction."""
+    async with lock("tally-platform:" + digest([tenant_id, space_id])):
+        if session.get_bind().dialect.name != "mysql":
+            yield
+            return
+        # InnoDB can lock the same empty index gap for distinct workspaces. Serialize across
+        # connections before either locking read. GET_LOCK is connection-owned, independent of isolation.
+        conn = await session.connection()
+        name = "tally-platform-jobs:" + digest(conn.engine.url.database)[:40]
+        acquired = await conn.scalar(select(func.get_lock(name, 10)))
+        require(acquired == 1, "job_admission_busy", "任务登记繁忙，请重试。", status=503)
+        try:
+            yield
+        finally:
+            if not conn.closed and not conn.invalidated:
+                await asyncio.shield(conn.scalar(select(func.release_lock(name))))
 
 
 class SqlTenantPlatformService:
@@ -302,12 +324,11 @@ class SqlTenantPlatformService:
         requested_rows: int = 0, requested_model_calls: int = 0, caller_tenant_id: str | None = None,
         now: datetime | None = None,
     ) -> TenantQuotaDecision:
-        _check_request(requested_rows, requested_model_calls)
-        await _prepare_admission(self.session)
+        sources = _check_request(requested_rows, requested_model_calls, source_ids)
         policy = await self._policy(tenant_id, space_id, lock=True)
         if policy is None:
             raise Refusal("unknown_tenant_policy", "租户空间策略不存在。", status=404)
-        return await self._decide(policy, actor_id, source_ids, requested_rows, requested_model_calls,
+        return await self._decide(policy, actor_id, sources, requested_rows, requested_model_calls,
                                   caller_tenant_id, _instant(now))
 
     async def _job(self, tenant_id: str, space_id: str, *criteria, lock: bool) -> IdempotentJobReceipt | None:
@@ -338,50 +359,60 @@ class SqlTenantPlatformService:
     async def reserve_job(
         self, *, tenant_id: str, space_id: str, actor_id: str, kind: PlatformJobKind,
         idempotency_key: str, request_digest: str, requested_rows: int = 0, requested_model_calls: int = 0,
-        source_ids: list[str] | None = None, now: datetime | None = None,
+        source_ids: list[str] | None = None, now: datetime | None = None, caller_tenant_id: str | None = None,
+        require_policy: bool = False,
     ) -> IdempotentJobReceipt:
+        sources = _check_request(requested_rows, requested_model_calls, [] if source_ids is None else source_ids)
         require(kind in get_args(PlatformJobKind) and isinstance(idempotency_key, str)
                 and idempotency_key == idempotency_key.strip() and "\x00" not in idempotency_key,
                 "invalid_job_request", "任务类型或操作编号无效。")
-        await _prepare_admission(self.session)
-        key = (TallyPlatformJob.kind == kind, TallyPlatformJob.idempotency_key == idempotency_key)
-        previous = await self._job(tenant_id, space_id, *key, lock=False)
-        if previous:
-            return self._retry(previous, request_digest)
 
+        # Check current grants even on replay. Keep this row locked until the caller commits.
         policy = await self._policy(tenant_id, space_id, lock=True)
-        if policy:
-            # A competing reservation may have filled the last slot while we waited for the policy.
+        if policy is None and require_policy:
+            raise Refusal("unknown_tenant_policy", "租户空间策略不存在。", status=404)
+        denied = _access_limits(policy, actor_id, sources, caller_tenant_id) if policy else []
+        if policy is None and caller_tenant_id is not None and caller_tenant_id != tenant_id:
+            denied.append("cross_tenant_denied")
+        if denied:
+            await self._emit(tenant_id, space_id, actor_id, "access_denied", "check_quota", "refused",
+                             _instant(now), refusal_code=denied[0])
+            raise Refusal(denied[0], "无权在该租户空间执行任务。", status=403)
+
+        key = (TallyPlatformJob.kind == kind, TallyPlatformJob.idempotency_key == idempotency_key)
+        async with _admission_lock(self.session, tenant_id, space_id):
             previous = await self._job(tenant_id, space_id, *key, lock=True)
             if previous:
                 return self._retry(previous, request_digest)
-        _check_request(requested_rows, requested_model_calls)
-        stamp = _instant(now)
-        # Hold one query and the requested calls during execution. Settlement replaces these counters once.
-        try:
-            job = seal_job_receipt(
-                job_id="job_" + new_id(), tenant_id=tenant_id, space_id=space_id, actor_id=actor_id,
-                kind=kind, idempotency_key=idempotency_key, request_digest=request_digest, state="queued",
-                queries_charged=1, model_calls_charged=requested_model_calls, created_at=stamp, updated_at=stamp,
-            )
-        except ValidationError:
-            raise Refusal("invalid_job_request", "任务参数无效。") from None
-        if policy:
-            decision = await self._decide(policy, actor_id, source_ids or [], requested_rows,
-                                           requested_model_calls, None, stamp)
-            if not decision.allowed:
-                first = decision.violated_limits[0]
-                raise Refusal(first, "任务未通过租户授权或配额检查。", status=403 if first in _ACCESS else 429)
 
-        try:
-            async with self.session.begin_nested():
-                self.session.add(TallyPlatformJob(**self._columns(TallyPlatformJob, job), body=job.wire()))
-        except IntegrityError:
-            # Roll back just the contested insert and read the winner, including under REPEATABLE READ.
-            previous = await self._job(tenant_id, space_id, *key, lock=True)
-            if previous is None:
-                raise
-            return self._retry(previous, request_digest)
+            stamp = _instant(now)
+            # Hold one query and the requested calls during execution. Settlement replaces these counters once.
+            try:
+                job = seal_job_receipt(
+                    job_id="job_" + new_id(), tenant_id=tenant_id, space_id=space_id, actor_id=actor_id,
+                    kind=kind, idempotency_key=idempotency_key, request_digest=request_digest, state="queued",
+                    queries_charged=1, model_calls_charged=requested_model_calls, created_at=stamp, updated_at=stamp,
+                )
+            except ValidationError:
+                raise Refusal("invalid_job_request", "任务参数无效。") from None
+            if policy:
+                decision = await self._decide(policy, actor_id, sources, requested_rows,
+                                               requested_model_calls, caller_tenant_id, stamp)
+                if not decision.allowed:
+                    raise Refusal(decision.violated_limits[0], "任务未通过租户配额检查。", status=429)
+
+            # InnoDB rolls back duplicate statements itself and drops every savepoint on deadlock.
+            # Use a Core insert so a MySQL duplicate leaves the caller's session usable for the re-read.
+            values = self._columns(TallyPlatformJob, job)
+            savepoint = nullcontext() if self._dialect == "mysql" else self.session.begin_nested()
+            try:
+                async with savepoint:
+                    await self.session.execute(insert(TallyPlatformJob).values(**values, body=job.wire()))
+            except IntegrityError:
+                previous = await self._job(tenant_id, space_id, *key, lock=True)
+                if previous is None:
+                    raise
+                return self._retry(previous, request_digest)
         await self._emit(tenant_id, space_id, actor_id, "job", "reserve_job", "succeeded", stamp,
                          metadata={"job_id": job.job_id, "kind": kind})
         return job
@@ -550,24 +581,13 @@ async def check_tenant_quota(s: AsyncSession, p: Principal, data: Json) -> Json:
 
 
 async def reserve_platform_job(s: AsyncSession, p: Principal, data: Json) -> Json:
-    await _prepare_admission(s)
     await access.validate_actor(s, p)
     request = _request(_Reservation, p, data)
     actor = access.identity(p)
-    service = SqlTenantPlatformService(s)
-    # Check current access even on replay. A revoked principal cannot recover an old receipt by key.
-    policy = await service._policy(request.tenant_id, request.space_id, lock=True)
-    if policy is None:
-        raise Refusal("unknown_tenant_policy", "租户空间策略不存在。", status=404)
-    if _access_limits(policy, actor, request.source_ids, request.caller_tenant_id):
-        quota = request.model_dump(exclude={"kind", "idempotency_key", "request_digest"})
-        decision = await service.check_quota(actor_id=actor, **quota)
-        await s.commit()
-        raise Refusal(decision.violated_limits[0], "无权在该租户空间执行任务。", status=403)
     try:
-        job = await service.reserve_job(actor_id=actor, **request.model_dump(exclude={"caller_tenant_id"}))
+        job = await SqlTenantPlatformService(s).reserve_job(actor_id=actor, require_policy=True, **request.wire())
     except Refusal as exc:
-        if exc.status == 429:
+        if exc.status in (403, 429):
             await s.commit()  # Persist the refusal event.
         raise
     require(job.actor_id == actor or p.at_least("admin"), "unknown_job", "任务不存在或不可用。", status=404)

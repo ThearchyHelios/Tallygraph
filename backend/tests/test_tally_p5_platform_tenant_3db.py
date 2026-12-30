@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import Mock
 from uuid import uuid4
@@ -324,34 +324,27 @@ async def test_terminal_result_and_failure_are_immutable(service, final):
 
 
 @pytest.mark.parametrize(("limits", "different_key", "code"), [
-    (None, False, None),  # Unmanaged service ledger exercises the unique-key savepoint.
+    (None, False, None),  # An unmanaged ledger has no policy row to lock.
     ({"max_concurrent_jobs": 1}, False, None),
     ({"max_concurrent_jobs": 1}, True, "max_concurrent_jobs"),
     ({"max_daily_queries": 1}, True, "max_daily_queries"),
     ({"max_model_calls_per_day": 1}, True, "max_model_calls_per_day"),
 ])
-async def test_racing_reservations_share_one_admission(sessions, monkeypatch, limits, different_key, code):
+async def test_racing_reservations_share_one_admission(sessions, limits, different_key, code):
     if limits:
         async with sessions.begin() as session:
             await SqlTenantPlatformService(session).upsert_policy(_policy(**limits))
 
     # Both independent transactions must observe a miss before either can proceed.
-    first_lookup = SqlTenantPlatformService._job
     barrier = asyncio.Barrier(2)
-
-    async def synchronize(*args, **kwargs):
-        found = await first_lookup(*args, **kwargs)
-        if not kwargs["lock"]:
-            assert found is None
-            await asyncio.wait_for(barrier.wait(), timeout=5)
-        return found
-
-    monkeypatch.setattr(SqlTenantPlatformService, "_job", synchronize)
 
     async def reserve(key):
         async with sessions.begin() as session:
+            ledger = SqlTenantPlatformService(session)
+            assert await ledger.list_jobs(**SCOPE) == []
+            await asyncio.wait_for(barrier.wait(), timeout=5)
             try:
-                return await SqlTenantPlatformService(session).reserve_job(
+                return await ledger.reserve_job(
                     **(RESERVE | {"idempotency_key": key}), requested_model_calls=1,
                 )
             except Refusal as exc:
@@ -373,6 +366,64 @@ async def test_racing_reservations_share_one_admission(sessions, monkeypatch, li
         assert len([e for e in await ledger.list_audit_events(**SCOPE) if e.action == "reserve_job"]) == 1
 
 
+@pytest.mark.parametrize("use_host", [False, True], ids=["service", "host"])
+async def test_retries_validate_inputs_and_current_grants_before_replay(sessions, monkeypatch, use_host):
+    monkeypatch.setenv("AGENTLAB_AUTH_MODE", "local")
+    actor = Principal(username="actor", user_id="actor", role="user", verified=True, mode="local", via="session")
+    request = {**RESERVE, "requested_model_calls": 4}
+    async with sessions.begin() as session:
+        session.add(User(id=actor.user_id, username=actor.username, role=actor.role))
+        ledger = SqlTenantPlatformService(session)
+        await ledger.upsert_policy(_policy(max_concurrent_jobs=1, max_daily_queries=1))
+        job = await ledger.reserve_job(**request)
+
+    async with sessions() as session:
+        ledger = SqlTenantPlatformService(session)
+
+        async def replay(**changes):
+            data = request | changes
+            if use_host:
+                del data["now"]
+                return IdempotentJobReceipt.model_validate(await host.reserve_platform_job(session, actor, data))
+            return await ledger.reserve_job(**data)
+
+        # An invalid retry must never touch a receipt, even if the original key and digest are correct.
+        with monkeypatch.context() as patch:
+            patch.setattr(SqlTenantPlatformService, "_job", Mock(side_effect=AssertionError("premature lookup")))
+            for field in ("requested_rows", "requested_model_calls"):
+                with _refused("invalid_quota_request", 422):
+                    await replay(**{field: -1})
+            for sources in ([""], ["source "], ["x" * 65], ["source\x00"]):
+                with _refused("invalid_quota_request", 422):
+                    await replay(source_ids=sources)
+
+        retry = await replay(caller_tenant_id="TenantA")
+        assert retry.job_id == job.job_id and retry.deduplicated
+        with _refused("cross_tenant_denied", 403):
+            await replay(caller_tenant_id="tenanta")
+        with _refused("source_not_allowed", 403):
+            await replay(source_ids=["Source"])
+        await session.commit()
+
+        for revision, change, code in (
+            (2, {"allowed_source_ids": []}, "source_not_allowed"),
+            (3, {"allowed_actor_ids": []}, "actor_not_allowed"),
+        ):
+            # Establish the old snapshot before another connection commits a revocation.
+            assert (await ledger.get_policy(**SCOPE)).revision == revision - 1
+            async with sessions.begin() as writer:
+                await SqlTenantPlatformService(writer).upsert_policy(_policy(revision=revision, **change))
+            with _refused(code, 403):
+                await replay()
+            await session.commit()
+        assert await ledger.list_jobs(**SCOPE) == [job]
+        events = await ledger.list_audit_events(**SCOPE)
+        assert len([e for e in events if e.action == "reserve_job"]) == 1
+        assert {e.refusal_code for e in events if e.category == "access_denied"} == {
+            "actor_not_allowed", "cross_tenant_denied", "source_not_allowed",
+        }
+
+
 async def test_audit_rejects_private_text_and_tampering_before_insert(service):
     for text in ("SK-" + "example", "bEaReR sample", "token = example", "client_secret: example",
                  "postgresql://example", "sElEcT * FROM t", "ＳＥＬＥＣＴ\t1", "SELECT/**/1",
@@ -392,6 +443,32 @@ async def test_audit_rejects_private_text_and_tampering_before_insert(service):
     assert await service.list_audit_events(**SCOPE) == [second, original]
     with _refused("invalid_limit", 422):
         await service.list_audit_events(**SCOPE, limit=-1)
+
+
+async def test_private_metadata_keys_and_statements_rejected_on_write_and_offline(service):
+    statements = (
+        "SHOW TABLES", "DESCRIBE sample", "CALL sample()", "dEsC\tsample", "EXPLAIN SELECT 1",
+        "ExPlAiN sample", "EXEC sample", "EXECUTE sample", "PRAGMA table_info(sample)",
+        "GRANT role", "REVOKE role", "prefix: ＳＨＯＷ\nTABLES",
+    )
+    private_names = (
+        "private_key", "PRIVATE-Key", "Private.Key", "secret", "password", "paSS.WORD", "passwd", "pwd",
+        "token", "api_key", "apikey", "authorization", "credential", "Cookie", "access_key", "client_secret",
+        "session_key", "Access.Key", "client--Secret", "SessionKey",
+    )
+    unsafe = [_event(note=statement) for statement in statements]
+    unsafe.extend(_event(**{name: "example"}) for name in private_names)
+    unsafe.extend((_event(private_key=False), _event(credential=None), _event(note="session-key")))
+    for event in unsafe:
+        with _refused("unsafe_audit_metadata", 422):
+            await service.record_audit(event)
+        for value in (event, event.wire()):
+            with _refused("unsafe_audit_metadata", 422):
+                verify_platform_receipts_offline(events=[value])
+    assert await service.list_audit_events(**SCOPE) == []
+    safe = _event(model_calls=1, rows_count=3, note="completed", cached=False)
+    assert await service.record_audit(safe) == safe
+    assert verify_platform_receipts_offline(events=[safe])["events"] == 1
 
 
 @pytest.mark.parametrize("alter", ["digest", "body", "column"])
@@ -619,3 +696,65 @@ async def test_caller_rollback_discards_reservation_policy_and_audit_together(se
         assert await ledger.get_policy(**SCOPE) is None
         assert await ledger.list_jobs(**SCOPE) == []
         assert await ledger.list_audit_events(**SCOPE) == []
+
+
+@pytest.mark.parametrize("use_host", [False, True], ids=["service", "host"])
+@pytest.mark.parametrize("synchronize", [True, False], ids=["after_usage", "parallel"])
+async def test_already_started_transactions_reserve_both_tenants(sessions, monkeypatch, use_host, synchronize):
+    """W4 authenticates before dispatch, so both REPEATABLE READ snapshots predate admission."""
+    monkeypatch.setenv("AGENTLAB_AUTH_MODE", "local")
+    actor = Principal(username="actor", user_id="actor", role="user", verified=True, mode="local", via="session")
+    scopes = [SCOPE, SCOPE | {"tenant_id": "tenanta"}]
+    async with sessions.begin() as session:
+        session.add(User(id=actor.user_id, username=actor.username, role=actor.role))
+        for scope in scopes:
+            await SqlTenantPlatformService(session).upsert_policy(_policy(**scope, max_concurrent_jobs=1))
+        assert await session.scalar(select(TallyPlatformJob)) is None
+
+    if synchronize:
+        original = SqlTenantPlatformService._usage
+        scanned = set()
+        both = asyncio.Event()
+
+        async def after_usage(self, policy, *args):
+            usage = await original(self, policy, *args)
+            assert usage.active_jobs == 0
+            scanned.add(policy.tenant_id)
+            if len(scanned) == 2:
+                both.set()
+            # Hold both empty index ranges concurrently if the engine permits it. A serialized
+            # writer must be able to proceed first, so bound only the rendezvous, never the DB calls.
+            with suppress(TimeoutError):
+                await asyncio.wait_for(both.wait(), timeout=0.5)
+            return usage
+
+        monkeypatch.setattr(SqlTenantPlatformService, "_usage", after_usage)
+
+    authenticated = asyncio.Barrier(2)
+
+    async def reserve(scope):
+        async with sessions() as session:
+            await host.access.validate_actor(session, actor)
+            assert session.in_transaction()
+            await asyncio.wait_for(authenticated.wait(), timeout=5)
+            request = RESERVE | scope
+            if use_host:
+                data = {k: v for k, v in request.items() if k not in ("now", "actor_id")}
+                return IdempotentJobReceipt.model_validate(await host.reserve_platform_job(session, actor, data))
+            job = await SqlTenantPlatformService(session).reserve_job(**request)
+            await session.commit()
+            return job
+
+    receipts = await asyncio.gather(*(reserve(scope) for scope in scopes), return_exceptions=True)
+    for receipt in receipts:
+        if isinstance(receipt, BaseException):
+            raise receipt
+    if synchronize:
+        assert scanned == {"TenantA", "tenanta"}
+    assert len({job.job_id for job in receipts}) == 2
+    async with sessions() as session:
+        ledger = SqlTenantPlatformService(session)
+        for scope, job in zip(scopes, receipts, strict=True):
+            assert job.tenant_id == scope["tenant_id"] and not job.deduplicated
+            assert await ledger.list_jobs(**scope) == [job]
+            assert len([e for e in await ledger.list_audit_events(**scope) if e.action == "reserve_job"]) == 1
