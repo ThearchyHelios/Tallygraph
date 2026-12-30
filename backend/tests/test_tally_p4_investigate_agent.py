@@ -694,17 +694,20 @@ async def test_last_seed_repair_cannot_cross_wall_deadline(monkeypatch, expire_a
     "review_hit_B", "review_hit-B", "case_CobaltLineQuarantine846", "caseCobaltLineQuarantine846",
     "qa_RestrictedReversal928", "qaRestrictedReversal928", "status_OPEN", "review_Closed.",
     "traceAb123x", "traceABCDEFGHx", "复核_已撤回", "check_保留", "review_hidden_event",
+    "hit_BCount", "hit_bcount", "reviewHit_B", "reviewhit_b", "reviewHitB", "hit-BCount", "openCheck", "isOpen",
+    "casecobaltlinequarantine846", "qarestrictedreversal928", "reviewhiddenevent", "P", "1", "01", "2026",
 ])
 async def test_status_in_hypothesis_label_requires_public_repair(label):
     authorized = bindings()
     authorized["log_B"].refute_statuses.extend([
         "CobaltLineQuarantine846", "RestrictedReversal928", "OPEN", "Closed.", "AB123", "abcdefgh",
-        "已撤回", "保留", "hidden-event",
+        "已撤回", "保留", "hidden-event", "P", "1", "01", "2026", "20260109",
     ])
     invalid, safe = proposals(), proposals()
     invalid["hypotheses"][0]["label"] = label
     safe["hypotheses"][0]["label"] = "Scope narrowed"
     safe["hypotheses"][1]["label"] = "Exhibit B"
+    safe["hypotheses"][0]["proposition"] = "Check P_A for unit-1 and unit-01 on 2026-01-09."
     agent, requests = gateway(invalid, safe)
     items = await agent.propose_initial_hypotheses(
         anomaly=ANOMALY, release_id="rel", bindings=authorized, budget=InvestigationBudget(max_model_calls=2),

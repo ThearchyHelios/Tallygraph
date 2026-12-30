@@ -1,16 +1,22 @@
 """V4 through host releases, real read-only SQLite probes and HTTP replay."""
 from __future__ import annotations
 
+import inspect
 import json
+import os
 import sqlite3
-from contextlib import closing
+import subprocess
+import sys
+import tarfile
+from contextlib import AsyncExitStack, closing
 from copy import deepcopy
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.data import engine, table_versions, tally_readonly
 from app.db.base import new_id
@@ -30,6 +36,8 @@ from tests import test_tally_p4_investigate_agent as autonomous
 ROOT = "v2/investigations/v4"
 START, END, KNOWN = "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "2026-01-02T02:00:00Z"
 TABLE = "private_log"
+EMBEDDED_STATUSES = ("hit_BCount", "hit_bcount", "reviewHit_B", "reviewhit_b", "reviewHitB",
+                     "hit-BCount", "openCheck", "isOpen")
 
 
 def approved_graph(*args, **kwargs):
@@ -51,6 +59,75 @@ def test_empty_identifier_suffix_does_not_disable_catalog_screening():
         with pytest.raises(Refusal) as denied:
             access.check_investigation_labels(names, [label])
         assert denied.value.code == "private_label"
+
+
+def _write_status_history():
+    """Run in the archived e569b6a1 host, including its own fixture and seal implementation."""
+    import aiosqlite
+    from tests.test_tally_p4_host_api_ui import InvestigationHost, ROOT
+
+    class Writer(InvestigationHost):
+        async def emit(self):
+            await self.post("v2/mechanisms", template_id="independent", name="Scope narrowed",
+                            applicable_metric_kinds=["amount"], preconditions=["同一对象"],
+                            discriminating_predictions=["对应事件"], failure_conditions=["条件不满足"])
+            for status in ("P", "1", "01", "Closed."):
+                body = self.request_v4()
+                body["bindings"]["log_B"]["refute_statuses"] = [status]
+                body["hypotheses"][0]["proposition"] = "Check unit-01 on 2026-01-09."
+                await self.post(ROOT, **body)
+            await self.s.commit()
+            async with self.s.bind.connect() as conn, aiosqlite.connect("history.db") as dest:
+                raw = await conn.get_raw_connection()
+                await raw.driver_connection.backup(dest)
+
+    Writer("emit").debug()  # Removes the business databases before replay.
+
+
+@pytest.fixture
+def status_history(tmp_path):
+    archive = tmp_path / "writer.tar"
+    subprocess.run(["git", "archive", "-o", str(archive), "e569b6a1", "backend/app", "backend/tests",
+                    "packages/harness/src"], cwd=Path(__file__).resolve().parents[2], check=True)
+    with tarfile.open(archive) as files:
+        files.extractall(tmp_path, filter="data")
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "AGENTLAB_SECRET_KEY") if k in os.environ}
+    env.update(PYTHONPATH=os.pathsep.join(["backend", "packages/harness/src"]),
+               AGENTLAB_DISABLE_DOTENV="1", AGENTLAB_DATA_DIR=str(tmp_path / "data"))
+    script = inspect.getsource(_write_status_history) + "\n_write_status_history()"
+    subprocess.run([sys.executable, "-B", "-c", script], env=env, cwd=tmp_path, check=True, timeout=120)
+    return tmp_path / "history.db"
+
+
+async def test_archived_short_status_replay_and_exact_template_denials(status_history, monkeypatch):
+    from tests.test_tally_p3_e2e_integration import api_client, offline
+
+    monkeypatch.setenv("AGENTLAB_AUTH_MODE", "local")
+    db = create_async_engine(f"sqlite+aiosqlite:///{status_history}")
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(db.dispose)
+        session = await stack.enter_async_context(async_sessionmaker(db, expire_on_commit=False)())
+        rows = (await session.scalars(select(TallyRecord).where(TallyRecord.kind == "investigation"))).all()
+        assert len(rows) == 4
+        actor = await access.resolve_person(session, uid=rows[0].actor_id)
+        stack.enter_context(offline(session))
+        client = await stack.enter_async_context(api_client(session, actor))
+        for row in rows:
+            path = f"investigations/v4/{row.id}"
+            assert (await client.get(path)).status_code == 200
+            replay = await client.post(path + "/verify")
+            assert replay.status_code == 200 and replay.json()["verified"] and replay.json()["scope"] == "offline"
+        template = dict(applicable_metric_kinds=["amount"], preconditions=["同一对象"],
+                        discriminating_predictions=["对应事件"], failure_conditions=["条件不满足"])
+        for i, status in enumerate(("P", "1", "01", "Closed.")):
+            data = dict(template, template_id=f"exact{i}", name=status)
+            denied = await client.post("mechanisms", json=data)
+            assert denied.status_code == 422 and denied.json()["code"] == "private_label"
+        safe = dict(template, template_id="fresh", name="Review P_A for unit-01 on 2026-01-09")
+        assert (await client.post("mechanisms", json=safe)).status_code == 200
+        for params in ({}, dict(metric_kind="amount", active_preconditions=template["preconditions"])):
+            items = (await client.get("mechanisms", params=params)).raise_for_status().json()["templates"]
+            assert {item["template_id"] for item in items} == {"independent", "fresh"}
 
 
 class InvestigationHost(phase2.PhaseTwoFixture):
@@ -458,7 +535,8 @@ class InvestigationHost(phase2.PhaseTwoFixture):
         tokens = ["hidden-event", "hit_B", neutral, "hit_A", "RestrictedReversal928", "ReservedWindow",
                   "ReservedResponse", "review_hit_B", "review_hit-B", "review_hidden_event",
                   "case_CobaltLineQuarantine846", "caseCobaltLineQuarantine846",
-                  "qa_RestrictedReversal928", "qaRestrictedReversal928", "status_OPEN", "review_Closed."]
+                  "qa_RestrictedReversal928", "qaRestrictedReversal928", "status_OPEN", "review_Closed.",
+                  "casecobaltlinequarantine846", "qarestrictedreversal928", "reviewhiddenevent", *EMBEDDED_STATUSES]
         path = "v2/mechanisms"
         template = dict(applicable_metric_kinds=["amount"], preconditions=["同一对象"],
                         discriminating_predictions=["对应事件"], failure_conditions=["条件不满足"])
@@ -522,7 +600,7 @@ class InvestigationHost(phase2.PhaseTwoFixture):
                 with self.subTest(name=name):
                     response = await client.post(path, json=dict(template, template_id=f"unsafe{i}", name=name))
                     assert response.status_code == 422 and response.json()["code"] == "private_label"
-            for name in ("State OPEN", "State Closed."):
+            for name in ("State OPEN", "State Closed.", *EMBEDDED_STATUSES):
                 with self.subTest(label=name):
                     request["hypotheses"][0]["label"] = name
                     response = await client.post(ROOT, json=dict(request, key=new_id()))

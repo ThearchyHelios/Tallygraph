@@ -64,44 +64,74 @@ class LogStatusLiteral:
     value: str
 
 
-def _status_patterns(value: str):
-    """Match a complete code at ASCII alphanumeric boundaries, including after an underscore."""
-    left = r"(?<![a-z0-9])" if value[0].isascii() and value[0].isalnum() else ""
-    right = r"(?![a-z0-9])" if value[-1].isascii() and value[-1].isalnum() else ""
-    yield re.compile(left + re.escape(value) + right)
-    # Preserve punctuation on one-part literals such as "Closed.".
-    parts = re.findall(r"[a-z0-9]+", value)
-    if len(parts) >= 2:
-        separated = r"[\W_]+".join(re.escape(part) for part in parts)
-        yield re.compile(r"(?<![a-z0-9])" + separated + r"(?![a-z0-9])")
+_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|\W|_|$)|[A-Z]?[a-z]+|\d+|[^\W\d_a-zA-Z]+")
+
+
+def _canonical(value: str) -> str:
+    return unicodedata.normalize("NFKC", value).strip().casefold()
+
+
+def _words(raw: str) -> tuple[str, ...]:
+    # Preserve camel-case and digit boundaries before folding case.
+    return tuple(word.casefold() for word in _WORD_RE.findall(unicodedata.normalize("NFKC", raw)))
+
+
+def _exact_only(value: str) -> bool:
+    # Single characters and numbers are also common parts of IDs, subjects and dates.
+    return len(value) <= 1 or value.isdigit()
+
+
+def _status_rules(statuses):
+    """Index complete values, punctuation-sensitive patterns and word sequences by length."""
+    exact, patterns, sequences = set(), [], {}
+    for raw in statuses:
+        value = _canonical(raw)
+        if not value:
+            continue
+        exact.add(value)
+        if _exact_only(value):
+            continue
+        parts = re.findall(r"[a-z0-9]+", value)
+        if len(parts) >= 2 and re.search(r"[_-]", value):
+            patterns.append(re.compile(r"[_-]".join(re.escape(part) for part in parts)))
+        elif re.search(r"[^a-z0-9]", value):
+            left = r"(?<![a-z0-9])" if value[0].isascii() and value[0].isalnum() else ""
+            right = r"(?![a-z0-9])" if value[-1].isascii() and value[-1].isalnum() else ""
+            patterns.append(re.compile(left + re.escape(value) + right))
+        # Only clean codes can be matched as words. A trailing dot in "Closed." is significant.
+        if re.fullmatch(r"[a-z0-9_\-\s]+", value):
+            words = _words(raw)
+            if sum(map(len, words)) >= 2:
+                sequences.setdefault(len(words), set()).add(words)
+    return exact, patterns, sequences
 
 
 def check_labels(identifiers, labels):
     """Check every public label against the whole bound catalog, including other tables."""
-    def canonical(value):
-        return unicodedata.normalize("NFKC", value).strip().casefold()
-
     private, statuses = set(), set()
     for name in identifiers:
         if isinstance(name, LogStatusLiteral):
-            if value := canonical(name.value):
-                statuses.add(value)
-        elif name and (value := canonical(name)):
+            statuses.add(name.value)
+        elif name and (value := _canonical(name)):
             private.add(value)
             if "." in value and (suffix := value.rsplit(".", 1)[-1]):
                 private.add(suffix)
     # A quoted, qualified or non-ASCII identifier can span more than one token.
     compound = {name for name in private if not re.fullmatch(r"[a-z0-9_$]+", name)}
-    patterns = [pattern for value in statuses for pattern in _status_patterns(value)]
+    exact, patterns, sequences = _status_rules(statuses)
     for label in labels:
         if label:
-            text = canonical(label)
+            text = _canonical(label)
             require(not _PRIVATE_TEXT.search(text), "private_label", "业务名称、单位或展示标签不能包含查询语句或连接信息。")
             tokens = re.findall(r"[a-z0-9_$]+", text)
             require(text not in private and private.isdisjoint(tokens) and not any(name in text for name in compound),
                     "private_label", "业务名称、单位或展示标签不能包含物理字段名或表名。")
-            require(not any(pattern.search(text) for pattern in patterns),
-                    "private_label", "调查说明或模板中不能包含日志状态值。")
+            if statuses:
+                words = _words(label) if sequences else ()
+                require(text not in exact and not any(pattern.search(text) for pattern in patterns)
+                        and not any(words[i:i + size] in candidates for size, candidates in sequences.items()
+                                    for i in range(len(words) - size + 1)),
+                        "private_label", "调查说明或模板中不能包含日志状态值。")
 
 
 async def catalog_identifiers(s, tables, *, whole_sources=False):
@@ -793,7 +823,7 @@ def check_investigation_labels(identifiers, labels):
     names = {name for name in names if len(name) >= 4}
     # Short status words such as OPEN can occur across ordinary word boundaries after compaction.
     for name in identifiers:
-        if isinstance(name, LogStatusLiteral):
+        if isinstance(name, LogStatusLiteral) and not _exact_only(_canonical(name.value)):
             code = compact(name.value)
             if len(code) >= 8 or (len(code) >= 5 and re.search(r"[a-z]", code) and re.search(r"[0-9]", code)):
                 names.add(code)
