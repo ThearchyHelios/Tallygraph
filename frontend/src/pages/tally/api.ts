@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { createTallyClient } from '@agentlab/sdk'
 import { get, post, request } from '../../api/http'
 import { errorMessage } from '../../lib/errors'
 
@@ -7,6 +8,10 @@ export const send = <T>(path: string, body: unknown = {}) => post<T>('/tally' + 
 export const submitDraft = (path: string, body: unknown, key: string) =>
   request<Data>('/tally' + path, { method: 'POST', body: JSON.stringify(body), headers: { 'Idempotency-Key': key } })
 export const actionKey = () => crypto.randomUUID()
+// The SDK includes /api in its paths. The application transport adds it.
+export const investigations = createTallyClient(<T>(path: string, init?: RequestInit) =>
+  request<T>(path.replace(/^\/api\//, '/'), init))
+export const investigationEdition = 'tae.investigation/4.0.0'
 export type Data = Record<string, any>
 export type Period = { start: string; end: string }
 export type Cap = 'C01' | 'C02' | 'C03' | 'C04' | 'C05' | 'C06' | 'C07' | 'C08' | 'C09' | 'C10'
@@ -15,6 +20,7 @@ export const operations: Record<string, string> = {
   C06: '组内与结构', C07: '公式分解', C08: '多维排查', C09: '业务调查', C10: '跨版对照',
 }
 export const kinds: Record<string, string> = {
+  investigation_v4: '多轮调查',
   analysis: '分析', analysis_v2: '统一定义分析', investigation: '调查', version: '跨版对照', observation: '观测',
   bitemporal: '双时间重述', query_v2: '统一定义取数', report: '报告', correction: '更正', supplement: '补证', query: '取数', reanalyze: '重新分析', monitor: '监控',
 }

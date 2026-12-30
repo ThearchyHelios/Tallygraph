@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { ArrowRight, Bell, Network, ChartNoAxesCombined, Factory, FileSearch, GitBranch, History as HistoryIcon, Inbox as Mail, Layers, RefreshCw } from 'lucide-react'
 import { PageHeader } from '../../components/ui'
-import { actionKey, send, useJob, useRemote, type Catalog, type Plan, type Release, type Result } from './api'
+import type { TallyInvestigationRecordV4 } from '@agentlab/sdk'
+import { actionKey, investigationEdition, send, useJob, useRemote, type Catalog, type Plan, type Release, type Result } from './api'
+import { InvestigationV4, InvestigationDeskV4 } from './InvestigationV4'
 import { ErrorLine } from './common'
 import { QueryForm, exampleQuery } from './QueryForm'
 import { ResultView } from './ResultView'
@@ -43,6 +45,10 @@ function Welcome({ catalog, onDone }: { catalog: Catalog; onDone: (value: Result
   </section>
 }
 
+function isInvestigationV4(record?: Result | TallyInvestigationRecordV4 | null): record is TallyInvestigationRecordV4 {
+  return !!record && 'edition' in record && record.edition === investigationEdition
+}
+
 export default function TallyPage() {
   const { section, id } = useParams()
   const location = useLocation()
@@ -54,11 +60,14 @@ export default function TallyPage() {
   const { data, error } = useRemote<Catalog>('/catalog', epoch)
   const from = params.get('from')
   const recordId = section === 'records' ? id : !section ? from : undefined
-  const record = useRemote<Result>(recordId ? '/records/' + encodeURIComponent(recordId) : null, epoch)
-  const done = (value: Result) => { reload(); navigate('/tally/records/' + value.id) }
+  const record = useRemote<Result | TallyInvestigationRecordV4>(recordId ? '/records/' + encodeURIComponent(recordId) : null, epoch)
+  const done = (value: Result | TallyInvestigationRecordV4) => { reload(); navigate('/tally/records/' + value.id) }
+  const legacy = isInvestigationV4(record.data) ? undefined : record.data
+  const investigation = isInvestigationV4(record.data) ? record.data : undefined
   const tabs = [
     { to: '', title: '查询与归因', icon: ChartNoAxesCombined },
     { to: 'discovery', title: '计划与多维排查', icon: Network },
+    { to: 'investigation-v4', title: '多轮调查', icon: FileSearch },
     { to: 'history', title: '历史与复核', icon: HistoryIcon },
     ...(data?.releases.some(r => Object.keys(r.inquiry_scopes ?? {}).length) ?
       [{ to: 'investigations', title: '单点调查', icon: FileSearch }] : []),
@@ -66,13 +75,13 @@ export default function TallyPage() {
     { to: 'inbox', title: '报告交付', icon: Mail },
     ...(data?.builder ? [{ to: 'models', title: '建模与发布', icon: Layers }] : []),
   ]
-  const active = section === 'records' ? 'history' : section === 'ask' ? '' : section || ''
+  const active = section === 'records' ? (investigation ? 'investigation-v4' : 'history') : section === 'ask' ? '' : section || ''
   useEffect(() => { scroll.current?.scrollTo(0, 0) }, [location.pathname])
   const releases = data?.releases.filter(r => r.uses.includes('explore')) ?? []
   const chosen = params.get('release')
   if (chosen) releases.sort((a, b) => Number(b.release_id === chosen) - Number(a.release_id === chosen))
-  const seed = from && record.data?.analysis && releases.some(r => r.release_id === record.data?.release?.release_id)
-    ? record.data.request : undefined
+  const seed = from && legacy?.analysis && releases.some(r => r.release_id === legacy.release?.release_id)
+    ? legacy.request : undefined
   return <div className="tg-root" data-tally="">
     <PageHeader title="语义与归因" subtitle="TallyGraph 2.0" icon={<ChartNoAxesCombined size={15} />}
       actions={<button className="btn btn-xs btn-ghost" type="button" onClick={reload}><RefreshCw size={13} aria-hidden />刷新</button>} />
@@ -85,7 +94,10 @@ export default function TallyPage() {
       <div className="tg-body">
         <ErrorLine message={error || record.error} />
         {!data && !error && <p role="status">正在加载指标目录…</p>}
-        {data && section === 'records' && record.data && <ResultView key={record.data.id} result={record.data}
+        {data && section === 'investigation-v4' && <InvestigationDeskV4 catalog={data} onDone={done} key={epoch} />}
+        {data && section === 'records' && investigation && <InvestigationV4 key={investigation.id}
+          record={investigation} builder={data.builder} onDone={done} />}
+        {data && section === 'records' && legacy && <ResultView key={legacy.id} result={legacy}
           builder={data.builder} onDone={done} onRefresh={reload} askRefresh={epoch} />}
         {data && section === 'discovery' && <CompositeDiscovery releases={releases} key={epoch} />}
         {data && section === 'history' && <History onDone={done} refresh={epoch} />}

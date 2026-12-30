@@ -20,6 +20,7 @@ from app.db.models_tally import TallyAction, TallyEvent, TallyHead, TallyMateria
 
 from .. import editions
 from ..contracts import Json, Refusal, digest, require
+from ..v2_contracts import INVESTIGATION_EDITION_V4
 from .access import Release, event, grant_generation, identity, require_active_registration, signer, validate_actor
 
 log = logging.getLogger(__name__)
@@ -82,6 +83,8 @@ def method_manifest(kind, body, scoped=False, unified=False):
     """Use the frozen Phase 1 registry for its original editions only."""
     from ..tae.analysis import EDITION_V2_2, EDITION_V3
     manifest = editions.active(kind, scoped, unified=unified)
+    if kind == "investigation" and body.get("edition") == INVESTIGATION_EDITION_V4:
+        manifest.update(edition=INVESTIGATION_EDITION_V4, fingerprint=INVESTIGATION_EDITION_V4, sources={})
     edition = body.get("analysis", {}).get("edition")
     if unified and kind == "analysis_v2" and edition in (EDITION_V2_2, EDITION_V3):
         manifest.update(edition=edition, fingerprint=edition)
@@ -257,7 +260,10 @@ async def dispatch(s: AsyncSession, p: Principal, action: TallyAction) -> AsyncI
         async with asyncio.timeout(action.reserved.get("timeout_s", 60)):
             yield work
         require(work.result, "no_result", "本次动作未提交结果。")
-        async with lock("tally-release:" + work.budget["family"]), lock("tally-fence:" + uid):
+        # Finalize a pause and the last report eligibility check under the same
+        # lock as delivery. Never hold it across a model call or a business read.
+        distribution = lock("tally-distribution") if action.kind in ("report", "investigation_v4") else nullcontext()
+        async with distribution, lock("tally-release:" + work.budget["family"]), lock("tally-fence:" + uid):
             fence.check()
             await work.guard()
             current = await s.get(TallyAction, uid, populate_existing=True)
@@ -266,6 +272,11 @@ async def dispatch(s: AsyncSession, p: Principal, action: TallyAction) -> AsyncI
             await s.flush()
             result = await s.get(TallyRecord, work.result)
             require(result and result.action_id == uid, "bad_result", "动作和结果的坐标不符。")
+            if current.kind == "report":
+                from .records import ensure_unpaused
+                await ensure_unpaused(s, result.parents)
+            if current.kind == "investigation_v4":
+                work.cost["record_fingerprint"] = result.fingerprint
             if current.kind in ("query_v2", "bitemporal"):
                 work.cost["execution"] = await execution_seal(s, current, result.body["results"])
                 if current.reserved.get("full_results"):

@@ -10,21 +10,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal, current_principal
 from app.cluster.mutex import lock
-from app.db.base import get_session
+from app.db.base import get_session, utcnow
 from app.db.models import DataSource, SemanticMetric
 from app.db.models_tally import (
     TallyAction, TallyDelivery, TallyDraft, TallyEvent, TallyHead, TallyRecord,
 )
 from app.tally.contracts import (
-    AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, Search, require,
+    AnalysisOptions, Contract, Json, Key, Label, Member, Operation, Refusal, Search, require,
 )
 from app.tally.host import learn_completeness, learn_library, learn_preflight, learn_registration
-from app.tally.v2_contracts import AnalysisGoal, BiTemporalAttributionResult
+from app.tally.v2_contracts import (
+    INVESTIGATION_EDITION_V4, AnalysisGoal, BiTemporalAttributionResult, KnowledgeDiffPreview, MechanismTemplate,
+)
 from app.tally.v2_contracts.host_storage import RegistrationCommandV2
 from app.tally.host import (
     actions, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
 )
-from app.tally.host import agent, intent, learning, probing, revision, trials
+from app.tally.host import agent, amendments, intent, investigation_v4, learning, probing, revision, trials
 from app.tally.v2_contracts.tsm_ir import DefinitionGraph
 from app.tally.v2_contracts.tse_plan import ExecutionRequestV2
 from app.tally.host.access import (
@@ -342,6 +344,63 @@ async def verify_v2(uid: str, s: Session, p: Actor) -> Json:
     return await _checked_v2(service.verify_v2(s, p, uid))
 
 
+@router.post("/v2/investigations/v4", tags=["TallyGraph 4.0"])
+async def investigate_v4(body: investigation_v4.InvestigationRequestV4, s: Session, p: Actor) -> Json:
+    return await _checked_v2(investigation_v4.investigate_v4(s, p, body))
+
+
+@router.get("/v2/investigations/v4/{uid}", tags=["TallyGraph 4.0"])
+async def investigation_record_v4(uid: str, s: Session, p: Actor) -> Json:
+    return await _checked_v2(investigation_v4.get_investigation_v4(s, p, uid))
+
+
+@router.post("/v2/investigations/v4/{uid}/advance", tags=["TallyGraph 4.0"])
+async def advance_investigation_v4(uid: str, body: investigation_v4.AdvanceInvestigationV4,
+                                   s: Session, p: Actor) -> Json:
+    return await _checked_v2(investigation_v4.advance_investigation_v4(s, p, uid, body))
+
+
+@router.post("/v2/investigations/v4/{uid}/verify", tags=["TallyGraph 4.0"])
+async def verify_investigation_v4(uid: str, s: Session, p: Actor) -> Json:
+    return await investigation_v4.verify_investigation_v4(s, p, uid)
+
+
+@router.get("/v2/amendments", tags=["TallyGraph 4.0"])
+async def list_amendments(s: Session, p: Actor) -> Json:
+    return {"amendments": await _checked_v2(amendments.list_amendments(s, p))}
+
+
+@router.post("/v2/amendments/{proposal_id}/preview-diff", tags=["TallyGraph 4.0"])
+async def preview_amendment_diff(proposal_id: str, s: Session, p: Actor) -> KnowledgeDiffPreview:
+    return await _checked_v2(amendments.preview_amendment_diff(s, p, proposal_id))
+
+
+@router.post("/v2/amendments/{proposal_id}/submit", tags=["TallyGraph 4.0"])
+async def submit_amendment(proposal_id: str, body: amendments.SubmitAmendment, s: Session, p: Actor) -> Json:
+    return await _checked_v2(amendments.submit_amendment(s, p, proposal_id, body))
+
+
+@router.get("/v2/mechanisms", tags=["TallyGraph 4.0"])
+async def list_mechanism_templates(s: Session, p: Actor, metric_kind: Key | None = None,
+                                   active_preconditions: list[Member] = Query(default_factory=list, max_length=32)) -> Json:
+    require(metric_kind or not active_preconditions, "metric_required", "匹配模板时须选择指标类型。")
+    items = await _checked_v2(amendments.match_mechanism_templates(s, p, metric_kind, active_preconditions)
+                              if metric_kind else amendments.list_mechanism_templates(s, p))
+    return {"templates": [item.model_dump(mode="json", exclude={"origin_investigation_id", "approved_by"})
+                          for item in items]}
+
+
+class RegisterTemplate(MechanismTemplate):
+    # Compatibility with complete template wires. The host stamps the actual signer and time.
+    approved_by: Member = "pending"
+    approved_at: KnowledgeInstant = Field(default_factory=utcnow)
+
+
+@router.post("/v2/mechanisms", tags=["TallyGraph 4.0"])
+async def register_mechanism_template(body: RegisterTemplate, s: Session, p: Actor) -> MechanismTemplate:
+    return await _checked_v2(amendments.register_mechanism_template(s, p, body))
+
+
 @router.post("/plan")
 async def plan(body: QueryInput, s: Session, p: Actor) -> Json:
     planned = await service.prepare(s, p, body)
@@ -380,6 +439,7 @@ async def history(s: Session, p: Actor, limit: int = Query(80, ge=1, le=300), re
             data = row.body
             changes = await records.notices(s, graph)
             result.append({"id": row.id, "kind": row.kind, "created_at": row.created_at.isoformat(),
+                           **({"edition": INVESTIGATION_EDITION_V4} if data.get("edition") == INVESTIGATION_EDITION_V4 else {}),
                            "release_id": row.release_id, "name": rel.d.name if isinstance(rel.d, DefinitionGraph) else rel.d.model.name, "version": rel.row.version,
                            "period": data.get("endpoint", {}).get("window") or data.get("request", {}).get("period"),
                            "comparison": data.get("analysis", {}).get("comparison"), "purpose": row.purpose,

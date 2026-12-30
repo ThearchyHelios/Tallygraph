@@ -176,6 +176,33 @@ class TallyStudy(Base, TimestampMixin):
     state: Mapped[dict[str, Any]]
 
 
+class TallyAmendmentProposal(Base, TimestampMixin):
+    """The proposal in the investigation stays immutable. Only its review moves."""
+    __tablename__ = "tally_amendment_proposals"
+    __table_args__ = (
+        CheckConstraint("(status = 'draft_proposal' AND linked_study_id IS NULL) OR "
+                        "(status = 'submitted_to_study' AND linked_study_id IS NOT NULL)"),
+    )
+
+    proposal_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    record_id: Mapped[str] = mapped_column(String(32), index=True)
+    actor_id: Mapped[str] = mapped_column(String(128), index=True)
+    source_release_id: Mapped[str] = mapped_column(String(32), index=True)
+    pause_id: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(32), default="draft_proposal")
+    linked_study_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    draft: Mapped[dict[str, Any]]
+    pause: Mapped[dict[str, Any]]
+
+
+class TallyMechanismTemplate(Base, Immutable):
+    __tablename__ = "tally_mechanism_templates"
+
+    template_id: Mapped[str] = mapped_column(String(96), unique=True)
+    body: Mapped[dict[str, Any]]
+    fingerprint: Mapped[str] = mapped_column(String(64))
+
+
 class TallyLearningAction(Base, TimestampMixin):
     """One durable reservation per learning intent, separate from released result actions."""
     __tablename__ = "tally_learning_actions"
