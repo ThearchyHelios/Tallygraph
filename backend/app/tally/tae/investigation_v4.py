@@ -527,7 +527,7 @@ class InvestigationPlannerV4:
             hypotheses=hypotheses, causal_boundary=causal_boundary or CausalClaimBoundary(),
         ))
         _check_absence_sources(plan.hypotheses)
-        _validate_seed_citations(plan)
+        _validate_seed_citations(plan, plan.known_at)
         return plan
 
     def select_next_action(self, plan: InvestigationPlanV4) -> InvestigationStep | None:
@@ -564,6 +564,10 @@ class InvestigationPlannerV4:
         # doing any work, so a changed input can never acquire a fresh valid seal.
         updated = InvestigationPlanV4.model_validate(plan.wire())
         _check_absence_sources(updated.hypotheses)
+        probe = LogProbeResult.model_validate(probe_result.wire()) if probe_result else None
+        # Admit the incoming history before any new material can change its cutoff.
+        history = _cutoff_history(updated, incoming_probe=probe)
+        _validate_seed_citations(updated, history[0])
         updated.parent_plan_revision = plan.plan_revision
         updated.plan_revision += 1
         work = bool(probe_result or evidence_refs or wall_ms_delta or model_calls_delta)
@@ -579,22 +583,21 @@ class InvestigationPlannerV4:
                     raise ValueError("Only late evidence may update hypotheses in a material registration.")
                 if update.new_known_at and update.new_known_at > updated.known_at:
                     raise ValueError("Only late evidence may advance the investigation cutoff.")
-            elif update.new_known_at is None or update.new_known_at < updated.known_at:
-                raise ValueError("Late evidence cannot move the knowledge cutoff backwards.")
-            elif update.new_known_at > updated.known_at:
+            else:
+                # The material contract already requires a strictly increasing interval.
+                if update.prior_known_at != updated.known_at or update.new_known_at is None:
+                    raise ValueError("Late evidence must start at the current knowledge cutoff.")
                 updated.known_at = update.new_known_at
                 # A new cutoff may also reopen a pending competitor in a case
                 # previously stopped for conflict review.
                 updated.stopping_reason, updated.stopping_explanation = _stop(updated)
             updated.material_updates.append(update)
-        _validate_seed_citations(updated)
         if not work and (resuming or material_update is not None):
             return seal_investigation_plan(updated.wire())
         if updated.claim_pauses:
             raise ValueError("Paused claims require modeling review before further investigation.")
         if _exhausted(updated):
             raise ValueError("Investigation budget exhausted.")
-        probe = LogProbeResult.model_validate(probe_result.wire()) if probe_result else None
         refs = [EvidenceRef.model_validate(r.wire()) for r in evidence_refs or []]
         updated.hypotheses, targets = _update_hypotheses(updated, probe, refs)
         if probe:
@@ -646,8 +649,29 @@ def _frozen_prefix_length(plan: InvestigationPlanV4) -> int:
     return 0
 
 
+def _cutoff_history(
+    plan: InvestigationPlanV4, *, incoming_probe: LogProbeResult | None = None,
+) -> tuple[datetime, ...]:
+    """Follow every strictly increasing late transition back from the sealed cutoff."""
+    transitions = [
+        (u.new_known_at, u.prior_known_at) for u in plan.material_updates if u.kind == "late_arriving_evidence"
+    ]
+    history = [plan.known_at]
+    # Material records need not be stored in chronological order. A gap,
+    # overlap, fork or repeated transition cannot belong to this single chain.
+    for end, start in sorted(transitions, reverse=True):
+        if end != history[-1] or start is None:
+            raise ValueError("Late evidence must form a continuous history ending at the plan cutoff.")
+        history.append(start)
+    initial = history[-1]
+    probes = [*plan.probes, incoming_probe] if incoming_probe else plan.probes
+    if initial < plan.window_start or any(p.coverage_proof.known_at < initial for p in probes):
+        raise ValueError("Initial knowledge cutoff must be within the investigation and no later than any probe.")
+    return tuple(reversed(history))
+
+
 def _validate_seed_citations(
-    plan: InvestigationPlanV4,
+    plan: InvestigationPlanV4, initial_known_at: datetime,
 ) -> tuple[dict[str, tuple[list[EvidenceRef], list[EvidenceRef]]], dict[int, list[EvidenceRef]]]:
     """Check initial citations and return them separately from later, metered additions."""
     buckets = {
@@ -673,11 +697,6 @@ def _validate_seed_citations(
 
     # Later evidence can widen the live cutoff, but cannot admit a future
     # document retroactively or expire a citation that was valid at admission.
-    initial_known_at = min(
-        (u.prior_known_at for u in plan.material_updates
-         if u.kind == "late_arriving_evidence" and u.prior_known_at is not None),
-        default=plan.known_at,
-    )
     for support, refute in buckets.values():
         for ref in support + refute:
             _check_citation_at(ref, initial_known_at)
@@ -688,7 +707,8 @@ def _verify_steps(
     plan: InvestigationPlanV4, frozen: int,
 ) -> tuple[list[_Round], list[HypothesisInstance]]:
     probes = {pr.probe_id: pr for pr in plan.probes}
-    buckets, by_step = _validate_seed_citations(plan)
+    history = _cutoff_history(plan)
+    buckets, by_step = _validate_seed_citations(plan, history[0])
     trace = []
     wall = calls = 0
     for step in reversed(plan.steps):
@@ -734,11 +754,10 @@ def _verify_steps(
     if wall > plan.consumed.wall_ms or calls > plan.consumed.model_calls_used:
         raise ValueError("Under-reported investigation metering.")
 
-    late_cutoffs = {u.new_known_at for u in plan.material_updates if u.kind == "late_arriving_evidence"}
     later = plan.known_at
     for action in trace:
-        if action.cutoff > later or (action.cutoff < later and later not in late_cutoffs):
-            raise ValueError("Only late evidence may advance the investigation cutoff.")
+        if action.cutoff > later or action.cutoff not in history:
+            raise ValueError("Investigation steps must follow the recorded knowledge cutoffs.")
         later = action.cutoff
 
     initial = []

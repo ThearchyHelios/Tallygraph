@@ -843,6 +843,11 @@ def test_expired_seed_is_rejected_before_initialization_replay_or_amendment(side
         verify_envelope_offline(forged.wire())
     with pytest.raises(ValueError):
         PLANNER.advance(forged, probe_result=_probe("b", "support"))
+    # Rewinding the prior cutoff to the expiry must not make this seed
+    # admissible again or turn the new probe into an amendment and pause.
+    late = _material("late_arriving_evidence").model_copy(update={"prior_known_at": KNOWN - HOUR})
+    with pytest.raises(ValueError):
+        PLANNER.advance(forged, material_update=late, probe_result=_probe("b", "support", known=KNOWN + HOUR))
 
 
 def test_late_cutoff_cannot_backdate_a_seed_into_a_conflict_redirect():
@@ -863,12 +868,77 @@ def test_late_cutoff_cannot_backdate_a_seed_into_a_conflict_redirect():
     with pytest.raises(ValueError):
         verify_envelope_offline(seal_investigation_plan(wire).wire())
 
+    # Changing both dates used to move the seed past the round-one decision.
+    shifted = KNOWN + timedelta(seconds=1)
+    wire["hypotheses"][0]["predictions"][0]["support_refs"][0]["captured_at"] = shifted.isoformat()
+    wire["material_updates"][0]["prior_known_at"] = shifted.isoformat()
+    forged = seal_investigation_plan(wire)
+    with pytest.raises(ValueError):
+        verify_envelope_offline(forged.wire())
+    with pytest.raises(ValueError):
+        PLANNER.advance(first, material_update=forged.material_updates[0])
+
     unseeded = h.model_copy(deep=True)
     unseeded.predictions[0] = _hyp("a", binding=None).predictions[0]
     early = PLANNER.advance(_plan(unseeded, _hyp("c")), probe_result=_probe("b", "refute"))
     assert not early.redirects
     admitted = PLANNER.advance(early, material_update=_material("late_arriving_evidence"), evidence_refs=[future])
     assert admitted.redirects[0].at_round == 2 and verify_envelope_offline(admitted.wire()) == admitted
+
+
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_late_prior_must_equal_the_live_cutoff_even_without_seed_citations(offset):
+    late = _material("late_arriving_evidence").model_copy(update={
+        "prior_known_at": KNOWN + timedelta(seconds=offset),
+    })
+    with pytest.raises(ValueError):
+        PLANNER.advance(_plan(_hyp("a")), material_update=late)
+
+
+def test_replay_anchors_seed_cutoff_to_probe_even_if_first_step_uses_a_later_cutoff():
+    plan = _plan(_seeded_hypothesis(_citation("support:p_a:seed")))
+    late = _material("late_arriving_evidence")
+    # The first receipt was captured before the step that delivered it.
+    result = PLANNER.advance(plan, material_update=late, probe_result=_probe("b", "support", known=KNOWN))
+    assert verify_envelope_offline(result.wire()) == result
+    shifted = late.model_copy(update={"prior_known_at": KNOWN + timedelta(seconds=1)})
+    forged = seal_investigation_plan({**result.wire(), "material_updates": [shifted]})
+    with pytest.raises(ValueError):
+        verify_envelope_offline(forged.wire())
+    with pytest.raises(ValueError):
+        PLANNER.advance(plan, material_update=late, probe_result=_probe("b", "support", known=KNOWN - HOUR))
+
+
+def test_replay_requires_one_contiguous_cutoff_history_ending_at_the_plan_cutoff():
+    first = _material("late_arriving_evidence")
+    second = first.model_copy(update={
+        "update_id": "second", "prior_known_at": KNOWN + HOUR, "new_known_at": KNOWN + 2 * HOUR,
+    })
+    other = _material("same_version_partition_completion").model_copy(update={
+        "prior_known_at": KNOWN - HOUR, "new_known_at": KNOWN,
+    })
+    plan = _plan(_hyp("a"), known=KNOWN + 2 * HOUR)
+    reordered = seal_investigation_plan({**plan.wire(), "material_updates": [second, other, first]})
+    assert verify_envelope_offline(reordered.wire()) == reordered
+    for broken in (
+        [first],  # missing final transition
+        [first, second.model_copy(update={"prior_known_at": KNOWN})],  # fork
+        [first, second.model_copy(update={"prior_known_at": KNOWN + HOUR + timedelta(seconds=1)})],
+        [first, second.model_copy(update={"prior_known_at": KNOWN + HOUR - timedelta(seconds=1)})],
+        [first, second, second.model_copy(update={"update_id": "duplicate"})],
+    ):
+        forged = seal_investigation_plan({**plan.wire(), "material_updates": broken})
+        with pytest.raises(ValueError):
+            verify_envelope_offline(forged.wire())
+
+
+def test_replay_rejects_an_unrecorded_step_cutoff_even_without_probes():
+    first = PLANNER.advance(_plan(_hyp("a")), model_calls_delta=1)
+    final = PLANNER.advance(first, material_update=_material("late_arriving_evidence"))
+    shifted = final.material_updates[0].model_copy(update={"prior_known_at": KNOWN - HOUR})
+    forged = seal_investigation_plan({**final.wire(), "material_updates": [shifted]})
+    with pytest.raises(ValueError):
+        verify_envelope_offline(forged.wire())
 
 
 def test_seed_valid_at_admission_survives_multiple_cutoffs_beyond_expiry():
@@ -902,8 +972,13 @@ def test_seed_valid_at_admission_survives_multiple_cutoffs_beyond_expiry():
 @pytest.mark.parametrize("selector", [
     'Inspect "customer_id" = "ACME"', '{"customer_id":"ACME"}', "Inspect 'customer_id' = 'ACME'",
     'Inspect “customer_id” = “ACME”', 'Inspect `customer_id` = "ACME"', '{"customer_id__in":["ACME"]}',
+    '{"fieldName":"customer_id","operator":"eq","value":"ACME"}', """Inspect "customer_id" IN ('ACME')""",
+    'Review [{"filters":[{"field":"region","value":"ACME"}]}] first', "customer_id != 'ACME'",
+    "Inspect [customer_id] not in ('ACME')", """Inspect "customer_id" LIKE 'ACME%'""",
+    "region_code IN ('ACME')", "Inspect `account_key`<> 'ACME'",
+    r'Inspect "{\n \"fieldName\": \"region\"\n}"', """Inspect "customer_id" NOT IN 'ACME'""",
 ])
-def test_quoted_client_selectors_cannot_enter_template_text_or_drafts(field, selector):
+def test_client_selectors_cannot_enter_template_text_or_drafts(field, selector):
     template = _template().model_copy(update={field: selector if field == "name" else [selector]})
     with pytest.raises(ValueError):
         MechanismTemplateRegistry([template])
@@ -912,6 +987,14 @@ def test_quoted_client_selectors_cannot_enter_template_text_or_drafts(field, sel
             template, metric_kind="sum", active_preconditions=template.preconditions, hypothesis_id="a",
             subject="unit_01", metric_release_id="rel_1", proposition="Current case", predictions=_hyp("a").predictions,
         )
+
+
+def test_template_filters_allow_descriptive_prose_and_placeholder_names():
+    template = _template().model_copy(update={
+        "name": "Review {metric} in the observation window",
+        "discriminating_predictions": ["Look for changes like missing events between windows"],
+    })
+    assert MechanismTemplateRegistry([template]).match_templates("sum", ["mapped"]) == [template]
 
 
 def test_host_overhead_uses_the_same_budget_for_selection_advance_and_replay():

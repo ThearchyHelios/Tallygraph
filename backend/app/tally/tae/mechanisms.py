@@ -13,6 +13,25 @@ _ACQUISITION = {
     "connector": {"log_probe", "metric_observation", "assurance_check", "control_reconcile", "definition_check"},
     "role": {"assigned", "support", "refute", "window", "response", "neutral"},
 }
+# Descriptive text cannot carry a second acquisition spec. Match an object
+# opening even inside prose, a list, or an escaped string. A bare {slot} is
+# still a placeholder, and prose such as "in a closed window" is not a list.
+_OBJECT = re.compile(r"""\{(?:\s|\\[nrt])*(?:\}|\\*["'‘’“”]|[\w.-]+\s*:)""")
+_FILTER = re.compile(
+    r"""
+    [\w"'`‘’“”»\])]\s*                 # end of a bare or delimited identifier
+    (?:
+        [!<>=~]?= | [<>]
+        | \b(?:NOT\s+)?(?:
+            IN\s*[\[("'‘’“”]
+            | (?:I?LIKE|RLIKE|REGEXP)\s*["'‘’“”%]
+            | BETWEEN\s+\S+\s+AND\b
+        )
+        | \bIS\s+(?:NOT\s+)?NULL\b
+    )
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
 _ENTITY = r"(?:client|customer|tenant|entity|subject|member|account|record|user|object|instance)"
 _ID = r"(?:id|key|name|value|number|code|uuid|guid)s?"
 # Quoting a key in JSON, SQL or prose does not make its value reusable.
@@ -34,8 +53,10 @@ def _validated(template: MechanismTemplate) -> MechanismTemplate:
             raise ValueError("Unsupported acquisition metadata. Templates cannot contain instance selectors.")
     text = (t.template_id, t.name, *t.applicable_metric_kinds, *t.preconditions,
             *t.discriminating_predictions, *t.failure_conditions, *t.counterexample_patterns)
-    if any(_EMBEDDED.search(unicodedata.normalize("NFKC", s)) for s in text):
-        raise ValueError("A mechanism template cannot embed client entity IDs.")
+    for value in text:
+        normalized = unicodedata.normalize("NFKC", value)
+        if _OBJECT.search(normalized) or _FILTER.search(normalized) or _EMBEDDED.search(normalized):
+            raise ValueError("Mechanism templates cannot embed objects, filter predicates or client entity IDs.")
     return t
 
 
