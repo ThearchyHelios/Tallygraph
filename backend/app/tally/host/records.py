@@ -79,6 +79,26 @@ async def sealed_source_vocabulary(s: AsyncSession, source_ids: set[str]) -> set
     return private
 
 
+def _mentions_sources(record: TallyRecord, stored: TallyMaterial, source_ids: set[str]) -> bool:
+    """Find source references in unverified data. Any match requires checking the entire seal."""
+
+    def matches(item: object) -> bool:
+        return isinstance(item, dict) and isinstance(item.get("source_id"), str) and item["source_id"] in source_ids
+
+    body = record.body if isinstance(record.body, dict) else {}
+    vector = body.get("vector")
+    if isinstance(vector, dict) and any(isinstance(key, str) and key in source_ids for key in vector):
+        return True
+    content = stored.content if isinstance(stored.content, dict) else {}
+    bindings = content.get("bindings")
+    if isinstance(bindings, dict) and any(matches(binding) for binding in bindings.values()):
+        return True
+    investigation = body.get("investigation")
+    probes = investigation.get("probes") if isinstance(investigation, dict) else None
+    return isinstance(probes, list) and any(
+        isinstance(probe, dict) and matches(probe.get("coverage_proof")) for probe in probes)
+
+
 async def _investigation_vocabulary(s: AsyncSession, source_ids: set[str] | None):
     private, origins = set(), set()
     now = utcnow()
@@ -90,14 +110,11 @@ async def _investigation_vocabulary(s: AsyncSession, source_ids: set[str] | None
     rows = await s.stream(query)
     try:
         async for record, action, stored in rows:
-            if (record.body.get("edition") != INVESTIGATION_EDITION_V4
-                    and not (action and action.kind == "investigation_v4")):
+            edition = record.body.get("edition") if isinstance(record.body, dict) else None
+            if edition != INVESTIGATION_EDITION_V4 and not (action and action.kind == "investigation_v4"):
                 continue
-            # Either side can establish relevance if the other side of the seal was altered.
-            if source_ids is not None and source_ids.isdisjoint(record.body.get("vector") or ()):
-                bindings = (stored.content or {}).get("bindings") or {}
-                if not any(isinstance(b, dict) and b.get("source_id") in source_ids for b in bindings.values()):
-                    continue
+            if source_ids is not None and not _mentions_sources(record, stored, source_ids):
+                continue
             _checked_original(record, action)
             material = _checked_content(record, stored)
             plan = record.body["investigation"]

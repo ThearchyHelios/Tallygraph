@@ -398,7 +398,8 @@ async def test_sealed_source_labels_precede_model_and_update_reads(signed, monke
         assert plan.stopping_reason == "confirmed" and len(receipts) == 3
 
 
-async def test_corrupt_seal_only_blocks_its_own_sources(signed, db):
+@pytest.mark.parametrize("fault", ["content_hash", "bindings_list", "source_id_list", "vector_list"])
+async def test_corrupt_seal_only_blocks_its_own_sources(signed, db, fault):
     t = signed
     await db.execute("CREATE TABLE {capacity} AS SELECT * FROM {returns_n}")
     (other,) = await register_tables(t.s, db, "capacity")
@@ -410,7 +411,17 @@ async def test_corrupt_seal_only_blocks_its_own_sources(signed, db):
     finally:
         await engine.engines.invalidate(other.source_id, broadcast=False)
     material = await t.s.get(TallyMaterial, origin["id"])
-    material.content_hash = "0" * 64
+    if fault == "content_hash":
+        material.content_hash = "0" * 64
+    elif fault == "bindings_list":
+        material.content = dict(material.content, bindings=list(material.content["bindings"].values()))
+    elif fault == "source_id_list":
+        damaged = deepcopy(material.content)
+        damaged["bindings"]["log_A"]["source_id"] = [other.source_id]
+        material.content = damaged
+    else:
+        record = await t.s.get(TallyRecord, origin["id"])
+        record.body = dict(record.body, vector=[{}])
     await t.s.commit()
 
     # The release, subject and binding names are shared, but the log sources are disjoint.
@@ -421,6 +432,11 @@ async def test_corrupt_seal_only_blocks_its_own_sources(signed, db):
     advanced = await t.post(path, key=new_id(), material_update=update)
     plan, _ = await replay(t, advanced)
     assert plan.probes[-1].events[0].event_id == "late-event"
+
+    with phase3.offline(t.s):
+        response = await t.client.post(ROOT, json=dict(foreign, key=new_id()))
+        code = "record_mismatch" if fault == "vector_list" else "evidence_corrupt"
+        assert response.status_code == 409 and response.json()["code"] == code
 
     async def assert_blocked(code):
         await t.s.commit()
@@ -433,13 +449,17 @@ async def test_corrupt_seal_only_blocks_its_own_sources(signed, db):
     local.content_hash = "0" * 64
     await assert_blocked("evidence_corrupt")
 
-    # Either the vector or the bindings alone must still trigger validation.
+    # Removing either reference must still trigger validation.
     local.content_hash = row.body["material_hash"]
     intact = local.content
     local.content = dict(intact, bindings={})
     await assert_blocked("evidence_corrupt")
     local.content = intact
     row.body = dict(row.body, vector={})
+    await assert_blocked("record_mismatch")
+
+    # A coverage proof alone still identifies this source if both other references are damaged.
+    local.content = dict(intact, bindings={})
     await assert_blocked("record_mismatch")
 
 
