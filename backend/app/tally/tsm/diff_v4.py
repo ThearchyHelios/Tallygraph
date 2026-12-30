@@ -13,6 +13,8 @@ from ..v2_contracts import (
 )
 from ..v2_contracts.phase4_investigation import _json_equal, _validate_json_value
 
+_MISSING = object()
+
 
 def _apply_patch(base: Any, patch: Any) -> Any:
     """JSON merge patch. Missing keys inherit, null deletes, arrays replace atomically."""
@@ -23,7 +25,7 @@ def _apply_patch(base: Any, patch: Any) -> Any:
         if value is None:
             proposed.pop(key, None)
         else:
-            proposed[key] = _apply_patch(proposed.get(key), value)
+            proposed[key] = _apply_patch(proposed.get(key, _MISSING), value)
     return proposed
 
 
@@ -31,6 +33,8 @@ def _segment(key: str) -> str:
     # Dots can occur inside definition IDs. Keep paths distinct after wire trimming.
     if not key or key != key.strip():
         raise ValueError("Definition keys must be nonempty and trimmed.")
+    if key == "$":
+        return r"\$"  # $ denotes the root object for changes involving null.
     return key.replace("\\", "\\\\").replace(".", "\\.")
 
 
@@ -50,13 +54,7 @@ def compute_three_way_diff(
     changes: list[KnowledgeDiffChange] = []
     preserved: list[str] = []
 
-    def visit(path: str, base: Any, local: Any, proposed: Any) -> None:
-        if isinstance(base, dict) and isinstance(local, dict) and isinstance(proposed, dict):
-            for key in sorted(base.keys() | local.keys() | proposed.keys()):
-                child = f"{path}.{_segment(key)}" if path else _segment(key)
-                visit(child, base.get(key), local.get(key), proposed.get(key))
-            return
-
+    def emit(path: str, base: Any, local: Any, proposed: Any) -> None:
         local_changed = not _json_equal(local, base)
         if _json_equal(proposed, base):
             if local_changed:
@@ -66,16 +64,38 @@ def compute_three_way_diff(
         if local_changed and not _json_equal(local, proposed):
             kind = "conflict"
             reason = "本地例外和提案对同一路径作出不同修改，须由建模负责人裁决。"
-        elif base is None:
+        elif base is _MISSING:
             kind = "added"
-        elif proposed is None:
+        elif proposed is _MISSING:
             kind = "removed"
         else:
             kind = "modified"
-        changes.append(KnowledgeDiffChange(
-            path=path, change_kind=kind, base_value=deepcopy(base), local_value=deepcopy(local),
-            proposed_value=deepcopy(proposed), conflict_reason=reason,
-        ))
+        b, l, p = (None if v is _MISSING else deepcopy(v) for v in (base, local, proposed))
+        changes.append(KnowledgeDiffChange(path=path, change_kind=kind, base_value=b, local_value=l,
+                                           proposed_value=p, conflict_reason=reason))
+
+    def visit(path: str, base: Json, local: Json, proposed: Json) -> None:
+        null_keys = []
+        for key in sorted(base.keys() | local.keys() | proposed.keys()):
+            child = f"{path}.{_segment(key)}" if path else _segment(key)
+            b, l, p = (obj.get(key, _MISSING) for obj in (base, local, proposed))
+            if isinstance(b, dict) and isinstance(l, dict) and isinstance(p, dict):
+                visit(child, b, l, p)
+            elif any(v is None for v in (b, l, p)) and not _json_equal(b, p):
+                null_keys.append(key)
+            else:
+                emit(child, b, l, p)
+        if null_keys:
+            # None at a wire leaf means "missing". Project the ambiguous keys
+            # onto their enclosing object so {"x": null} remains distinct from
+            # {}, without dragging unrelated local edits into the comparison.
+            # A sibling already at its proposed value must not make another
+            # outstanding deletion look like a competing local edit.
+            outstanding = [k for k in null_keys
+                           if not _json_equal(local.get(k, _MISSING), proposed.get(k, _MISSING))]
+            projected = outstanding or null_keys
+            parts = [{key: obj[key] for key in projected if key in obj} for obj in (base, local, proposed)]
+            emit(path or "$", *parts)
 
     visit("", base_definition, local_definition, proposed_definition)
     return sorted(changes, key=lambda c: c.path), sorted(preserved)

@@ -8,8 +8,8 @@ from datetime import timedelta
 import pytest
 
 from app.tally.contracts import digest
-from app.tally.tae.investigation_v4 import InvestigationPlannerV4, verify_envelope_offline
-from app.tally.tae.mechanisms import MechanismTemplateRegistry, match_templates
+from app.tally.tae.investigation_v4 import InvestigationPlannerV4, build_model_step, verify_envelope_offline
+from app.tally.tae.mechanisms import MechanismTemplateRegistry, draft_hypothesis_from_template, match_templates
 from app.tally.tsm.diff_v4 import compute_three_way_diff, preview_amendment_impact
 from app.tally.v2_contracts import (
     INVESTIGATION_EDITION_V4,
@@ -280,7 +280,9 @@ def test_direct_citations_have_explicit_scope_no_summary_inference_or_origin_inf
 
 
 def test_external_citations_and_probes_replay_their_own_rounds():
-    plan = _plan(_hyp("a"), _hyp("b"), _hyp("c"))
+    # A document can contradict a measured threshold or a non-log assertion.
+    # It cannot establish the absence of a log event.
+    plan = _plan(_hyp("a", outcome="threshold_exceeded"), _hyp("b", binding=None), _hyp("c"))
     first = PLANNER.advance(plan, probe_result=_probe("a", "support"), evidence_refs=[
         _citation("support:p_a:1"), _citation("refute:p_b:1"),
     ])
@@ -565,3 +567,247 @@ def test_preview_uses_only_dependencies_and_seals_deterministically():
     no_op = preview_amendment_impact(**args)
     assert not no_op.has_conflicts and not no_op.invalidated_record_ids and not no_op.invalidated_release_ids
     assert no_op.preserved_record_ids == ["derived", "parent", "unrelated"]
+
+
+def _reseal(wire):
+    wire["envelope_digest"] = compute_investigation_digest(wire)
+    return wire
+
+
+def test_replay_cannot_strip_the_meter_and_replace_both_digests():
+    payload = _pivot().wire()
+    payload["steps"][0].update(outcome_summary="", step_digest="a" * 64)
+    payload["redirects"][0]["redirect_digest"] = "b" * 64
+    payload["consumed"].update(model_calls_used=0, wall_ms=32)
+    with pytest.raises(ValueError):
+        verify_envelope_offline(_reseal(payload))
+    # Rewriting *every* producer as an old unmetered step is also invalid.
+    payload = _pivot().wire()
+    for i, step in enumerate(payload["steps"]):
+        step.update(outcome_summary="", step_digest=digest(["step", i, step["probe_result_id"]]))
+    payload["consumed"].update(model_calls_used=0, wall_ms=0)
+    with pytest.raises(ValueError):
+        verify_envelope_offline(_reseal(payload))
+
+
+def test_replay_checks_legacy_producer_digests_and_usage():
+    baseline = seal_investigation_plan(_baseline_plan_raw())
+    assert verify_envelope_offline(baseline.wire()) == baseline
+    for change in (
+        lambda w: w["steps"][1].update(step_digest="a" * 64),
+        lambda w: w["redirects"][0].update(redirect_digest="b" * 64),
+        lambda w: w["consumed"].update(model_calls_used=1),
+    ):
+        wire = baseline.wire()
+        change(wire)
+        with pytest.raises(ValueError):
+            verify_envelope_offline(_reseal(wire))
+
+
+def test_host_model_and_probe_steps_in_one_round_have_independent_replayable_meters():
+    plan = _plan(_hyp("a"), _hyp("b"))
+    model = build_model_step(
+        step_index=0, round_number=1, target_hypothesis_ids=["a"], known_at=KNOWN,
+        receipt={"operation": "select_evidence", "private": "unpublished material"}, wall_ms_delta=13,
+    )
+    assert "unpublished material" not in model.outcome_summary
+    pending = model.model_copy(update={"executed": False})
+    prepared = seal_investigation_plan({**plan.wire(), "steps": [pending.wire()]})
+    result = PLANNER.advance(prepared, probe_result=_probe("a"), wall_ms_delta=5)
+    usage = result.consumed.model_copy(update={"model_calls_used": 1, "wall_ms": 18})
+    final = seal_investigation_plan({**result.wire(), "steps": [model, result.steps[1]], "consumed": usage})
+    assert verify_envelope_offline(final.wire()) == final
+    for mutate in (
+        lambda w: w["steps"][0].update(outcome_summary="", step_digest="a" * 64),
+        lambda w: w["consumed"].update(wall_ms=17),
+        lambda w: w["consumed"].update(model_calls_used=0),
+    ):
+        wire = final.wire()
+        mutate(wire)
+        with pytest.raises(ValueError):
+            verify_envelope_offline(_reseal(wire))
+
+
+@pytest.mark.parametrize(("outcome", "direction", "side"), [
+    ("absent", "supported", "support"), ("present", "refuted", "refute"),
+])
+def test_uncovered_seed_cannot_decide_log_absence_or_pause_a_claim(outcome, direction, side):
+    h = _hyp("a", outcome=outcome, origin="definition_defect", defect=True)
+    h.predictions.append(_hyp("b").predictions[0].model_copy(update={"hypothesis_id": "a"}))
+    clean = _plan(h)
+    ref = _citation(f"{side}:p_a:seed")
+    p = h.predictions[0]
+    p.direction = direction
+    p.distinct_independent_origins = 1
+    getattr(p, side + "_refs").append(ref)
+    if direction == "refuted":
+        h.status = "refuted"
+    with pytest.raises(ValueError):
+        _plan(h)
+    with pytest.raises(ValueError):
+        PLANNER.advance(clean, evidence_refs=[ref])
+
+    # These pass the frozen structural validators. Both planner entry points
+    # must refuse to treat a document as a closed log read.
+    seeded = seal_investigation_plan({**clean.wire(), "hypotheses": [h.wire()]})
+    with pytest.raises(ValueError):
+        verify_envelope_offline(seeded.wire())
+    with pytest.raises(ValueError):
+        PLANNER.advance(seeded, probe_result=_probe("a", visibility=False))
+    with pytest.raises(ValueError):
+        PLANNER.advance(seeded, probe_result=_probe("b", "support"))
+
+
+def test_observed_refuting_event_can_refute_on_an_open_window():
+    result = PLANNER.advance(_plan(_hyp("a")), probe_result=_probe("a", "refute", visibility=False))
+    assert result.stopping_reason == "refuted"
+    assert verify_envelope_offline(result.wire()) == result
+
+
+@pytest.mark.parametrize("kind", ["same_version_partition_completion", "cross_version_restatement"])
+def test_only_late_evidence_can_widen_the_live_knowledge_cutoff(kind):
+    plan = _plan(_hyp("a"))
+    later = _probe("a", "support", known=KNOWN + HOUR)
+    with pytest.raises(ValueError):
+        PLANNER.advance(plan, material_update=_material(kind).model_copy(update={"new_known_at": KNOWN + HOUR}))
+    registered = PLANNER.advance(plan, material_update=_material(kind).model_copy(update={"new_known_at": KNOWN}))
+    assert registered.known_at == plan.known_at
+    with pytest.raises(ValueError):
+        PLANNER.advance(registered, probe_result=later)
+    allowed = PLANNER.advance(registered, material_update=_material("late_arriving_evidence"), probe_result=later)
+    assert allowed.known_at == KNOWN + HOUR and allowed.stopping_reason == "confirmed"
+
+
+def test_cutoff_change_reopens_an_unresolved_competitor_during_conflict_review():
+    first = PLANNER.advance(_plan(_hyp("a"), _hyp("b")), probe_result=_probe("a", "support", "refute"))
+    blocked = PLANNER.advance(first, probe_result=_probe("b", visibility=False))
+    assert blocked.stopping_reason == "conflict_requires_review"
+    later = PLANNER.advance(blocked, material_update=_material("late_arriving_evidence"))
+    assert PLANNER.select_next_action(later).target_hypothesis_ids == ["b"]
+    assert verify_envelope_offline(later.wire()) == later
+    forged = later.wire()
+    forged["material_updates"] = []
+    with pytest.raises(ValueError):
+        verify_envelope_offline(_reseal(forged))
+
+
+@pytest.mark.parametrize("reason", ["budget_exhausted", "evidence_unavailable", "confirmed"])
+def test_replay_rejects_premature_stops_with_selectable_alternatives(reason):
+    plan = PLANNER.advance(_plan(_hyp("a"), _hyp("b")), probe_result=_probe("a", "support"))
+    assert PLANNER.select_next_action(plan).target_hypothesis_ids == ["b"]
+    wire = plan.wire()
+    wire.update(stopping_reason=reason, stopping_explanation="Stop here")
+    with pytest.raises(ValueError):
+        verify_envelope_offline(_reseal(wire))
+
+
+def test_stop_uses_reconstructed_actions_and_metered_work():
+    plan = PLANNER.advance(_plan(_hyp("a"), _hyp("b")), probe_result=_probe("a", "support"))
+    inflated = plan.wire()
+    inflated["consumed"]["wall_ms"] = plan.budget.max_wall_ms
+    inflated.update(stopping_reason="budget_exhausted", stopping_explanation="Time limit reached")
+    with pytest.raises(ValueError):
+        verify_envelope_offline(_reseal(inflated))
+    hidden = plan.wire()
+    hidden["hypotheses"][1]["status"] = "deferred"
+    hidden.update(stopping_reason="evidence_unavailable", stopping_explanation="No work remains")
+    with pytest.raises(ValueError):
+        verify_envelope_offline(_reseal(hidden))
+    real = PLANNER.advance(plan, probe_result=_probe("a", "support", seq=1), wall_ms_delta=plan.budget.max_wall_ms)
+    assert real.stopping_reason == "budget_exhausted" and verify_envelope_offline(real.wire()) == real
+
+
+def test_replay_recognizes_a_real_empty_round_and_manual_stop_requires_explicit_resume():
+    plan = _plan(_hyp("a"))
+    empty = PLANNER.advance(plan)
+    assert empty.stopping_reason == "evidence_unavailable"
+    assert verify_envelope_offline(empty.wire()) == empty
+    stopped = seal_investigation_plan({**plan.wire(), "stopping_reason": "user_stopped",
+                                       "stopping_explanation": "Requested by the reviewer."})
+    assert verify_envelope_offline(stopped.wire()) == stopped
+    assert PLANNER.select_next_action(stopped) is None
+    with pytest.raises(ValueError):
+        PLANNER.advance(stopped, probe_result=_probe("a", "support"))
+    with pytest.raises(ValueError):
+        PLANNER.advance(stopped, material_update=_material("late_arriving_evidence"))
+    resumed = PLANNER.advance(stopped, probe_result=_probe("a", "support"), resume=True)
+    assert resumed.stopping_reason == "confirmed"
+    assert verify_envelope_offline(resumed.wire()) == resumed
+    assert stopped.consumed == BudgetConsumption()
+
+
+def test_conflicted_hypothesis_retains_pivot_when_its_trigger_also_becomes_conflicted():
+    h = _hyp("a")
+    h.predictions.append(_hyp("b").predictions[0].model_copy(update={"hypothesis_id": "a"}))
+    first = PLANNER.advance(_plan(h, _hyp("c")), probe_result=_probe("a", "support"))
+    second = PLANNER.advance(first, probe_result=_probe("b"))
+    assert second.hypotheses[0].status == "conflicted"
+    assert second.redirects[0].trigger_evidence_direction == "refuted"
+    late = PLANNER.advance(second, material_update=_material("late_arriving_evidence"),
+                           probe_result=_probe("b", "support", seq=1, known=KNOWN + HOUR))
+    assert late.hypotheses[0].status == "conflicted"
+    redirect, = late.redirects
+    assert (redirect.at_round, redirect.from_hypothesis_id, redirect.to_hypothesis_id) == (3, "a", "c")
+    assert redirect.trigger_prediction_id == "p_b" and redirect.trigger_evidence_direction == "conflicted"
+    assert {r.record_id for r in redirect.trigger_evidence_refs} == {"probe_b_0", "probe_b_1"}
+    assert PLANNER.select_next_action(late).target_hypothesis_ids == ["c"]
+    assert verify_envelope_offline(late.wire()) == late
+
+
+@pytest.mark.parametrize("spec", [
+    {"filters": [{"fieldName": "customer_id", "operator": "eq", "value": "ACME"}]},
+    {"where": {"customer_id__in": ["ACME"]}}, {"fieldName": "customer_id"}, {"customer_id__in": ["ACME"]},
+    {"role": "ACME"}, {"connector": "ACME"}, {"role": {"assigned": "ACME"}}, {"connector": ["log_probe"]},
+])
+def test_template_acquisition_spec_is_an_instance_free_allowlist(spec):
+    with pytest.raises(ValueError):
+        MechanismTemplateRegistry([_template().model_copy(update={"evidence_acquisition_spec": spec})])
+
+
+def test_template_drafting_is_opt_in_scoped_and_starts_without_evidence():
+    template = _template()
+    args = dict(metric_kind="sum", active_preconditions=["mapped"], hypothesis_id="a", subject="unit_01",
+                metric_release_id="rel_1", proposition="A change occurred.", predictions=_hyp("a").predictions)
+    draft = draft_hypothesis_from_template(template, **args)
+    assert draft.origin == "mechanism_template" and draft.mechanism_template_id == template.template_id
+    assert draft.status == "active" and draft.predictions[0].direction == "unobserved"
+    assert draft.required_prerequisites == template.preconditions
+    assert PLANNER.select_next_action(_plan(draft)).target_hypothesis_ids == ["a"]
+    witnessed = PLANNER.advance(_plan(draft), probe_result=_probe("a", "support"))
+    for override in (dict(metric_kind="ratio"), dict(active_preconditions=[]),
+                     dict(predictions=witnessed.hypotheses[0].predictions)):
+        with pytest.raises(ValueError):
+            draft_hypothesis_from_template(template, **{**args, **override})
+
+
+@pytest.mark.parametrize(("base", "local", "kind"), [
+    ({"x": True}, {"x": None}, "conflict"), ({"x": None}, {"x": None}, "modified"),
+])
+def test_explicit_null_is_not_absent_in_preview(base, local, kind):
+    patch = {"x": None}
+    changes, preserved = compute_three_way_diff(base, local, patch)
+    change, = changes
+    assert change.change_kind == kind and not preserved
+    assert change.base_value == base and change.local_value == local and change.proposed_value == {}
+    proposal = _defect().amendment_proposals[0].model_copy(update={"proposed_patch": patch})
+    preview = preview_amendment_impact(
+        preview_id="diff", base_release_id="rel_1", local_release_id="local",
+        base_definition=base, local_definition=local, proposal=proposal,
+        dependent_release_ids=["rel_1"], dependent_record_ids=["r1"], unaffected_record_ids=["r2"],
+    )
+    assert preview.invalidated_release_ids == ["rel_1"] and preview.invalidated_record_ids == ["r1"]
+    assert preview.preserved_record_ids == ["r2"] and preview.has_conflicts == (kind == "conflict")
+    assert KnowledgeDiffPreview.model_validate(preview.wire()) == preview
+
+
+def test_nested_null_deletion_does_not_lose_independent_local_overrides():
+    base = {"rules": {"x": None, "unit": "old"}}
+    local = {"rules": {"x": None, "unit": "local"}, "extra": None}
+    changes, preserved = compute_three_way_diff(base, local, {"rules": {"x": None}})
+    assert preserved == ["extra", "rules.unit"]
+    assert [(c.path, c.change_kind) for c in changes] == [("rules", "modified")]
+    assert compute_three_way_diff({"x": None}, {}, {}) == ([], ["x"])
+    # x is already deleted locally, y still requires deletion.
+    combined, _ = compute_three_way_diff({"x": None, "y": None}, {"y": None}, {"x": None, "y": None})
+    assert len(combined) == 1 and combined[0].change_kind == "modified"
+    assert combined[0].local_value == {"y": None} and combined[0].proposed_value == {}
