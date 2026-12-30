@@ -1,1 +1,276 @@
-/* Lane UI-W4: Modeling Lifecycle, Learning UX & Platform Operations Styles */
+/* Modeling, learning and platform operations share the host's theme and container. */
+.tg-gov, .tg-gov-models, .tg-gov-packet { overflow-wrap: anywhere; }
+.tg-gov :is(fieldset, .tg-line > *, .tg-gov-heading > *, .tg-section-title, .tg-section-title > span) { min-width: 0; }
+.tg-gov .tg-section-title { flex-wrap: wrap; }
+.tg-gov .tg-section-title > svg, .tg-gov .tg-kpi-label svg, .tg-gov-study-head h2 svg { color: var(--accent); }
+.tg-gov :is(.tg-status-pill, .tg-pill, .btn), .tg-gov-models .tg-status-pill {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.tg-gov .tg-pick, .tg-gov-models .tg-pick {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+.tg-gov .tg-pick input, .tg-gov-models .tg-pick input { flex: none; margin-top: 3px; }
+.tg-gov fieldset:disabled { opacity: 1; }
+.tg-gov fieldset > legend, .tg-gov-models > legend { margin-bottom: 8px; }
+.tg-gov :is(.tg-gov-card, .tg-gov-registration, .tg-gov-recovery) > legend {
+  float: inline-start;
+  margin: 0;
+  width: 100%;
+}
+.tg-gov .tg-grid-list { gap: 6px 18px; }
+.tg-gov .tg-grid-list > dt { color: var(--text-dim); }
+.tg-gov .tg-filter-search input { padding-inline-start: 32px; }
+.tg-gov .tg-filter-chips button { min-height: 32px; padding-inline: 12px; }
+.tg-gov .tg-filter-bar { background: var(--bg-panel); }
+.tg-gov .tg-kpi-card { box-shadow: var(--tg-card-shadow); }
+.tg-gov-heading, .tg-gov-chips, .tg-gov-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.tg-gov-heading { justify-content: space-between; gap: 8px 16px; }
+.tg-gov-facts {
+  padding-block: 10px;
+  gap: 8px 20px;
+  font-size: .78rem;
+  color: var(--text-dim);
+  border-block: 1px solid var(--hairline);
+}
+.tg-gov-facts > * { min-width: 0; }
+.tg-gov-facts code { color: var(--text); }
+.tg-gov-grid, .tg-gov-approvals, .tg-gov-values {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+.tg-gov-card, .tg-gov-banner, .tg-gov-execution {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--tg-radius-md);
+  background: var(--bg-panel);
+  overflow-wrap: anywhere;
+}
+.tg-gov-card.tg-stack { gap: 10px; }
+.tg-gov-banner { display: flex; flex-direction: column; gap: 10px; background: var(--tg-surface-muted); }
+p.tg-gov-banner { display: block; }
+.tg-gov-banner[data-tone='accent'] { background: var(--tg-surface-accent); border-color: var(--tg-border-accent); }
+.tg-gov-banner[data-tone='caution'] { background: var(--tg-surface-warn); border-color: var(--tg-border-warn); }
+.tg-gov-banner[data-tone='good'] { background: var(--tg-surface-ok); border-color: var(--tg-border-ok); }
+.tg-gov-banner[data-tone='danger'] { background: var(--tg-surface-err); border-color: var(--tg-border-err); }
+.tg-gov-banner[data-tone='danger'] > h3 { color: var(--err); }
+.tg-gov-banner.tg-gov-impact { gap: 6px; box-shadow: var(--tg-card-shadow); }
+.tg-gov-impact .tg-line > span:last-child { color: var(--text-dim); font-size: .78rem; }
+
+/* Outer journey, then the active editor or study. */
+.tg-gov-journey {
+  display: grid;
+  gap: 14px;
+  padding: 14px 14px 0;
+  border-radius: var(--tg-radius-md);
+  border: 1px solid var(--border);
+  box-shadow: var(--tg-card-shadow);
+  background: var(--bg-panel);
+}
+.tg-gov-journey .tg-stepper { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.tg-gov-journey .tg-step { align-items: center; }
+.tg-gov-journey .tg-step[data-state='upcoming'] { background: var(--tg-surface-muted); }
+.tg-gov-journey .tg-tabs { border-bottom: 0; }
+.tg-gov-journey .tg-tabs button { padding: 6px 10px 12px; }
+.tg-gov-journey .tg-tabs button[aria-pressed='true'] { color: var(--accent); }
+.tg-gov-approvals { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.tg-gov-approvals > li { background: var(--tg-surface-muted); }
+.tg-gov-approvals > li[data-complete='true'] { border-color: var(--tg-border-ok); background: var(--tg-surface-ok); }
+.tg-gov-approvals p { margin-top: 8px; }
+.tg-gov-release.tg-section-card { gap: 10px; padding-block: 16px; }
+.tg-gov-release .tg-gov-facts:last-child { border-bottom: 0; padding-bottom: 0; }
+.tg-gov-release .tg-line { gap: 12px; }
+.tg-gov .tg-toggles label { min-height: 34px; }
+.tg-gov .tg-toggles label:hover:not(:has(input:checked)) { background: var(--bg-hover); }
+.tg-gov-execution { padding-block: 4px; background: var(--tg-surface-muted); }
+.tg-gov-execution dl > div {
+  display: grid;
+  grid-template-columns: 3.8rem minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  padding-block: 8px;
+}
+.tg-gov-execution dl > div + div, .tg-gov-execution .tg-meta { border-top: 1px solid var(--hairline); }
+.tg-gov-execution .tg-meta { padding-block: 8px; }
+.tg-gov-execution bdi, .tg-gov-quote bdi, .tg-gov-prose, .tg-gov-definition { white-space: pre-wrap; }
+
+/* A compact step rail keeps the study distinct from the publication journey. */
+.tg-gov-study-head.tg-section-card { padding-block: 16px; gap: 14px; }
+.tg-gov-study-head .tg-stepper { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.tg-gov-study-head .tg-step {
+  align-items: center;
+  border: 0;
+  border-radius: 0;
+  border-block-start: 3px solid var(--border);
+  background: none;
+  padding: 10px 0 0;
+  gap: 7px;
+}
+.tg-gov-study-head .tg-step[data-state='current'] { border-color: var(--accent); }
+.tg-gov-study-head .tg-step[data-state='done'] { border-color: var(--ok); }
+.tg-gov-study-head .tg-step[data-state='upcoming'] .tg-step-label { color: var(--text-dim); font-weight: 400; }
+.tg-gov-study-head .tg-step[data-state='current'] .tg-step-label { color: var(--accent); }
+.tg-gov-models .tg-gov-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
+.tg-gov-provider {
+  display: grid;
+  align-items: baseline;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+  padding: 12px;
+  background: var(--tg-surface-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--tg-radius-sm);
+  cursor: pointer;
+  color: var(--text-dim);
+  transition: background-color var(--tg-transition), border-color var(--tg-transition);
+}
+.tg-gov-provider > span { display: grid; gap: 2px; }
+.tg-gov-provider:hover { border-color: var(--border-strong); }
+.tg-gov-provider:has(input:checked), .tg-gov-recovery .tg-pick:has(input:checked) {
+  background: var(--tg-surface-accent);
+  border-color: var(--accent);
+}
+.tg-gov-provider:has(input:checked) > svg { color: var(--accent); }
+.tg-gov-quote {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 6px 12px;
+  border-inline-start: 2px solid var(--tg-border-accent);
+  color: var(--text-dim);
+}
+.tg-gov-recent.tg-section-card, .tg-gov-recent section { gap: 10px; }
+.tg-gov-recent dl { font-size: .78rem; }
+.tg-gov-timeline { margin-inline-start: 5px; padding: 0; list-style: none; }
+.tg-gov-timeline > li { position: relative; padding-inline-start: 20px; }
+.tg-gov-timeline > li:not(:last-child) { border-inline-start: 1px solid var(--border-strong); padding-block-end: 18px; }
+.tg-gov-timeline > li::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: -5px;
+  inset-block-start: 6px;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--accent);
+  background: var(--bg-panel);
+  border-radius: 50%;
+}
+.tg-gov-recovery .tg-pick, .tg-gov-checklist .tg-pick {
+  padding: 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--tg-radius-sm);
+}
+.tg-gov-checklist.tg-stack { gap: 8px; }
+.tg-gov-checklist .tg-pick:has(input:checked) { border-color: var(--tg-border-ok); background: var(--tg-surface-ok); }
+
+/* Review packet and trial comparisons. */
+.tg-gov-registration { border-inline-start: 3px solid var(--accent); }
+.tg-gov-registration > legend { font-size: .94rem; }
+.tg-gov-registration > .tg-line:empty { display: none; }
+.tg-gov-packet { border-top: 1px solid var(--border); padding-block-start: 16px; }
+.tg-gov-packet h4 { font-weight: 600; font-size: .86rem; }
+.tg-gov-definition { font-size: 1rem; line-height: 1.6; }
+.tg-gov-bindings.tg-stack { gap: 8px; }
+.tg-gov-values { grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: 8px; }
+.tg-gov-values > div { padding: 10px 12px; border-radius: var(--tg-radius-sm); background: var(--tg-surface-muted); }
+.tg-gov-values dt { color: var(--text-dim); font-size: .76rem; }
+.tg-gov-values dd { font-size: 1.05rem; font-weight: 600; }
+.tg-gov-packet .tg-table :is(td, th) { padding: 9px 10px; }
+.tg-gov-packet .tg-table tbody td { white-space: normal; min-width: 5rem; }
+.tg-gov-packet .tg-table tbody code { font-size: .74rem; }
+.tg-gov-exception > .tg-field { margin-block-start: auto; }
+.tg-gov-result { display: grid; gap: 6px; }
+.tg-gov-result > .tg-line strong { font-size: 1.2rem; color: var(--accent); }
+
+/* Platform operations. Keep long route identifiers inside the table viewport. */
+.tg-p5 .tg-kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.tg-p5 .tg-kpi-label { color: var(--text); font-size: .8rem; }
+.tg-p5 .tg-kpi-card { background: var(--bg-panel); }
+.tg-p5 .tg-kpi-card[data-tone='accent'] .tg-kpi-value { color: var(--accent); }
+.tg-p5 .tg-kpi-card[data-tone='positive'] svg { color: var(--ok); }
+.tg-p5 .tg-kpi-card[data-tone='warn'] svg { color: var(--warn); }
+.tg-p5 .tg-table :is(th, td) { text-align: start; }
+.tg-p5 .tg-table td { max-width: 15rem; white-space: normal; }
+.tg-p5 .tg-table td small { margin-top: 2px; }
+.tg-p5 .tg-table .tg-status-pill { white-space: nowrap; }
+.tg-p5 .tg-table .tg-p5-surfaces .tg-status-pill { white-space: normal; font-family: ui-monospace, monospace; font-size: .72rem; }
+.tg-p5 .tg-table .btn { white-space: nowrap; }
+.tg-p5 [aria-label='租户策略与配额'] .tg-table tr > :not(:first-child, :last-child) { text-align: end; }
+.tg-p5 [aria-label='租户策略与配额'] .tg-table td:not(:last-child) { font-weight: 600; font-size: .9rem; }
+.tg-gov-losses li {
+  display: grid;
+  grid-template-columns: 6rem minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 6px 12px;
+  padding-block: 10px;
+  border-top: 1px solid var(--hairline);
+}
+.tg-gov-losses .tg-status-pill { justify-self: start; }
+.tg-gov-losses bdi { font-weight: 600; }
+.tg-gov-losses > li:last-child { padding-block-end: 0; }
+.tg-gov-disclosure { padding: 8px 12px; background: var(--tg-surface-muted); border-radius: var(--tg-radius-sm); }
+.tg-gov-disclosure svg { color: var(--accent); margin-inline-end: 6px; }
+.tg-gov-stages { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
+.tg-gov-stages > li {
+  background: var(--tg-surface-muted);
+  border-radius: var(--tg-radius-sm);
+  border: 1px solid var(--border);
+  padding: 10px;
+  font-size: .75rem;
+  color: var(--text-dim);
+}
+.tg-gov-stages > li[data-result='failed'] { background: var(--tg-surface-err); border-color: var(--tg-border-err); }
+.tg-gov-stages > li[data-result='failed'] .tg-gov-heading > span { color: var(--err); }
+.tg-gov-stages > li[data-result='passed'] .tg-gov-heading > span { color: var(--ok); }
+.tg-gov-stages .tg-gov-heading { align-items: start; flex-direction: column; gap: 4px; margin-bottom: 6px; }
+.tg-gov-stages strong { font-size: .81rem; }
+.tg-gov-stages ul { display: grid; gap: 2px; }
+@container (width < 1080px) {
+  .tg-gov-stages { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+  .tg-gov-stages .tg-gov-heading { flex-direction: row; }
+}
+@container (width < 800px) {
+  .tg-gov-journey .tg-stepper, .tg-p5 .tg-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tg-gov-journey .tg-tabs, .tg-gov-study-head .tg-stepper { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+  .tg-gov-journey .tg-tabs button { padding: 6px 8px 8px; }
+  .tg-gov-study-head .tg-step { border-top: none; padding: 4px; }
+  .tg-gov-approvals { grid-template-columns: 1fr; gap: 8px; }
+  .tg-gov .tg-gov-approvals li { padding: 10px 12px; }
+  .tg-gov .tg-gov-heading > .tg-line { gap: 6px 12px; }
+}
+@container (width < 560px) {
+  .tg-gov .tg-section-card { padding: 14px; gap: 12px; }
+  .tg-gov-card, .tg-gov-banner, .tg-gov-execution { padding: 10px; }
+  .tg-gov-journey { gap: 8px; padding: 8px 8px 0; }
+  .tg-gov-journey .tg-step { gap: 5px; padding: 8px 6px; align-items: start; }
+  .tg-gov-journey .tg-step-detail { font-size: .69rem; }
+  .tg-gov-journey .tg-step-label { font-size: .76rem; }
+  .tg-gov-journey .tg-tabs button { flex: 1 1 28%; justify-content: center; font-size: .75rem; padding-inline: 2px; }
+  .tg-gov-journey .tg-tabs svg { display: none; }
+  .tg-gov .tg-grid-list { gap: 6px 12px; }
+  .tg-gov .tg-filter-chips { gap: 4px; }
+  .tg-gov .tg-filter-chips button { padding-inline: 8px; }
+  .tg-gov-study-head .tg-step-label { font-size: .75rem; }
+  .tg-p5 .tg-kpi-grid { gap: 8px; }
+  .tg-p5 .tg-kpi-card { padding: 12px; }
+  .tg-gov-stages { grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); }
+  .tg-gov-losses li { grid-template-columns: auto minmax(0, 1fr); }
+  .tg-gov-losses small { grid-column: 1 / -1; }
+  .tg-gov .tg-gov-approvals .tg-gov-heading { gap: 4px; }
+}
+@media (pointer: coarse) {
+  .tg-gov .tg-filter-chips button, .tg-gov .tg-toggles label { min-height: 44px; }
+}
