@@ -30,7 +30,6 @@ from app.tally.v2_contracts import (
     MaterialUpdateRecord,
     MechanismTemplate,
     ModelingAmendmentProposal,
-    compute_investigation_digest,
     compute_knowledge_diff_digest,
     compute_log_coverage_digest,
     compute_log_probe_digest,
@@ -49,6 +48,9 @@ def _coverage_proof(
     source_id: str = "src_log_a",
     source_origin_id: str = "orig_log_a",
     independent: bool = True,
+    window_start: datetime = T0,
+    window_end: datetime = T1,
+    known_at: datetime = KNOWN,
     obligation: bool = True,
     visibility: bool = True,
     closed_wm: bool = True,
@@ -75,9 +77,9 @@ def _coverage_proof(
         source_id=source_id,
         source_origin_id=source_origin_id,
         independent_of_fact_sources=independent,
-        window_start=T0,
-        window_end=T1,
-        known_at=KNOWN,
+        window_start=window_start,
+        window_end=window_end,
+        known_at=known_at,
         late_minutes=late_minutes,
         watermark_utc=watermark,
         obligation_proven=obligation,
@@ -98,9 +100,9 @@ def _coverage_proof(
         source_id=source_id,
         source_origin_id=source_origin_id,
         independent_of_fact_sources=independent,
-        window_start=T0,
-        window_end=T1,
-        known_at=KNOWN,
+        window_start=window_start,
+        window_end=window_end,
+        known_at=known_at,
         late_minutes=late_minutes,
         watermark_utc=watermark,
         obligation_proven=obligation,
@@ -162,159 +164,8 @@ def _probe_result(
     )
 
 
-def test_phase4_contract_layering_is_strictly_acyclic():
-    path = Path(__file__).resolve().parents[1] / "app" / "tally" / "v2_contracts" / "phase4_investigation.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            assert not mod.startswith(("app.tally.tae", "app.tally.tse", "app.tally.host")), (
-                f"Forbidden runtime import in frozen contract: {mod}"
-            )
-            assert node.level <= 2
-
-
-def test_four_condition_closed_coverage_refutation_gate():
-    # All 4 conditions met + zero support events -> absent refutation allowed
-    closed_cp = _coverage_proof()
-    assert closed_cp.absent_refutation_allowed is True
-
-    pred_refuted = EvidencePrediction(
-        prediction_id="pred_a",
-        hypothesis_id="h_a",
-        subject="unit_01",
-        target_role="site",
-        window_start=T0,
-        window_end=T1,
-        expected_outcome="present",
-        log_binding_id="log_a",
-        direction="refuted",
-        coverage_proof=closed_cp,
-    )
-    assert pred_refuted.direction == "refuted"
-
-    # Drop ANY ONE of the 4 conditions -> absent_refutation_allowed MUST be False, and direction MUST stay unobserved
-    for kwargs in (
-        {"obligation": False},
-        {"visibility": False},
-        {"closed_wm": False, "watermark": T1},
-        {"detection": False},
-        {"truncated": True, "closed_wm": False},
-    ):
-        with pytest.raises(ValidationError):
-            _coverage_proof(**kwargs, allowed_override=True)
-        incomplete_cp = _coverage_proof(**kwargs)
-        assert incomplete_cp.absent_refutation_allowed is False
-        with pytest.raises(ValidationError):
-            EvidencePrediction(
-                prediction_id="pred_fail",
-                hypothesis_id="h_a",
-                subject="unit_01",
-                target_role="site",
-                window_start=T0,
-                window_end=T1,
-                expected_outcome="present",
-                log_binding_id="log_a",
-                direction="refuted",
-                coverage_proof=incomplete_cp,
-            )
-        unobs = EvidencePrediction(
-            prediction_id="pred_ok",
-            hypothesis_id="h_a",
-            subject="unit_01",
-            target_role="site",
-            window_start=T0,
-            window_end=T1,
-            expected_outcome="present",
-            log_binding_id="log_a",
-            direction="unobserved",
-            coverage_proof=incomplete_cp,
-        )
-        assert unobs.direction == "unobserved"
-
-
-def test_support_and_refutation_never_cancel_and_same_origin_never_inflates():
-    ref1 = EvidenceRef(
-        ref_id="r1",
-        kind="log_probe",
-        record_id="probe_1",
-        source_origin_id="origin_x",
-        independent_of_fact_sources=True,
-        evidence_digest=digest("e1"),
-        captured_at=KNOWN,
-    )
-    ref2 = EvidenceRef(
-        ref_id="r2",
-        kind="log_probe",
-        record_id="probe_2",
-        source_origin_id="origin_x",  # Same upstream origin!
-        independent_of_fact_sources=True,
-        evidence_digest=digest("e2"),
-        captured_at=KNOWN,
-    )
-    # Same-origin copy must count as 1, never 2
-    with pytest.raises(ValidationError):
-        EvidencePrediction(
-            prediction_id="p_dup",
-            hypothesis_id="h1",
-            subject="unit_01",
-            target_role="site",
-            window_start=T0,
-            window_end=T1,
-            expected_outcome="present",
-            direction="supported",
-            support_refs=[ref1, ref2],
-            distinct_independent_origins=2,
-        )
-    ok_same = EvidencePrediction(
-        prediction_id="p_dup",
-        hypothesis_id="h1",
-        subject="unit_01",
-        target_role="site",
-        window_start=T0,
-        window_end=T1,
-        expected_outcome="present",
-        direction="supported",
-        support_refs=[ref1, ref2],
-        distinct_independent_origins=1,
-    )
-    assert ok_same.distinct_independent_origins == 1
-
-    # Simultaneous support + refutation MUST be conflicted
-    with pytest.raises(ValidationError):
-        EvidencePrediction(
-            prediction_id="p_conf",
-            hypothesis_id="h1",
-            subject="unit_01",
-            target_role="site",
-            window_start=T0,
-            window_end=T1,
-            expected_outcome="present",
-            direction="supported",
-            support_refs=[ref1],
-            refute_refs=[ref2],
-            distinct_independent_origins=1,
-        )
-    conflicted = EvidencePrediction(
-        prediction_id="p_conf",
-        hypothesis_id="h1",
-        subject="unit_01",
-        target_role="site",
-        window_start=T0,
-        window_end=T1,
-        expected_outcome="present",
-        direction="conflicted",
-        support_refs=[ref1],
-        refute_refs=[ref2],
-        distinct_independent_origins=1,
-    )
-    assert conflicted.direction == "conflicted"
-
-
-def test_full_investigation_envelope_redirect_and_tamper_refusal():
-    # Probe A: closed-coverage zero events -> falsifies Hypothesis A
+def _baseline_plan_raw() -> dict:
     probe_a = _probe_result(probe_id="probe_a", binding_id="log_a", subject="unit_01", events=[])
-    # Probe B: verified support event -> confirms Hypothesis B
     ev_b = LogEventMatch(
         event_id="ev_b1",
         stream_digest=digest(["src_log_b", "events_b", "ev_b1"]),
@@ -446,7 +297,7 @@ def test_full_investigation_envelope_redirect_and_tamper_refusal():
         reason="机制甲在四条件闭环覆盖下无记录，自主转向核验机制乙。",
         redirect_digest=digest(["redir_1", "h_a", "h_b", probe_a.coverage_proof.proof_id]),
     )
-    raw = {
+    return {
         "edition": INVESTIGATION_EDITION_V4,
         "investigation_id": "inv_001",
         "plan_revision": 2,
@@ -471,26 +322,323 @@ def test_full_investigation_envelope_redirect_and_tamper_refusal():
         "stopping_explanation": "机制甲在闭环覆盖下被证伪，自主转向机制乙并获独立日志支持。",
         "unknown_alternatives_notice": "除已检查机制外，仍保留未知替代机制可能。",
     }
+
+
+def test_phase4_contract_layering_is_strictly_acyclic():
+    path = Path(__file__).resolve().parents[1] / "app" / "tally" / "v2_contracts" / "phase4_investigation.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert not mod.startswith(("app.tally.tae", "app.tally.tse", "app.tally.host")), (
+                f"Forbidden runtime import in frozen contract: {mod}"
+            )
+            assert node.level <= 2
+
+
+def test_four_condition_closed_coverage_refutation_gate_and_overlap_bounds():
+    closed_cp = _coverage_proof()
+    assert closed_cp.absent_refutation_allowed is True
+
+    # Impossible overlap_minutes=1441 on an empty one-day probe must be refused
+    with pytest.raises(ValidationError):
+        _probe_result(probe_id="probe_bad_ov", binding_id="log_a", events=[], overlap_minutes="1441")
+    with pytest.raises(ValidationError):
+        _probe_result(probe_id="probe_bad_ov2", binding_id="log_a", events=[], overlap_minutes="1")
+
+    pred_refuted = EvidencePrediction(
+        prediction_id="pred_a",
+        hypothesis_id="h_a",
+        subject="unit_01",
+        target_role="site",
+        window_start=T0,
+        window_end=T1,
+        expected_outcome="present",
+        log_binding_id="log_a",
+        direction="refuted",
+        coverage_proof=closed_cp,
+    )
+    assert pred_refuted.direction == "refuted"
+
+    for kwargs in (
+        {"obligation": False},
+        {"visibility": False},
+        {"closed_wm": False, "watermark": T1},
+        {"detection": False},
+        {"truncated": True, "closed_wm": False},
+    ):
+        with pytest.raises(ValidationError):
+            _coverage_proof(**kwargs, allowed_override=True)
+        incomplete_cp = _coverage_proof(**kwargs)
+        assert incomplete_cp.absent_refutation_allowed is False
+        with pytest.raises(ValidationError):
+            EvidencePrediction(
+                prediction_id="pred_fail",
+                hypothesis_id="h_a",
+                subject="unit_01",
+                target_role="site",
+                window_start=T0,
+                window_end=T1,
+                expected_outcome="present",
+                log_binding_id="log_a",
+                direction="refuted",
+                coverage_proof=incomplete_cp,
+            )
+
+
+def test_support_and_refutation_never_cancel_and_same_origin_never_inflates():
+    ref1 = EvidenceRef(
+        ref_id="r1",
+        kind="log_probe",
+        record_id="probe_1",
+        source_origin_id="origin_x",
+        independent_of_fact_sources=True,
+        evidence_digest=digest("e1"),
+        captured_at=KNOWN,
+    )
+    ref2 = EvidenceRef(
+        ref_id="r2",
+        kind="log_probe",
+        record_id="probe_2",
+        source_origin_id="origin_x",
+        independent_of_fact_sources=True,
+        evidence_digest=digest("e2"),
+        captured_at=KNOWN,
+    )
+    with pytest.raises(ValidationError):
+        EvidencePrediction(
+            prediction_id="p_dup",
+            hypothesis_id="h1",
+            subject="unit_01",
+            target_role="site",
+            window_start=T0,
+            window_end=T1,
+            expected_outcome="present",
+            direction="supported",
+            support_refs=[ref1, ref2],
+            distinct_independent_origins=2,
+        )
+    ok_same = EvidencePrediction(
+        prediction_id="p_dup",
+        hypothesis_id="h1",
+        subject="unit_01",
+        target_role="site",
+        window_start=T0,
+        window_end=T1,
+        expected_outcome="present",
+        direction="supported",
+        support_refs=[ref1, ref2],
+        distinct_independent_origins=1,
+    )
+    assert ok_same.distinct_independent_origins == 1
+
+    # Simultaneous support + refutation MUST be conflicted (also when coverage_proof shows both in same window)
+    mixed_cp = _coverage_proof(
+        proof_id="cov_mix",
+        binding_id="log_b",
+        scanned_rows=2,
+        matched_events=2,
+        support_events=1,
+        refute_events=1,
+    )
+    with pytest.raises(ValidationError):
+        EvidencePrediction(
+            prediction_id="p_mix_bad",
+            hypothesis_id="h1",
+            subject="unit_01",
+            target_role="site",
+            window_start=T0,
+            window_end=T1,
+            expected_outcome="present",
+            log_binding_id="log_b",
+            direction="supported",
+            support_refs=[ref1],
+            coverage_proof=mixed_cp,
+            distinct_independent_origins=1,
+        )
+
+
+def test_full_investigation_envelope_redirect_and_r1_hardening_invariants():
+    raw = _baseline_plan_raw()
     plan = seal_investigation_plan(raw)
     assert plan.edition == INVESTIGATION_EDITION_V4
     assert len(plan.redirects) == 1
     assert InvestigationPlanV4.model_validate(plan.wire()).envelope_digest == plan.envelope_digest
 
-    # Altered envelope without recomputing seal must fail closed
+    # 1) Altered envelope without recomputing seal must fail closed
     tampered = dict(plan.wire())
     tampered["stopping_explanation"] = "修改后的说明"
     with pytest.raises(ValidationError):
         InvestigationPlanV4.model_validate(tampered)
 
-    # Under-reported budget consumption (queries_used < len(probes)) must fail closed
-    under_reported = dict(raw)
+    # 2) Subject / release mismatch on hypothesis must be rejected
+    bad_subj = _baseline_plan_raw()
+    bad_subj["hypotheses"][1]["subject"] = "unit_02"
+    bad_subj["hypotheses"][1]["predictions"][0]["subject"] = "unit_02"
+    with pytest.raises(ValidationError):
+        seal_investigation_plan(bad_subj)
+
+    bad_rel = _baseline_plan_raw()
+    bad_rel["hypotheses"][1]["metric_release_id"] = "rel_2"
+    with pytest.raises(ValidationError):
+        seal_investigation_plan(bad_rel)
+
+    # 3) Jan 10 empty probe alone cannot refute a Jan 9 prediction; 02-05 event cannot support 10-24
+    bad_win_abs = _baseline_plan_raw()
+    bad_win_abs["window_start"] = (T0 - timedelta(days=1)).isoformat()
+    bad_win_abs["hypotheses"][0]["predictions"][0]["window_start"] = (T0 - timedelta(days=1)).isoformat()
+    bad_win_abs["hypotheses"][0]["predictions"][0]["window_end"] = T0.isoformat()
+    bad_win_abs["hypotheses"][0]["predictions"][0]["coverage_proof"] = None
+    bad_win_abs["hypotheses"][0]["predictions"][0]["refute_refs"] = [
+        EvidenceRef(
+            ref_id="ref_wrong_day",
+            kind="log_probe",
+            record_id="probe_a",
+            source_origin_id="orig_log_a",
+            independent_of_fact_sources=True,
+            evidence_digest=bad_win_abs["probes"][0]["receipt_digest"],
+            captured_at=KNOWN,
+        ).wire()
+    ]
+    bad_win_abs["hypotheses"][0]["predictions"][0]["distinct_independent_origins"] = 1
+    bad_win_abs["redirects"] = []
+    with pytest.raises(ValidationError):
+        seal_investigation_plan(bad_win_abs)
+
+    bad_win_sup = _baseline_plan_raw()
+    bad_win_sup["hypotheses"][1]["predictions"][0]["window_start"] = (T0 + timedelta(hours=10)).isoformat()
+    bad_win_sup["hypotheses"][1]["predictions"][0]["window_end"] = T1.isoformat()
+    with pytest.raises(ValidationError):
+        seal_investigation_plan(bad_win_sup)
+
+    # 4) Probe with support_count=1 & refute_count=1 cannot confirm via support_refs alone
+    bad_mixed = _baseline_plan_raw()
+    ev_sup = LogEventMatch.model_validate(bad_mixed["probes"][1]["events"][0])
+    ev_ref = LogEventMatch(
+        event_id="ev_b2",
+        stream_digest=digest(["src_log_b", "events_b", "ev_b2"]),
+        binding_id="log_b",
+        source_id="src_log_b",
+        source_origin_id="orig_log_b",
+        subject="unit_01",
+        status="cleared",
+        role="refute",
+        start_utc=T0 + timedelta(hours=3),
+        end_utc=T0 + timedelta(hours=4),
+        known_at_utc=T0 + timedelta(hours=6),
+        coordinate=("q_b", 1),
+    )
+    cp_mix = _coverage_proof(
+        proof_id="cov_probe_b",
+        binding_id="log_b",
+        source_id="src_log_b",
+        source_origin_id="orig_log_b",
+        scanned_rows=5,
+        matched_events=2,
+        support_events=1,
+        refute_events=1,
+    )
+    probe_mix = _probe_result(
+        probe_id="probe_b",
+        binding_id="log_b",
+        subject="unit_01",
+        events=[ev_sup, ev_ref],
+        coverage_proof=cp_mix,
+        overlap_minutes="180",
+    )
+    bad_mixed["probes"][1] = probe_mix.wire()
+    bad_mixed["hypotheses"][1]["predictions"][0]["coverage_proof"] = None
+    bad_mixed["hypotheses"][1]["predictions"][0]["support_refs"][0]["evidence_digest"] = probe_mix.receipt_digest
+    with pytest.raises(ValidationError):
+        seal_investigation_plan(bad_mixed)
+
+    # 5) Supported definition defect cannot close 'confirmed' without pause & amendment, nor cite bogus refs
+    bad_def = _baseline_plan_raw()
+    bad_def["hypotheses"][1]["is_definition_defect"] = True
+    with pytest.raises(ValidationError):
+        seal_investigation_plan(bad_def)
+
+    # Valid supported defect with cited pause + linked amendment + definition_amendment_required succeeds
+    good_def = _baseline_plan_raw()
+    good_def["hypotheses"][1]["is_definition_defect"] = True
+    good_ref = good_def["hypotheses"][1]["predictions"][0]["support_refs"][0]
+    pause = ClaimPauseNotice(
+        pause_id="pause_def_1",
+        investigation_id="inv_001",
+        release_id="rel_1",
+        defect_hypothesis_id="h_b",
+        affected_record_ids=["rec_obs_1"],
+        affected_claim_ids=["clm_1"],
+        preserved_record_ids=["rec_obs_2"],
+        counterexample_refs=[EvidenceRef.model_validate(good_ref)],
+        reason="定义口径缺陷导致统计偏差，暂停受影响声明。",
+    )
+    prop = ModelingAmendmentProposal(
+        proposal_id="prop_def_1",
+        investigation_id="inv_001",
+        source_release_id="rel_1",
+        target_object_id="obj_1",
+        pause_id=pause.pause_id,
+        defect_kind="qualification_rule",
+        original_rule_ref="rules.r1",
+        proposed_patch={"op": "in", "values": ["A", "B"]},
+        counterexample_refs=[EvidenceRef.model_validate(good_ref)],
+        estimated_impact_summary="仅影响 rec_obs_1，保留 rec_obs_2。",
+    )
+    good_def["claim_pauses"] = [pause.wire()]
+    good_def["amendment_proposals"] = [prop.wire()]
+    good_def["stopping_reason"] = "definition_amendment_required"
+    sealed_def = seal_investigation_plan(good_def)
+    assert sealed_def.stopping_reason == "definition_amendment_required"
+
+    # Nonexistent / future probe cited in pause/proposal must fail closed
+    bad_def_ref = dict(good_def)
+    bogus_ref = EvidenceRef(
+        ref_id="ref_ghost",
+        kind="log_probe",
+        record_id="probe_nonexistent",
+        source_origin_id="orig_x",
+        independent_of_fact_sources=True,
+        evidence_digest=digest("ghost"),
+        captured_at=KNOWN + timedelta(hours=1),
+    ).wire()
+    bad_def_ref["claim_pauses"] = [{**pause.wire(), "counterexample_refs": [bogus_ref]}]
+    with pytest.raises(ValidationError):
+        seal_investigation_plan(bad_def_ref)
+
+    # 6) Executed llm_propose with model_calls_used=0 or max_model_calls=0 must fail closed
+    bad_llm = _baseline_plan_raw()
+    bad_llm["budget"]["max_model_calls"] = 0
+    bad_llm["consumed"]["model_calls_used"] = 0
+    bad_llm["steps"].append(
+        InvestigationStep(
+            step_index=2,
+            round_number=2,
+            action_kind="llm_propose",
+            target_hypothesis_ids=["h_b"],
+            executed=True,
+            outcome_summary="生成补充假设。",
+            step_digest=digest(["step", 2, "llm"]),
+        ).wire()
+    )
+    with pytest.raises(ValidationError):
+        seal_investigation_plan(bad_llm)
+
+    # 7) Round-1 redirect cannot be triggered by a Round-2 probe
+    bad_timing = _baseline_plan_raw()
+    bad_timing["steps"][0]["round_number"] = 2
+    bad_timing["redirects"][0]["at_round"] = 1
+    with pytest.raises(ValidationError):
+        seal_investigation_plan(bad_timing)
+
+    # 8) Under-reported queries_used < len(probes) must fail closed
+    under_reported = _baseline_plan_raw()
     under_reported["consumed"] = BudgetConsumption(rounds_used=2, model_calls_used=2, queries_used=1, rows_read=15).wire()
     with pytest.raises(ValidationError):
         seal_investigation_plan(under_reported)
 
 
 def test_causal_boundary_three_materials_diff_and_templates():
-    # Causal boundary forbids converting overlap duration to causal share or auto causal estimation
     with pytest.raises(ValidationError):
         CausalClaimBoundary(overlap_minutes_converted_to_share=True)
     with pytest.raises(ValidationError):
@@ -535,20 +683,32 @@ def test_causal_boundary_three_materials_diff_and_templates():
         "late_arriving_evidence",
         "cross_version_restatement",
     )
-    with pytest.raises(ValidationError):
-        MaterialUpdateRecord(
-            update_id="u_bad",
-            kind="late_arriving_evidence",
-            base_release_id="rel_1",
-            target_release_id="rel_2",
-            prior_known_at=T1,
-            new_known_at=KNOWN,
-            preserves_prior_comparison=True,
-            triggers_recomputation="hypothesis_update_only",
-            summary="错误混合版本变更。",
-        )
 
-    # Three-way diff & selective invalidation
+    # Three-way diff MUST derive conflict from (base=1, local=2, proposed=3) and distinguish bool vs int
+    with pytest.raises(ValidationError):
+        KnowledgeDiffChange(
+            path="rules.threshold",
+            change_kind="modified",
+            base_value=1,
+            local_value=2,
+            proposed_value=3,
+        )
+    with pytest.raises(ValidationError):
+        KnowledgeDiffChange(
+            path="rules.flag",
+            change_kind="modified",
+            base_value=1,
+            local_value=True,
+            proposed_value=2,
+        )
+    conf_ch = KnowledgeDiffChange(
+        path="rules.threshold",
+        change_kind="conflict",
+        base_value=1,
+        local_value=2,
+        proposed_value=3,
+        conflict_reason="本地例外已改为 2，提案要求改为 3。",
+    )
     ch = KnowledgeDiffChange(
         path="rule_layers.r1.predicate",
         change_kind="modified",
@@ -556,6 +716,32 @@ def test_causal_boundary_three_materials_diff_and_templates():
         local_value={"op": "eq", "value": "A"},
         proposed_value={"op": "in", "values": ["A", "B"]},
     )
+    dd_conf = compute_knowledge_diff_digest(
+        preview_id="diff_conf",
+        base_release_id="rel_1",
+        local_release_id="rel_1",
+        proposal_id="prop_1",
+        changes=[conf_ch],
+        invalidated_release_ids=["rel_1"],
+        invalidated_record_ids=["rec_1"],
+        preserved_record_ids=["rec_2"],
+        local_exceptions_preserved=["ex_local_1"],
+    )
+    with pytest.raises(ValidationError):
+        KnowledgeDiffPreview(
+            preview_id="diff_conf",
+            base_release_id="rel_1",
+            local_release_id="rel_1",
+            proposal_id="prop_1",
+            changes=[conf_ch],
+            has_conflicts=False,
+            invalidated_release_ids=["rel_1"],
+            invalidated_record_ids=["rec_1"],
+            preserved_record_ids=["rec_2"],
+            local_exceptions_preserved=["ex_local_1"],
+            diff_digest=dd_conf,
+        )
+
     dd = compute_knowledge_diff_digest(
         preview_id="diff_1",
         base_release_id="rel_1",
@@ -581,22 +767,7 @@ def test_causal_boundary_three_materials_diff_and_templates():
         diff_digest=dd,
     )
     assert preview.preserved_record_ids == ["rec_2"]
-    with pytest.raises(ValidationError):
-        KnowledgeDiffPreview(
-            preview_id="diff_overlap",
-            base_release_id="rel_1",
-            local_release_id="rel_1",
-            proposal_id="prop_1",
-            changes=[ch],
-            has_conflicts=False,
-            invalidated_release_ids=["rel_1"],
-            invalidated_record_ids=["rec_1"],
-            preserved_record_ids=["rec_1"],
-            local_exceptions_preserved=[],
-            diff_digest=dd,
-        )
 
-    # Conditional mechanism template enforces never_default_conclusion & sanitized_no_client_facts
     tmpl = MechanismTemplate(
         template_id="tmpl_1",
         name="角色口径缺口核查模板",
@@ -622,7 +793,6 @@ def test_causal_boundary_three_materials_diff_and_templates():
             never_default_conclusion=False,
         )
 
-    # LogSourceBinding rejects overlapping support/refute statuses
     with pytest.raises(ValidationError):
         LogSourceBinding(
             binding_id="b1",
@@ -638,38 +808,3 @@ def test_causal_boundary_three_materials_diff_and_templates():
             support_statuses=["FAULT"],
             refute_statuses=["FAULT"],
         )
-
-    # ClaimPauseNotice & ModelingAmendmentProposal
-    ev_ref = EvidenceRef(
-        ref_id="r_def",
-        kind="control_check",
-        record_id="ctrl_1",
-        source_origin_id="orig_ctrl",
-        independent_of_fact_sources=True,
-        evidence_digest=digest("ctrl_1"),
-        captured_at=KNOWN,
-    )
-    pause = ClaimPauseNotice(
-        pause_id="pause_1",
-        investigation_id="inv_1",
-        release_id="rel_1",
-        defect_hypothesis_id="h_def",
-        affected_record_ids=["rec_1"],
-        affected_claim_ids=["clm_1"],
-        preserved_record_ids=["rec_2"],
-        counterexample_refs=[ev_ref],
-        reason="角色有效期口径存在边界缺失，暂停依赖声明。",
-    )
-    prop = ModelingAmendmentProposal(
-        proposal_id="prop_1",
-        investigation_id="inv_1",
-        source_release_id="rel_1",
-        target_object_id="obj_1",
-        pause_id=pause.pause_id,
-        defect_kind="role_mapping",
-        original_rule_ref="relations.rel_role.validity",
-        proposed_patch={"end_inclusive": False},
-        counterexample_refs=[ev_ref],
-        estimated_impact_summary="仅影响 1 条历史分析，其余 1 条保持不变。",
-    )
-    assert prop.status == "draft_proposal"

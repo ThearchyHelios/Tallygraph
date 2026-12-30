@@ -6,9 +6,10 @@ NEVER imports `tally.tae`, `tally.tse`, or `tally.host`.
 """
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
-from typing import Literal, Protocol, Self, runtime_checkable
+from typing import Any, Literal, Protocol, Self, runtime_checkable
 
 from pydantic import AwareDatetime, Field, StrictBool, StrictInt, model_validator
 
@@ -47,6 +48,8 @@ ClaimTierV4 = Literal[
     "causal_intervention",
 ]
 
+_Span = tuple[datetime, datetime]
+
 
 def _to_utc(dt: datetime, field_name: str) -> datetime:
     if dt.utcoffset() is None:
@@ -60,6 +63,82 @@ def _to_utc(dt: datetime, field_name: str) -> datetime:
 def _require_non_blank(value: str, field_name: str) -> None:
     if not value or not value.strip():
         raise ValueError(f"{field_name} 不得为空白字符串。")
+
+
+def _validate_json_value(value: Any, field_name: str, *, depth: int = 0) -> None:
+    if depth > 16:
+        raise ValueError(f"{field_name} 嵌套层级过深。")
+    if value is None or isinstance(value, (bool, int, str)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{field_name} 不允许包含 NaN 或无穷大数值。")
+        return
+    if isinstance(value, list):
+        for item in value:
+            _validate_json_value(item, field_name, depth=depth + 1)
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError(f"{field_name} 字典键必须为字符串。")
+            _validate_json_value(v, field_name, depth=depth + 1)
+        return
+    raise ValueError(f"{field_name} 必须为合法 JSON 值。")
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    """Type-aware JSON equality (never equates bool True/False with int 1/0)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_json_equal(left[k], right[k]) for k in left)
+    return left == right
+
+
+def _merge_spans(spans: list[_Span]) -> list[_Span]:
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged: list[_Span] = [ordered[0]]
+    for a, b in ordered[1:]:
+        if merged[-1][1] < a:
+            merged.append((a, b))
+        elif b > merged[-1][1]:
+            merged[-1] = (merged[-1][0], b)
+    return merged
+
+
+def _intersect_spans(left: list[_Span], right: list[_Span]) -> list[_Span]:
+    out: list[_Span] = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        a = max(left[i][0], right[j][0])
+        b = min(left[i][1], right[j][1])
+        if a < b:
+            out.append((a, b))
+        if left[i][1] <= right[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def _span_minutes(spans: list[_Span]) -> Fraction:
+    total = Fraction(0)
+    for a, b in spans:
+        delta = b - a
+        micros = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+        total += Fraction(micros, 60_000_000)
+    return total
+
+
+def _event_overlaps(ev: LogEventMatch, w_start: datetime, w_end: datetime) -> bool:
+    ev_start = _to_utc(ev.start_utc, "ev.start_utc")
+    ev_end = _to_utc(ev.end_utc, "ev.end_utc")
+    return ev_end > w_start and ev_start < w_end
 
 
 def compute_log_coverage_digest(
@@ -294,6 +373,8 @@ class LogCoverageProof(Contract):
         known = _to_utc(self.known_at, "known_at")
         if start >= end:
             raise ValueError("日志覆盖证明的 window_start 必须早于 window_end。")
+        if known < start:
+            raise ValueError("日志覆盖证明的 known_at 不得早于 window_start。")
         if self.matched_events > self.scanned_rows:
             raise ValueError("matched_events 不得超过 scanned_rows。")
         if self.support_events + self.refute_events > self.matched_events:
@@ -419,6 +500,9 @@ class LogProbeResult(Contract):
         win_end = _to_utc(cp.window_end, "window_end")
         known_at = _to_utc(cp.known_at, "known_at")
         seen_keys: set[tuple[str, str]] = set()
+        support_spans: list[_Span] = []
+        window_spans: list[_Span] = []
+        response_spans: list[_Span] = []
         for ev in self.events:
             key = (ev.stream_digest, ev.event_id)
             if key in seen_keys:
@@ -436,7 +520,15 @@ class LogProbeResult(Contract):
             ev_end = _to_utc(ev.end_utc, "end_utc")
             if ev_end <= win_start or ev_start >= win_end:
                 raise ValueError("事件区间与探测窗口无交集。")
-        actual_support = sum(1 for e in self.events if e.role == "support")
+            clipped = (max(ev_start, win_start), min(ev_end, win_end))
+            if ev.role == "support":
+                support_spans.append(clipped)
+            elif ev.role == "window":
+                window_spans.append(clipped)
+            elif ev.role == "response":
+                response_spans.append(clipped)
+
+        actual_support = len(support_spans)
         actual_refute = sum(1 for e in self.events if e.role == "refute")
         if self.support_count != actual_support or self.refute_count != actual_refute:
             raise ValueError("support_count / refute_count 与事件列表实际角色计数不一致。")
@@ -446,6 +538,7 @@ class LogProbeResult(Contract):
             or cp.refute_events != actual_refute
         ):
             raise ValueError("coverage_proof 事件计数与 LogProbeResult.events 不一致。")
+
         if self.overlap_minutes is not None:
             try:
                 val = Fraction(self.overlap_minutes)
@@ -453,6 +546,22 @@ class LogProbeResult(Contract):
                 raise ValueError("overlap_minutes 必须为合法精确有理数字符串。") from exc
             if val < 0:
                 raise ValueError("overlap_minutes 不得为负数。")
+            sup_merged = _merge_spans(support_spans)
+            eff_merged = _intersect_spans(sup_merged, _merge_spans(window_spans)) if window_spans else sup_merged
+            effective_minutes = _span_minutes(eff_merged)
+            if val > effective_minutes:
+                raise ValueError(
+                    f"overlap_minutes={self.overlap_minutes} 超出窗口内有效支持事件合并时长 {effective_minutes}。"
+                )
+            if response_spans:
+                resp_minutes = _span_minutes(_intersect_spans(eff_merged, _merge_spans(response_spans)))
+                if val not in (effective_minutes, resp_minutes):
+                    raise ValueError("overlap_minutes 必须等于有效暴露时长或与应对事件的重合时长。")
+            elif val != effective_minutes:
+                raise ValueError(
+                    f"overlap_minutes={self.overlap_minutes} 与窗口内有效支持事件合并时长 {effective_minutes} 不一致。"
+                )
+
         expected_digest = compute_log_probe_digest(
             probe_id=self.probe_id,
             binding_id=self.binding_id,
@@ -507,8 +616,20 @@ class EvidencePrediction(Contract):
             cp = self.coverage_proof
             if self.log_binding_id is not None and cp.binding_id != self.log_binding_id:
                 raise ValueError("coverage_proof.binding_id 与预测的 log_binding_id 不一致。")
-            if _to_utc(cp.window_start, "cp.window_start") > start or _to_utc(cp.window_end, "cp.window_end") < end:
+            cp_start = _to_utc(cp.window_start, "cp.window_start")
+            cp_end = _to_utc(cp.window_end, "cp.window_end")
+            if cp_start > start or cp_end < end:
                 raise ValueError("coverage_proof 时间范围未完整覆盖预测窗口。")
+            if cp_start == start and cp_end == end:
+                if self.expected_outcome != "absent":
+                    if cp.support_events > 0 and cp.refute_events > 0 and self.direction != "conflicted":
+                        raise ValueError("覆盖证明窗口内同时包含支持与反驳事件时，direction 必须为 conflicted。")
+                    if cp.refute_events > 0 and self.direction == "supported":
+                        raise ValueError("覆盖证明窗口内存在反驳事件时不得标记为 supported。")
+                    if cp.support_events > 0 and self.direction == "refuted":
+                        raise ValueError("覆盖证明窗口内存在支持事件时不得标记为 refuted。")
+                elif (cp.support_events > 0 or cp.refute_events > 0) and self.direction == "supported":
+                    raise ValueError("expected_outcome='absent' 且覆盖证明窗口内存在命中事件时不得标记为 supported。")
 
         has_sup = bool(self.support_refs)
         has_ref = bool(self.refute_refs)
@@ -597,6 +718,8 @@ class HypothesisInstance(Contract):
         for pred in self.predictions:
             if pred.hypothesis_id != self.hypothesis_id:
                 raise ValueError(f"预测 {pred.prediction_id} 的 hypothesis_id 与所属假设 {self.hypothesis_id} 不一致。")
+            if pred.subject != self.subject:
+                raise ValueError(f"预测 {pred.prediction_id} 的 subject 与所属假设 {self.hypothesis_id} 不一致。")
             if pred.prediction_id in seen_preds:
                 raise ValueError(f"假设 {self.hypothesis_id} 存在重复预测 ID {pred.prediction_id}。")
             seen_preds.add(pred.prediction_id)
@@ -813,6 +936,7 @@ class ModelingAmendmentProposal(Contract):
         _require_non_blank(self.estimated_impact_summary, "estimated_impact_summary")
         if not self.proposed_patch:
             raise ValueError("proposed_patch 不得为空。")
+        _validate_json_value(self.proposed_patch, "proposed_patch")
         if self.status == "submitted_to_study" and not self.linked_study_id:
             raise ValueError("submitted_to_study 状态必须绑定 linked_study_id。")
         if self.status == "approved_published":
@@ -826,16 +950,39 @@ class KnowledgeDiffChange(Contract):
 
     path: str = Field(min_length=1, max_length=256)
     change_kind: Literal["added", "removed", "modified", "conflict"]
-    base_value: Json | None = None
-    local_value: Json | None = None
-    proposed_value: Json | None = None
+    base_value: Any = None
+    local_value: Any = None
+    proposed_value: Any = None
     conflict_reason: str | None = Field(default=None, max_length=400)
 
     @model_validator(mode="after")
     def validate_change(self) -> Self:
         _require_non_blank(self.path, "path")
-        if self.change_kind == "conflict":
+        _validate_json_value(self.base_value, "base_value")
+        _validate_json_value(self.local_value, "local_value")
+        _validate_json_value(self.proposed_value, "proposed_value")
+
+        local_changed = not _json_equal(self.local_value, self.base_value)
+        proposed_changed = not _json_equal(self.proposed_value, self.base_value)
+        divergent = local_changed and proposed_changed and not _json_equal(self.local_value, self.proposed_value)
+
+        if divergent:
+            if self.change_kind != "conflict":
+                raise ValueError(
+                    f"路径 {self.path} 上 local 与 proposed 相对 base 发生不一致修改，change_kind 必须为 conflict。"
+                )
             _require_non_blank(self.conflict_reason or "", "conflict_reason")
+        elif self.change_kind == "conflict":
+            raise ValueError(f"路径 {self.path} 不存在三方分歧冲突，不得标记为 conflict。")
+        elif self.change_kind == "added":
+            if self.base_value is not None or self.proposed_value is None:
+                raise ValueError("change_kind='added' 要求 base_value 为 None 且 proposed_value 非 None。")
+        elif self.change_kind == "removed":
+            if self.base_value is None or self.proposed_value is not None:
+                raise ValueError("change_kind='removed' 要求 base_value 非 None 且 proposed_value 为 None。")
+        elif self.change_kind == "modified":
+            if self.base_value is None or self.proposed_value is None or not proposed_changed:
+                raise ValueError("change_kind='modified' 要求 base_value 与 proposed_value 均非 None 且存在实质变更。")
         return self
 
 
@@ -857,6 +1004,9 @@ class KnowledgeDiffPreview(Contract):
     @model_validator(mode="after")
     def validate_diff_preview(self) -> Self:
         _require_non_blank(self.diff_digest, "diff_digest")
+        paths = [c.path for c in self.changes]
+        if len(set(paths)) != len(paths):
+            raise ValueError("changes 不得包含重复路径。")
         if len(set(self.invalidated_release_ids)) != len(self.invalidated_release_ids):
             raise ValueError("invalidated_release_ids 不得重复。")
         if len(set(self.invalidated_record_ids)) != len(self.invalidated_record_ids):
@@ -904,6 +1054,7 @@ class MechanismTemplate(Contract):
     @model_validator(mode="after")
     def validate_template(self) -> Self:
         _to_utc(self.approved_at, "approved_at")
+        _validate_json_value(self.evidence_acquisition_spec, "evidence_acquisition_spec")
         if not self.never_default_conclusion:
             raise ValueError("MechanismTemplate 必须保持 never_default_conclusion=True（禁止把历史结论设为默认结论）。")
         if not self.sanitized_no_client_facts:
@@ -1000,7 +1151,7 @@ class _InvestigationPlanBody(Contract):
         if self.parent_plan_revision is not None and self.parent_plan_revision >= self.plan_revision:
             raise ValueError("parent_plan_revision 必须严格小于 plan_revision。")
 
-        # Budget enforcement & lower-bound accounting against actual probes
+        # Budget enforcement & lower-bound accounting against actual probes and executed steps
         if self.consumed.rounds_used > self.budget.max_rounds:
             raise ValueError("rounds_used 超出 budget.max_rounds。")
         if self.consumed.model_calls_used > self.budget.max_model_calls:
@@ -1013,22 +1164,42 @@ class _InvestigationPlanBody(Contract):
             raise ValueError("wall_ms 超出 budget.max_wall_ms。")
         if len(self.hypotheses) > self.budget.max_hypotheses:
             raise ValueError("假设数量超出 budget.max_hypotheses。")
-        if self.consumed.queries_used < len(self.probes):
-            raise ValueError("queries_used 不得小于已封存日志探测数量。")
+
+        executed_llm_steps = sum(1 for s in self.steps if s.executed and s.action_kind == "llm_propose")
+        if self.consumed.model_calls_used < executed_llm_steps:
+            raise ValueError("model_calls_used 不得小于已执行的 llm_propose 步骤数。")
+        executed_query_steps = sum(
+            1
+            for s in self.steps
+            if s.executed
+            and s.action_kind in ("log_probe", "metric_observation", "assurance_check", "control_reconcile")
+        )
+        if self.consumed.queries_used < max(len(self.probes), executed_query_steps):
+            raise ValueError("queries_used 不得小于已封存日志探测数或已执行查询步骤数。")
         total_scanned = sum(p.coverage_proof.scanned_rows for p in self.probes)
         if self.consumed.rows_read < total_scanned:
             raise ValueError("rows_read 不得小于已封存日志探测扫描总行数。")
 
-        # Index hypotheses, predictions, and probes
+        # Index hypotheses & predictions; enforce subject, release, and window scope
         hyp_map: dict[str, HypothesisInstance] = {}
         pred_map: dict[str, EvidencePrediction] = {}
         for h in self.hypotheses:
             if h.hypothesis_id in hyp_map:
                 raise ValueError(f"重复假设 ID {h.hypothesis_id}。")
+            if h.subject != self.subject:
+                raise ValueError(f"假设 {h.hypothesis_id} 的 subject ({h.subject}) 与调查目标 ({self.subject}) 不一致。")
+            if h.metric_release_id != self.release_id:
+                raise ValueError(
+                    f"假设 {h.hypothesis_id} 的 metric_release_id ({h.metric_release_id}) 与调查发布 ({self.release_id}) 不一致。"
+                )
             hyp_map[h.hypothesis_id] = h
             for p in h.predictions:
                 if p.prediction_id in pred_map:
                     raise ValueError(f"全局重复预测 ID {p.prediction_id}。")
+                p_start = _to_utc(p.window_start, "p.window_start")
+                p_end = _to_utc(p.window_end, "p.window_end")
+                if p_start < start or p_end > end:
+                    raise ValueError(f"预测 {p.prediction_id} 的时间窗口超出调查获批窗口。")
                 pred_map[p.prediction_id] = p
 
         for h in self.hypotheses:
@@ -1048,15 +1219,37 @@ class _InvestigationPlanBody(Contract):
                 raise ValueError(f"重复探测 ID {probe.probe_id}。")
             if probe.coverage_proof.proof_id in proof_map:
                 raise ValueError(f"重复覆盖证明 ID {probe.coverage_proof.proof_id}。")
+            if probe.subject != self.subject:
+                raise ValueError(f"探测 {probe.probe_id} 的 subject ({probe.subject}) 与调查目标 ({self.subject}) 不一致。")
             if _to_utc(probe.coverage_proof.known_at, "probe.known_at") > known:
                 raise ValueError(f"探测 {probe.probe_id} 的 known_at 晚于调查截止时点。")
             probe_map[probe.probe_id] = probe
             proof_map[probe.coverage_proof.proof_id] = probe.coverage_proof
             proof_to_probe[probe.coverage_proof.proof_id] = probe
 
-        # Verify prediction evidence references & coverage proofs match sealed probes
+        def _validate_evidence_ref_against_probes(ref: EvidenceRef, context_label: str) -> LogProbeResult | None:
+            if _to_utc(ref.captured_at, f"{context_label}.captured_at") > known:
+                raise ValueError(f"{context_label} 的证据引用 {ref.ref_id} captured_at 晚于调查截止时点。")
+            if ref.kind == "log_probe":
+                probe = probe_map.get(ref.record_id)
+                if probe is None:
+                    raise ValueError(f"{context_label} 的日志证据引用 {ref.ref_id} 指向不存在的探测 {ref.record_id}。")
+                if (
+                    ref.source_origin_id != probe.coverage_proof.source_origin_id
+                    or ref.independent_of_fact_sources != probe.coverage_proof.independent_of_fact_sources
+                    or ref.evidence_digest != probe.receipt_digest
+                ):
+                    raise ValueError(f"{context_label} 的日志证据引用 {ref.ref_id} 与探测回执 {probe.probe_id} 不一致。")
+                return probe
+            return None
+
+        # Verify prediction evidence references, in-window role matching, full absence coverage, and conflicts
         for h in self.hypotheses:
             for p in h.predictions:
+                p_start = _to_utc(p.window_start, "p.window_start")
+                p_end = _to_utc(p.window_end, "p.window_end")
+                linked_probes: dict[str, LogProbeResult] = {}
+
                 if p.coverage_proof is not None:
                     recorded = proof_map.get(p.coverage_proof.proof_id)
                     if recorded is None or recorded.wire() != p.coverage_proof.wire():
@@ -1064,64 +1257,115 @@ class _InvestigationPlanBody(Contract):
                     probe_for_proof = proof_to_probe[p.coverage_proof.proof_id]
                     if probe_for_proof.subject != p.subject:
                         raise ValueError(f"预测 {p.prediction_id} 的 subject 与覆盖证明所属探测对象不一致。")
+                    linked_probes[probe_for_proof.probe_id] = probe_for_proof
+
                 for bucket_name, refs in (("support", p.support_refs), ("refute", p.refute_refs)):
                     for ref in refs:
-                        if _to_utc(ref.captured_at, "ref.captured_at") > known:
-                            raise ValueError(f"证据引用 {ref.ref_id} 的 captured_at 晚于调查截止时点。")
-                        if ref.kind == "log_probe":
-                            probe = probe_map.get(ref.record_id)
-                            if probe is None:
-                                raise ValueError(f"日志证据引用 {ref.ref_id} 指向不存在的探测 {ref.record_id}。")
-                            if probe.subject != p.subject:
-                                raise ValueError(f"日志证据引用 {ref.ref_id} 的探测对象与预测 subject 不一致。")
-                            if p.log_binding_id is not None and probe.binding_id != p.log_binding_id:
-                                raise ValueError(f"日志证据引用 {ref.ref_id} 的 binding_id 与预测不一致。")
-                            if (
-                                ref.source_origin_id != probe.coverage_proof.source_origin_id
-                                or ref.independent_of_fact_sources != probe.coverage_proof.independent_of_fact_sources
-                                or ref.evidence_digest != probe.receipt_digest
-                            ):
-                                raise ValueError(f"日志证据引用 {ref.ref_id} 与探测回执 {probe.probe_id} 不一致。")
-                            if bucket_name == "support":
-                                valid_sup = (
-                                    probe.support_count > 0
-                                    if p.expected_outcome != "absent"
-                                    else (
-                                        probe.coverage_proof.absent_refutation_allowed
-                                        and probe.coverage_proof.matched_events == 0
-                                    )
-                                )
-                                if not valid_sup:
-                                    raise ValueError(f"日志探测 {probe.probe_id} 不包含支持预测 {p.prediction_id} 的有效事件。")
-                            else:
-                                valid_ref = (
-                                    probe.refute_count > 0
-                                    or (
-                                        p.expected_outcome == "present"
-                                        and probe.coverage_proof.absent_refutation_allowed
-                                        and probe.coverage_proof.support_events == 0
-                                    )
-                                    or (p.expected_outcome == "absent" and probe.support_count > 0)
-                                )
-                                if not valid_ref:
-                                    raise ValueError(f"日志探测 {probe.probe_id} 不包含反驳预测 {p.prediction_id} 的有效证据。")
+                        probe = _validate_evidence_ref_against_probes(ref, f"预测 {p.prediction_id}")
+                        if probe is None:
+                            continue
+                        if probe.subject != p.subject:
+                            raise ValueError(f"日志证据引用 {ref.ref_id} 的探测对象与预测 subject 不一致。")
+                        if p.log_binding_id is not None and probe.binding_id != p.log_binding_id:
+                            raise ValueError(f"日志证据引用 {ref.ref_id} 的 binding_id 与预测不一致。")
+                        linked_probes[probe.probe_id] = probe
 
-        # Steps ordering and cross-references
+                        cp = probe.coverage_proof
+                        cp_covers_pred = (
+                            _to_utc(cp.window_start, "cp.window_start") <= p_start
+                            and _to_utc(cp.window_end, "cp.window_end") >= p_end
+                        )
+                        in_sup = sum(
+                            1 for e in probe.events if e.role == "support" and _event_overlaps(e, p_start, p_end)
+                        )
+                        in_ref = sum(
+                            1 for e in probe.events if e.role == "refute" and _event_overlaps(e, p_start, p_end)
+                        )
+                        in_any = sum(1 for e in probe.events if _event_overlaps(e, p_start, p_end))
+                        if bucket_name == "support":
+                            valid_sup = (
+                                in_sup > 0
+                                if p.expected_outcome != "absent"
+                                else (cp.absent_refutation_allowed and cp_covers_pred and in_any == 0)
+                            )
+                            if not valid_sup:
+                                raise ValueError(
+                                    f"日志探测 {probe.probe_id} 在预测窗口内不包含支持预测 {p.prediction_id} 的有效证据。"
+                                )
+                        else:
+                            valid_ref = (
+                                in_ref > 0
+                                or (
+                                    p.expected_outcome == "present"
+                                    and cp.absent_refutation_allowed
+                                    and cp_covers_pred
+                                    and in_sup == 0
+                                )
+                                or (p.expected_outcome == "absent" and in_sup > 0)
+                            )
+                            if not valid_ref:
+                                raise ValueError(
+                                    f"日志探测 {probe.probe_id} 在预测窗口内不包含反驳预测 {p.prediction_id} 的有效证据。"
+                                )
+
+                # Derive conflict & consistency across ALL in-window roles of EVERY probe linked to prediction p
+                if linked_probes:
+                    any_in_sup = any(
+                        any(e.role == "support" and _event_overlaps(e, p_start, p_end) for e in pr.events)
+                        for pr in linked_probes.values()
+                    )
+                    any_in_ref = any(
+                        any(e.role == "refute" and _event_overlaps(e, p_start, p_end) for e in pr.events)
+                        for pr in linked_probes.values()
+                    )
+                    if p.expected_outcome != "absent":
+                        if any_in_sup and any_in_ref and p.direction != "conflicted":
+                            raise ValueError(
+                                f"预测 {p.prediction_id} 关联探测在预测窗口内同时含支持与反驳事件，direction 必须为 conflicted。"
+                            )
+                        if any_in_ref and p.direction in ("supported", "unobserved"):
+                            raise ValueError(
+                                f"预测 {p.prediction_id} 关联探测在预测窗口内含反驳事件，不得标记为 {p.direction}。"
+                            )
+                        if any_in_sup and p.direction in ("refuted", "unobserved"):
+                            raise ValueError(
+                                f"预测 {p.prediction_id} 关联探测在预测窗口内含支持事件，不得标记为 {p.direction}。"
+                            )
+                    else:
+                        if (any_in_sup or any_in_ref) and p.direction in ("supported", "unobserved"):
+                            raise ValueError(
+                                f"预测 {p.prediction_id} 预期 absent 但关联探测窗口内存在命中事件，不得标记为 {p.direction}。"
+                            )
+
+        # Steps ordering, monotonic rounds, probe timing, and cross-references
+        probe_round: dict[str, int] = {}
+        last_executed_round = 0
         for idx, step in enumerate(self.steps):
             if step.step_index != idx:
                 raise ValueError(f"调查步骤序号必须连续递增（期望 {idx}，实际 {step.step_index}）。")
-            if step.executed and step.round_number > self.consumed.rounds_used:
-                raise ValueError(f"已执行步骤 {idx} 的 round_number 超出 consumed.rounds_used。")
+            if step.executed:
+                if step.round_number > self.consumed.rounds_used:
+                    raise ValueError(f"已执行步骤 {idx} 的 round_number 超出 consumed.rounds_used。")
+                if step.round_number < last_executed_round:
+                    raise ValueError(f"已执行步骤 {idx} 的 round_number ({step.round_number}) 早于前序已执行轮次 ({last_executed_round})。")
+                last_executed_round = step.round_number
             for hid in step.target_hypothesis_ids:
                 if hid not in hyp_map:
                     raise ValueError(f"步骤 {idx} 引用了不存在的假设 {hid}。")
             for pid in step.discriminating_prediction_ids:
                 if pid not in pred_map:
                     raise ValueError(f"步骤 {idx} 引用了不存在的预测 {pid}。")
-            if step.probe_result_id is not None and step.probe_result_id not in probe_map:
-                raise ValueError(f"步骤 {idx} 引用了不存在的探测 {step.probe_result_id}。")
+            if step.probe_result_id is not None:
+                if step.probe_result_id not in probe_map:
+                    raise ValueError(f"步骤 {idx} 引用了不存在的探测 {step.probe_result_id}。")
+                if step.probe_result_id not in probe_round or step.round_number < probe_round[step.probe_result_id]:
+                    probe_round[step.probe_result_id] = step.round_number
 
-        # Redirects cross-verification
+        for probe_id in probe_map:
+            if probe_id not in probe_round:
+                raise ValueError(f"探测 {probe_id} 必须由至少一条已执行的调查步骤产出。")
+
+        # Redirects cross-verification including step-to-probe timing
         seen_redirects: set[str] = set()
         for red in self.redirects:
             if red.redirect_id in seen_redirects:
@@ -1140,11 +1384,20 @@ class _InvestigationPlanBody(Contract):
             for tref in red.trigger_evidence_refs:
                 if pred_ref_wires.get(tref.ref_id) != tref.wire():
                     raise ValueError(f"改向 {red.redirect_id} 引用的触发证据 {tref.ref_id} 不属于对应预测。")
+                if tref.kind == "log_probe" and probe_round[tref.record_id] > red.at_round:
+                    raise ValueError(
+                        f"改向 {red.redirect_id} 发生于第 {red.at_round} 轮，早于触发探测 {tref.record_id} 的执行轮次 {probe_round[tref.record_id]}。"
+                    )
             if red.trigger_coverage_proof_id is not None:
                 if pred.coverage_proof is None or pred.coverage_proof.proof_id != red.trigger_coverage_proof_id:
                     raise ValueError(f"改向 {red.redirect_id} 的覆盖证明与触发预测不一致。")
                 if not pred.coverage_proof.absent_refutation_allowed:
                     raise ValueError(f"改向 {red.redirect_id} 引用的覆盖证明未通过闭环反证四条件。")
+                trig_probe = proof_to_probe[red.trigger_coverage_proof_id]
+                if probe_round[trig_probe.probe_id] > red.at_round:
+                    raise ValueError(
+                        f"改向 {red.redirect_id} 发生于第 {red.at_round} 轮，早于触发探测 {trig_probe.probe_id} 的执行轮次 {probe_round[trig_probe.probe_id]}。"
+                    )
 
         # Material updates
         seen_updates: set[str] = set()
@@ -1157,32 +1410,68 @@ class _InvestigationPlanBody(Contract):
             if mu.new_known_at is not None and _to_utc(mu.new_known_at, "mu.new_known_at") > known:
                 raise ValueError(f"材料更新 {mu.update_id} 的 new_known_at 晚于调查截止时点。")
 
-        # Claim pauses & modeling amendment proposals
-        pause_ids: set[str] = set()
+        # Claim pauses & modeling amendment proposals (validated refs + mandatory per supported defect)
+        pause_map: dict[str, ClaimPauseNotice] = {}
+        defect_to_pauses: dict[str, set[str]] = {}
         for pause in self.claim_pauses:
-            if pause.pause_id in pause_ids:
+            if pause.pause_id in pause_map:
                 raise ValueError(f"重复声明暂停通知 {pause.pause_id}。")
-            pause_ids.add(pause.pause_id)
             if pause.investigation_id != self.investigation_id or pause.release_id != self.release_id:
                 raise ValueError(f"声明暂停通知 {pause.pause_id} 的调查或发布坐标不匹配。")
             dh = hyp_map.get(pause.defect_hypothesis_id)
             if dh is None or not dh.is_definition_defect or dh.status != "supported":
                 raise ValueError(f"声明暂停通知 {pause.pause_id} 必须指向已获支持的 is_definition_defect 假设。")
+            dh_ref_wires = {r.ref_id: r.wire() for p in dh.predictions for r in p.support_refs + p.refute_refs}
+            for cref in pause.counterexample_refs:
+                _validate_evidence_ref_against_probes(cref, f"声明暂停 {pause.pause_id}")
+                if dh_ref_wires.get(cref.ref_id) != cref.wire():
+                    raise ValueError(
+                        f"声明暂停 {pause.pause_id} 的反例引用 {cref.ref_id} 未出现在缺陷假设 {dh.hypothesis_id} 的已核验预测证据中。"
+                    )
+            pause_map[pause.pause_id] = pause
+            defect_to_pauses.setdefault(dh.hypothesis_id, set()).add(pause.pause_id)
 
         seen_proposals: set[str] = set()
+        linked_pause_ids: set[str] = set()
         for prop in self.amendment_proposals:
             if prop.proposal_id in seen_proposals:
                 raise ValueError(f"重复修订提案 {prop.proposal_id}。")
             seen_proposals.add(prop.proposal_id)
             if prop.investigation_id != self.investigation_id or prop.source_release_id != self.release_id:
                 raise ValueError(f"修订提案 {prop.proposal_id} 的调查或原发布坐标不匹配。")
-            if prop.pause_id not in pause_ids:
+            linked_pause = pause_map.get(prop.pause_id)
+            if linked_pause is None:
                 raise ValueError(f"修订提案 {prop.proposal_id} 必须关联已登记的声明暂停通知 {prop.pause_id}。")
+            dh = hyp_map[linked_pause.defect_hypothesis_id]
+            dh_ref_wires = {r.ref_id: r.wire() for p in dh.predictions for r in p.support_refs + p.refute_refs}
+            for cref in prop.counterexample_refs:
+                _validate_evidence_ref_against_probes(cref, f"修订提案 {prop.proposal_id}")
+                if dh_ref_wires.get(cref.ref_id) != cref.wire():
+                    raise ValueError(
+                        f"修订提案 {prop.proposal_id} 的反例引用 {cref.ref_id} 未出现在缺陷假设 {dh.hypothesis_id} 的已核验预测证据中。"
+                    )
+            linked_pause_ids.add(prop.pause_id)
+
+        supported_defects = [
+            h for h in self.hypotheses if h.status != "withdrawn" and h.is_definition_defect and h.status == "supported"
+        ]
+        for dh in supported_defects:
+            dh_pauses = defect_to_pauses.get(dh.hypothesis_id, set())
+            if not dh_pauses:
+                raise ValueError(f"已获支持的定义缺陷假设 {dh.hypothesis_id} 必须附带对应的 ClaimPauseNotice。")
+            if not (dh_pauses & linked_pause_ids):
+                raise ValueError(
+                    f"已获支持的定义缺陷假设 {dh.hypothesis_id} 必须附带关联其暂停通知的 ModelingAmendmentProposal。"
+                )
 
         # Stopping reason consistency
         if self.stopping_reason is not None:
             _require_non_blank(self.stopping_explanation, "stopping_explanation")
             non_withdrawn = [h for h in self.hypotheses if h.status != "withdrawn"]
+            if supported_defects and self.stopping_reason != "definition_amendment_required":
+                raise ValueError(
+                    "存在已获支持的定义缺陷假设时，结案 stopping_reason 必须为 definition_amendment_required。"
+                )
             if self.stopping_reason == "confirmed":
                 if not any(h.status == "supported" for h in non_withdrawn):
                     raise ValueError("stopping_reason='confirmed' 至少需要一个 supported 假设。")
@@ -1195,8 +1484,10 @@ class _InvestigationPlanBody(Contract):
                 if not any(h.status == "conflicted" for h in non_withdrawn):
                     raise ValueError("stopping_reason='conflict_requires_review' 必须存在 conflicted 假设。")
             elif self.stopping_reason == "definition_amendment_required":
-                if not self.claim_pauses or not self.amendment_proposals:
-                    raise ValueError("stopping_reason='definition_amendment_required' 必须同时附带声明暂停与修订提案。")
+                if not supported_defects or not self.claim_pauses or not self.amendment_proposals:
+                    raise ValueError(
+                        "stopping_reason='definition_amendment_required' 必须存在已获支持的定义缺陷假设、声明暂停及修订提案。"
+                    )
         return self
 
 
