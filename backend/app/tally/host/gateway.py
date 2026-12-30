@@ -12,6 +12,7 @@ from ..contracts import FORMAT, Contract, Json, Member, Refusal, require
 from ..tse.request import Request
 from . import questions, records, reports, service
 from .access import Release, audience, definition, descriptor, validate_actor
+from .cutover import enforce_release_cutover
 
 
 class Execute(Contract):
@@ -64,7 +65,14 @@ async def catalog(s: AsyncSession, p: Principal, *, history: bool = False) -> Js
     return {"format": FORMAT, "releases": result, "builder": p.at_least("builder"), "admin": p.at_least("admin")}
 
 
+async def plan(s: AsyncSession, p: Principal, body: Request) -> Json:
+    await enforce_release_cutover(s, p, body.release_id, surface="gateway_mcp_a2a", purpose="gateway")
+    planned = await service.prepare(s, p, body)
+    return records.public_plan(planned.plan, builder=p.at_least("builder"), definition=planned.release.d)
+
+
 async def execute(s: AsyncSession, p: Principal, body: Execute) -> Json:
+    await enforce_release_cutover(s, p, body.request.release_id, surface="gateway_mcp_a2a", purpose="gateway")
     uid = await service.execute(s, p, body.request, plan_id=body.plan_id, key=body.key, allow_partial=body.allow_partial)
     return await records.present(s, p, uid)
 
@@ -91,8 +99,7 @@ async def invoke(s: AsyncSession, p: Principal, command: str, data: Json) -> Jso
         case questions.Question():
             return await questions.resolve(s, p, body)
         case Request():
-            planned = await service.prepare(s, p, body)
-            return records.public_plan(planned.plan, builder=p.at_least("builder"), definition=planned.release.d)
+            return await plan(s, p, body)
         case Execute():
             return await execute(s, p, body)
         case Lookup() if command == "verify":

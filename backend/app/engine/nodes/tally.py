@@ -21,6 +21,7 @@ async def run_tally(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
             output, receipt = await canvas.run(s, Task.model_validate(ctx.config["task"]), context=context,
                                                state=state, run_id=ctx.run.run_id, node=ctx.run.global_id(ctx.node.id))
     except Refusal as exc:
-        raise NodeError(ctx.node.id, exc.message) from None
+        message = f"[{exc.code}] {exc.message}" if exc.details.get("fallback_blocked") else exc.message
+        raise NodeError(ctx.node.id, message) from None
     ctx.emit(EventType.TALLY_COMMITTED, **receipt)
     return {"nodes": {ctx.node.id: output}}
