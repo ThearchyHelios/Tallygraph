@@ -285,7 +285,6 @@ def _stop(
 
 def _expired_probe(
     plan: InvestigationPlanV4, meter: _Meter, calls: list[Json], target: EvidencePrediction, result: LogProbeResult,
-    amendment_calls: list[Json],
 ) -> InvestigationPlanV4:
     """Keep the verified read and its cost, without adopting a decision completed after the deadline."""
     used = plan.consumed
@@ -298,9 +297,6 @@ def _expired_probe(
         outcome_summary="已取得日志回执，调查时限内未能完成判定。",
     )
     steps.append(InvestigationStep(**fields, step_digest=digest([fields, result.receipt_digest])))
-    if amendment_calls:
-        steps.extend(_llm_steps(plan.model_copy(update={"steps": steps}), amendment_calls, targets,
-                                executed=True, round_number=number))
     consumed = BudgetConsumption(
         rounds_used=number, model_calls_used=meter.initial_calls + len(meter.receipts), queries_used=used.queries_used + 1,
         rows_read=used.rows_read + result.coverage_proof.scanned_rows, wall_ms=meter.budget.max_wall_ms,
@@ -452,9 +448,10 @@ class AutonomousInvestigationAgent:
     ) -> InvestigationPlanV4:
         # A sealed supported defect already carries the planner's selective pause and
         # cited draft. The model may refine only the public rule within that draft.
-        proposals = list(plan.amendment_proposals)
-        steps = list(plan.steps)
-        for i, draft in enumerate(proposals):
+        if plan.stopping_reason is None:
+            plan = _seal(plan, stopping_reason="definition_amendment_required",
+                         stopping_explanation="定义缺陷已获证据支持，相关声明已暂停，修订草案待审核。")
+        for i, draft in enumerate(plan.amendment_proposals):
             if not self.client or not meter.calls_left or not meter.remaining or not plan.consumed.rounds_used:
                 break
             if draft.status != "draft_proposal":
@@ -476,17 +473,22 @@ class AutonomousInvestigationAgent:
 
             start = len(meter.receipts)
             proposal = await self.client.request(prompt, meter=meter, bindings=bindings, validate=validate)
-            if proposal is not None:
+            steps = plan.steps + _llm_steps(plan, meter.receipts[start:], [pause.defect_hypothesis_id],
+                                           executed=True, round_number=plan.consumed.rounds_used)
+            consumed = plan.consumed.model_copy(update={
+                "wall_ms": meter.wall_ms, "model_calls_used": meter.initial_calls + len(meter.receipts),
+            })
+            if proposal is not None and meter.remaining:
+                proposals = list(plan.amendment_proposals)
                 proposals[i] = proposal
-            steps.extend(_llm_steps(plan.model_copy(update={"steps": steps}), meter.receipts[start:],
-                                    [pause.defect_hypothesis_id], executed=True,
-                                    round_number=plan.consumed.rounds_used))
-        consumed = plan.consumed.model_copy(update={
-            "wall_ms": meter.wall_ms, "model_calls_used": meter.initial_calls + len(meter.receipts),
-        })
-        return _seal(plan, steps=steps, consumed=consumed, amendment_proposals=proposals,
-                     stopping_reason="definition_amendment_required",
-                     stopping_explanation="定义缺陷已获证据支持，相关声明已暂停，修订草案待审核。")
+                refined = _seal(plan, steps=steps, consumed=consumed, amendment_proposals=proposals)
+                refined = _charge_final_seal(refined, meter)
+                if meter.remaining:
+                    plan = refined
+                    continue
+            # Charge failed or late attempts against the last in-budget draft.
+            plan = _seal(plan, steps=steps, consumed=consumed.model_copy(update={"wall_ms": meter.wall_ms}))
+        return plan
 
     async def run_autonomous_loop(
         self, initial_plan: InvestigationPlanV4, *, bindings: dict[Key, LogSourceBinding],
@@ -548,12 +550,14 @@ class AutonomousInvestigationAgent:
                             "investigation_invalid", "缺少闭环覆盖，不得因空结果证伪或改向。")
                     advanced = _seal(advanced, stopping_reason="evidence_unavailable",
                                      stopping_explanation="覆盖条件未闭合，未见事件不能证伪或确认预测。")
-                if advanced.stopping_reason == "definition_amendment_required":
-                    advanced = await self._amend(advanced, bindings, meter)
                 if advanced.stopping_reason is not None:
                     advanced = _charge_final_seal(advanced, meter)
                 meter.check_deadline()
             except _DeadlineElapsed:
-                return _expired_probe(plan, meter, calls, target, result, meter.receipts[first_call:])
+                return _expired_probe(plan, meter, calls, target, result)
+            # The supported defect, selective pause and cited draft are now sealed.
+            # Optional refinement cannot roll the investigation back to the previous round.
+            if advanced.stopping_reason == "definition_amendment_required":
+                return await self._amend(advanced, bindings, meter)
             plan = advanced
         return plan

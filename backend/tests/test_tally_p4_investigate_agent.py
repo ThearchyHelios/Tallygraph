@@ -434,6 +434,44 @@ async def test_supported_defect_pauses_only_dependents_and_requests_cited_draft(
     assert result.steps[-1].action_kind == "llm_propose" and result.steps[-1].round_number == 1
 
 
+@pytest.mark.parametrize("repair", [False, True], ids=["refinement", "repair"])
+async def test_amendment_timeout_preserves_in_budget_defect_and_cited_draft(repair):
+    async def slow(request):
+        await asyncio.sleep(2)
+        pytest.fail("The optional amendment call exceeded the investigation deadline")
+
+    invalid = {"counterexample_ref_id": "unknown",
+               "proposed_patch": {"defect_kind": "role_mapping", "replacement_rule": "Invalid citation."}}
+    replies = [invalid, slow] if repair else [slow]
+    agent, requests = gateway(proposals(defect=True), SELECT_A, *replies)
+    budget = InvestigationBudget(max_wall_ms=1000, max_model_calls=3 + int(repair))
+    hypotheses = await seed(agent, budget)
+    connector = Connector(first=("support",))
+    result = await run(agent, initial(budget, hypotheses), connector)
+
+    assert result.stopping_reason == "definition_amendment_required"
+    defect = result.hypotheses[0]
+    assert defect.is_definition_defect and defect.status == "supported"
+    pause, = result.claim_pauses
+    draft, = result.amendment_proposals
+    assert pause.defect_hypothesis_id == defect.hypothesis_id and pause.status == "paused"
+    assert pause.affected_claim_ids == ["dependent"] and pause.preserved_record_ids == ["unaffected"]
+    assert draft.pause_id == pause.pause_id and draft.status == "draft_proposal"
+    assert draft.counterexample_refs == pause.counterexample_refs == defect.predictions[0].support_refs
+    assert draft.proposed_patch == {"review_role": "signal"}
+    assert result.consumed == BudgetConsumption(
+        rounds_used=1, model_calls_used=budget.max_model_calls, queries_used=1, rows_read=3, wall_ms=1000,
+    )
+    receipts = agent.agent_trace["model_call_receipts"]
+    assert len(requests) == len(receipts) == budget.max_model_calls
+    assert receipts[-1]["repair"] is repair and receipts[-1]["status"] == "timeout"
+    assert [s.action_kind for s in result.steps] == ["llm_propose", "llm_propose", "log_probe"] + [
+        "llm_propose" for _ in replies
+    ]
+    assert all(s.executed and s.round_number == 1 for s in result.steps)
+    assert InvestigationPlanV4.model_validate(result.wire()) == result
+
+
 @pytest.mark.parametrize("limit", [
     {"max_rounds": 1}, {"max_model_calls": 1}, {"max_queries": 1}, {"max_rows": 3},
 ])
