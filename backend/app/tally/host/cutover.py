@@ -183,9 +183,11 @@ def _audit(s: AsyncSession, actor_id: str, receipt: CutoverRegistryEntry | Cutov
         code = receipt.refusal.code if receipt.refusal else None
         metadata = dict(decision_digest=receipt.decision_digest, revision=receipt.registry_revision,
                         writer_authority=receipt.resolved_authority)
+    # Seal at the index precision so MySQL DATETIME(0) cannot round into the next second.
     event = seal_audit_event(event_id="evt_" + new_id(), tenant_id=receipt.tenant_id, space_id=receipt.space_id,
                              actor_id=actor_id, surface=surface, category="cutover", action=action, outcome=outcome,
-                             refusal_code=code, metadata=dict(metadata, purpose=receipt.purpose), recorded_at=utcnow())
+                             refusal_code=code, metadata=dict(metadata, purpose=receipt.purpose),
+                             recorded_at=utcnow().replace(microsecond=0))
     s.add(TallyAuditEvent(event_id=event.event_id, tenant_id=event.tenant_id, space_id=event.space_id,
                           actor_id=event.actor_id, surface=event.surface, category=event.category, action=event.action,
                           outcome=event.outcome, recorded_at=event.recorded_at, event_digest=event.event_digest,

@@ -400,6 +400,7 @@ async def run_autonomous_attribution(
     from agentlab_harness.attribution.diagnostics import (
         evaluate_daily_seasonality,
         extract_scope_filters_for_metric,
+        find_unmapped_explicit_filters,
         format_period_with_weekday,
         inspect_series_data_quality,
         period_weekday_label,
@@ -415,6 +416,8 @@ async def run_autonomous_attribution(
         infer_aggregation_type,
     )
     from app.db.base import SessionLocal
+    from app.tally.contracts import Refusal
+    from app.tally.host.cutover import enforce_object_cutover_any_scope
 
     allow_proposed = ctx.mode == "explore"
     attr_cfg = ctx.config.attribution
@@ -441,6 +444,27 @@ async def run_autonomous_attribution(
     root_ds = ont.sources_by_id.get(root_metric.source_id)
     if root_ds is None:
         raise ValueError(f"指标 `{root_metric.key}` 关联的数据源未启用或不存在")
+
+    unmapped = find_unmapped_explicit_filters(root_metric, filters)
+    async with SessionLocal() as db:
+        try:
+            await enforce_object_cutover_any_scope(
+                db, surface="harness_diagnostics", object_id=root_metric.key,
+                purpose="attribution", unmapped_filters=unmapped or None,
+            )
+        except Refusal as exc:
+            if exc.code != "unmapped_filter_dropped":
+                raise
+            # Preserve the diagnostics ValueError only for an entirely unregistered legacy metric.
+            from sqlalchemy import select
+            from app.db.models_tally_v5 import TallyCutoverRoute
+
+            registered = await db.scalar(select(TallyCutoverRoute.id).where(
+                TallyCutoverRoute.object_id == root_metric.key, TallyCutoverRoute.purpose == "attribution",
+            ).limit(1))
+            if registered is not None:
+                raise
+            raise ValueError(f"unmapped_filter_dropped 未映射的显式筛选键 {unmapped!r}") from exc
 
     tool_map = await _build_analysis_callers(ctx)
     evidence_refs: list[str] = []
