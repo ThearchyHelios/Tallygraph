@@ -403,12 +403,15 @@ test('KnowledgeDiff, InvestigationResult, Report and Probe strip restricted path
   const diffHtml = renderToStaticMarkup(<KnowledgeDiff preview={{
     has_conflicts: true,
     changes: [
-      { path: 'rules.private_binding', change_kind: 'modified', base_value: 'QA_OLD', local_value: 'QA_LOCAL', proposed_value: 'QA_NEW' },
+      { path: 'rules.private_binding', change_kind: 'conflict', conflict_reason: '与 rules.private_binding 冲突',
+        base_value: 'QA_OLD', local_value: 'QA_LOCAL', proposed_value: 'QA_NEW' },
       { path: 'rules.scope', change_kind: 'modified', base_value: { ok: 1, source_pins: { s: 'LEAK_PIN' }, payload: 'LEAK_PAYLOAD', full_partitions: ['LEAK_PART'], events: [{ id: 'e1', coordinate: 'LEAK_COORD' }] }, local_value: null, proposed_value: { ok: 2 } },
     ],
-    local_exceptions_preserved: [], invalidated_record_ids: [], preserved_record_ids: [],
+    local_exceptions_preserved: ['rules.private_binding', 'rules.scope'],
+    invalidated_record_ids: [], preserved_record_ids: [],
   }} />)
-  expect(diffHtml).toContain('[受限字段]')
+  expect(diffHtml).toContain('rules.[受限字段]')
+  expect(diffHtml).toContain('保留本地例外　rules.[受限字段]、rules.scope')
   expect(diffHtml).toContain('受限字段（已脱敏）')
   expect(diffHtml).not.toMatch(/private_binding|QA_OLD|QA_LOCAL|QA_NEW|LEAK_PIN|LEAK_PAYLOAD|LEAK_PART|LEAK_COORD/)
 

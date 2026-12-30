@@ -97,13 +97,13 @@ export function KnowledgeDiff({ preview, paused = [] }: { preview: TallyKnowledg
           <th scope="row"><div className="tg-line">
             <StatusPill tone={changeTones[c.change_kind]}>{changes[c.change_kind]}</StatusPill>
             {restricted ? maskRestrictedPath(c.path) : c.path}</div>
-            {c.conflict_reason && <small className="tg-warn">{c.conflict_reason}</small>}</th>
+            {c.conflict_reason && <small className="tg-warn">{c.conflict_reason.replace(/\bprivate_[A-Za-z0-9_]+\b/gi, '[受限字段]')}</small>}</th>
           {[c.base_value, c.local_value, c.proposed_value].map((v, i) =>
             <td key={i}>{diffValue(v, restricted)}</td>)}
         </tr>
       })}
     </Table> : <p>当前提案没有修改定义。</p>}
-    <p>保留本地例外　{preview.local_exceptions_preserved.join('、') || '无'}</p>
+    <p>保留本地例外　{preview.local_exceptions_preserved.map(path => hasRestrictedPath(path) ? maskRestrictedPath(path) : path).join('、') || '无'}</p>
     {held.length > 0 && <RecordSet label="仍暂停的原件" ids={held} tone="caution" />}
     <div className="tg-v4-split">
       <RecordSet label="失效原件" ids={preview.invalidated_record_ids} tone="danger" />
