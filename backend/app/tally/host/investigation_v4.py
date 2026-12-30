@@ -478,7 +478,7 @@ async def _start(s, p, q, planner, connector, uid, private):
         require(q.budget.max_model_calls > 0 and q.rounds >= q.budget.max_rounds,
                 "invalid_budget", "自主模式按完整调查预算执行，须授权模型调用。")
         # The authorized menu is for tool selection only, never public hypothesis prose.
-        labels = list(menu)
+        labels = [token.value if isinstance(token, access.LogStatusLiteral) else token for token in menu]
         if q.anomaly:
             labels.extend([q.anomaly.metric_name, *q.anomaly.public_labels])
         access.check_investigation_labels(private, labels)

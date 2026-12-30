@@ -174,7 +174,10 @@ class DualModelInvestigationClient:
                     if args is None or self._sensitive(json.dumps(args, ensure_ascii=False)):
                         raise ValueError("Unsafe arguments")
                     prompts.check_public(args, bindings)
-                    return validate(args)
+                    validated = validate(args)
+                    if not meter.remaining:
+                        return None
+                    return validated
             except (TypeError, ValueError, RecursionError):
                 receipt["status"] = "schema_validation"
                 repair_hint = None
@@ -436,9 +439,10 @@ class AutonomousInvestigationAgent:
                     prompt, meter=meter, bindings=bindings,
                     validate=lambda args: _hypotheses(args, summary, release_id, bindings),
                 )
-                if items:
+                if items and meter.remaining:
                     self._proposal_status = "accepted"
                 elif not meter.remaining or not meter.calls_left:
+                    items = None
                     self._proposal_status = "budget_exhausted"
                 elif not meter.receipts:
                     self._proposal_status = "unsafe_context"

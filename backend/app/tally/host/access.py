@@ -58,15 +58,29 @@ _PRIVATE_TEXT = re.compile(
 )
 
 
+@dataclass(frozen=True)
+class LogStatusLiteral:
+    """Keep status values distinct from physical names when merging investigation vocabularies."""
+    value: str
+
+
 def check_labels(identifiers, labels):
     """Check every public label against the whole bound catalog, including other tables."""
     def canonical(value):
         return unicodedata.normalize("NFKC", value).strip().casefold()
 
-    private = {canonical(name) for name in identifiers if name}
-    private.update(name.rsplit(".", 1)[-1] for name in tuple(private) if "." in name)
+    private, statuses = set(), set()
+    for name in identifiers:
+        if isinstance(name, LogStatusLiteral):
+            if value := canonical(name.value):
+                statuses.add(value)
+        elif name and (value := canonical(name)):
+            private.add(value)
+            if "." in value and (suffix := value.rsplit(".", 1)[-1]):
+                private.add(suffix)
     # A quoted, qualified or non-ASCII identifier can span more than one token.
     compound = {name for name in private if not re.fullmatch(r"[a-z0-9_$]+", name)}
+    compound_statuses = {value for value in statuses if not re.fullmatch(r"[a-z0-9_$]+", value)}
     for label in labels:
         if label:
             text = canonical(label)
@@ -74,6 +88,10 @@ def check_labels(identifiers, labels):
             tokens = re.findall(r"[a-z0-9_$]+", text)
             require(text not in private and private.isdisjoint(tokens) and not any(name in text for name in compound),
                     "private_label", "业务名称、单位或展示标签不能包含物理字段名或表名。")
+            require(statuses.isdisjoint(tokens) and not any(
+                value in text and re.search(rf"(?<![a-z0-9_$]){re.escape(value)}(?![a-z0-9_$])", text)
+                for value in compound_statuses
+            ), "private_label", "调查说明或模板中不能包含日志状态值。")
 
 
 async def catalog_identifiers(s, tables, *, whole_sources=False):
@@ -730,10 +748,12 @@ async def investigation_catalog(s, p, rel, *, historical=True):
 
 def investigation_menu_tokens(bindings):
     """Selectors for consented model calls must not become reader-facing prose."""
-    return {value for binding in bindings for value in (
-        binding["binding_id"], *binding["support_statuses"], *binding["refute_statuses"],
-        *binding["window_statuses"], *binding["response_statuses"],
-    )}
+    tokens = set()
+    for binding in bindings:
+        tokens.add(binding["binding_id"])
+        for field in ("support_statuses", "refute_statuses", "window_statuses", "response_statuses"):
+            tokens.update(LogStatusLiteral(value) for value in binding[field])
+    return tokens
 
 
 def investigation_identifiers(plan, material):
@@ -747,8 +767,8 @@ def investigation_identifiers(plan, material):
         names.update((proof["statement_digest"], proof["source_id"], proof["source_origin_id"]))
     for events in material["events"].values():
         for event in events:
-            names.update((event["event_id"], event["status"], event["source_id"], event["source_origin_id"],
-                          event["coordinate"][0], event["stream_digest"]))
+            names.update((event["event_id"], LogStatusLiteral(event["status"]), event["source_id"],
+                          event["source_origin_id"], event["coordinate"][0], event["stream_digest"]))
     return names
 
 
@@ -759,7 +779,7 @@ def check_investigation_labels(identifiers, labels):
     def compact(value):
         return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", value).casefold())
 
-    names = {compact(part) for name in identifiers if name for part in name.split(".")}
+    names = {compact(part) for name in identifiers if isinstance(name, str) for part in name.split(".")}
     names = {name for name in names if len(name) >= 4}
     for label in labels:
         if label:

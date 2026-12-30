@@ -8,6 +8,7 @@ from copy import deepcopy
 from datetime import timedelta
 from unittest.mock import patch
 
+import pytest
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -41,6 +42,15 @@ def approved_graph(*args, **kwargs):
 
 
 compile_graph = learn_completeness.graph_for
+
+
+def test_empty_identifier_suffix_does_not_disable_catalog_screening():
+    names = {"   ", "\u3000", "audit.", "schema.RawEventLog", "EventCodeKey"}
+    access.check_investigation_labels(names, ["Scope narrowed"])
+    for label in ("RawEventLog", "RawEventLogCount", "perEventCodeKey"):
+        with pytest.raises(Refusal) as denied:
+            access.check_investigation_labels(names, [label])
+        assert denied.value.code == "private_label"
 
 
 class InvestigationHost(phase2.PhaseTwoFixture):
@@ -466,6 +476,45 @@ class InvestigationHost(phase2.PhaseTwoFixture):
         for params in ({}, dict(metric_kind="amount", active_preconditions=template["preconditions"])):
             items = (await reader.get(path, params=params)).raise_for_status().json()["templates"]
             assert [item["template_id"] for item in items] == ["independent"]
+
+    async def test_dotted_status_keeps_unrelated_templates_and_investigation_readable(self):
+        from app.main import tally_refusal
+
+        path = "v2/mechanisms"
+        template = dict(applicable_metric_kinds=["amount"], preconditions=["同一对象"],
+                        discriminating_predictions=["对应事件"], failure_conditions=["条件不满足"])
+        await self.post(path, **template, template_id="prior", name="Scope narrowed")
+        source = await self.s.get(DataSource, self.source_id)
+        with closing(sqlite3.connect(source.database)) as db, db:
+            db.execute(f"INSERT INTO {TABLE} VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       ("observed-event", "unit-1", "OPEN", START, END, END, "other"))
+        request = self.request_v4()
+        request["bindings"]["log_B"].update(refute_statuses=["Closed."], window_statuses=["OPEN"],
+                                             response_statuses=["workflow.Review"])
+        request["hypotheses"][0]["label"] = "Scope narrowed"
+        result = await self.post(ROOT, **request)
+        uid = result["id"]
+        stored = (await self.s.get(TallyMaterial, uid)).content
+        assert any(e["status"] == "OPEN" for group in stored["events"].values() for e in group)
+        app, client = await self.api_client(self.actor)
+        app.add_exception_handler(Refusal, tally_refusal)
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("business DB opened")):
+            assert (await client.get(f"{ROOT}/{uid}")).raise_for_status().json() == result
+            assert (await client.post(f"{ROOT}/{uid}/verify")).raise_for_status().json()["verified"]
+            await self.post(path, **template, template_id="fresh", name="Review reopened")
+            for params in ({}, dict(metric_kind="amount", active_preconditions=template["preconditions"])):
+                items = (await client.get(path, params=params)).raise_for_status().json()["templates"]
+                assert {item["name"] for item in items} == {"Scope narrowed", "Review reopened"}
+            for i, name in enumerate(("Closed.", "Check closed. now", "workflow.Review", "OPEN", "State ＯＰＥＮ!",
+                                      "hit_B", "hidden-event")):
+                with self.subTest(name=name):
+                    response = await client.post(path, json=dict(template, template_id=f"unsafe{i}", name=name))
+                    assert response.status_code == 422 and response.json()["code"] == "private_label"
+            for name in ("State OPEN", "State Closed."):
+                with self.subTest(label=name):
+                    request["hypotheses"][0]["label"] = name
+                    response = await client.post(ROOT, json=dict(request, key=new_id()))
+                    assert response.status_code == 422 and response.json()["code"] == "private_label"
 
     async def test_expired_template_origin_leaves_independent_matches_usable_after_maintenance(self):
         path = "v2/mechanisms"

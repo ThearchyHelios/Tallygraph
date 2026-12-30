@@ -656,6 +656,40 @@ async def test_qwen_framing_then_schema_repair_stays_inside_budget(limit, valid)
         assert token not in json.dumps([requests, receipts], ensure_ascii=False)
 
 
+@pytest.mark.parametrize("expire_at", ["validation", "admission"])
+async def test_last_seed_repair_cannot_cross_wall_deadline(monkeypatch, expire_at):
+    invalid = proposals()
+    invalid["hypotheses"][0]["predictions"][0]["target_role"] = "营业额"
+    agent, requests = gateway("not JSON", invalid, proposals(), model=QWEN)
+    request = agent.client.request
+
+    async def timed_request(prompt, *, meter, validate, **kwargs):
+        # Advance only this investigation's clock, without sleeping or changing the event loop.
+        late = SimpleNamespace(time=lambda: meter.deadline + 0.001)
+
+        def timed_validate(args):
+            result = validate(args)
+            assert len(requests) == 3
+            if expire_at == "validation":
+                meter.loop = late
+            return result
+
+        result = await request(prompt, meter=meter, validate=timed_validate, **kwargs)
+        if expire_at == "admission":
+            assert result
+            meter.loop = late
+        else:
+            assert result is None
+        return result
+
+    monkeypatch.setattr(agent.client, "request", timed_request)
+    assert await seed(agent, InvestigationBudget(max_model_calls=6, max_wall_ms=1000)) == []
+    assert agent.agent_trace["proposal_status"] == "budget_exhausted"
+    receipts = agent.agent_trace["model_call_receipts"]
+    assert [r["repair"] for r in receipts] == [False, True, True]
+    assert [r["http_status"] for r in receipts] == [200, 200, 200]
+
+
 @pytest.mark.parametrize("issue", [
     "unknown_binding", "private_column", "private_table", "key", "invented_evidence",
     "same_predictions", "self_reference", "missing_competitor", "duplicate_id", "repeated_binding",
