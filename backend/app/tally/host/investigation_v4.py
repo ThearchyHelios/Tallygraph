@@ -482,7 +482,8 @@ async def _start(s, p, q, planner, connector, uid, private, sealed):
         access.check_investigation_labels(private, labels)
         runner = AutonomousInvestigationAgent(DualModelInvestigationClient.from_provider(provider))
         if q.anomaly:
-            access.check_investigation_labels(private | sealed, [q.anomaly.metric_name, *q.anomaly.public_labels])
+            access.check_investigation_labels(
+                private | sealed, [q.anomaly.subject, q.anomaly.metric_name, *q.anomaly.public_labels])
             require(q.anomaly.subject == q.subject and q.anomaly.window_start == q.window_start
                     and q.anomaly.window_end == q.window_end, "wrong_scope", "异常摘要不属于本次调查。")
             hypotheses = await runner.propose_initial_hypotheses(
@@ -515,13 +516,10 @@ async def _dispatch(s, p, rel, q, intent, uid, parent, bindings, scope, claim_op
     private.update(await _private_names(s, bindings, vector))
     if previous:
         private.update(access.investigation_identifiers(parent.body["investigation"], stored))
-    access.check_investigation_labels(private, [previous.subject if previous else q.subject])
     # Keep the lookup with the catalog reads so a refused seed opens no new transaction in dispatch.
-    sealed = set()
-    if previous is None or update:
-        sealed = await records.sealed_source_vocabulary(s, {b.source_id for b in bindings.values()})
-    if update:
-        access.check_investigation_labels(private | sealed, [update.summary])
+    sealed = await records.sealed_source_vocabulary(s, {b.source_id for b in bindings.values()})
+    access.check_investigation_labels(private | sealed, [previous.subject if previous else q.subject,
+                                                        update.summary if update else None])
     timeout = max(1, math.ceil((budget.max_wall_ms - used.wall_ms) / 1000))
     # The connector inspects a single extra row to prove truncation. Its charge
     # stays in the physical ledger, outside the admitted evidence row count.

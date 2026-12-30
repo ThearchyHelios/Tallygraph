@@ -93,14 +93,17 @@ async def _investigation_vocabulary(s: AsyncSession, source_ids: set[str] | None
             if (record.body.get("edition") != INVESTIGATION_EDITION_V4
                     and not (action and action.kind == "investigation_v4")):
                 continue
+            # Either side can establish relevance if the other side of the seal was altered.
+            if source_ids is not None and source_ids.isdisjoint(record.body.get("vector") or ()):
+                bindings = (stored.content or {}).get("bindings") or {}
+                if not any(isinstance(b, dict) and b.get("source_id") in source_ids for b in bindings.values()):
+                    continue
             _checked_original(record, action)
             material = _checked_content(record, stored)
             plan = record.body["investigation"]
             if source_ids is None:
                 origins.add(record.id)
                 private.update((record.id, record.release_id, plan["investigation_id"], plan["subject"]))
-            elif not any(b.get("source_id") in source_ids for b in material["bindings"].values()):
-                continue
             private.update(access.investigation_identifiers(plan, material))
     finally:
         await rows.close()
