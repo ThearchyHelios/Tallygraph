@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router-dom'
 import { Modeling } from './Modeling'
 import { LearnRegistration, Review } from './LearnRegistration'
@@ -302,4 +303,32 @@ test('platform KPIs stay scoped to the full response while route and exchange fi
   expect(all('article', exchanges)).toHaveLength(0)
   expect(kpis()).toEqual(['1 / 2', '1', '2', '1 / 2'])
   expect(fetchMock).toHaveBeenCalledTimes(4)
+})
+
+test('version filtering preserves an open control draft and conflict witnesses screen restricted keys', async () => {
+  await modeling()
+  await click('发布版本')
+  const details = node('article details')
+  await act(async () => { details.open = true; details.dispatchEvent(new Event('toggle')) })
+  const opBox = node('input[name=operation]', details)
+  await act(async () => opBox.click())
+  await change(node('input[name=reason]', details), '现场核对中')
+  await click('历史')
+  expect(all('article')).toHaveLength(1)
+  await click('全部')
+  const restored = node('article details')
+  expect(restored.open).toBe(true)
+  expect(node('input[name=reason]', restored).value).toBe('现场核对中')
+  expect(node('input[name=operation]', restored).checked).toBe(true)
+
+  const witnessHtml = renderToStaticMarkup(<Review item={study} packet={{
+    ...packet,
+    rule_conflicts: [{
+      overlapping_domain_digest: 'd', left_layer_id: 'L1', right_layer_id: 'L2', target_scope: 'left',
+      proof_status: 'counterexample_proved', witness_description: '规则冲突示例',
+      typed_witness: { day: '2026-01-01', private_binding: 'QA_WITNESS', source_pins: { a: 'LEAK_PIN' } },
+    }],
+  }} submit={vi.fn()} />)
+  expect(witnessHtml).toContain('2026-01-01')
+  expect(witnessHtml).not.toMatch(/QA_WITNESS|private_binding|LEAK_PIN/)
 })

@@ -93,8 +93,8 @@
   background: var(--tg-surface-warn);
   border-color: var(--tg-border-warn);
 }
-.tg-ops-notice[data-tone='good'] > strong { color: var(--ok); }
-.tg-ops-notice[data-tone='caution'] > strong { color: var(--warn); }
+.tg-ops-notice[data-tone='good'] > strong { color: var(--tg-ink-ok); }
+.tg-ops-notice[data-tone='caution'] > strong { color: var(--tg-ink-warn); }
 .tg-ops-notice > ul,
 .tg-probe-history > ul {
   list-style: disc;
@@ -247,7 +247,7 @@ ol.tg-ops-track > li::before {
   background: var(--tg-surface-warn);
   border-color: var(--tg-border-warn);
 }
-.tg-v4-conditions [data-proven='false'] :is(svg, small) { color: var(--warn); }
+.tg-v4-conditions [data-proven='false'] :is(svg, small) { color: var(--tg-ink-warn); }
 .tg-v4-proof { border-block-start: 1px solid var(--hairline); padding-block-start: 8px; }
 .tg-v4-proof[open] > summary { margin-block-end: 6px; }
 .tg-v4-pivot { border-inline-start: 3px solid var(--accent); }

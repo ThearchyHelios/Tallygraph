@@ -19,13 +19,18 @@
 
 .tg-root {
   --tg-surface-muted: color-mix(in srgb, var(--bg-elev) 78%, var(--bg));
-  --tg-surface-accent: color-mix(in srgb, var(--accent) 10%, var(--bg-panel));
-  --tg-surface-ok: color-mix(in srgb, var(--ok) 11%, var(--bg-panel));
-  --tg-surface-warn: color-mix(in srgb, var(--warn) 12%, var(--bg-panel));
-  --tg-surface-err: color-mix(in srgb, var(--err) 11%, var(--bg-panel));
+  --tg-surface-accent: color-mix(in srgb, var(--accent) 9%, var(--bg-panel));
+  --tg-surface-ok: color-mix(in srgb, var(--ok) 8%, var(--bg-panel));
+  --tg-surface-warn: color-mix(in srgb, var(--warn) 8%, var(--bg-panel));
+  --tg-surface-err: color-mix(in srgb, var(--err) 9%, var(--bg-panel));
+  --tg-ink-accent: color-mix(in srgb, var(--accent) 84%, var(--text));
+  --tg-ink-ok: color-mix(in srgb, var(--ok) 84%, var(--text));
+  --tg-ink-warn: color-mix(in srgb, var(--warn) 76%, var(--text));
+  --tg-ink-err: color-mix(in srgb, var(--err) 86%, var(--text));
+  --tg-on-ok: #07190c;
   --tg-border-accent: color-mix(in srgb, var(--accent) 38%, var(--border));
   --tg-border-ok: color-mix(in srgb, var(--ok) 36%, var(--border));
-  --tg-border-warn: color-mix(in srgb, var(--warn) 40%, var(--border));
+  --tg-border-warn: color-mix(in srgb, var(--warn) 42%, var(--border));
   --tg-border-err: color-mix(in srgb, var(--err) 40%, var(--border));
   --tg-radius-sm: 8px;
   --tg-radius-md: 12px;
@@ -34,6 +39,14 @@
   --tg-card-shadow: var(--elev-1);
   --tg-card-shadow-hover: var(--elev-2);
   --tg-transition: var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.32, 0.72, 0, 1));
+}
+:root[data-theme='light'] .tg-root {
+  --tg-on-ok: #ffffff;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .tg-root {
+    --tg-on-ok: #ffffff;
+  }
 }
 
 /* ---- Modern Scroll-Fade Navigation Bar ---- */
@@ -99,7 +112,7 @@
   background: var(--bg-hover);
 }
 .tg-nav a[aria-current='page'] {
-  color: var(--accent);
+  color: var(--tg-ink-accent);
   font-weight: 600;
   background: var(--tg-surface-accent);
 }
@@ -162,14 +175,17 @@
   color: var(--text);
   overflow-wrap: anywhere;
 }
-.tg-kpi-card[data-tone='positive'] .tg-kpi-value { color: var(--ok); }
-.tg-kpi-card[data-tone='negative'] .tg-kpi-value { color: var(--err); }
-.tg-kpi-card[data-tone='warn'] .tg-kpi-value { color: var(--warn); }
+.tg-kpi-card[data-tone='positive'] .tg-kpi-value { color: var(--tg-ink-ok); }
+.tg-kpi-card[data-tone='negative'] .tg-kpi-value { color: var(--tg-ink-err); }
+.tg-kpi-card[data-tone='warn'] .tg-kpi-value { color: var(--tg-ink-warn); }
 .tg-kpi-meta {
   font-size: 0.74rem;
   color: var(--text-faint);
   line-height: 1.45;
   overflow-wrap: anywhere;
+}
+.tg-kpi-card[data-tone]:not([data-tone='neutral']) .tg-kpi-meta {
+  color: var(--text-dim);
 }
 
 /* ---- Status Pills (color + border + icon, never color alone) ---- */
@@ -190,22 +206,36 @@
 .tg-status-pill[data-tone='good'] {
   background: var(--tg-surface-ok);
   border-color: var(--tg-border-ok);
-  color: var(--ok);
+  color: var(--tg-ink-ok);
 }
 .tg-status-pill[data-tone='caution'] {
   background: var(--tg-surface-warn);
   border-color: var(--tg-border-warn);
-  color: var(--warn);
+  color: var(--tg-ink-warn);
 }
 .tg-status-pill[data-tone='danger'] {
   background: var(--tg-surface-err);
   border-color: var(--tg-border-err);
-  color: var(--err);
+  color: var(--tg-ink-err);
 }
 .tg-status-pill[data-tone='accent'] {
   background: var(--tg-surface-accent);
   border-color: var(--tg-border-accent);
-  color: var(--accent);
+  color: var(--tg-ink-accent);
+}
+
+/* ---- Warning Callout Preservation ---- */
+.tg-root div.tg-warn {
+  padding: 12px 14px;
+  border-radius: var(--tg-radius-sm);
+  border: 1px solid var(--tg-border-warn);
+  border-inline-start: 3px solid var(--warn);
+  background: var(--tg-surface-warn);
+  color: var(--tg-ink-warn);
+}
+.tg-root .tg-warn :is(strong, b),
+.tg-root div.tg-warn p {
+  color: var(--tg-ink-warn);
 }
 
 /* ---- Section Cards ---- */
@@ -313,7 +343,7 @@
 .tg-step[data-state='done'] .tg-step-num {
   border-color: var(--ok);
   background: var(--ok);
-  color: #ffffff;
+  color: var(--tg-on-ok);
 }
 .tg-step[data-state='warn'] .tg-step-num {
   border-color: var(--warn-solid);
@@ -335,6 +365,9 @@
   font-size: 0.72rem;
   color: var(--text-faint);
   overflow-wrap: anywhere;
+}
+.tg-step[data-state]:not([data-state='upcoming']) .tg-step-detail {
+  color: var(--text-dim);
 }
 
 /* ---- Native <dialog> Slide-Over Audit & Evidence Drawer ---- */

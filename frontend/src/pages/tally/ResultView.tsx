@@ -6,6 +6,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { Bell, CheckCircle2, ChevronRight, FileCheck2, FileSearch, GitBranch, ListRestart, RotateCcw, ShieldCheck, Undo2 } from 'lucide-react'
 import { actionKey, change, fmt, metric, operations, refKinds, send, short, stamp, tiers, useJob,
   type Data, type Options, type Result } from './api'
+import { ClaimLimits } from './DiscoveryEvidence'
 import { Definition, ErrorLine, Field, PlanView, Raw, Table } from './common'
 import { Summary, StateTable, Views } from './Views'
 import { Inquiry, InvestigationResult, type Done } from './Inquiry'
@@ -180,6 +181,50 @@ function AuditEvidence({ result }: { result: Result }) {
   </AuditDrawer>
 }
 
+function publicReceipt(receipt: Data) {
+  return {
+    execution_id: receipt.execution_id,
+    query_id: receipt.query_id,
+    query: receipt.query,
+    attempt: receipt.attempt,
+    node: receipt.node,
+    started: receipt.started,
+    ended: receipt.ended,
+    elapsed_ms: receipt.elapsed_ms,
+    row_count: receipt.row_count,
+    truncated: receipt.truncated,
+    snapshot: receipt.snapshot,
+    statement_hash: receipt.statement_hash,
+    compiled_hash: receipt.compiled_hash,
+    content: receipt.content,
+  }
+}
+
+function publicClaim(claim: Data) {
+  return { id: claim.id, kind: claim.kind, method: claim.method, status: claim.status, limit: claim.limit }
+}
+
+function publicViewSummary(views: Record<string, Data>) {
+  return Object.fromEntries(Object.entries(views).map(([op, view]) => [op, {
+    method: view?.method,
+    unit: view?.unit,
+    groups: view?.groups,
+    players: view?.players,
+    components: view?.components,
+    total: view?.total,
+    totals: view?.totals,
+    positive: view?.positive,
+    negative: view?.negative,
+    offset: view?.offset,
+    unassigned: view?.unassigned,
+    numeric_error: view?.numeric_error,
+    complete: view?.complete,
+    visited: view?.visited,
+    unsupported: view?.unsupported,
+    cutoff_ties: view?.cutoff_ties,
+  }]))
+}
+
 function AuditContents({ result }: { result: Result }) {
   const r = result.release
   const points = Object.values(result.observations)
@@ -201,11 +246,16 @@ function AuditContents({ result }: { result: Result }) {
         <span className="tg-meta">{pt.receipts.length} 份查询回执</span>
         <Link className="tg-link" to={'/tally/records/' + pt.id}>观测 {short(pt.id)} <ChevronRight size={13} aria-hidden /></Link>
       </div>
-      <Raw title="执行坐标、期间覆盖与查询回执" data={{ coordinate: pt.coordinate, coverage: pt.coverage, fingerprint: pt.fingerprint, receipts: pt.receipts, sources: pt.sources }} />
+      <Raw title="执行坐标、期间覆盖与查询回执" data={{
+        coordinate: pt.coordinate,
+        coverage: pt.coverage,
+        fingerprint: pt.fingerprint,
+        receipts: pt.receipts.map(publicReceipt),
+      }} />
     </div>)}
     {result.analysis && <>
-      <Raw title="声明及其适用范围" data={result.analysis.claims} />
-      <Raw title="核对方法、原始分量与引用" data={result.analysis.views} />
+      <Raw title="声明及其适用范围" data={result.analysis.claims.map(publicClaim)} />
+      <Raw title="核对方法、原始分量与引用" data={publicViewSummary(result.analysis.views)} />
     </>}
     {result.plan && <PlanView plan={result.plan} />}
   </>
@@ -312,6 +362,7 @@ export function ResultView({ result, builder, onDone, onRefresh, askRefresh }: {
       {checked && !verify.error && <Review checked={checked} result={result} />}
       <ErrorLine message={verify.error} />
       {(result.analysis || raw) && <Summary result={result} />}
+      {result.analysis && <ClaimLimits analysis={result.analysis} />}
     </section>
     {result.analysis && <Views result={result} />}
     {raw && <section className="tg-panel"><StateTable point={points[0]} r={r} /></section>}

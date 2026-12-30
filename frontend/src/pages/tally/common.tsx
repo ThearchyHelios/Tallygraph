@@ -23,8 +23,56 @@ export function Table({ title, headers, children }: { title: string; headers: st
   </div>
 }
 
+const RESTRICTED_KEYS = new Set(['source_pins', 'payload', 'full_partitions'])
+const EVENT_CONTAINERS = new Set(['events', 'support', 'contradict', 'windows', 'responses', 'probes'])
+
+export function isRestrictedKey(key: string) {
+  return /^private_/i.test(key) || RESTRICTED_KEYS.has(key)
+}
+
+export function hasRestrictedPath(path: string) {
+  return path.split(/[.[\]]+/).some(seg => seg.length > 0 && isRestrictedKey(seg))
+}
+
+export function maskRestrictedPath(path: string) {
+  return path.replace(/[^.[\]]+/g, seg => (isRestrictedKey(seg) ? '[受限字段]' : seg))
+}
+
+function isEventLike(obj: Record<string, unknown>) {
+  return 'coordinate' in obj && (
+    'event_id' in obj || 'known_at' in obj || 'start' in obj || 'end' in obj || 'asset' in obj || 'status' in obj || 'id' in obj
+  )
+}
+
+export function screenDisclosure(value: unknown, contextKey?: string): { value: unknown; masked: boolean } {
+  let masked = false
+  const visit = (node: unknown, parentKey?: string, inEvents = false): unknown => {
+    if (node == null || typeof node !== 'object') return node
+    if (Array.isArray(node)) {
+      const nextEvents = inEvents || (parentKey != null && EVENT_CONTAINERS.has(parentKey))
+      return node.map(item => visit(item, undefined, nextEvents))
+    }
+    const record = node as Record<string, unknown>
+    const dropCoordinate = inEvents || isEventLike(record)
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(record)) {
+      if (isRestrictedKey(k) || (k === 'coordinate' && dropCoordinate)) {
+        masked = true
+        continue
+      }
+      out[k] = visit(v, k, inEvents || EVENT_CONTAINERS.has(k))
+    }
+    return out
+  }
+  return { value: visit(value, contextKey, false), masked }
+}
+
 export function Raw({ title, data }: { title: string; data: unknown }) {
-  return <details className="tg-raw"><summary>{title}</summary><pre>{JSON.stringify(data, null, 2)}</pre></details>
+  const { value, masked } = screenDisclosure(data)
+  return <details className="tg-raw"><summary>{title}</summary>
+    <pre>{JSON.stringify(value, null, 2)}</pre>
+    {masked && <p className="tg-meta">已按展示脱敏规则隐去受限内部字段，不影响服务端封存原件。</p>}
+  </details>
 }
 
 const signs: Record<string, string> = { divide: '÷', multiply: '×', add: '+', subtract: '−' }

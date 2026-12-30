@@ -160,7 +160,29 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
       </details>)}
       {state.next && <p>待核实的补查建议　{state.next}</p>}
       {state.limit && <p className="tg-warn">{state.limit}</p>}
-      {state.id && <Raw title="按轮次查看方法、预测、裁决和来源回执" data={state} />}
+      {state.id && <Raw title="按轮次查看方法、预测、裁决和来源回执" data={{
+        id: state.id,
+        status: state.status,
+        hypotheses: state.hypotheses,
+        propositions: state.propositions,
+        verdict: state.verdict,
+        next: state.next,
+        limit: state.limit,
+        history: state.history?.map((h: Data) => ({
+          round: h.round,
+          test_id: h.test_id,
+          finding: h.finding,
+          checked: h.checked,
+          matched: h.matched,
+          limit: h.limit,
+          live_before: h.live_before,
+          contrasts: h.contrasts,
+          links: h.links,
+          before: h.before,
+          after: h.after,
+          probe: h.probe && { question: h.probe.question, quote: h.probe.quote, expect: h.probe.expect, relation: h.probe.relation },
+        })),
+      }} />}
       {canProbe && <>
         <fieldset className="tg-stack tg-ops-group" disabled={!!plan || job.busy}>
           <legend>独立取证材料</legend>

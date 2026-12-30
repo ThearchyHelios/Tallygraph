@@ -2,10 +2,11 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router-dom'
 import { History } from './History'
-import { InvestigationDeskV4, InvestigationV4 } from './InvestigationV4'
-import { InquiryDesk } from './Inquiry'
+import { InvestigationDeskV4, InvestigationV4, KnowledgeDiff } from './InvestigationV4'
+import { InquiryDesk, InvestigationResult } from './Inquiry'
 import { Probe } from './Probe'
 import { Correction, Inbox, Issue, Report } from './Report'
 import { RegisterWatch, Watches } from './Watch'
@@ -396,4 +397,43 @@ test('empty history, monitors and deliveries each show an actionable empty state
   await mount(<><History refresh={0} /><Watches refresh={0} /><Inbox refresh={0} /></>)
   expect(all('.tg-empty a').map(link => link.getAttribute('href'))).toEqual(['/tally', '/tally/history', '/tally/history'])
   expect(one('table')).toBeNull()
+})
+
+test('KnowledgeDiff, InvestigationResult, Report and Probe strip restricted paths, payloads and event coordinates', async () => {
+  const diffHtml = renderToStaticMarkup(<KnowledgeDiff preview={{
+    has_conflicts: true,
+    changes: [
+      { path: 'rules.private_binding', change_kind: 'modified', base_value: 'QA_OLD', local_value: 'QA_LOCAL', proposed_value: 'QA_NEW' },
+      { path: 'rules.scope', change_kind: 'modified', base_value: { ok: 1, source_pins: { s: 'LEAK_PIN' }, payload: 'LEAK_PAYLOAD', full_partitions: ['LEAK_PART'], events: [{ id: 'e1', coordinate: 'LEAK_COORD' }] }, local_value: null, proposed_value: { ok: 2 } },
+    ],
+    local_exceptions_preserved: [], invalidated_record_ids: [], preserved_record_ids: [],
+  }} />)
+  expect(diffHtml).toContain('[受限字段]')
+  expect(diffHtml).toContain('受限字段（已脱敏）')
+  expect(diffHtml).not.toMatch(/private_binding|QA_OLD|QA_LOCAL|QA_NEW|LEAK_PIN|LEAK_PAYLOAD|LEAK_PART|LEAK_COORD/)
+
+  const inq = {
+    id: 'inq1', kind: 'investigation', owned: true, release: { ...release, operations: ['C09'] }, notices: [],
+    investigation: {
+      assessment: 'supported', proposition: '停机检查', distinct_origins: 1, alternative: '排班', limit: '范围',
+      claim_limit: '不证因果', stop: 'checked', gaps: [],
+      context: { request: { subject: 'A', known_at: at }, asset: 'M1' },
+      support: [{ id: 'e1', asset: 'M1', start: at, end: at, known_at: at, coordinate: 'LEAK_INQ_COORD' }],
+      contradict: [],
+    },
+  }
+  const rep = {
+    id: 'rep1', kind: 'report', owned: false, release, notices: [],
+    report: {
+      points: ['p1'], claims: [],
+      panels: [{ record_id: 'p1', kind: 'version', tier: 'formal', at, basis: 'b', method: 'm',
+        claims: [{ id: 'c1', kind: 'C10', limit: '报告限制', payload: { mode: 'restate', restated: '1', unit: '元', secret: 'LEAK_REP_PAYLOAD' } }] }],
+    },
+  }
+  const combined = renderToStaticMarkup(<MemoryRouter>
+    <InvestigationResult result={inq} builder={false} onRefresh={vi.fn()} onDone={vi.fn()} enabled={false} />
+    <Report result={rep} enabled={false} />
+  </MemoryRouter>)
+  expect(combined).not.toMatch(/LEAK_INQ_COORD|LEAK_REP_PAYLOAD/)
+  expect(combined).toContain('报告限制')
 })

@@ -4,7 +4,7 @@ import { StatusPill } from './ui/primitives'
 import type { TallyBatchSelection, TallyPacketRequest, TallyReviewPacket, TallyRosterBinding, TallyRosterSelection } from '@agentlab/sdk'
 import { Instant, TrustBadge } from './Temporal'
 import { send, useJob, type Data, type Period } from './api'
-import { ErrorLine, Field, Table } from './common'
+import { ErrorLine, Field, Table, screenDisclosure } from './common'
 import {
   controlTables, factsOf, packetCommand, selectionRequest, type Option, type Registration, type Signature,
 } from './LearnSelection'
@@ -90,7 +90,10 @@ export function Review({ item, packet, submit }: { item: Data; packet: TallyRevi
         </div>
         {c.overlap_window && <p>重叠期间　{c.overlap_window.start} 至 {c.overlap_window.end}（不含截止日）</p>}
         <p>{c.witness_description}</p>
-        {c.typed_witness && <code>{JSON.stringify(c.typed_witness)}</code>}
+        {c.typed_witness && (() => {
+          const { value: safe, masked } = screenDisclosure(c.typed_witness)
+          return <code>{JSON.stringify(safe)}{masked ? '（已隐去受限字段）' : ''}</code>
+        })()}
       </div>)}
     </div>}
     {!!packet.contrasts.length && <>

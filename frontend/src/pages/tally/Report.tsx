@@ -101,7 +101,12 @@ function Panel({ row, result, index }: { row: Data; result: Result; index: numbe
       </>}
     </KpiStrip>}
     {Array.from(new Set<string>(row.claims.map((x: Data) => x.limit).filter(Boolean))).map(limit => <p key={limit}>{limit}</p>)}
-    <Raw title="固定声明与原件引用" data={{ claims: row.claims, original: row.record_id, basis: row.basis, method: row.method }} />
+    <Raw title="固定声明与原件引用" data={{
+      claims: row.claims.map((x: Data) => ({ id: x.id, kind: x.kind, method: x.method, status: x.status, limit: x.limit })),
+      original: row.record_id,
+      basis: row.basis,
+      method: row.method,
+    }} />
   </article>
 }
 

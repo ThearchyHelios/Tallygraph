@@ -50,7 +50,7 @@ type Evidence = Pick<TallyResultV2, 'dag' | 'watermark_closure' | 'reference_wat
   analysis?: Pick<TallyResultV2['analysis'], 'claims'>
 }
 
-export function ClaimLimits({ analysis, assurance = [] }: { analysis?: Evidence['analysis']; assurance?: string[] }) {
+export function ClaimLimits({ analysis, assurance = [] }: { analysis?: { claims?: { limit?: string | null }[] }; assurance?: string[] }) {
   const claims = analysis?.claims?.map(c => c.limit) ?? []
   const limits = [...new Set([...claims, ...assurance].map(s => s?.trim()).filter(Boolean))]
   if (!limits.length) return null

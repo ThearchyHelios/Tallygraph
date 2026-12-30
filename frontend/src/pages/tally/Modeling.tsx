@@ -102,30 +102,46 @@ function Draft({ item, admin, reload, revise }: { item: Data; admin: boolean; re
   </SectionCard>
 }
 
-function Controls({ r, reload }: { r: Release; reload: () => void }) {
-  const [why, reason] = useState('')
-  const [disabled, setDisabled] = useState<string[]>(r.disabled)
+type ControlDraft = { open: boolean; why: string; disabled: string[] }
+
+function Controls({ r, reload, draft, onDraft, onReset }: {
+  r: Release
+  reload: () => void
+  draft?: ControlDraft
+  onDraft: (next: ControlDraft) => void
+  onReset: () => void
+}) {
+  const current: ControlDraft = draft ?? { open: false, why: '', disabled: r.disabled }
   const job = useJob()
   const update = (paused: boolean) => job.run(async () => {
-    await send('/releases/' + r.release_id + '/activate', { generation: r.generation, paused, disabled, reason: why })
-    reload(); reason('')
+    await send('/releases/' + r.release_id + '/activate', {
+      generation: r.generation, paused, disabled: current.disabled, reason: current.why,
+    })
+    onReset()
+    reload()
   })
-  return <details className="tg-details"><summary>启停、回退及用途控制</summary>
+  return <details className="tg-details" open={current.open}
+    onToggle={e => onDraft({ ...current, open: e.currentTarget.open })}>
+    <summary>启停、回退及用途控制</summary>
     <div className="tg-stack">
       <p>{r.active ? '仅影响后续动作，已封存原件继续按当前授权读取。' : '将此版本重新设为生效版本。新版本的原报仍可回查。'}</p>
       <fieldset className="tg-toggles"><legend>暂停以下操作</legend>
         {Object.entries(operations).map(([k, label]) => <label key={k}>
-          <input name="operation" type="checkbox" checked={disabled.includes(k)}
-            onChange={e => setDisabled(e.target.checked ? [...disabled, k] : disabled.filter(v => v !== k))} />
+          <input name="operation" type="checkbox" checked={current.disabled.includes(k)}
+            onChange={e => onDraft({
+              ...current,
+              disabled: e.target.checked ? [...current.disabled, k] : current.disabled.filter(v => v !== k),
+            })} />
           {label}
         </label>)}
       </fieldset>
-      <Field label="变更依据"><input name="reason" maxLength={180} className="field" value={why} onChange={e => reason(e.target.value)} /></Field>
+      <Field label="变更依据"><input name="reason" maxLength={180} className="field" value={current.why}
+        onChange={e => onDraft({ ...current, why: e.target.value })} /></Field>
       <div className="tg-line">
-        <button className="btn btn-ghost" disabled={!why.trim() || job.busy} onClick={() => update(false)}>
+        <button className="btn btn-ghost" disabled={!current.why.trim() || job.busy} onClick={() => update(false)}>
           {r.active ? r.paused ? '恢复执行' : '应用控制' : '切回此版并启用'}
         </button>
-        {r.active && !r.paused && <button className="btn btn-ghost" disabled={!why.trim() || job.busy} onClick={() => update(true)}>暂停此绑定</button>}
+        {r.active && !r.paused && <button className="btn btn-ghost" disabled={!current.why.trim() || job.busy} onClick={() => update(true)}>暂停此绑定</button>}
       </div>
       <ErrorLine message={job.error} />
     </div>
@@ -145,6 +161,7 @@ function Versions({ releases, admin, reload, revise, busy }: {
 }) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
+  const [drafts, setDrafts] = useState<Record<string, ControlDraft>>({})
   const search = query.trim().toLowerCase()
   const visible = releases.filter(r => (filter === 'all' || releaseState(r) === filter) &&
     [r.name, r.binding_key].some(v => v?.toLowerCase().includes(search)))
@@ -156,8 +173,9 @@ function Versions({ releases, admin, reload, revise, busy }: {
     {!visible.length && <EmptyState icon={<SearchX size={20} />} title="没有匹配的版本"
       action={<button type="button" className="tg-link" onClick={() => { setQuery(''); setFilter('all') }}>清除筛选</button>} />}
     {visible.map(r => {
+      const key = r.release_id + '/' + r.generation
       const status = releaseStates[releaseState(r)]
-      return <article className="tg-section-card tg-gov-release" key={r.release_id + '/' + r.generation}>
+      return <article className="tg-section-card tg-gov-release" key={key}>
         <div className="tg-gov-heading">
           <div>
             <div className="tg-line"><h3>{r.name} · v{r.version}</h3><StatusPill tone={status.tone}>{status.label}</StatusPill></div>
@@ -179,7 +197,9 @@ function Versions({ releases, admin, reload, revise, busy }: {
           <span>绑定 <code>{short(r.binding_revision)}</code></span>
           <span>清单 <code>{short(r.manifest)}</code></span>
         </div>
-        {admin && <Controls r={r} reload={reload} />}
+        {admin && <Controls r={r} reload={reload} draft={drafts[key]}
+          onDraft={next => setDrafts(prev => ({ ...prev, [key]: next }))}
+          onReset={() => setDrafts(prev => { const next = { ...prev }; delete next[key]; return next })} />}
       </article>
     })}
   </>

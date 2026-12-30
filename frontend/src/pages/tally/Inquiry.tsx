@@ -160,6 +160,25 @@ export function InvestigationResult({ result, builder, onRefresh, onDone, enable
     ...v.contradict.map((e: Data) => ({ ...e, direction: '反证' })),
     ...(v.windows ?? []).map((e: Data) => ({ ...e, direction: '作业窗口' })),
     ...(v.responses ?? []).map((e: Data) => ({ ...e, direction: '替代记录' }))]
+  const publicEvent = (e: Data) => ({ id: e.id, asset: e.asset, start: e.start, end: e.end, known_at: e.known_at, origin: e.origin })
+  const publicDisclosure = {
+    assessment: v.assessment,
+    proposition: v.proposition,
+    distinct_origins: v.distinct_origins,
+    window_basis: v.window_basis,
+    minutes: v.minutes,
+    response_minutes: v.response_minutes,
+    stop: v.stop,
+    gaps: v.gaps,
+    alternative: v.alternative,
+    limit: v.limit,
+    claim_limit: v.claim_limit,
+    context: v.context && { request: v.context.request, asset: v.context.asset, previous: v.context.previous },
+    support: v.support.map(publicEvent),
+    contradict: v.contradict.map(publicEvent),
+    ...(v.windows ? { windows: v.windows.map(publicEvent) } : {}),
+    ...(v.responses ? { responses: v.responses.map(publicEvent) } : {}),
+  }
   return <SectionCard className="tg-ops" title={v.proposition} icon={<FileSearch size={18} aria-hidden />}
     badge={<StatusPill tone={tones[v.assessment]}>{assessments[v.assessment]}</StatusPill>}
     subtitle={<>核查对象 {query.subject} {v.context.asset} · 截至 {stamp(query.known_at)} · {v.distinct_origins} 组支持或反证来源</>}>
@@ -188,7 +207,7 @@ export function InvestigationResult({ result, builder, onRefresh, onDone, enable
       {v.gaps?.map((note: string) => <p key={note}>{note}</p>)}
       <p>{v.claim_limit}</p>
     </div>
-    <Raw title="窗口与证据坐标" data={v} />
+    <Raw title="窗口与证据坐标" data={publicDisclosure} />
     {query.anchor && <Link className="tg-link" to={'/tally/records/' + query.anchor}>回到起点 {short(query.anchor)}</Link>}
     {result.owned && enabled && result.release.operations.includes('C09') && <details className="tg-details">
       <summary>追加调查修订</summary>

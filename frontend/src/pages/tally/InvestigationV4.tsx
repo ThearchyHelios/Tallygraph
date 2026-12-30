@@ -11,7 +11,7 @@ import type {
 } from '@agentlab/sdk'
 import { actionKey, investigationEdition, investigations, short, stamp, useJob, useRemote,
   type Catalog, type Release } from './api'
-import { ErrorLine, Field, Table } from './common'
+import { ErrorLine, Field, Table, hasRestrictedPath, maskRestrictedPath, screenDisclosure } from './common'
 import { Instant } from './Temporal'
 import { BudgetMeters } from './charts'
 import { EmptyState, SectionCard, StatusPill, type PillTone } from './ui/primitives'
@@ -71,17 +71,14 @@ const changeTones: Record<keyof typeof changes, PillTone> = {
   added: 'good', removed: 'danger', modified: 'accent', conflict: 'caution',
 }
 
-// Diff cells can contain nested rule objects. Keep private fields out of the DOM
+// Diff paths and cells can reference or contain internal fields. Mask them for display
 // without changing the server's comparison, conflict decision or approval digest.
-function diffValue(value: unknown) {
+function diffValue(value: unknown, pathRestricted: boolean) {
+  if (pathRestricted) return value == null ? '—' : '受限字段（已脱敏）'
   if (value == null) return '—'
   if (typeof value !== 'object') return String(value)
-  let masked = false
-  const text = JSON.stringify(value, (key, entry) => {
-    if (!key.startsWith('private_')) return entry
-    masked = true
-    return undefined
-  })
+  const { value: safe, masked } = screenDisclosure(value)
+  const text = JSON.stringify(safe)
   return masked ? text + '（含受限字段）' : text
 }
 
@@ -94,13 +91,17 @@ export function KnowledgeDiff({ preview, paused = [] }: { preview: TallyKnowledg
       </StatusPill>
     </div>
     {preview.changes.length ? <Table title="逐项比较修订建议" headers={['变更项', '原发布', '本地现行版', '提案']}>
-      {preview.changes.map(c => <tr key={c.path} data-change={c.change_kind}>
-        <th scope="row"><div className="tg-line">
-          <StatusPill tone={changeTones[c.change_kind]}>{changes[c.change_kind]}</StatusPill>{c.path}</div>
-          {c.conflict_reason && <small className="tg-warn">{c.conflict_reason}</small>}</th>
-        {[c.base_value, c.local_value, c.proposed_value].map((v, i) =>
-          <td key={i}>{diffValue(v)}</td>)}
-      </tr>)}
+      {preview.changes.map(c => {
+        const restricted = hasRestrictedPath(c.path)
+        return <tr key={c.path} data-change={c.change_kind}>
+          <th scope="row"><div className="tg-line">
+            <StatusPill tone={changeTones[c.change_kind]}>{changes[c.change_kind]}</StatusPill>
+            {restricted ? maskRestrictedPath(c.path) : c.path}</div>
+            {c.conflict_reason && <small className="tg-warn">{c.conflict_reason}</small>}</th>
+          {[c.base_value, c.local_value, c.proposed_value].map((v, i) =>
+            <td key={i}>{diffValue(v, restricted)}</td>)}
+        </tr>
+      })}
     </Table> : <p>当前提案没有修改定义。</p>}
     <p>保留本地例外　{preview.local_exceptions_preserved.join('、') || '无'}</p>
     {held.length > 0 && <RecordSet label="仍暂停的原件" ids={held} tone="caution" />}

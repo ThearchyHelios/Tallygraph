@@ -65,7 +65,7 @@ p.tg-gov-banner { display: block; }
 .tg-gov-banner[data-tone='caution'] { background: var(--tg-surface-warn); border-color: var(--tg-border-warn); }
 .tg-gov-banner[data-tone='good'] { background: var(--tg-surface-ok); border-color: var(--tg-border-ok); }
 .tg-gov-banner[data-tone='danger'] { background: var(--tg-surface-err); border-color: var(--tg-border-err); }
-.tg-gov-banner[data-tone='danger'] > h3 { color: var(--err); }
+.tg-gov-banner[data-tone='danger'] > h3 { color: var(--tg-ink-err); }
 .tg-gov-banner.tg-gov-impact { gap: 6px; box-shadow: var(--tg-card-shadow); }
 .tg-gov-impact .tg-line > span:last-child { color: var(--text-dim); font-size: .78rem; }
 
@@ -233,8 +233,8 @@ p.tg-gov-banner { display: block; }
   color: var(--text-dim);
 }
 .tg-gov-stages > li[data-result='failed'] { background: var(--tg-surface-err); border-color: var(--tg-border-err); }
-.tg-gov-stages > li[data-result='failed'] .tg-gov-heading > span { color: var(--err); }
-.tg-gov-stages > li[data-result='passed'] .tg-gov-heading > span { color: var(--ok); }
+.tg-gov-stages > li[data-result='failed'] .tg-gov-heading > span { color: var(--tg-ink-err); }
+.tg-gov-stages > li[data-result='passed'] .tg-gov-heading > span { color: var(--tg-ink-ok); }
 .tg-gov-stages .tg-gov-heading { align-items: start; flex-direction: column; gap: 4px; margin-bottom: 6px; }
 .tg-gov-stages strong { font-size: .81rem; }
 .tg-gov-stages ul { display: grid; gap: 2px; }

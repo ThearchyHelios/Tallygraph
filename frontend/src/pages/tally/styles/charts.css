@@ -97,7 +97,7 @@
   border: 1px solid var(--tg-border-warn);
   border-radius: var(--tg-radius-sm);
   background: var(--tg-surface-warn);
-  color: var(--warn);
+  color: var(--tg-ink-warn);
 }
 .tg-evidence-gap ul {
   margin-block-start: 4px;

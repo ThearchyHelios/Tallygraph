@@ -328,3 +328,33 @@ test('date shortcuts and mode changes invalidate an existing preview before exec
   expect(host.textContent).toContain('查看查询计划')
   expect(host.textContent).not.toContain('确认并查询')
 })
+
+test('legacy ResultView shows claim limits outside details and masks restricted audit fields', async () => {
+  const limit = '仅解释本视角的会计贡献，不能推定业务原因。'
+  const marked = {
+    ...result,
+    observations: {
+      ...result.observations,
+      target: {
+        ...result.observations.target,
+        sources: { private_source: 'LEAK_SRC' },
+        receipts: [{ query_id: 'q1', row_count: 2, private_note: 'LEAK_NOTE', source_pins: { s: 'LEAK_PIN' } }],
+      },
+    },
+    analysis: {
+      ...result.analysis,
+      claims: [{ id: 'c1', kind: 'C06', limit, payload: { secret: 'LEAK_PAYLOAD' } }],
+      views: { C06: { method: 'ratio.midpoint/1', unit: '个百分点', groups: ['line'], components: ['a', 'b'],
+        center: '1/2', totals: { rate: '2', mix: '-12' }, rows: [], full_partitions: [{ members: ['LEAK_PART'] }] } },
+    },
+  }
+  await mount(<MemoryRouter><ResultView result={marked} builder onDone={vi.fn()} onRefresh={vi.fn()} /></MemoryRouter>)
+  const outsideDetails = host.innerHTML.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, '')
+  expect(outsideDetails).toContain(limit)
+  const drawer = host.querySelector('dialog.tg-drawer')
+  drawer.showModal = () => { drawer.open = true }
+  drawer.close = () => { drawer.open = false }
+  await click('查看原件与审计证据')
+  expect(drawer.open).toBe(true)
+  expect(drawer.innerHTML).not.toMatch(/LEAK_SRC|LEAK_NOTE|LEAK_PIN|LEAK_PAYLOAD|LEAK_PART/)
+})
