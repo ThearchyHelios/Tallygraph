@@ -4,8 +4,10 @@ import { ClipboardCheck, FileSearch, GitPullRequest } from 'lucide-react'
 import { actionKey, assessments, change, fmt, send, short, stamp, useJob, useRemote,
   type Data, type Release, type Result } from './api'
 import { ErrorLine, Field, Raw, Table } from './common'
+import { EmptyState, KpiCard, KpiStrip, SectionCard, StatusPill, type PillTone } from './ui/primitives'
 
 export type Done = (row: Result) => void
+const tones: Record<string, PillTone> = { supported: 'good', contradicted: 'danger', conflict: 'caution' }
 const signals: Record<string, string> = { share: '权重变化', within: '原分组的组内项合计', net: '全局净贡献' }
 const causes: Record<string, string> = { data: '数据范围', definition: '度量规则', operations: '经营活动', environment: '外部环境' }
 const stops: Record<string, string> = { review_conflict: '存在冲突，请核查权威版本',
@@ -33,26 +35,26 @@ function Action({ base, onDone, children, disabled = false }: {
   })
   return <form className="tg-stack" aria-label="业务调查" method="post" action="/api/tally/investigations"
     onChange={() => { setPrepared(undefined); job.clear() }} onSubmit={e => { e.preventDefault(); void run() }}>
-    <fieldset className="tg-stack" disabled={job.busy}>
+    <fieldset className="tg-stack tg-ops-group" disabled={job.busy}>
       <legend>核查范围</legend>
       {children}
-      <Field label="知识截止时点（带时区）">
-        <input name="cutoff" className="field" required value={knownAt} onChange={e => setKnownAt(e.target.value)} />
-      </Field>
-      <div className="tg-dates">
+      <div className="tg-ops-fields">
+        <Field label="知识截止时点（带时区）">
+          <input name="cutoff" className="field" required value={knownAt} onChange={e => setKnownAt(e.target.value)} />
+        </Field>
         <Field label="最多查询次数"><input name="query_budget" type="number" className="field" min={1} max={8}
           value={budget || ''} required onChange={e => setBudget(Number(e.target.value))} /></Field>
         <Field label="最多返回行数"><input name="row_budget" type="number" className="field" min={1} max={100000}
           value={rows || ''} required onChange={e => setRows(Number(e.target.value))} /></Field>
       </div>
-      {plan && <div className="tg-note" role="status">
-        <b>{plan.proposition}</b>
+      {plan && <div className="tg-ops-notice" role="status">
+        <div className="tg-line"><StatusPill tone="accent">待批准</StatusPill><b>{plan.proposition}</b></div>
         <p>调查对象 {plan.request.subject} {plan.asset} · 发生窗口 {plan.request.start} 至 {plan.request.end}</p>
         <p>知识截止 {plan.request.known_at}，此后录入的材料不会进入本次判断。</p>
         <p>将独立执行 {plan.queries} 次只读查询，检查支持、反证、时间覆盖和同源记录。原分析保持不变。</p>
         <p>竞争解释为「{plan.alternative}」。{plan.limit}</p>
         {plan.coverage.some((c: Data) => !c.window_covered || !c.reporting_closed) &&
-          <p>所选时点尚不能确认全部记录已到齐。未见记录时保留未知。</p>}
+          <p className="tg-warn">所选时点尚不能确认全部记录已到齐。未见记录时保留未知。</p>}
         <Raw title="窗口覆盖和原件依据" data={{ coverage: plan.coverage, lead: plan.lead, method: plan.method_fingerprint }} />
       </div>}
       <ErrorLine message={job.error} />
@@ -67,21 +69,20 @@ export function InquiryDesk({ releases, onDone }: { releases: Release[]; onDone:
     ({ id: r.release_id + '/' + key, r, key, item })))
   const [choice, choose] = useState('')
   const selected = options.find(x => x.id === choice) ?? options[0]
-  if (!selected) return <section className="tg-panel">当前没有已批准的独立调查对象与时窗。</section>
+  if (!selected) return <EmptyState icon={<FileSearch size={20} />} title="当前没有已批准的独立调查对象与时窗。" />
   const { r, key, item } = selected
-  return <section className="tg-panel tg-stack">
-    <h2>单点调查</h2>
-    <p>按批准的对象和发生窗口查证事件。无需参照，不分摊指标差额。</p>
+  return <SectionCard className="tg-ops" title="单点调查" icon={<FileSearch size={18} aria-hidden />}
+    subtitle="按批准的对象和发生窗口查证事件。无需参照，不分摊指标差额。">
     <Field label="批准范围">
       <select className="field" name="scope" value={selected.id} onChange={e => choose(e.target.value)}>
         {options.map(x => <option key={x.id} value={x.id}>{x.item.label} · {x.r.name} v{x.r.version}</option>)}
       </select>
     </Field>
-    <div className="tg-note"><b>{item.authority} · {r.hypotheses[item.hypothesis]?.label}</b>
+    <div className="tg-ops-notice"><b>{item.authority} · {r.hypotheses[item.hypothesis]?.label}</b>
       <p>{item.start} 至 {item.end}</p></div>
     <Action key={selected.id} base={{ release_id: r.release_id, scope_id: key, hypothesis: item.hypothesis,
       subject: item.subject, start: item.start, end: item.end }} onDone={onDone} />
-  </section>
+  </SectionCard>
 }
 
 export function Inquiry({ result, onDone }: { result: Result; onDone: Done }) {
@@ -111,17 +112,17 @@ export function Inquiry({ result, onDone }: { result: Result; onDone: Done }) {
     }
   }
   const selected = subject || [...available.keys()][0]
-  return <details className="tg-panel tg-details" onToggle={e => { if (e.currentTarget.open) open(true) }}>
+  return <details className="tg-panel tg-details tg-ops-disclosure" onToggle={e => { if (e.currentTarget.open) open(true) }}>
     <summary><FileSearch size={15} aria-hidden /> 业务调查</summary>
     <Action base={{ anchor: result.id, hypothesis: rule, subject: selected, start, end }} disabled={!selected} onDone={onDone}>
       <ErrorLine message={leads.error} />
-      {!!leads.data?.total && <div className="tg-tight">
+      {!!leads.data?.total && <div className="tg-ops-item">
         <h3>建议先核查</h3>
         {leads.data.candidates.slice(0, 4).map(c => <div className="tg-line" key={c.hypothesis + '/' + c.subject}>
           <button type="button" className="tg-link" onClick={() => { setRule(c.hypothesis); setSubject(c.subject) }}>
             {c.label} · {h[c.hypothesis]?.label}
           </button>
-          <span>{signals[c.signal]} {change(c.value, c.unit)}</span>
+          <StatusPill tone="accent">{signals[c.signal]} {change(c.value, c.unit)}</StatusPill>
           <span className="tg-meta">{causes[c.category]} · {c.queries} 次读取</span>
         </div>)}
         <p className="tg-meta">建议来自已核对的分组贡献。选择建议只填写范围，取证需要单独批准。</p>
@@ -140,7 +141,7 @@ export function Inquiry({ result, onDone }: { result: Result; onDone: Done }) {
         </Field>
       </div>
       {!selected && <p className="tg-warn">当前原件无法确定对象。请先按{r.dimensions[axis]?.label}分组或指定唯一成员。</p>}
-      <p>竞争解释为「{h[rule].alternative}」。{h[rule].limit}</p>
+      <p className="tg-ops-notice">竞争解释为「{h[rule].alternative}」。{h[rule].limit}</p>
       <div className="tg-dates">
         <Field label="发生窗口开始"><input name="start" className="field" required value={start} onChange={e => setStart(e.target.value)} /></Field>
         <Field label="发生窗口结束"><input name="end" className="field" required value={end} onChange={e => setEnd(e.target.value)} /></Field>
@@ -159,30 +160,30 @@ export function InvestigationResult({ result, builder, onRefresh, onDone, enable
     ...v.contradict.map((e: Data) => ({ ...e, direction: '反证' })),
     ...(v.windows ?? []).map((e: Data) => ({ ...e, direction: '作业窗口' })),
     ...(v.responses ?? []).map((e: Data) => ({ ...e, direction: '替代记录' }))]
-  return <section className="tg-panel tg-stack">
-    <div className="tg-line"><h3>{v.proposition}</h3>
-      <span className="tg-pill caution">{assessments[v.assessment]}</span></div>
-    <p>核查对象 {query.subject} {v.context.asset} · 截至 {stamp(query.known_at)} · {v.distinct_origins} 组支持或反证来源</p>
-    {previous && <div className="tg-note">
+  return <SectionCard className="tg-ops" title={v.proposition} icon={<FileSearch size={18} aria-hidden />}
+    badge={<StatusPill tone={tones[v.assessment]}>{assessments[v.assessment]}</StatusPill>}
+    subtitle={<>核查对象 {query.subject} {v.context.asset} · 截至 {stamp(query.known_at)} · {v.distinct_origins} 组支持或反证来源</>}>
+    {previous && <div className="tg-ops-notice">
       <Link to={'/tally/records/' + previous.id} className="tg-link">上次调查 · {stamp(previous.known_at)}</Link>
       <p>{assessments[previous.assessment]} → {assessments[v.assessment]}
         {previous.minutes != null && <> · 上次核对为 {fmt(previous.minutes)} 分钟</>}</p>
     </div>}
-    <div className="tg-summary">
-      <div><span>支持记录</span><strong>{v.support.length}</strong></div>
-      <div><span>反证记录</span><strong>{v.contradict.length}</strong></div>
-      {v.minutes != null && <div><span>{v.window_basis === 'approved_intersection' ? '作业窗口内去重时长' : '记录去重时长'}</span>
-        <strong>{fmt(v.minutes)} <small>分钟</small></strong></div>}
-      {v.response_minutes != null && <div><span>其中有替代记录</span><strong>{fmt(v.response_minutes)} <small>分钟</small></strong></div>}
-    </div>
+    <KpiStrip label="调查证据摘要">
+      <KpiCard label="支持记录" value={v.support.length} />
+      <KpiCard label="反证记录" value={v.contradict.length} />
+      {v.minutes != null && <KpiCard label={v.window_basis === 'approved_intersection' ? '作业窗口内去重时长' : '记录去重时长'}
+        value={fmt(v.minutes, ' 分钟')} />}
+      {v.response_minutes != null && <KpiCard label="其中有替代记录" value={fmt(v.response_minutes, ' 分钟')} />}
+    </KpiStrip>
     {events.length > 0 ? <Table title="调查证据" headers={['记录', '用途', '设备或对象', '窗口内时段', '记录时间']}>
       {events.map((item: Data, i: number) => <tr key={i}>
-        <th scope="row">{item.id}</th><td>{item.direction}</td><td>{item.asset}</td>
+        <th scope="row">{item.id}</th><td><StatusPill tone={item.direction === '支持' ? 'good' : item.direction === '反证' ? 'danger' : 'neutral'}>
+          {item.direction}</StatusPill></td><td>{item.asset}</td>
         <td>{stamp(item.start)} <small>至 {stamp(item.end)}</small></td><td>{stamp(item.known_at)}</td>
       </tr>)}
-    </Table> : <p>获准来源没有提供能区分该假设的材料。</p>}
+    </Table> : <EmptyState icon={<FileSearch size={20} />} title="获准来源没有提供能区分该假设的材料。" />}
     <p>还需排查 {v.alternative}。{v.limit}</p>
-    <div className="tg-note">
+    <div className="tg-ops-notice" data-tone={v.gaps?.length ? 'caution' : undefined}>
       <b>{stops[v.stop] || '调查范围'}</b>
       {v.gaps?.map((note: string) => <p key={note}>{note}</p>)}
       <p>{v.claim_limit}</p>
@@ -194,7 +195,7 @@ export function InvestigationResult({ result, builder, onRefresh, onDone, enable
       <p>保留本次主体与发生窗口，更新知识截止时点，重新申请取证。</p>
       <Action base={{ ...query, previous: result.id }} onDone={onDone} />
     </details>}
-    {builder && <form className="tg-stack" action={'/api/tally/investigations/' + result.id + '/review'} method="post" aria-label="记录复核意见"
+    {builder && <form className="tg-action-bar tg-ops-controls" action={'/api/tally/investigations/' + result.id + '/review'} method="post" aria-label="记录复核意见"
       onSubmit={e => { e.preventDefault(); void job.run(async () => {
         await send('/investigations/' + result.id + '/review', { reason }); setReason(''); onRefresh()
       }) }}>
@@ -203,5 +204,5 @@ export function InvestigationResult({ result, builder, onRefresh, onDone, enable
       <ErrorLine message={job.error} />
       <div><button className="btn btn-ghost" type="submit" disabled={job.busy}><GitPullRequest size={14} aria-hidden />追加意见</button></div>
     </form>}
-  </section>
+  </SectionCard>
 }
