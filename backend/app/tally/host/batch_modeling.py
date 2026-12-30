@@ -90,6 +90,7 @@ class LaunchRequest(Contract):
     share_trial: StrictBool = False
     share_values: StrictBool = False
     max_items: StrictInt = Field(default=10, ge=1, le=20)
+    expected_plan_digest: str | None = Field(default=None, max_length=64)
 
 
 class LinkReleaseRequest(Contract):
@@ -705,12 +706,12 @@ def _public_keys(batch, items, catalog):
 
 def _clear_launch_markers(item):
     diag = {k: v for k, v in (item.diagnostics or {}).items()
-            if k not in ("launch_request_id", "launch_request_key", "launch_action_id")}
+            if k not in ("launch_request_id", "launch_request_key", "launch_action_id", "launch_expires_ts")}
     if diag != item.diagnostics:
         item.diagnostics = diag
 
 
-async def _reconcile_item_launch(s, actor, item):
+async def _reconcile_item_launch(s, actor, item, *, interrupted=False):
     """Reconcile an interrupted or in-flight launch against durable TallyLearningAction records."""
     if item.study_id:
         _clear_launch_markers(item)
@@ -725,6 +726,11 @@ async def _reconcile_item_launch(s, actor, item):
         ).execution_options(populate_existing=True))
     now = utcnow()
     if action is None:
+        expires_ts = (item.diagnostics or {}).get("launch_expires_ts")
+        if (not interrupted and item.status == "launching"
+                and isinstance(expires_ts, (int, float)) and expires_ts > now.timestamp()):
+            # Live reservation lease during source preparation before TallyLearningAction commits.
+            return
         _clear_launch_markers(item)
         if item.status == "launching":
             item.status = "failed" if req_key else "planned"
@@ -903,12 +909,15 @@ async def _sync_batch(s, p, batch, items, catalog):
                                             matched_columns=[c for c in rec["matched_columns"] if c in table.columns],
                                             neighbors=sorted(table.neighbors),
                                             reasons=[catalog.clean(r) for r in rec["reasons"]]))
+        editable = (item.status in _EDITABLE and not item.study_id and not item.release_id
+                    and not (item.diagnostics or {}).get("launch_action_id"))
         row = {k: getattr(item, k) for k in (*_PLAN_FIELDS, "id", "status", "study_id", "draft_id",
                                             "release_id", "last_error")}
         row.update(metric_key=pk(item.metric_key), depends_on=[pk(k) for k in item.depends_on],
                    name=catalog.clean(item.name), materials=catalog.clean(item.materials),
                    unit=catalog.clean(item.unit), dimensions=list(map(catalog.clean, item.dimensions)),
                    recommended_sources=recommendations, diagnostics=diagnostics, blocked_reason=reason,
+                   can_edit=editable,
                    can_launch=item.status in ("ready", "failed") and not item.study_id and not reason,
                    study_revision=revision, study_question=question)
         rows.append(row)
@@ -1172,12 +1181,29 @@ def _launch_error(exc):
     return "启动建模失败，请检查输入、权限和模型接入。"
 
 
+def _launch_fingerprint(detail, row):
+    releases = _unique([*row["diagnostics"]["resolved_upstream"].values(), *row["external_release_ids"]])
+    return digest([
+        detail["zone"],
+        row["kind"],
+        row["name"],
+        row["unit"],
+        row["materials"],
+        row["selected_sources"],
+        releases,
+        _materials(detail, row, releases),
+    ])
+
+
 async def launch_wave(s, p, batch_id, request):
-    # Pick the wave under a short lock without pre-locking later unstarted items.
+    # Pick the wave and snapshot approved item inputs under a short lock without pre-locking later items.
     async with lock("tally-batch:" + batch_id):
         batch, items = await _load(s, p, batch_id)
         body = _parse(LaunchRequest, request)
         await learning_turn.check_destination(s, body.consent)
+        if body.expected_plan_digest is not None:
+            require(body.expected_plan_digest == batch.plan_digest, "plan_changed",
+                    "批量计划已在其他窗口变更，请刷新并重新确认授权后再启动。", status=409)
         catalog = await _catalog(s, batch.source_ids, strict=False)
         detail = await _detail(s, p, batch, items, catalog)
         ready = [row for row in detail["items"] if row["can_launch"]]
@@ -1189,6 +1215,7 @@ async def launch_wave(s, p, batch_id, request):
             layer = body.layer if body.layer is not None else min(row["layer"] for row in ready)
             ready = [row for row in ready if row["layer"] == layer]
         wave = ready[:body.max_items]
+        approved_digests = {row["id"]: _launch_fingerprint(detail, row) for row in wave}
         actor = batch.actor_id
         await s.commit()
 
@@ -1196,7 +1223,8 @@ async def launch_wave(s, p, batch_id, request):
     for row in wave:
         req_id = f"batch:{batch_id}:{row['id']}:{new_id()}"
         req_key = digest([actor, None, req_id])
-        # Reserve ONLY this single item right before dispatching its learning.begin call.
+        changed_error = None
+        # Reserve ONLY this single item right before dispatching, verifying approved inputs did not drift.
         async with lock("tally-batch:" + batch_id):
             batch, items = await _load(s, p, batch_id)
             catalog = await _catalog(s, batch.source_ids, strict=False)
@@ -1205,13 +1233,26 @@ async def launch_wave(s, p, batch_id, request):
             if not current or not current["can_launch"]:
                 await s.commit()
                 continue
-            item = _item(items, row["id"])
-            item.status, item.last_error = "launching", None
-            item.diagnostics = {**(item.diagnostics or {}), "launch_request_id": req_id, "launch_request_key": req_key}
-            batch.status = "running"
-            batch.revision += 1
-            await s.commit()
-            row = current
+            if _launch_fingerprint(live_detail, current) != approved_digests[row["id"]]:
+                changed_error = "启动期间该指标的选表、口径或依赖已变更，需要重新确认授权后再启动。"
+                await s.commit()
+            else:
+                item = _item(items, row["id"])
+                item.status, item.last_error = "launching", None
+                item.diagnostics = {
+                    **(item.diagnostics or {}),
+                    "launch_request_id": req_id,
+                    "launch_request_key": req_key,
+                    "launch_expires_ts": utcnow().timestamp() + 300,
+                }
+                batch.status = "running"
+                batch.revision += 1
+                await s.commit()
+                row = current
+        if changed_error:
+            results.append(dict(item_id=row["id"], metric_key=current["metric_key"],
+                                outcome="failed", study_id=None, error=changed_error))
+            continue
 
         study_id = error = None
         interrupted = False
@@ -1242,34 +1283,37 @@ async def launch_wave(s, p, batch_id, request):
             interrupted = True
             await s.rollback()
             try:
-                _, cur_items = await _load(s, p, batch_id)
-                cur_item = _item(cur_items, row["id"])
-                await _reconcile_item_launch(s, actor, cur_item)
-                await s.commit()
+                async with lock("tally-batch:" + batch_id):
+                    _, cur_items = await _load(s, p, batch_id)
+                    cur_item = _item(cur_items, row["id"])
+                    await _reconcile_item_launch(s, actor, cur_item, interrupted=True)
+                    await s.commit()
             except BaseException:
                 await s.rollback()
             raise
 
         if not interrupted:
-            if study_id:
-                await s.execute(update(Item).where(Item.id == row["id"], Item.batch_id == batch_id,
-                                                   Item.actor_id == actor, Item.status == "launching")
-                                .values(status="studying", study_id=study_id, last_error=None)
-                                .execution_options(synchronize_session=False))
-                _, cur_items = await _load(s, p, batch_id)
-                _clear_launch_markers(_item(cur_items, row["id"]))
-                await s.commit()
-            else:
+            async with lock("tally-batch:" + batch_id):
                 _, cur_items = await _load(s, p, batch_id)
                 cur_item = _item(cur_items, row["id"])
-                await _reconcile_item_launch(s, actor, cur_item)
-                if cur_item.study_id:
-                    study_id, error = cur_item.study_id, None
-                elif not (cur_item.diagnostics or {}).get("launch_action_id"):
-                    cur_item.status, cur_item.last_error = "failed", error
+                if study_id:
+                    if cur_item.study_id is None or cur_item.study_id == study_id:
+                        cur_item.study_id = study_id
+                        cur_item.status = "studying"
+                        cur_item.last_error = None
+                        _clear_launch_markers(cur_item)
+                    else:
+                        study_id = cur_item.study_id
+                    await s.commit()
                 else:
-                    error = cur_item.last_error
-                await s.commit()
+                    await _reconcile_item_launch(s, actor, cur_item, interrupted=True)
+                    if cur_item.study_id:
+                        study_id, error = cur_item.study_id, None
+                    elif not (cur_item.diagnostics or {}).get("launch_action_id"):
+                        cur_item.status, cur_item.last_error = "failed", error
+                    else:
+                        error = cur_item.last_error
+                    await s.commit()
             results.append(dict(item_id=row["id"], metric_key=row["metric_key"],
                                 outcome="failed" if error else "launched", study_id=study_id, error=error))
     return dict(batch=await get_batch(s, p, batch_id), results=results)

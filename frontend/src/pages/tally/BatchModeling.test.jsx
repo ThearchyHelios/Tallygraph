@@ -418,3 +418,18 @@ test('refresh never carries approval or optional sharing to a changed plan, and 
   expect(article()).toBeNull()
   expect(node('.tg-batch-launch')).toBeNull()
 })
+
+test('paused published study disables editing and launch forwards plan_digest when present', async () => {
+  const paused = { ...revenue, status: 'planned', can_edit: false, can_launch: false, study_id: 'st_paused',
+    blocked_reason: '已发布版本当前已暂停或不可用，请在「发布版本」恢复启用或重新修订。' }
+  responses[detail] = { ...plan, plan_digest: 'digest_v2', items: [paused, output, composite] }
+  responses['POST ' + detail + '/launch'] = { batch: responses[detail], results: [] }
+  await active()
+  const card = article()
+  expect(all('input[name=selected_sources]', card).every(box => box.disabled)).toBe(true)
+  expect(button('保存选表', card)).toBeUndefined()
+  expect(card.textContent).toContain('已暂停或不可用')
+  await authorize()
+  await click('一键启动当前可执行层（Layer 0 · 1 项）')
+  expect(mutations().at(-1).body.expected_plan_digest).toBe('digest_v2')
+})

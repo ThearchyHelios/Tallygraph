@@ -804,6 +804,7 @@ class PausedPublicationRegression(unittest.IsolatedAsyncioTestCase):
         paused = await _ok(client.get(path))
         inc = _by_key(paused)["income"]
         assert inc["status"] != "draft_pending_review"
+        assert inc["can_edit"] is False
         assert inc["draft_id"] is None and inc["release_id"] is None
         assert "暂停" in (inc["blocked_reason"] or "")
         assert _inbox(paused, "draft_pending_review") == []
@@ -816,3 +817,85 @@ class PausedPublicationRegression(unittest.IsolatedAsyncioTestCase):
         restored = await _ok(client.get(path))
         assert _by_key(restored)["income"]["status"] == "published"
         assert _by_key(restored)["margin"]["can_launch"]
+
+
+async def test_refresh_during_pre_action_prep_keeps_lease_and_attaches_study(lab, monkeypatch):
+    import asyncio
+
+    batch = await bm.create_batch(lab.s, lab.actor, dict(name="双页签刷新竞争", items=[
+        _leaf("rev", name="净营收", selected_sources=[_ref("salesOrders", "erp")]),
+    ]))
+    in_prep = asyncio.Event()
+    release_prep = asyncio.Event()
+    created = []
+
+    async def slow_begin(s, p, request):
+        in_prep.set()
+        await release_prep.wait()
+        uid = new_id()
+        s.add(TallyStudy(id=uid, actor_id=p.user_id, revision=1,
+                         state=dict(object="m_" + uid, zone=request.zone, tables={}, materials=request.materials)))
+        await s.commit()
+        created.append(uid)
+        return {"id": uid}
+
+    monkeypatch.setattr(learning, "begin", slow_begin)
+    launch_task = asyncio.create_task(bm.launch_wave(lab.s, lab.actor, batch["id"], dict(consent=lab.consent)))
+    await in_prep.wait()
+
+    # Tab B refreshes BEFORE TallyLearningAction exists: lease must remain active (launching, not failed/retryable).
+    mid = await bm.get_batch(lab.s, lab.actor, batch["id"])
+    mid_row = _by_key(mid)["rev"]
+    assert mid_row["status"] == "launching"
+    assert not mid_row["can_launch"] and not mid_row["can_edit"]
+
+    # Tab A completes: study_id must be attached and a subsequent launch must NOT create a duplicate study.
+    release_prep.set()
+    launched = await launch_task
+    assert launched["results"][0]["outcome"] == "launched"
+    assert launched["results"][0]["study_id"] == created[0]
+    after_row = _by_key(launched["batch"])["rev"]
+    assert after_row["study_id"] == created[0]
+    assert not after_row["can_launch"]
+    retry = await bm.launch_wave(lab.s, lab.actor, batch["id"], dict(consent=lab.consent))
+    assert retry["results"] == [] and len(created) == 1
+
+
+async def test_concurrent_edit_to_later_leaf_blocks_stale_consent_dispatch(lab, monkeypatch):
+    import asyncio
+
+    batch = await bm.create_batch(lab.s, lab.actor, dict(name="双页签改表", items=[
+        _leaf("first", name="第一项", selected_sources=[_ref("salesOrders", "erp")]),
+        _leaf("second", name="第二项", selected_sources=[_ref("salesOrders", "erp"), _ref("production_log", "mes")]),
+    ]))
+    second_id = _by_key(batch)["second"]["id"]
+    dispatched = []
+
+    async def fake_begin(s, p, request):
+        dispatched.append(request)
+        if len(dispatched) == 1:
+            # While first item's model call is in flight, Tab B adds Finance ledger_cost to second item!
+            await bm.update_item(s, p, batch["id"], second_id, dict(selected_sources=[
+                _ref("salesOrders", "erp"), _ref("production_log", "mes"), _ref("ledger_cost", "fin"),
+            ]))
+        uid = new_id()
+        s.add(TallyStudy(id=uid, actor_id=p.user_id, revision=1,
+                         state=dict(object="m_" + uid, zone=request.zone, tables={}, materials=request.materials)))
+        await s.commit()
+        return {"id": uid}
+
+    monkeypatch.setattr(learning, "begin", fake_begin)
+    out = await bm.launch_wave(lab.s, lab.actor, batch["id"], dict(
+        consent=lab.consent, expected_plan_digest=batch["plan_digest"]))
+    # First item succeeded; second item MUST NOT be dispatched with unapproved Finance table under earlier consent!
+    assert len(dispatched) == 1
+    assert [(r["metric_key"], r["outcome"]) for r in out["results"]] == [("first", "launched"), ("second", "failed")]
+    assert "变更" in out["results"][1]["error"]
+    sec = _by_key(out["batch"])["second"]
+    assert sec["study_id"] is None and sec["status"] == "ready" and sec["can_launch"]
+
+    # Also verify stale expected_plan_digest is rejected upfront with 409 plan_changed.
+    with pytest.raises(Refusal) as exc:
+        await bm.launch_wave(lab.s, lab.actor, batch["id"], dict(
+            consent=lab.consent, expected_plan_digest=batch["plan_digest"]))
+    assert exc.value.code == "plan_changed" and exc.value.status == 409

@@ -27,7 +27,7 @@ type Candidate = TableRef & {
 type Metric = {
   id: string; metric_key: string; name: string; kind: 'leaf' | 'composite'; layer: number; unit: string
   depends_on: string[]; external_release_ids: string[]; recommended_sources: Candidate[]; selected_sources: TableRef[]
-  status: string; can_launch: boolean; blocked_reason: string | null; study_id: string | null; draft_id: string | null
+  status: string; can_edit?: boolean; can_launch: boolean; blocked_reason: string | null; study_id: string | null; draft_id: string | null
   release_id: string | null; last_error: string | null; diagnostics?: { cross_db_sources?: string[] }
 }
 type Entry = Pick<Metric, 'metric_key' | 'name' | 'layer' | 'status' | 'study_id' | 'draft_id'> & {
@@ -35,6 +35,7 @@ type Entry = Pick<Metric, 'metric_key' | 'name' | 'layer' | 'status' | 'study_id
 }
 type BatchInfo = { id: string; name: string; zone: string }
 type Batch = BatchInfo & {
+  plan_digest?: string
   summary: {
     total: number; leaf: number; composite: number; layers: number; distinct_databases: number
     ready_to_launch: number; in_progress: number; needs_action: number; published: number; failed: number
@@ -89,7 +90,10 @@ const approved = (choice: Data, providers: Data[]) => choice.approved === true &
   providers.some(p => p.id === choice.provider && p.destination === choice.destination)
 const tableKey = (row: TableRef) => JSON.stringify([row.source_id, row.table])
 const sameTable = (a: TableRef, b: TableRef) => a.source_id === b.source_id && a.table === b.table
-const canEdit = (item: Metric) => ['planned', 'ready', 'failed', 'skipped'].includes(item.status)
+const canEdit = (item: Metric) =>
+  item.can_edit !== undefined
+    ? item.can_edit === true
+    : ['planned', 'ready', 'failed', 'skipped'].includes(item.status) && !item.study_id && !item.release_id
 function StudyLink({ id, label = '打开学习任务' }: { id: string; label?: string }) {
   return restricted(id) ? null : <Link className="btn btn-sm" to={'/tally/models?study=' + encodeURIComponent(id)}>{label}</Link>
 }
@@ -370,7 +374,8 @@ function ReviewInbox({ inbox, review, prepare }: {
 }
 
 type Launch = ({ layer: number } | { item_ids: string[] }) & {
-  consent: Data; share_trial: boolean; share_values: boolean; observed_only: boolean; max_items?: number
+  consent: Data; share_trial: boolean; share_values: boolean; observed_only: boolean
+  max_items?: number; expected_plan_digest?: string
 }
 
 function LaunchPanel({ providers, batch, checked, edits, results, launch, error }: {
@@ -398,7 +403,9 @@ function LaunchPanel({ providers, batch, checked, edits, results, launch, error 
     if (!allowed || (custom ? !checked.length || blocked : !wave.length || unsaved)) return
     const count = custom ? checked.length : wave.length
     launch({ ...(custom ? { item_ids: checked } : { layer }), consent, observed_only: observed,
-      share_trial: trial, share_values: values, ...(count > 10 && { max_items: Math.min(count, waveLimit) }) })
+      share_trial: trial, share_values: values,
+      ...(count > 10 && { max_items: Math.min(count, waveLimit) }),
+      ...(batch.plan_digest && { expected_plan_digest: batch.plan_digest }) })
     changeConsent({ ...consent, approved: false })
   }
   return <SectionCard title="按层并发启动学习" label="按层并发启动学习" icon={<Play size={18} aria-hidden />}
