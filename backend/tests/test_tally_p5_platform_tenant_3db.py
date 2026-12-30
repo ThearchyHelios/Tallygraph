@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -29,7 +29,7 @@ from app.tally.v2_contracts import (
     seal_tenant_policy,
 )
 from sqlalchemy import event as sql_event
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
@@ -174,8 +174,7 @@ async def test_each_limit_denies_admission_and_emits_only_refusal(service, limit
     is_limit = denied.startswith("max_")
     with _refused(denied, 429 if is_limit else 403):
         await service.reserve_job(**(RESERVE | request_changes))
-    if service.session.get_bind().dialect.name == "mysql":
-        assert await service.session.scalar(select(func.is_free_lock("tally_p5_job_admission"))) == 1
+    assert service.session.in_transaction()
     assert await service.list_jobs(**SCOPE) == before
     events = [e for e in await service.list_audit_events(**SCOPE) if e.outcome == "refused"]
     assert len(events) == 2
@@ -246,8 +245,7 @@ async def test_single_charge_across_retries_commit_and_utc_rollover(service, ses
         assert await ledger.get_job(**key) == running
         with _refused("idempotency_conflict"):
             await ledger.reserve_job(**(RESERVE | {"request_digest": digest(["different"])}))
-        if session.get_bind().dialect.name == "mysql":
-            assert await session.scalar(select(func.is_free_lock("tally_p5_job_admission"))) == 1
+        assert session.in_transaction()
         today = (await ledger.check_quota(**(QUOTA | {"now": NOW.astimezone(offset)}))).usage
         assert (today.day_utc, today.daily_queries_used, today.daily_model_calls_used) == ("2026-05-03", 1, 2)
         tomorrow = (await ledger.check_quota(**(QUOTA | {"now": NEXT}))).usage
@@ -331,20 +329,21 @@ async def test_terminal_result_and_failure_are_immutable(service, final):
     assert await service.get_job(**SCOPE, job_id=job.job_id) == ended
 
 
-@pytest.mark.parametrize(("limits", "different_key", "code"), [
-    (None, False, None),  # An unmanaged ledger has no policy row to lock.
-    ({"max_concurrent_jobs": 1}, False, None),
-    ({"max_concurrent_jobs": 1}, True, "max_concurrent_jobs"),
-    ({"max_daily_queries": 1}, True, "max_daily_queries"),
-    ({"max_model_calls_per_day": 1}, True, "max_model_calls_per_day"),
+@pytest.mark.parametrize(("limits", "keys", "code"), [
+    (None, ["same"] * 2, None),  # An unmanaged ledger has no policy row to lock.
+    (None, ["same"] * 8, None),  # Multiple losers hold shared locks after unique-key conflicts.
+    ({"max_concurrent_jobs": 1}, ["same"] * 2, None),
+    ({"max_concurrent_jobs": 1}, ["first", "other"], "max_concurrent_jobs"),
+    ({"max_daily_queries": 1}, ["first", "other"], "max_daily_queries"),
+    ({"max_model_calls_per_day": 1}, ["first", "other"], "max_model_calls_per_day"),
 ])
-async def test_racing_reservations_share_one_admission(sessions, limits, different_key, code):
+async def test_racing_reservations_share_one_admission(sessions, limits, keys, code):
     if limits:
         async with sessions.begin() as session:
             await SqlTenantPlatformService(session).upsert_policy(_policy(**limits))
 
-    # Both independent transactions must observe a miss before either can proceed.
-    barrier = asyncio.Barrier(2)
+    # All transactions must observe a miss before any can proceed.
+    barrier = asyncio.Barrier(len(keys))
 
     async def reserve(key):
         async with sessions.begin() as session:
@@ -359,13 +358,16 @@ async def test_racing_reservations_share_one_admission(sessions, limits, differe
                 assert exc.status == 429
                 return exc.code
 
-    results = await asyncio.gather(reserve("same"), reserve("different" if different_key else "same"))
+    results = await asyncio.gather(*(reserve(key) for key in keys), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
     receipts = [r for r in results if isinstance(r, IdempotentJobReceipt)]
-    if different_key:
+    if code:
         assert len(receipts) == 1 and code in results
     else:
         assert len({r.job_id for r in receipts}) == 1
-        assert sorted(r.deduplicated for r in receipts) == [False, True]
+        assert sorted(r.deduplicated for r in receipts) == [False] + [True] * (len(keys) - 1)
     async with sessions() as session:
         ledger = SqlTenantPlatformService(session)
         jobs = await ledger.list_jobs(**SCOPE)
@@ -724,8 +726,8 @@ async def test_already_started_transactions_reserve_both_tenants(sessions, monke
         scanned = set()
         both = asyncio.Event()
 
-        async def after_usage(self, policy, *args):
-            usage = await original(self, policy, *args)
+        async def after_usage(self, policy, *args, **kwargs):
+            usage = await original(self, policy, *args, **kwargs)
             assert usage.active_jobs == 0
             scanned.add(policy.tenant_id)
             if len(scanned) == 2:
@@ -850,12 +852,18 @@ async def test_check_quota_then_reserve_in_same_transaction(sessions, synchroniz
                 job = await ledger.reserve_job(**(RESERVE | scope))
             finally:
                 sql_event.remove(connection.sync_connection, "before_cursor_execute", capture)
+            assert session.in_transaction()
+            assert all("commit" not in q and "get_lock(" not in q and "release_lock(" not in q for q in queries)
+            if connection.dialect.name == "postgresql":
+                assert "pg_advisory_xact_lock(" in queries[0]
             if connection.dialect.name == "mysql":
-                assert "get_lock(" in queries[0] and "release_lock(" in queries[-1]
-                assert all("for update" not in q and "lock in share mode" not in q for q in queries)
-                assert queries[-2] == "commit"
+                assert "tally_tenant_policies.id" in queries[0] and "order by" in queries[0]
+                reads = [q for q in queries if q.startswith("select")]
+                assert len(reads) == 4 and all("for update" in q for q in reads)
+                assert ["tally_platform_jobs" in q for q in reads] == [False, False, True, True]
             await session.commit()
-            assert all("for update" not in q and "lock in share mode" not in q for q in preview_sql)
+            assert all("for update" not in q and "for share" not in q and "lock in share mode" not in q
+                       for q in preview_sql)
             writes = [q for q in preview_sql if not q.startswith("select")]
             assert len(writes) == 1 and writes[0].startswith("insert") and "tally_audit_events" in writes[0]
             return job
@@ -872,3 +880,145 @@ async def test_check_quota_then_reserve_in_same_transaction(sessions, synchroniz
             audits = await ledger.list_audit_events(**scope)
             assert [e.action for e in audits].count("check_quota") == 2
             assert [e.action for e in audits].count("reserve_job") == 1
+
+
+async def test_rollback_after_cancel_and_conflicting_retry_restores_job(service, sessions):
+    await service.upsert_policy(_policy())
+    original = await service.reserve_job(**RESERVE)
+    await service.session.commit()
+
+    cancelled = await service.cancel_job(**SCOPE, job_id=original.job_id, reason="stop", now=NEXT)
+    assert cancelled.state == "cancelled"
+    with _refused("idempotency_conflict"):
+        await service.reserve_job(**(RESERVE | {"request_digest": digest(["changed"])}))
+    await service.session.rollback()
+
+    async with sessions() as session:
+        reader = SqlTenantPlatformService(session)
+        assert await reader.list_jobs(**SCOPE) == [original]
+        events = await reader.list_audit_events(**SCOPE)
+        assert [e.action for e in events if e.category == "job"] == ["reserve_job"]
+
+
+async def test_rollback_discards_successful_reservation_against_committed_policy(service, sessions):
+    await service.upsert_policy(_policy())
+    await service.session.commit()
+    await service.reserve_job(**RESERVE)
+    await service.session.rollback()
+    async with sessions() as session:
+        reader = SqlTenantPlatformService(session)
+        assert await reader.list_jobs(**SCOPE) == []
+        assert [e.action for e in await reader.list_audit_events(**SCOPE)] == ["upsert_policy"]
+
+
+@asynccontextmanager
+async def _competing_reservation(sessions):
+    """Run a second transaction while the caller holds an uncommitted ledger change."""
+    submitted = asyncio.Event()
+
+    async def reserve():
+        async with sessions.begin() as session:
+            connection = await session.connection()
+
+            @sql_event.listens_for(connection.sync_connection, "before_cursor_execute", once=True)
+            def on_statement(*_):
+                submitted.set()
+
+            try:
+                return await SqlTenantPlatformService(session).reserve_job(**(RESERVE | {"idempotency_key": "other"}))
+            except Refusal as exc:
+                return exc
+
+    async with asyncio.timeout(8), asyncio.TaskGroup() as group:
+        contender = group.create_task(reserve())
+        await submitted.wait()
+        # Give the other connection a chance to acquire a conflicting lock or admit too early.
+        done, _ = await asyncio.wait([contender], timeout=0.15)
+        assert not done, "reservation finished before the pending change committed"
+        yield contender
+
+
+async def test_reservation_waits_for_pending_settlement_before_charging(service, sessions):
+    await service.upsert_policy(_policy(max_daily_queries=2))
+    job = await service.reserve_job(**RESERVE)
+    await service.session.commit()
+
+    settled = await service.complete_job(**SCOPE, job_id=job.job_id, result_record_id="result",
+                                         queries_charged=2, now=NOW)
+    async with _competing_reservation(sessions) as contender:
+        await service.session.commit()
+    error = contender.result()
+    assert isinstance(error, Refusal) and (error.code, error.status) == ("max_daily_queries", 429)
+    async with sessions() as session:
+        reader = SqlTenantPlatformService(session)
+        assert await reader.list_jobs(**SCOPE) == [settled]
+        assert (await reader.check_quota(**QUOTA)).usage.daily_queries_used == 2
+
+
+@pytest.mark.parametrize("change", ["revocation", "last_slot", "same_key"])
+async def test_nested_reservation_sees_current_policy_and_jobs(sessions, change):
+    policy = _policy(max_concurrent_jobs=1)
+    async with sessions.begin() as session:
+        ledger = SqlTenantPlatformService(session)
+        await ledger.upsert_policy(policy)
+        job = await ledger.reserve_job(**RESERVE) if change == "revocation" else None
+
+    async with sessions() as session:
+        reader = SqlTenantPlatformService(session)
+        assert await reader.get_policy(**SCOPE) == policy
+        assert await reader.list_jobs(**SCOPE) == ([job] if job else [])
+        async with sessions.begin() as writer:
+            ledger = SqlTenantPlatformService(writer)
+            if change == "revocation":
+                await ledger.upsert_policy(_policy(revision=2, allowed_actor_ids=[]))
+            else:
+                job = await ledger.reserve_job(**RESERVE)
+
+        assert job is not None
+        async with session.begin_nested():
+            if change == "revocation":
+                with _refused("actor_not_allowed", 403):
+                    await reader.reserve_job(**RESERVE)
+            elif change == "last_slot":
+                with _refused("max_concurrent_jobs", 429):
+                    await reader.reserve_job(**(RESERVE | {"idempotency_key": "other"}))
+            else:
+                replay = await reader.reserve_job(**RESERVE)
+                assert replay.job_id == job.job_id and replay.deduplicated
+        await session.commit()
+
+    async with sessions() as session:
+        assert await SqlTenantPlatformService(session).list_jobs(**SCOPE) == [job]
+
+
+async def test_policy_revision_then_reserve_while_second_reservation_waits(service, sessions):
+    await service.upsert_policy(_policy(max_concurrent_jobs=1))
+    await service.session.commit()
+    revision = await service.upsert_policy(_policy(revision=2, max_concurrent_jobs=2))
+    async with _competing_reservation(sessions) as contender:
+        first = await service.reserve_job(**RESERVE)
+        await service.session.commit()
+    second = contender.result()
+    assert isinstance(second, IdempotentJobReceipt) and first.job_id != second.job_id
+    async with sessions() as session:
+        reader = SqlTenantPlatformService(session)
+        assert await reader.get_policy(**SCOPE) == revision
+        assert {j.job_id for j in await reader.list_jobs(**SCOPE)} == {first.job_id, second.job_id}
+
+
+async def test_cancel_then_reserve_while_second_reservation_waits(service, sessions):
+    await service.upsert_policy(_policy(max_concurrent_jobs=2))
+    original = await service.reserve_job(**(RESERVE | {"idempotency_key": "original"}))
+    await service.session.commit()
+    cancelled = await service.cancel_job(**SCOPE, job_id=original.job_id, reason="stop", now=NOW)
+    async with _competing_reservation(sessions) as contender:
+        first = await service.reserve_job(**RESERVE)
+        await service.session.commit()
+    second = contender.result()
+    assert isinstance(second, IdempotentJobReceipt) and first.job_id != second.job_id
+    async with sessions() as session:
+        reader = SqlTenantPlatformService(session)
+        assert await reader.get_job(**SCOPE, job_id=original.job_id) == cancelled
+        assert {j.job_id for j in await reader.list_jobs(**SCOPE) if j.state == "queued"} == {
+            first.job_id, second.job_id,
+        }
