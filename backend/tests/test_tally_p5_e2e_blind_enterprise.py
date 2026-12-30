@@ -54,7 +54,7 @@ from app.tally.tae.investigation_v4 import InvestigationPlannerV4
 from app.tally.tsm import graph
 from app.tally.v2_contracts import (
     BlindEnterpriseCaseSpec, BlindStageKind, CutoverSurface, DefinitionGraph, RegistrationCommandV2,
-    seal_audit_event, seal_blind_acceptance_receipt,
+    seal_audit_event, seal_blind_acceptance_receipt, seal_exchange_envelope,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -741,6 +741,35 @@ async def sealed_records(t):
     return {uid: (canonical(body), fingerprint) for uid, body, fingerprint in rows}
 
 
+@pytest.mark.parametrize("enterprise", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("column", [
+    "truncated_json", "body", "id", "event_id", "actor_id", "surface", "category", "action", "outcome",
+    "event_digest", "recorded_at", "created_at",
+])
+async def test_sqlite_audit_corruption_is_scoped(enterprise, column):
+    t = enterprise
+    damaged = [LOWER]
+    if column not in ("id", "event_id"):  # Unique indexes cannot share a corrupt byte string.
+        damaged.append(dict(SCOPE, space_id="other"))
+    with offline(t):
+        for scope in (SCOPE, *damaged):
+            await post(t.client, POLICIES, **scope, allowed_actor_ids=[t.actor.user_id])
+        clean = await get(t.client, PLATFORM + "audit", **SCOPE)
+        assert len(clean["events"]) == 1
+        raw = '{"broken":"测试'.encode("utf-8")[:-1]
+        if column == "truncated_json":
+            column, raw = "body", b'{"broken'
+        await t.s.execute(text(
+            f"UPDATE tally_audit_events SET {column} = CAST(:raw AS TEXT) "
+            "WHERE tenant_id = :tenant_id AND space_id = :space_id"
+        ), [dict(scope, raw=raw) for scope in damaged])
+        await t.s.commit()
+        assert await get(t.client, PLATFORM + "audit", **SCOPE) == clean
+        for scope in damaged:
+            response = await t.client.get(PLATFORM + "audit", params=scope)
+            assert response.status_code == 409 and response.json()["code"] == "audit_corrupt"
+
+
 async def test_cutover_audit_does_not_round_up(enterprise):
     """MySQL DATETIME(0) rounds a fractional index up while platform verification truncates."""
     t = enterprise
@@ -864,6 +893,7 @@ async def test_unreadable_route_body_is_isolated(enterprise, signed_release, dis
 @pytest.mark.parametrize("enterprise", ["sqlite"], indirect=True)
 @pytest.mark.parametrize("column", [
     "body", "id", "entry_id", "object_id", "space_id", "tenant_id", "release_id", "actor_id", "entry_digest", "purpose",
+    "revision",
 ])
 async def test_sqlite_truncated_utf8_route_is_isolated(enterprise, signed_release, disjoint_route, column):
     t = enterprise
@@ -1150,6 +1180,65 @@ async def surface_cutover(t, rel, previous):
     assert await legacy_query(t, key) == baseline
     stage(t, "cutover_parity", "Verified six routes and unchanged sealed records after rollback",
           point.id, report["id"])
+
+
+@pytest.mark.parametrize("fmt,encoded", [
+    ("wren_mdl_v1", False), ("wren_mdl_v1", True), ("dbt_metricflow_v1", False),
+])
+async def test_legacy_exchange_preview_without_catalog(enterprise, fmt, encoded):
+    t = enterprise
+    physical, column = "archived_fact_rows", "archived_row_id"
+    with offline(t):
+        assert not await t.s.scalar(select(DataSource.id))
+        await post(t.client, POLICIES, **SCOPE, allowed_actor_ids=[t.user.id, t.reader.id])
+        saved = {}
+        for i, name in enumerate((physical, column, "DailyActivity")):
+            if fmt == "wren_mdl_v1":
+                source = {
+                    "format_version": "0.9.0", "catalog": "archive", "schema": "history",
+                    "models": [{"name": name, "tableReference": {"table": physical},
+                                "columns": [{"name": "entry", "type": "VARCHAR", "expression": column}]}],
+                }
+            else:
+                source = {
+                    "format_version": "0.214.0", "semantic_models": [{
+                        "name": name, "node_relation": {"schema_name": "history", "alias": physical},
+                        "entities": [{"name": "entry", "type": "foreign", "expr": column}],
+                    }],
+                    "project_configuration": {"time_spine": {
+                        "location": "calendar", "column_name": "business_day", "grain": "day",
+                    }},
+                }
+            if encoded:
+                # At the envelope depth limit the trace retains the canonical source JSON.
+                meta = "archive"
+                for _ in range(15):
+                    meta = {"nested": meta}
+                source["meta"] = meta
+            uid = f"import_{i}"
+            signed = await post(t.client, "v2/exchange/import", **SCOPE, format=fmt, exchange_id=uid, payload=source)
+            assert ("source_payload_json" in signed["payload"]) is encoded
+            loss, = signed["losses"]
+            assert loss["feature"] == "missing_primary"
+            # 751503e8 used the original model name even when it was a physical identifier.
+            saved[uid] = seal_exchange_envelope(**dict(signed, losses=[dict(loss, element_path=name)])).wire()
+            await t.s.execute(update(TallyExchangeRecord).where(TallyExchangeRecord.exchange_id == uid).values(
+                body=saved[uid], envelope_digest=saved[uid]["envelope_digest"],
+            ))
+            await t.s.commit()
+        reader = await access.resolve_person(t.s, uid=t.reader.id)
+        async with client_for(t.sessions, reader) as client:
+            records = (await get(client, "v2/exchange/records", **SCOPE))["records"]
+            assert len(records) == len(saved) and physical not in str(records) and column not in str(records)
+            for preview in records:
+                uid = preview["exchange_id"]
+                original = saved[uid]
+                path = "DailyActivity" if uid == "import_2" else "losses[0]"
+                assert preview["losses"] == [dict(original["losses"][0], element_path=path)]
+                assert "payload" not in preview and preview["envelope_digest"] == original["envelope_digest"]
+                assert (await post(client, "v2/exchange/verify", exchange_id=uid))["verified"]
+        for row in await t.s.scalars(select(TallyExchangeRecord)):
+            assert row.body == saved[row.exchange_id] and row.envelope_digest == row.body["envelope_digest"]
 
 
 async def exchange(t, native):

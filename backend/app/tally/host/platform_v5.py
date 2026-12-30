@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import unicodedata
 from collections.abc import AsyncIterator, Iterable
@@ -12,7 +13,7 @@ from typing import TypeVar, get_args
 from weakref import WeakValueDictionary
 
 from pydantic import ConfigDict, Field, StrictInt, TypeAdapter, ValidationError
-from sqlalchemy import event, insert, or_, select, text, update
+from sqlalchemy import LargeBinary, cast, event, insert, or_, select, text, update
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -381,7 +382,23 @@ class SqlTenantPlatformService:
         require(type(limit) is int and limit >= 0, "invalid_limit", "条数必须是非负整数。")
         stmt = (select(TallyAuditEvent).where(_scope(TallyAuditEvent, tenant_id, space_id))
                 .order_by(TallyAuditEvent.recorded_at.desc(), TallyAuditEvent.event_id.desc()).limit(limit))
-        rows = await self.session.scalars(stmt.execution_options(populate_existing=True))
+        if self._dialect == "sqlite":
+            # Scope and order in SQL, but defer every TEXT/JSON/datetime decode until guarded.
+            columns = [cast(col, LargeBinary).label(col.key) for col in TallyAuditEvent.__table__.columns]
+            raw = await self.session.execute(stmt.with_only_columns(*columns))
+            rows = []
+            for values in raw.mappings():
+                try:
+                    fields = {key: bytes(value).decode("utf-8") for key, value in values.items()}
+                    fields["body"] = json.loads(fields["body"])
+                    for key in ("recorded_at", "created_at"):
+                        stamp = datetime.fromisoformat(fields[key])
+                        fields[key] = stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+                except (ValueError, TypeError, RecursionError, OverflowError):
+                    raise Refusal("audit_corrupt", "平台原件或摘要不一致。", status=409) from None
+                rows.append(TallyAuditEvent(**fields))
+        else:
+            rows = await self.session.scalars(stmt.execution_options(populate_existing=True))
         return [self._read(row, AuditMetricEvent, "audit_corrupt") for row in rows]
 
     async def _usage(

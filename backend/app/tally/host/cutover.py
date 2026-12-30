@@ -116,11 +116,11 @@ async def _scan_routes(s: AsyncSession, *targets: dict[str, str]) -> list[Cutove
     # SQLite can store invalid UTF-8 as TEXT. Defer decoding until inside the per-row guard.
     r = TallyCutoverRoute
     columns = (r.id, r.entry_id, r.tenant_id, r.space_id, r.object_id, r.purpose,
-               r.writer_authority, r.release_id, r.actor_id, r.entry_digest)
+               r.writer_authority, r.release_id, r.actor_id, r.entry_digest, r.revision)
     sqlite = s.get_bind(mapper=r).dialect.name == "sqlite"
     if sqlite:
         columns = tuple(cast(col, LargeBinary).label(col.key) for col in columns)
-    query = select(*columns, r.revision, cast(r.body, LargeBinary if sqlite else Text).label("raw_body"))
+    query = select(*columns, cast(r.body, LargeBinary if sqlite else Text).label("raw_body"))
     entries = []
     for row in (await s.execute(query)).mappings():
         indexed = dict(row)
@@ -129,7 +129,10 @@ async def _scan_routes(s: AsyncSession, *targets: dict[str, str]) -> list[Cutove
         for key, value in indexed.items():
             if isinstance(value, (bytes, bytearray, memoryview)):
                 try:
-                    indexed[key] = bytes(value).decode("utf-8")
+                    decoded = bytes(value).decode("utf-8")
+                    indexed[key] = int(decoded) if key == "revision" else decoded
+                    if key == "revision" and str(indexed[key]) != decoded:
+                        raise ValueError
                 except (UnicodeDecodeError, ValueError, TypeError):
                     indexed[key] = None
                     damaged = True
