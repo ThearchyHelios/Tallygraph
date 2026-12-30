@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import PureWindowsPath
 
 from sqlalchemy import and_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal
@@ -193,6 +193,19 @@ def artifact_query(s: AsyncSession, model: type[TallyBlindReceipt] | type[TallyE
     return stmt.order_by(model.created_at.desc(), model.id.desc()).execution_options(populate_existing=True)
 
 
+async def read_artifacts(s: AsyncSession, stmt, mismatch: Refusal):
+    """Translate corrupt stored JSON/text while preserving unrelated database failures."""
+    try:
+        return await s.execute(stmt)
+    except OperationalError as exc:
+        # sqlite3 decodes TEXT before the ORM can validate the signed document.
+        if s.get_bind().dialect.name != "sqlite" or "decode to UTF-8" not in str(exc.orig):
+            raise
+        raise mismatch from exc
+    except (ValueError, RecursionError) as exc:
+        raise mismatch from exc
+
+
 async def save_blind_receipt(s: AsyncSession, p: Principal, data: Json) -> Json:
     await access.validate_actor(s, p)
     access.manager(p)
@@ -240,6 +253,9 @@ def _stored_receipt(row: TallyBlindReceipt, event: TallyAuditEvent | None) -> Bl
             or row.frozen_core_digest != result.frozen_core_digest_before
             or row.frozen_manifest_digest != result.frozen_manifest_digest_before
             or (audit.tenant_id, audit.space_id, audit.actor_id) != (row.tenant_id, row.space_id, row.actor_id)
+            or (audit.surface, audit.category, audit.action, audit.outcome)
+            != ("harness_diagnostics", "blind_acceptance", "save_blind_receipt", "succeeded")
+            or audit.refusal_code is not None
             or event.body != audit.wire() or audit.event_id != "blind." + row.id
             or any(getattr(audit, key) != getattr(event, key) for key in (
                 "event_id", "event_digest", "tenant_id", "space_id", "actor_id", "surface",
@@ -264,7 +280,8 @@ async def _read_receipts(s: AsyncSession, p: Principal, tenant_id: str | None, s
         TallyAuditEvent, TallyAuditEvent.id == TallyBlindReceipt.id)
     if receipt_id is not None:
         stmt = stmt.where(TallyBlindReceipt.receipt_id == receipt_id)
-    return [_stored_receipt(row, event) for row, policy, event in await s.execute(stmt)
+    rows = await read_artifacts(s, stmt, _mismatch())
+    return [_stored_receipt(row, event) for row, policy, event in rows
             if scope_allows(p, policy, owner=row.actor_id)]
 
 

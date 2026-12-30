@@ -679,6 +679,39 @@ def test_actual_standalone_reader_must_restore_both_policies(fmt, monkeypatch):
     }
 
 
+@both
+@pytest.mark.parametrize("name", ["event_facts", "EVENT_FACTS", "raw_identity", "DailyActivity"])
+def test_physical_model_loss_paths_are_structural_and_public_aliases_survive(fmt, name):
+    if fmt == WREN:
+        collection = "models"
+        source = {
+            "format_version": VERSIONS[fmt], "catalog": "warehouse", "schema": "views",
+            "models": [{"name": name, "tableReference": {"schema": "data", "table": "event_facts"},
+                        "columns": [{"name": "event", "type": "VARCHAR", "expression": "raw_identity"}]}],
+        }
+    else:
+        source = _manifest()
+        collection = "semantic_models"
+        source[collection][0].update(name=name, model="data.event_facts",
+                                     entities=[{"name": "event", "type": "foreign", "expr": "raw_identity"}])
+    result = _import(fmt, source)
+    _blocked(result, "missing_primary")
+    loss, = result.losses
+    assert loss.element_path == ("DailyActivity" if name == "DailyActivity" else f"{collection}[0]")
+    assert result.payload["source_payload"] == source
+
+
+def test_metricflow_qualified_relation_with_nfkc_equivalent_model_name():
+    source = _manifest()
+    model = source["semantic_models"][0]
+    del model["model"]
+    model.update(name="EventFacts", node_relation={"relation_name": "data.records"}, entities=[])
+    model["measures"][0]["expr"] = "ＥventFacts"
+    result = _import(MF, source)
+    _blocked(result, "missing_primary")
+    assert result.losses[0].element_path == "semantic_models[0]"
+
+
 def test_standalone_wren_typed_model_and_boolean_scope():
     source = {
         "format_version": "0.9.0", "catalog": "c", "schema": "s", "relationships": [],

@@ -34,6 +34,10 @@ from . import investigate_prompts as prompts
 from . import access, learn_output, learn_tasks
 
 T = TypeVar("T")
+_FRAMING_ERRORS = frozenset({
+    "json_syntax", "non_empty_content", "multiple_tool_calls", "finish_reason_mismatch",
+    "envelope_extra_keys", "tool_not_found",
+})
 
 
 class _DeadlineElapsed(Exception):
@@ -106,7 +110,7 @@ class DualModelInvestigationClient:
         self, prompt: prompts.ToolPrompt, *, bindings: dict[Key, LogSourceBinding],
         meter: _Meter, validate: Callable[[Json], T],
     ) -> T | None:
-        """Allow one repair, plus a schema repair after a framing error. Never retry uncertain I/O."""
+        """Allow a second repair only for mixed framing/schema errors. Never retry uncertain I/O."""
         if self._sensitive(json.dumps(prompt.context, ensure_ascii=False)):
             return None
         options = learning_options("openai_compatible", self.model, "off", 0.0, native_tools=True,
@@ -115,23 +119,27 @@ class DualModelInvestigationClient:
         mode = "native_tools_tolerant"
         native_hint = learn_tasks.native_hint(self.model, mode, prompt.name)
         repair_hint = None
-        framing_error = False
+        first_status = None
+        tool_choice: str | Json = "required"
         for attempt in range(3):
             if meter.calls_left <= 0 or not meter.remaining:
                 break
             repair = attempt > 0
-            messages = prompt.messages(repair=repair, repair_hint=repair_hint)
-            messages[0]["content"] += native_hint
-            # Request native tools. Allow the decoder to accept a sole JSON body
-            # under the very same schema when a gateway omits the tool channel.
+            json_body = tool_choice == "none"
+            messages = prompt.messages(repair=repair, repair_hint=repair_hint, json_body=json_body)
+            if not json_body:
+                messages[0]["content"] += native_hint
+            # Both channels use the exact same closed argument schema and validation.
             spec = ModelCallSpec(
                 stage="propose" if prompt.name == "propose_hypotheses" else "select_evidence",
                 destination_model=self.model, mode=mode, keyless=not headers,
-                messages=messages, tools=[prompt.tool()], tool_choice="auto",
+                messages=messages, tools=[] if json_body else [prompt.tool()],
+                tool_choice="none" if json_body else "auto",
                 output_schema=prompt.parameters,
             )
-            payload = dict(model=self.model, messages=spec.messages, tools=spec.tools, tool_choice="required",
-                           parallel_tool_calls=False, max_tokens=spec.max_tokens, **options)
+            payload = dict(model=self.model, messages=spec.messages, max_tokens=spec.max_tokens, **options)
+            if not json_body:
+                payload.update(tools=spec.tools, tool_choice=tool_choice, parallel_tool_calls=False)
             receipt = dict(operation=prompt.name, model=self.model, mode=spec.mode, repair=repair,
                            reasoning_hint=self.reasoning_hint, request_digest=digest(payload), status="transport_error")
             try:
@@ -181,12 +189,16 @@ class DualModelInvestigationClient:
             except (TypeError, ValueError, RecursionError):
                 receipt["status"] = "schema_validation"
                 repair_hint = None
+            status = receipt["status"]
+            if status in _FRAMING_ERRORS:
+                # Keyless Qwen4's LM Studio gateway rejects named choices and
+                # uniqueItems in response_format. Keep its schema intact in the prompt.
+                tool_choice = ("none" if native_hint and not headers else
+                               {"type": "function", "function": {"name": prompt.name}})
             if attempt == 0:
-                framing_error = receipt["status"] in {
-                    "json_syntax", "non_empty_content", "multiple_tool_calls", "finish_reason_mismatch",
-                    "envelope_extra_keys", "tool_not_found",
-                }
-            elif not (framing_error and receipt["status"] == "schema_validation"):
+                first_status = status
+            elif not ((first_status in _FRAMING_ERRORS and status == "schema_validation")
+                      or (first_status == "schema_validation" and status in _FRAMING_ERRORS)):
                 break
         return None
 

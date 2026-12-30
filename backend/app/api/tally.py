@@ -912,6 +912,10 @@ async def import_semantic_exchange(body: ImportExchange, s: Session, p: Platform
     return await _save_exchange(s, p, body)
 
 
+def _exchange_mismatch() -> Refusal:
+    return Refusal("exchange_mismatch", "语义交换信封或摘要不一致。", status=409)
+
+
 def _verify_exchange(raw: Json, row: TallyExchangeRecord | None = None) -> SemanticExchangeEnvelope:
     try:
         envelope = SemanticExchangeEnvelope.model_validate(raw)
@@ -927,7 +931,7 @@ def _verify_exchange(raw: Json, row: TallyExchangeRecord | None = None) -> Seman
         _screen_exchange(envelope)
         return envelope
     except (Refusal, ValueError, TypeError, KeyError, OverflowError) as exc:
-        raise Refusal("exchange_mismatch", "语义交换信封或摘要不一致。", status=409) from exc
+        raise _exchange_mismatch() from exc
 
 
 @router.post("/v2/exchange/verify", tags=["TallyGraph 5.0"])
@@ -935,7 +939,8 @@ async def verify_semantic_exchange(body: Json, s: Session, p: PlatformActor) -> 
     if set(body) == {"exchange_id"}:
         require(isinstance(body["exchange_id"], str), "invalid_exchange", "请提供交换编号。")
         stmt = blind_acceptance.artifact_query(s, TallyExchangeRecord, None, None)
-        match = (await s.execute(stmt.where(TallyExchangeRecord.exchange_id == body["exchange_id"]))).one_or_none()
+        stmt = stmt.where(TallyExchangeRecord.exchange_id == body["exchange_id"])
+        match = (await blind_acceptance.read_artifacts(s, stmt, _exchange_mismatch())).one_or_none()
         require(match and match[0].exchange_id == body["exchange_id"]
                 and blind_acceptance.scope_allows(p, match[1], owner=match[0].actor_id),
                 "exchange_not_found", "找不到可访问的语义交换。", status=404)
@@ -953,11 +958,28 @@ async def list_exchange_records(s: Session, p: PlatformActor, tenant_id: Key | N
     if tenant_id is not None and space_id is not None:
         await blind_acceptance.require_scope(s, p, tenant_id, space_id)
     stmt = blind_acceptance.artifact_query(s, TallyExchangeRecord, tenant_id, space_id)
-    # Listing grants access to disclosures, never the underlying external model.
-    return {"records": [
+    rows = await blind_acceptance.read_artifacts(s, stmt, _exchange_mismatch())
+    records = [
         _verify_exchange(row.body, row).model_dump(mode="json", exclude={"payload"})
-        for row, policy in await s.execute(stmt) if blind_acceptance.scope_allows(p, policy, owner=row.actor_id)
-    ]}
+        for row, policy in rows if blind_acceptance.scope_allows(p, policy, owner=row.actor_id)
+    ]
+    # A public alias can collide with a different source or a later catalog entry.
+    # Screen only the detached preview, leaving the replayable envelope intact.
+    if any(record["losses"] for record in records):
+        identifiers = set()
+        for source_id, schema in await s.execute(select(DataSource.id, DataSource.schema_cache)):
+            identifiers.add(source_id)
+            tables = (schema or {}).get("tables", {})
+            identifiers.update(tables)
+            for table in tables.values():
+                identifiers.update(column["name"] for column in table.get("columns", ()))
+        for record in records:
+            for index, loss in enumerate(record["losses"]):
+                try:
+                    access.check_labels(identifiers, [loss["element_path"]])
+                except Refusal:
+                    loss["element_path"] = f"losses[{index}]"
+    return {"records": records}
 
 
 _P5_REPO_ROOT = Path(__file__).resolve().parents[3]

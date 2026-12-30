@@ -1,6 +1,8 @@
 // Run with node --experimental-strip-types --test PlatformCutover.node.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { createServer } from 'vite'
 import { createTallyClient, distinctExchangeLosses } from '../../../../packages/sdk-ts/src/tally.ts'
 
 const client = createTallyClient(async (path, init) =>
@@ -45,6 +47,38 @@ test('retains zero quota, metering, request digest and explicit cancellation sco
   await check(client.reservePlatformJob(job), 'platform/jobs/reserve', job)
   await check(client.cancelPlatformJob('job #1', stop), 'platform/jobs/job%20%231/cancel', stop)
   assert.throws(() => client.cancelPlatformJob('../id', stop))
+})
+
+test('the application transport preserves signed exchange metadata only for import and export', async t => {
+  // Load the browser client through the same aliases as the application.
+  const server = await createServer({
+    root: fileURLToPath(new URL('../../../', import.meta.url)),
+    server: { middlewareMode: true, watch: null, hmr: false },
+    optimizeDeps: { noDiscovery: true },
+  })
+  t.after(() => server.close())
+  const { investigations } = await server.ssrLoadModule('/src/pages/tally/api.ts')
+  const meta = { for_model: 'signed value', label: 'visible' }
+  const envelope = { ...exchange, payload: { meta }, auto_published: false }
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal('preserveRawJson' in init, false)
+    if (url === root + 'exchange/verify') {
+      assert.deepEqual(JSON.parse(init.body), { envelope })
+      return Response.json({ verified: true, meta })
+    }
+    if (url === root + 'exchange/export' || url === root + 'exchange/import') return Response.json(envelope)
+    return Response.json({ meta })
+  })
+  for (const result of [
+    await investigations.importSemanticExchange({ ...exchange, payload: { meta } }),
+    await investigations.exportSemanticExchange({ ...exchange, definition: { meta } }),
+  ]) {
+    assert.deepEqual(result, envelope)
+    assert.deepEqual(await investigations.verifySemanticExchange({ envelope: result }),
+      { verified: true, meta: { label: 'visible' } })
+  }
+  assert.deepEqual(await investigations.listExchangeRecords(), { meta: { label: 'visible' } })
+  assert.deepEqual(await investigations.listCutoverRoutes(), { meta: { label: 'visible' } })
 })
 
 test('keeps exchanged documents verbatim and distinguishes inline verification from stored verification', async () => {

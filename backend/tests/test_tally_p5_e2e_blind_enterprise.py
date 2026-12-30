@@ -54,7 +54,7 @@ from app.tally.tae.investigation_v4 import InvestigationPlannerV4
 from app.tally.tsm import graph
 from app.tally.v2_contracts import (
     BlindEnterpriseCaseSpec, BlindStageKind, CutoverSurface, DefinitionGraph, RegistrationCommandV2,
-    seal_blind_acceptance_receipt,
+    seal_audit_event, seal_blind_acceptance_receipt,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -843,7 +843,8 @@ async def disjoint_route(enterprise, signed_release):
     return other, route
 
 
-async def test_unreadable_route_body_is_isolated(enterprise, signed_release, disjoint_route):
+@pytest.mark.parametrize("column", ["body", "object_id"])
+async def test_unreadable_route_body_is_isolated(enterprise, signed_release, disjoint_route, column):
     t = enterprise
     other, broken = disjoint_route
     # SQLite accepts truncated JSON text. The other engines require a valid JSON value,
@@ -852,26 +853,30 @@ async def test_unreadable_route_body_is_isolated(enterprise, signed_release, dis
     condition = TallyCutoverRoute.entry_id == broken.entry_id
     value = literal(truncated) if t.dialect == "sqlite" else truncated
     await t.s.execute(update(TallyCutoverRoute).where(condition).values(
-        body=value, updated_at=TallyCutoverRoute.updated_at,
+        {column: value, "updated_at": TallyCutoverRoute.updated_at},
     ).execution_options(synchronize_session=False))
     await t.s.commit()
-    raw = await t.s.scalar(select(cast(TallyCutoverRoute.body, Text)).where(condition))
-    assert (raw if t.dialect == "sqlite" else json.loads(raw)) == truncated
+    raw = await t.s.scalar(select(cast(getattr(TallyCutoverRoute, column), Text)).where(condition))
+    assert (json.loads(raw) if column == "body" and t.dialect != "sqlite" else raw) == truncated
     await check_unreadable_route_isolation(t, signed_release, other)
 
 
 @pytest.mark.parametrize("enterprise", ["sqlite"], indirect=True)
-async def test_sqlite_truncated_utf8_route_is_isolated(enterprise, signed_release, disjoint_route):
+@pytest.mark.parametrize("column", [
+    "body", "id", "entry_id", "object_id", "space_id", "tenant_id", "release_id", "actor_id", "entry_digest", "purpose",
+])
+async def test_sqlite_truncated_utf8_route_is_isolated(enterprise, signed_release, disjoint_route, column):
     t = enterprise
     other, broken = disjoint_route
-    params = {"uid": broken.entry_id}
+    key = "id" if column == "entry_id" else "entry_id"
+    params = {"uid": getattr(broken, key)}
     # Keep SQLite's storage class TEXT, with the last character missing its final byte.
     await t.s.execute(text(
-        "UPDATE tally_cutover_routes SET body = CAST(X'7B2262726F6B656E223A22E6B58BE8AF' AS TEXT) "
-        "WHERE entry_id = :uid"
+        f"UPDATE tally_cutover_routes SET {column} = CAST(X'7B2262726F6B656E223A22E6B58BE8AF' AS TEXT) "
+        f"WHERE {key} = :uid"
     ), params)
     await t.s.commit()
-    query = text("SELECT typeof(body), CAST(body AS BLOB) FROM tally_cutover_routes WHERE entry_id = :uid")
+    query = text(f"SELECT typeof({column}), CAST({column} AS BLOB) FROM tally_cutover_routes WHERE {key} = :uid")
     stored = (await t.s.execute(query, params)).one()
     assert stored == ("text", '{"broken":"测试'.encode("utf-8")[:-1])
     await check_unreadable_route_isolation(t, signed_release, other)
@@ -1242,6 +1247,67 @@ async def blind_receipt(t, spec, before, after, tmp_path):
                           .values(body=damaged))
         await t.s.commit()
         await refused(t.client, path, "blind_receipt_mismatch")
+
+
+async def saved_blind_receipt(t):
+    from tests.test_tally_p5_host_blind_ui import bundle, snapshot
+
+    data = bundle(snapshot(ROOT), snapshot(ROOT, 1))
+    saved = await post(t.client, RECEIPTS, **data)
+    path = f"{RECEIPTS}/{saved['receipt_id']}/verify"
+    assert (await post(t.client, path))["verified"] is True
+    return path
+
+
+async def assert_blind_corrupt(t, path):
+    await refused(t.client, path, "blind_receipt_mismatch")
+    response = await t.client.get(RECEIPTS)
+    assert response.status_code == 409 and response.json()["code"] == "blind_receipt_corrupt"
+
+
+@pytest.mark.parametrize("change", [
+    {"surface": "gateway_mcp_a2a"}, {"category": "exchange"}, {"action": "verify_blind_receipt"},
+    {"outcome": "failed"}, {"outcome": "refused", "refusal_code": "missing_obligation"},
+])
+async def test_blind_receipt_requires_a_successful_save_event(enterprise, change):
+    t = enterprise
+    with offline(t):
+        path = await saved_blind_receipt(t)
+        event = (await t.s.scalars(select(TallyAuditEvent))).one()
+        altered = seal_audit_event(**(event.body | change))
+        # The event's own seal and index agree. Its meaning no longer proves a save.
+        for key in ("surface", "category", "action", "outcome", "event_digest"):
+            setattr(event, key, getattr(altered, key))
+        event.body = altered.wire()
+        await t.s.commit()
+        await assert_blind_corrupt(t, path)
+
+
+@pytest.mark.parametrize("enterprise", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("raw", [b'{"broken', '{"broken":"测试'.encode("utf-8")[:-1]], ids=["truncated", "split_utf8"])
+@pytest.mark.parametrize("target", ["tally_blind_receipts", "tally_audit_events", "dbt_metricflow_v1", "wren_mdl_v1"])
+async def test_sqlite_unreadable_stored_artifact(enterprise, raw, target):
+    t = enterprise
+    with offline(t):
+        if target.startswith("tally_"):
+            path = await saved_blind_receipt(t)
+            table = target
+        else:
+            table = "tally_exchange_records"
+            version = "0.9.0" if target == "wren_mdl_v1" else "0.214.0"
+            await post(t.client, "v2/exchange/import", **SCOPE, exchange_id="broken", format=target,
+                       payload={"format_version": version})
+            assert (await post(t.client, "v2/exchange/verify", exchange_id="broken"))["verified"]
+        await t.s.execute(text(f"UPDATE {table} SET body = CAST(:raw AS TEXT)"), {"raw": raw})
+        await t.s.commit()
+        stored = (await t.s.execute(text(f"SELECT typeof(body), CAST(body AS BLOB) FROM {table}"))).one()
+        assert stored == ("text", raw)
+        if table == "tally_exchange_records":
+            await refused(t.client, "v2/exchange/verify", "exchange_mismatch", exchange_id="broken")
+            response = await t.client.get("v2/exchange/records", params=SCOPE)
+            assert response.status_code == 409 and response.json()["code"] == "exchange_mismatch"
+        else:
+            await assert_blind_corrupt(t, path)
 
 
 ACCEPTED = [

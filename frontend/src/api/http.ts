@@ -154,8 +154,10 @@ export function parseBody(text: string): any {
   return body
 }
 
-export async function request<T>(path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
-  const { timeoutMs, ...rest } = init ?? {}
+export async function request<T>(
+  path: string, init?: RequestInit & { timeoutMs?: number; preserveRawJson?: boolean },
+): Promise<T> {
+  const { timeoutMs, preserveRawJson = false, ...rest } = init ?? {}
   // 自己的超时和调用方的取消要分开：调用方取消照旧抛 AbortError（没人想看到
   // 「连不上后端」），只有我们自己掐断的才算网络失败
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -197,7 +199,8 @@ export async function request<T>(path: string, init?: RequestInit & { timeoutMs?
   if (!res.ok) throw failure(res.status, res.statusText, await res.text().catch(() => ''), path)
   report(true)
   if (res.status === 204) return undefined as T
-  return parseBody(await res.text())
+  const text = await res.text()
+  return preserveRawJson ? JSON.parse(text) : parseBody(text)
 }
 
 /** 后端 {detail, code} 里的机读码；没有就是 undefined */

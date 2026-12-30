@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api import tally as api
 from app.db.base import Base
-from app.db.models import Group, GroupMember, User
+from app.db.models import DataSource, Group, GroupMember, User
 from app.db.models_tally_v5 import TallyAuditEvent, TallyBlindReceipt, TallyExchangeRecord, TallyTenantPolicy
 from app.tally.contracts import Refusal, digest
 from app.tally.host import access
@@ -162,7 +162,8 @@ async def host(monkeypatch, core):
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with AsyncExitStack() as stack:
         stack.push_async_callback(engine.dispose)
-        tables = [User, Group, GroupMember, TallyAuditEvent, TallyTenantPolicy, TallyBlindReceipt, TallyExchangeRecord]
+        tables = [User, Group, GroupMember, DataSource, TallyAuditEvent, TallyTenantPolicy,
+                  TallyBlindReceipt, TallyExchangeRecord]
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all, tables=[model.__table__ for model in tables])
         s = await stack.enter_async_context(async_sessionmaker(engine, expire_on_commit=False)())
@@ -283,7 +284,7 @@ async def test_untrusted_bundle_is_refused_before_persistence(host):
     assert not await t.s.scalar(select(TallyBlindReceipt)) and not await t.s.scalar(select(TallyAuditEvent))
 
 
-@pytest.mark.parametrize("change", ["digest", "body", "spec", "manifest", "index", "audit"])
+@pytest.mark.parametrize("change", ["digest", "body", "spec", "manifest", "index", "audit", "failed_audit"])
 async def test_blind_storage_corruption_fails_closed(host, change):
     t = host
     data = bundle(snapshot(t.core), snapshot(t.core, 1))
@@ -295,6 +296,10 @@ async def test_blind_storage_corruption_fails_closed(host, change):
         row.accepted = False
     elif change == "audit":
         (await t.s.scalar(select(TallyAuditEvent))).event_digest = "f" * 64
+    elif change == "failed_audit":
+        event = await t.s.scalar(select(TallyAuditEvent))
+        audit = seal_audit_event(**dict(event.body, outcome="failed"))
+        event.outcome, event.body, event.event_digest = audit.outcome, audit.wire(), audit.event_digest
     else:
         modified = deepcopy(row.body)
         if change == "spec":
@@ -310,6 +315,49 @@ async def test_blind_storage_corruption_fails_closed(host, change):
         assert response.status_code == 409 and response.json()["code"] == "blind_receipt_mismatch"
         response = await t.reader.get(RECEIPTS)
         assert response.status_code == 409 and response.json()["code"] == "blind_receipt_corrupt"
+
+
+@pytest.mark.parametrize("name,legacy,expected", [
+    ("p_0b09055381_parcel_sla", False, "models[0]"),
+    ("p_0b09055381_parcel_sla", True, "losses[0]"),
+    ("DailyActivity", False, "DailyActivity"),
+    ("Other_Table", False, "losses[0]"),
+    ("Other_Column", False, "losses[0]"),
+    ("Other_Source", False, "losses[0]"),
+])
+async def test_real_wren_reader_screens_paths_without_rewriting_signed_envelopes(host, name, legacy, expected):
+    physical = "p_0b09055381_parcel_sla"
+    payload = {
+        "format_version": "0.9.0", "catalog": "warehouse", "schema": "views",
+        "models": [{"name": name, "tableReference": {"table": physical},
+                    "columns": [{"name": "event", "type": "VARCHAR", "expression": "raw_event"}]}],
+        "meta": {"for_model": "preserve this value"},
+    }
+    with offline(host.s):
+        response = await host.builder.post("exchange/import", json={
+            **SCOPE, "format": "wren_mdl_v1", "exchange_id": "wrenA", "payload": payload,
+        })
+        signed = response.raise_for_status().json()
+        assert signed["payload"]["source_payload"] == payload
+        assert signed["losses"][0]["element_path"] == ("models[0]" if name == physical else name)
+        row = (await host.s.scalars(select(TallyExchangeRecord))).one()
+        if legacy:
+            # The pre-masking adapter sealed a physical model name into this path.
+            signed = seal_exchange_envelope(**dict(signed, losses=[dict(signed["losses"][0], element_path=name)])).wire()
+            row.body, row.envelope_digest = signed, signed["envelope_digest"]
+        host.s.add(DataSource(id="other_source", name="Catalog", kind="sqlite", schema_cache={"tables": {
+            physical: {"columns": []}, "other_table": {"columns": [{"name": "other_column"}]},
+        }}))
+        await host.s.commit()
+        for data in ({"exchange_id": "wrenA"}, {"envelope": signed}):
+            proof = (await host.reader.post("exchange/verify", json=data)).raise_for_status().json()
+            assert proof["verified"] and proof["envelope_digest"] == signed["envelope_digest"]
+        preview, = (await host.reader.get("exchange/records", params=SCOPE)).raise_for_status().json()["records"]
+        assert "payload" not in preview and physical not in str(preview)
+        assert preview["losses"] == [dict(signed["losses"][0], element_path=expected)]
+        assert preview["losses"][0]["feature"] == "missing_primary"
+        await host.s.refresh(row)
+        assert row.body == signed and row.envelope_digest == signed["envelope_digest"]
 
 
 class ExchangeDouble:
