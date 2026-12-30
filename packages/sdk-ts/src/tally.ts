@@ -503,6 +503,267 @@ export interface TallyRegistrationCommandV2 {
   confirm_authority: true
 }
 
+export type TallyEvidenceDirection = 'unobserved' | 'supported' | 'refuted' | 'conflicted'
+export interface TallyInvestigationBudget {
+  max_rounds: number
+  max_model_calls: number
+  max_queries: number
+  max_rows: number
+  max_wall_ms: number
+  max_hypotheses: number
+}
+export interface TallyLogSourceBinding {
+  binding_id: string
+  source_id: string
+  source_origin_id: string
+  table: string
+  event_id_column: string
+  subject_column: string
+  status_column: string
+  event_start_column: string
+  event_end_column: string
+  known_at_column: string
+  revision_column?: string | null
+  cancelled_column?: string | null
+  time_kind?: 'timestamp' | 'datetime' | 'date'
+  support_statuses?: string[]
+  refute_statuses?: string[]
+  window_statuses?: string[]
+  response_statuses?: string[]
+  late_minutes?: number
+  obligation_attested?: boolean
+  visibility_attested?: boolean
+  detection_capability_attested?: boolean
+  independent_of_fact_sources?: boolean
+  snapshot_id?: string | null
+}
+interface TallyInvestigationWindow {
+  subject: string
+  window_start: string
+  window_end: string
+}
+interface TallyPrediction {
+  prediction_id: string
+  target_role: string
+  expected_outcome: 'present' | 'absent'
+}
+interface TallyHypothesis {
+  hypothesis_id: string
+  label: string
+  proposition: string
+  origin: 'driver_edge' | 'data_quality' | 'definition_defect' | 'llm_proposed' | 'mechanism_template'
+  is_definition_defect?: boolean
+  alternative_hypothesis_ids?: string[]
+  mechanism_template_id?: string | null
+}
+export interface TallyHypothesisSeed extends TallyHypothesis {
+  subject: string
+  metric_release_id: string
+  required_prerequisites?: string[]
+  predictions: (TallyPrediction & TallyInvestigationWindow & {
+    hypothesis_id: string
+    log_binding_id: string
+    discriminates_against?: string[]
+    required_for_hypothesis?: boolean
+  })[]
+}
+type TallyDefectKind = 'qualification_rule' | 'role_mapping' | 'entity_relation' | 'control_binding' | 'unit_or_formula'
+type InvestigationConsent = { provider: string; approved: true; destination: string }
+export type TallyInvestigationRequestV4 = TallyInvestigationWindow & {
+  key: string
+  release_id: string
+  anchor_record_id?: string
+  known_at: string
+  bindings: Record<string, TallyLogSourceBinding>
+  budget?: Partial<TallyInvestigationBudget>
+  rounds?: number
+  affected_record_ids?: string[]
+  affected_claim_ids?: string[]
+  preserved_record_ids?: string[]
+  proposed_patch?: Json
+  defect_kind?: TallyDefectKind
+  metric_kind?: string
+  active_preconditions?: string[]
+} & (
+  | { hypotheses: TallyHypothesisSeed[]; consent?: InvestigationConsent; anomaly?: never }
+  | { hypotheses?: never; consent: InvestigationConsent; anomaly: TallyInvestigationWindow & {
+      metric_name: string; delta: number; public_labels?: string[]
+    } }
+)
+export type TallyMaterialUpdate = {
+  update_id: string
+  base_release_id: string
+  target_release_id: string
+  base_record_id?: string
+  new_record_id?: string
+  affected_claim_ids?: string[]
+  preserved_claim_ids?: string[]
+  summary: string
+} & (
+  | { kind: 'same_version_partition_completion'; preserves_prior_comparison: true; triggers_recomputation: 'partition_only' }
+  | { kind: 'late_arriving_evidence'; preserves_prior_comparison: true; triggers_recomputation: 'hypothesis_update_only'
+      prior_known_at: string; new_known_at: string }
+  | { kind: 'cross_version_restatement'; preserves_prior_comparison: false; triggers_recomputation: 'full_restatement' }
+)
+export interface TallyAdvanceInvestigationV4 {
+  key: string
+  rounds?: number
+  material_update?: TallyMaterialUpdate
+  binding_id?: string
+  probe_id?: string
+}
+export interface TallyLogCoverage {
+  proof_id: string
+  known_at: string
+  watermark_utc: string | null
+  obligation_proven: boolean
+  visibility_proven: boolean
+  closed_watermark_proven: boolean
+  detection_capability_proven: boolean
+  absent_refutation_allowed: boolean
+  truncated: boolean
+  gaps: string[]
+}
+export interface TallyInvestigationRedirect {
+  redirect_id: string
+  at_round: number
+  from_hypothesis_id: string
+  to_hypothesis_id: string
+  trigger_prediction_id: string
+  trigger_evidence_direction: Exclude<TallyEvidenceDirection, 'unobserved'>
+  trigger_evidence_refs: string[]
+  trigger_coverage_proof_id: string | null
+  reason: string
+}
+interface SelectiveHold {
+  pause_id: string
+  affected_record_ids: string[]
+  preserved_record_ids: string[]
+}
+export interface TallyClaimPauseNotice extends SelectiveHold {
+  defect_hypothesis_id: string
+  reason: string
+  status: 'paused' | 'resolved_by_restatement' | 'dismissed'
+  counterexample_refs: string[]
+}
+export interface TallyAmendmentProposal {
+  proposal_id: string
+  investigation_id: string
+  source_release_id: string
+  pause_id: string
+  status: 'draft_proposal' | 'submitted_to_study'
+  defect_kind: TallyDefectKind
+  estimated_impact_summary: string
+  linked_study_id: string | null
+  counterexample_refs: string[]
+}
+export type TallyAmendment = TallyAmendmentProposal & SelectiveHold & { record_id: string }
+export interface TallyKnowledgeDiffPreview {
+  preview_id: string
+  base_release_id: string
+  local_release_id: string
+  proposal_id: string
+  has_conflicts: boolean
+  changes: {
+    path: string
+    change_kind: 'added' | 'removed' | 'modified' | 'conflict'
+    base_value: unknown
+    local_value: unknown
+    proposed_value: unknown
+    conflict_reason: string | null
+  }[]
+  invalidated_release_ids: string[]
+  invalidated_record_ids: string[]
+  preserved_record_ids: string[]
+  local_exceptions_preserved: string[]
+  diff_digest: string
+}
+export interface TallyMechanismTemplate {
+  template_id: string
+  name: string
+  applicable_metric_kinds: string[]
+  preconditions: string[]
+  discriminating_predictions: string[]
+  evidence_acquisition_spec: { connector?: string; role?: string }
+  failure_conditions: string[]
+  counterexample_patterns: string[]
+  never_default_conclusion: true
+  sanitized_no_client_facts: true
+  approved_at: string
+}
+export type TallyTemplateRegistration = Pick<TallyMechanismTemplate, 'template_id' | 'name' | 'applicable_metric_kinds'
+  | 'preconditions' | 'discriminating_predictions' | 'failure_conditions'> & Partial<TallyMechanismTemplate>
+  & { origin_investigation_id?: string; approved_by?: string }
+
+/** Safe reader projection. Physical bindings, event lists and model receipts stay with the host. */
+export interface TallyInvestigationPlanV4 extends TallyInvestigationWindow {
+  edition: 'tae.investigation/4.0.0'
+  investigation_id: string
+  plan_revision: number
+  parent_plan_revision: number | null
+  anchor_record_id: string | null
+  release_id: string
+  known_at: string
+  budget: TallyInvestigationBudget
+  consumed: { rounds_used: number; model_calls_used: number; queries_used: number; rows_read: number; wall_ms: number }
+  hypotheses: (TallyHypothesis & {
+    status: 'active' | 'deferred' | 'withdrawn' | Exclude<TallyEvidenceDirection, 'unobserved'>
+    predictions: (TallyPrediction & {
+      direction: TallyEvidenceDirection
+      distinct_independent_origins: number
+      required_for_hypothesis: boolean
+      coverage_proof_id: string | null
+      support_refs: string[]
+      refute_refs: string[]
+    })[]
+  })[]
+  steps: {
+    round_number: number; action_kind: 'llm_propose' | 'log_probe'; target_hypothesis_ids: string[]
+    discriminating_prediction_ids: string[]; probe_result_id: string | null
+  }[]
+  probes: {
+    probe_id: string; support_count: number; refute_count: number; overlap_minutes: string | null
+    elapsed_exposure_only_notice: string; coverage_proof: TallyLogCoverage
+  }[]
+  redirects: TallyInvestigationRedirect[]
+  material_updates: {
+    kind: TallyMaterialUpdate['kind']; base_release_id: string; target_release_id: string
+    preserves_prior_comparison: boolean; triggers_recomputation: TallyMaterialUpdate['triggers_recomputation']
+    prior_known_at: string | null; new_known_at: string | null
+  }[]
+  claim_pauses: TallyClaimPauseNotice[]
+  amendment_proposals: TallyAmendmentProposal[]
+  causal_boundary: {
+    disclosure: string; claim_tier: 'mechanism_evidence'; causal_intervention_allowed: false
+    auto_causal_estimation_blocked: true; unknown_mechanisms_retained: true; overlap_minutes_converted_to_share: false
+  }
+  stopping_reason: 'confirmed' | 'refuted' | 'budget_exhausted' | 'evidence_unavailable'
+    | 'definition_amendment_required' | 'conflict_requires_review' | 'user_stopped' | null
+  stopping_explanation: string
+  unknown_alternatives_notice: string
+  envelope_digest: string
+}
+export interface TallyInvestigationRecordV4 {
+  id: string
+  kind: 'investigation'
+  edition: TallyInvestigationPlanV4['edition']
+  release_id: string
+  created_at: string
+  fingerprint: string
+  investigation: TallyInvestigationPlanV4
+  notices: { kind: string; at: string; record_id: string }[]
+  replay: { available: boolean; edition: string }
+}
+export interface TallyInvestigationVerification {
+  id: string
+  verified: boolean
+  scope: 'offline'
+  edition: TallyInvestigationPlanV4['edition']
+  probes: number
+  checks: string[]
+  envelope_digest: string
+}
+
 export interface TallyResult extends Json {
   trust_label?: string
   id: string
@@ -530,6 +791,8 @@ export function createTallyClient(requestJson: <T>(path: string, init?: RequestI
   const post = <T>(path: string, data: unknown) =>
     requestJson<T>(root + path, { method: 'POST', body: JSON.stringify(data) })
   const record = (id: string) => '/records/' + segment(id)
+  const investigation = (id: string) => '/v2/investigations/v4/' + segment(id)
+  const amendment = (id: string) => '/v2/amendments/' + segment(id)
   return {
     buildReviewPacket: (study: string, body: TallyPacketRequest) =>
       post<TallyReviewPacket>('/learning/' + segment(study) + '/review-packet', body),
@@ -570,6 +833,25 @@ export function createTallyClient(requestJson: <T>(path: string, init?: RequestI
     planInvestigation: (request: TallyInvestigation) => post<Json & { plan_id: string }>('/investigations/plan', request),
     investigate: (request: TallyInvestigation, planId: string, key: string) =>
       post<TallyResult>('/investigations', { request, plan_id: planId, key }),
+    investigateV4: (body: TallyInvestigationRequestV4) =>
+      post<TallyInvestigationRecordV4>('/v2/investigations/v4', body),
+    getInvestigationV4: (id: string) => requestJson<TallyInvestigationRecordV4>(root + investigation(id)),
+    advanceInvestigationV4: (id: string, body: TallyAdvanceInvestigationV4) =>
+      post<TallyInvestigationRecordV4>(investigation(id) + '/advance', body),
+    verifyInvestigationV4: (id: string) =>
+      post<TallyInvestigationVerification>(investigation(id) + '/verify', {}),
+    listAmendments: () => requestJson<{ amendments: TallyAmendment[] }>(root + '/v2/amendments'),
+    previewAmendmentDiff: (id: string) => post<TallyKnowledgeDiffPreview>(amendment(id) + '/preview-diff', {}),
+    submitAmendment: (id: string, body: { approved: true; diff_digest: string; study_id?: string }) =>
+      post<TallyAmendment>(amendment(id) + '/submit', body),
+    listMechanismTemplates: () => requestJson<{ templates: TallyMechanismTemplate[] }>(root + '/v2/mechanisms'),
+    matchMechanismTemplates: (metricKind: string, preconditions: string[]) => {
+      const query = new URLSearchParams({ metric_kind: metricKind })
+      for (const term of preconditions) query.append('active_preconditions', term)
+      return requestJson<{ templates: TallyMechanismTemplate[] }>(root + '/v2/mechanisms?' + query)
+    },
+    registerMechanismTemplate: (body: TallyTemplateRegistration) =>
+      post<TallyMechanismTemplate & { approved_by: string }>('/v2/mechanisms', body),
     versions: (request: { old: string; new: string; mode: 'restate' | 'ordered' | 'symmetric' }, key: string) =>
       post<TallyResult>('/versions', { request, key }),
   }

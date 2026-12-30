@@ -16,8 +16,9 @@ from app.engine.issuance import decide_tier
 from .. import editions
 from ..contracts import Contract, Json, Label, Member, Operation, Refusal, digest, require
 from ..tae.analysis import claim
+from ..v2_contracts import DefinitionGraph, INVESTIGATION_EDITION_V4
 from . import actions, correction, investigation, records, service, versions
-from .access import authorize, event, identity, resolve_person, signer
+from .access import authorize, event, identity, presented_descriptor, resolve_person, signer
 
 EDITION = "tally.report/1"
 VERIFIERS = {"analysis": service.verify, "investigation": investigation.verify, "version": versions.verify}
@@ -67,6 +68,26 @@ def panel(row: TallyRecord, graph: dict[str, TallyRecord]) -> Json:
                 "tier": body["tier"], "value": point["parent"]["value"], "comparison": analysis["comparison"]}
     if row.kind == "investigation":
         result = body["investigation"]
+        if body.get("edition") == INVESTIGATION_EDITION_V4:
+            payload = {k: result[k] for k in ("known_at", "window_start", "window_end", "causal_boundary",
+                                               "unknown_alternatives_notice", "stopping_reason")}
+            payload["directions"] = [[p["direction"] for p in h["predictions"]] for h in result["hypotheses"]]
+            # Preserve the report panel's single-proposition vocabulary. Count
+            # predictions on each side, including a refutation by closed absence.
+            predictions = [p for h in result["hypotheses"] for p in h["predictions"]]
+            assessment = {"confirmed": "supported", "refuted": "contradicted", "conflict_requires_review": "conflict"}
+            gaps = dict.fromkeys(gap for probe in result["probes"] for gap in probe["coverage_proof"]["gaps"])
+            payload.update(
+                subject=result["subject"], start=result["window_start"], end=result["window_end"],
+                proposition="竞争假设的预测核验", assessment=assessment.get(result["stopping_reason"], "unresolved"),
+                support=sum(p["direction"] in ("supported", "conflicted") for p in predictions),
+                contradict=sum(p["direction"] in ("refuted", "conflicted") for p in predictions),
+                gaps=list(gaps), alternative=result["unknown_alternatives_notice"],
+                limit=result["causal_boundary"]["disclosure"],
+            )
+            c = claim("C09", row.id, [row.id], payload, limit=result["causal_boundary"]["disclosure"])
+            return {**fixed, "method": INVESTIGATION_EDITION_V4, "claims": [{**c, "required": True}],
+                    "tier": "formal" if result["stopping_reason"] in ("confirmed", "refuted") else "degraded"}
         q = body["request"]
         payload = {k: result[k] for k in ("method", "proposition", "alternative", "assessment", "gaps",
                                            "coverage_confirmed", "response_minutes", "window_basis",
@@ -107,6 +128,7 @@ async def issue(s: AsyncSession, p: Principal, q: Issue, *, active_run: str | No
     require(len(set(q.points)) == len(q.points), "duplicate_point", "报告不能重复引用同一原件。")
     intent = digest([q.points, EDITION, active_run] if active_run else [q.points, EDITION])
     if done := await actions.existing(s, p, "report", q.key, intent):
+        await records.ensure_unpaused(s, [done, *q.points])
         return done
     first = (await records.load(s, p, q.points[0], active_run=active_run))[q.points[0]]
     rel = await authorize(s, p, first.release_id, purpose="report")
@@ -119,6 +141,7 @@ async def issue(s: AsyncSession, p: Principal, q: Issue, *, active_run: str | No
             row = graph[uid]
             require(row.release_id == first.release_id and row.kind in VERIFIERS and row.actor_id == identity(p),
                     "incompatible_point", "请使用同一发布下本人生成的分析、调查或跨版结果。")
+            await records.ensure_unpaused(s, [uid])
             require(not any(n["kind"] != "reviewed" for n in await records.notices(s, graph, p=p)),
                     "withdrawn", "所选结果已经更正或撤回，不能签发。")
             for rid in {r.release_id for r in graph.values()}:
@@ -176,12 +199,13 @@ async def correct(s: AsyncSession, p: Principal, uid: str, q: Change) -> Json:
             replacement = other[q.replacement]
             require(uid not in other and replacement.actor_id == identity(p) and row.kind == replacement.kind
                     and replacement.created_at > row.created_at
+                    and row.body.get("edition") == replacement.body.get("edition")
                     and not any(n["kind"] != "reviewed" for n in await records.notices(s, other, p=p))
                     and replacement.body.get("tier") != "withheld",
                     "different_coordinate", "更正需选择同一范围、期间和用途的较新独立有效原件。")
             await correction.check(s, p, row, replacement, graph, other, q.operation)
         existing = [n for n in await records.notices(s, graph, p=p)
-                    if n["kind"] != "reviewed" and n["record_id"] == uid]
+                    if n["kind"] in ("corrected", "withdrawn") and n["record_id"] == uid]
         for n in existing:
             if n["details"]["operations"] == operations and n["details"].get("replacement") == q.replacement:
                 return n
@@ -209,6 +233,7 @@ async def deliver(s: AsyncSession, p: Principal, uid: str, q: Delivery) -> Json:
         graph = await records.load(s, p, uid)
         row = graph[uid]
         require(row.kind == "report" and row.actor_id == identity(p), "not_report", "请选择本人出具的报告。")
+        await records.ensure_unpaused(s, [uid, *row.parents])
         rel = await authorize(s, p, row.release_id, purpose="report")
         report = row.body["report"]
         require(report["tier"] != "withheld" and not any(n["kind"] != "reviewed"
@@ -225,6 +250,9 @@ async def deliver(s: AsyncSession, p: Principal, uid: str, q: Delivery) -> Json:
             previous = await records.load(s, p, prior.record_id)
             require(any(n["record_id"] == prior.record_id and n["details"].get("replacement") == uid
                         for n in await records.notices(s, previous, p=p)), "no_correction", "未找到原报告的有效更正。")
+        metric = None
+        if q.channel == "export" and isinstance(rel.d, DefinitionGraph):
+            metric = await presented_descriptor(s, p, rel)
         key = digest([uid, who, q.channel])
         receipt = await s.scalar(select(TallyDelivery).where(TallyDelivery.dedupe == key))
         if not receipt:
@@ -238,8 +266,10 @@ async def deliver(s: AsyncSession, p: Principal, uid: str, q: Delivery) -> Json:
         info = delivery_info(receipt)
         if q.channel == "export":
             return {"delivery": info, "report": report, "metric": {
-                "id": rel.row.object_id, "name": rel.d.model.name, "release": row.release_id,
-                "manifest": rel.row.fingerprint, "unit": rel.d.model.unit, "format": rel.d.model.format},
+                "id": rel.row.object_id, "name": metric["name"] if metric else rel.d.model.name,
+                "release": row.release_id, "manifest": rel.row.fingerprint,
+                "unit": metric["unit"] if metric else rel.d.model.unit,
+                "format": metric["format"] if metric else rel.d.model.format},
                     "expires_at": min(item.expires_at for item in graph.values()).isoformat(),
                     "notice": "离线文件固定于交付时点。复用前请在工作区核对更正、授权和留存状态。"}
         return {"delivery": info}

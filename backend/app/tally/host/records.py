@@ -7,10 +7,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import Principal, can_read_run, current_principal
 from app.db.base import utcnow
 from app.db.models import Run
-from app.db.models_tally import TallyAction, TallyDelivery, TallyEvent, TallyMaterial, TallyRecord
+from app.db.models_tally import TallyAction, TallyDelivery, TallyDependencyEdge, TallyEvent, TallyMaterial, TallyRecord
 
 from .. import editions
 from ..contracts import Json, digest, require
+from ..v2_contracts import INVESTIGATION_EDITION_V4
 from . import native
 from .access import authorize, current_sources, descriptor, identity, presented_descriptor, validate_actor
 
@@ -37,6 +38,11 @@ async def original(s: AsyncSession, uid: str) -> TallyRecord:
     action = await s.get(TallyAction, row.action_id, populate_existing=True)
     require(action and action.state == "committed" and data["attempt"] == action.attempt
             and action.actor_id == row.actor_id, "uncommitted", "原件尚未提交。", status=409)
+    if action.kind == "investigation_v4" or data.get("edition") == INVESTIGATION_EDITION_V4:
+        require(action.kind == "investigation_v4" and row.kind == "investigation"
+                and data.get("edition") == INVESTIGATION_EDITION_V4 and action.result_id == uid
+                and action.release_id == row.release_id and action.consumed.get("record_fingerprint") == row.fingerprint,
+                "record_mismatch", "调查原件与提交回执不一致。", status=409)
     if (action.reserved.get("full_results") or "committed_result_digest" in data
             or (data.get("method_manifest") or {}).get("edition") == "tae.graph/3.0.0"):
         receipt = action.consumed.get("execution", {})
@@ -100,6 +106,9 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
                         for k in value.get("dag", {}).get("resolved_releases", {})}:
                 await authorize(s, p, rid, historical=True)
         await current_sources(s, p, row.body.get("vector", {}))
+        if row.body.get("edition") == INVESTIGATION_EDITION_V4:
+            from .investigation_v4 import check_disclosure
+            await check_disclosure(s, p, rel, row)
         if row.body.get("workflow"):
             receipt = row.body["workflow"]
             await native.verify_original(s, receipt, p)
@@ -114,12 +123,28 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
     return result
 
 
+PAUSE_EVENTS = ("claim_paused", "claim_invalidated")
+
+
+async def ensure_unpaused(s, ids):
+    """Fail closed even if only one side of a pause receipt survives."""
+    if not ids:
+        return
+    blocked = await s.scalar(select(TallyEvent.id).where(
+        TallyEvent.kind.in_(PAUSE_EVENTS), TallyEvent.subject_id.in_(ids)).limit(1))
+    edge = await s.scalar(select(TallyDependencyEdge.id).where(
+        TallyDependencyEdge.upstream_kind == "claim",
+        TallyDependencyEdge.relation == "invalidates", TallyDependencyEdge.downstream_kind == "record",
+        TallyDependencyEdge.downstream_id.in_(ids)).limit(1))
+    require(not (blocked or edge), "claim_paused", "所选声明已暂停，暂不能签发或交付。", status=409)
+
+
 async def notices(s: AsyncSession, graph: dict[str, TallyRecord], *, p: Principal | None = None,
                   excluded: list[Json] | None = None) -> list[Json]:
     from . import correction
 
     updates = await s.scalars(select(TallyEvent).where(TallyEvent.subject_id.in_(graph.keys()),
-                                                       TallyEvent.kind.in_(("withdrawn", "corrected", "reviewed")))
+                                                       TallyEvent.kind.in_(("withdrawn", "corrected", "reviewed", *PAUSE_EVENTS)))
                               .order_by(TallyEvent.created_at))
     active = []
     budget = correction._Budget()
@@ -151,6 +176,10 @@ def _depends_on(graph: dict[str, TallyRecord], root: str, subject: str) -> bool:
 def applies(update: TallyEvent, graph: dict[str, TallyRecord]) -> bool:
     direct = next(iter(graph.values()))
     subject = update.subject_id
+    if update.kind in PAUSE_EVENTS:
+        # Scope is explicit. In particular a preserved investigation can cite
+        # an older paused one without inheriting its defect.
+        return subject == direct.id or (direct.kind == "report" and subject in direct.parents)
     if subject == direct.id or direct.kind not in {"report", "investigation"}:
         return True
     # Check each report panel separately. An investigation cites a subject
@@ -158,7 +187,7 @@ def applies(update: TallyEvent, graph: dict[str, TallyRecord]) -> bool:
     panels = direct.parents if direct.kind == "report" else [direct.id]
     for uid in panels:
         panel = graph[uid]
-        if panel.kind != "investigation" or subject == uid:
+        if panel.kind != "investigation" or subject == uid or panel.body.get("edition") == INVESTIGATION_EDITION_V4:
             if _depends_on(graph, uid, subject):
                 return True
             continue
@@ -259,6 +288,9 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
     builder = p.at_least("builder")
     excluded = []
     changes = await notices(s, graph, p=p, excluded=excluded)
+    if data.get("edition") == INVESTIGATION_EDITION_V4:
+        from .investigation_v4 import present
+        return present(row, changes)
     if row.kind == "analysis_v2":
         from ..v2_contracts import DefinitionGraph
         from .access import check_release_labels, public_observation

@@ -695,6 +695,55 @@ async def presented_descriptor(s: AsyncSession, p: Principal, rel: Release, *, l
     return _graph_descriptor(rel)
 
 
+async def investigation_catalog(s, p, rel, *, historical=True):
+    """Reopen the pinned graphs, including unpublished columns of every source.
+
+    The disclosure check is metadata-only. A label from one branch must not
+    name a physical field in another, even if that branch has no local facts.
+    """
+    from . import governance
+
+    children = {}
+    if isinstance(rel.d, DefinitionGraph) and any(n.metric_ref for n in rel.d.formulas.values()):
+        _, children = await governance.resolve_metrics(
+            s, p, governance.release_wrapper(rel), manifest=rel.row.manifest,
+            purpose=None, historical=historical,
+        )
+    graphs, tables = [], []
+    for release in (rel, *children.values()):
+        definition = release.row.manifest["definition"]
+        if definition.get("format") == "tallygraph/2":
+            graph = DefinitionGraph.model_validate(definition)
+            graphs.append(graph)
+            tables.extend(_bound_tables(graph))
+        else:
+            binding = release.d.binding
+            tables.extend(fact.wire() for impl in binding.implementations if impl.kind == "tables"
+                          for fact in impl.facts.values())
+            tables.extend(link.wire() for links in binding.evidence.values() for link in links)
+    private = await catalog_identifiers(s, tables, whole_sources=True)
+    private.update(t.get("snapshot_id") for t in tables)
+    for g in graphs:
+        private.update(_physical_names(g))
+    return private, {t["source_id"] for t in tables}, {r.row.family: r.head.generation for r in children.values()}
+
+
+def check_investigation_labels(identifiers, labels):
+    """Apply the vocabulary gate to free prose, including embedded identifiers."""
+    check_labels(identifiers, labels)
+
+    def compact(value):
+        return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", value).casefold())
+
+    names = {compact(part) for name in identifiers if name for part in name.split(".")}
+    names = {name for name in names if len(name) >= 4}
+    for label in labels:
+        if label:
+            text = compact(label)
+            require(not any(name in text for name in names),
+                    "private_label", "调查说明或模板中不能包含来源、表或字段标识。")
+
+
 def disabled_axes(axes):
     from ..v2_contracts import AxisDiscoveryResult, AxisRejection
     rejected = [AxisRejection(term_id=a.term_id, code="policy_disabled", reason="当前发布或依赖已暂停分组。")

@@ -1,0 +1,389 @@
+"""V4 through host releases, real read-only SQLite probes and HTTP replay."""
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from unittest.mock import patch
+
+from sqlalchemy import select, update
+
+from app.data import engine, tally_readonly
+from app.db.base import new_id
+from app.db.models import DataSource, User
+from app.db.models_tally import (
+    TallyAction, TallyAmendmentProposal, TallyDependencyEdge, TallyEvent, TallyHead,
+    TallyMaterial, TallyRecord,
+)
+from app.tally.contracts import Refusal, digest
+from app.tally.host import access, agent, learn_completeness, learning, reports, service
+from app.tally.host.investigate_agent import DualModelInvestigationClient
+from app.tally.v2_contracts import INVESTIGATION_EDITION_V4, ExecutionRequestV2, KnowledgeDiffPreview
+from tests import test_tally_p2_host_bitemporal_ui as phase2
+from tests import test_tally_p3_host_api_ui as phase3
+from tests import test_tally_p4_investigate_agent as autonomous
+
+ROOT = "v2/investigations/v4"
+START, END, KNOWN = "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "2026-01-02T02:00:00Z"
+TABLE = "private_log"
+
+
+def approved_graph(*args, **kwargs):
+    # Fixture for an explicitly C09 + report approved graph. The default Phase 2
+    # compiler grants neither. Apply before review, never edit a sealed release.
+    graph = compile_graph(*args, **kwargs)
+    graph.binding.uses.extend(["investigation", "report"])
+    graph.policy.allowed.append("C09")
+    return graph
+
+
+compile_graph = learn_completeness.graph_for
+
+
+class InvestigationHost(phase2.PhaseTwoFixture):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.enterContext(patch.object(learn_completeness, "graph_for", approved_graph))
+        await self.setup_sources(immutable=True)
+        self.release = await self.publish(phase2.proposal(), readers=[self.actor.username])
+        self.immutable = False
+        choice, = await self.database(f"""
+            CREATE TABLE {TABLE}(private_event TEXT, private_subject TEXT, private_state TEXT,
+                private_start TEXT, private_end TEXT, private_seen TEXT, private_unused TEXT);
+            INSERT INTO {TABLE} VALUES
+              ('hidden-event','unit-1','hit_B','{START}','{END}','{END}','other'),
+              ('late-event','unit-1','hit_A','{START}','{END}','2026-01-03T00:00:00Z','other');
+        """, [TABLE])
+        source = await self.s.get(DataSource, choice.source_id)
+        schema = deepcopy(source.schema_cache)
+        schema["tables"][TABLE]["watermark_utc"] = KNOWN
+        source.schema_cache = schema
+        await self.s.commit()
+        self.source_id = choice.source_id
+        _, self.client = await self.api_client(self.actor)
+
+    def request_v4(self, *, defect=False, **changes):
+        bindings = {f"log_{key}": dict(
+            binding_id=f"log_{key}", source_id=self.source_id, table=TABLE, source_origin_id="private_origin",
+            event_id_column="private_event", subject_column="private_subject", status_column="private_state",
+            event_start_column="private_start", event_end_column="private_end", known_at_column="private_seen",
+            obligation_attested=True, visibility_attested=True, detection_capability_attested=True,
+            support_statuses=["hit_" + key], late_minutes=60,
+        ) for key in "AB"}
+        rid = self.release.row.id
+        window = dict(subject="unit-1", window_start=START, window_end=END)
+        items = autonomous.proposals()["hypotheses"]
+        for h in items:
+            h.update(subject=window["subject"], metric_release_id=rid)
+            h["predictions"][0].update(**window, hypothesis_id=h["hypothesis_id"])
+        if defect:
+            items[1].update(origin="definition_defect", is_definition_defect=True)
+        return dict(key=new_id(), release_id=rid, **window, known_at=KNOWN, hypotheses=items,
+                    bindings=bindings) | changes
+
+    async def post(self, path, **body):
+        response = await self.client.post(path, json=body)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def masked(self, data):
+        text = json.dumps(data)
+        for secret in ["private_", self.source_id, "hidden-event", "coordinate", "statement_digest",
+                       "source_id", "source_origin_id", "SELECT ", "log_binding_id", "proposed_patch"]:
+            assert secret not in text, secret
+
+    async def test_redirect_meter_material_idempotence_and_offline_replay(self):
+        request = self.request_v4()
+        result = await self.post(ROOT, **request)
+        uid, plan = result["id"], result["investigation"]
+        self.masked(result)
+        assert plan["edition"] == INVESTIGATION_EDITION_V4 and plan["stopping_reason"] == "confirmed"
+        redirect, = plan["redirects"]
+        assert redirect["trigger_evidence_direction"] == "refuted" and redirect["at_round"] == 1
+        assert redirect["trigger_coverage_proof_id"] == plan["probes"][0]["coverage_proof"]["proof_id"]
+        assert [h["status"] for h in plan["hypotheses"]] == ["refuted", "supported"]
+        row = await self.s.get(TallyRecord, uid)
+        material = await self.s.get(TallyMaterial, uid)
+        action = await self.s.get(TallyAction, row.action_id)
+        assert row.kind == "investigation" and row.body["method_manifest"]["edition"] == INVESTIGATION_EDITION_V4
+        assert "hidden-event" not in json.dumps(row.body) and "hidden-event" in json.dumps(material.content["events"])
+        assert action.consumed["queries"] == action.consumed["rows"] == plan["consumed"]["queries_used"] == 2
+        assert await self.s.scalar(select(TallyDependencyEdge.id).where(
+            TallyDependencyEdge.upstream_kind == "release", TallyDependencyEdge.upstream_id == row.release_id,
+            TallyDependencyEdge.downstream_kind == "investigation", TallyDependencyEdge.downstream_id == uid))
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("business DB opened")), \
+                patch.object(engine, "stream_tally_query", side_effect=AssertionError("business query")):
+            assert await self.post(ROOT, **request) == result
+            for path in (ROOT, "records"):
+                assert (await self.client.get(f"{path}/{uid}")).json() == result
+                assert (await self.post(f"{path}/{uid}/verify"))["verified"]
+            with self.assertRaises(Refusal) as conflict:
+                await self.post(ROOT, **dict(request, subject="other"))
+            assert conflict.exception.status == 409
+
+    async def test_scoped_release_uses_standard_grants_and_revision_sources(self):
+        pipeline = phase2.unified.UnifiedPipeline
+        with patch.object(learn_completeness, "graph_for", compile_graph):
+            await pipeline.source(self, "L2")
+            text = "按时间汇总各区域的数值。"
+            raw = dict(name="汇总值", unit="个", axes={"private_region": "区域"},
+                       fact=dict(table="T1", day="private_day", keys=["private_key"]),
+                       variants=[dict(meaning="数值合计", quote=text, left=dict(op="sum", field="private_amount"))])
+            study = await learning.begin_manual(self.s, self.actor, learning.ManualStudy(
+                sources=self.choices, materials=text, proposal=raw, zone="UTC"))
+            self.release = await pipeline.publish(self, study, "L2")
+        result = await self.post(ROOT, **self.request_v4(defect=True))
+        assert (await self.post(f"{ROOT}/{result['id']}/verify"))["verified"]
+        pid = result["investigation"]["amendment_proposals"][0]["proposal_id"]
+        diff = await self.post(f"v2/amendments/{pid}/preview-diff")
+        submitted = await self.post(f"v2/amendments/{pid}/submit", approved=True, diff_digest=diff["diff_digest"])
+        study = await learning.study(self.s, self.actor, submitted["linked_study_id"])
+        assert set(study.state["tables"]) == {"T1", "T2"}
+        assert study.state["base"]["name"] == raw["name"]
+
+    async def test_autonomous_via_consented_provider_and_offline_model_steps(self):
+        consent = dict(provider=self.provider.id, approved=True, destination=agent.destination(self.provider))
+        call = self.request_v4(hypotheses=[], consent=consent,
+                               anomaly=dict(metric_name="指标", subject="unit-1", window_start=START,
+                                            window_end=END, delta=-5))
+        runner, requests = autonomous.gateway(autonomous.proposals(), autonomous.SELECT_A, autonomous.SELECT_B)
+        with patch.object(DualModelInvestigationClient, "from_provider", return_value=runner.client):
+            result = await self.post(ROOT, **call)
+        assert len(requests) == result["investigation"]["consumed"]["model_calls_used"] == 3
+        assert len(result["investigation"]["redirects"]) == 1
+        assert (await self.post(f"{ROOT}/{result['id']}/verify"))["verified"]
+        self.masked(result)
+
+    async def test_open_coverage_and_truncation(self):
+        q = self.request_v4(rounds=1)
+        q["bindings"]["log_A"]["visibility_attested"] = False
+        plan = (await self.post(ROOT, **q))["investigation"]
+        assert not plan["redirects"] and plan["hypotheses"][0]["predictions"][0]["direction"] == "unobserved"
+        assert plan["probes"][0]["coverage_proof"]["gaps"]
+        short = await self.post(ROOT, **self.request_v4(budget={"max_rows": 1}, known_at=phase2.AFTER))
+        proof = short["investigation"]["probes"][0]["coverage_proof"]
+        assert proof["truncated"] and not proof["absent_refutation_allowed"]
+        assert (await self.post(f"{ROOT}/{short['id']}/verify"))["verified"]
+
+    async def test_advance_partition_late_evidence_and_restatement_are_distinct(self):
+        rid = self.release.row.id
+        q = ExecutionRequestV2(release_id=rid, period=phase2.WINDOW, as_of=phase2.AFTER)
+        anchor = await service.execute_v2(self.s, self.actor, q, key=new_id(),
+                                          plan_id=(await service.plan_v2(self.s, self.actor, q))["plan_id"])
+        first = await self.post(ROOT, **self.request_v4(anchor_record_id=anchor["id"], rounds=1))
+        prior = await self.s.get(TallyRecord, first["id"])
+        original = deepcopy(prior.body)
+        next_step = f"{ROOT}/{first['id']}/advance"
+        key = new_id()
+        result = await self.post(next_step, key=key)
+        assert await self.post(next_step, key=key) == result
+        assert result["investigation"]["stopping_reason"] == "confirmed"
+        with self.assertRaises(Refusal):
+            await self.post(next_step, key=new_id())
+
+        async def advance(record, kind, mode, probe_id=None, **extra):
+            material = dict(update_id=new_id(), base_release_id=rid, base_record_id=record["id"],
+                            target_release_id=rid, preserves_prior_comparison=True, triggers_recomputation=mode,
+                            kind=kind, summary="复核新增材料") | extra
+            data = await self.post(f"{ROOT}/{record['id']}/advance", key=new_id(), material_update=material,
+                                   probe_id=probe_id)
+            assert (await self.post(f"{ROOT}/{data['id']}/verify"))["verified"]
+            row = await self.s.get(TallyRecord, data["id"])
+            assert row.body["comparison_digest"] == original["comparison_digest"]
+            return data
+
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("partition opened logs")):
+            partition = await advance(result, "same_version_partition_completion", "partition_only")
+            assert partition["investigation"]["consumed"] == result["investigation"]["consumed"]
+            with self.assertRaises(Refusal):
+                await advance(partition, "late_arriving_evidence", "hypothesis_update_only",
+                              prior_known_at=KNOWN, new_known_at=phase2.AFTER, probe_id="unknown")
+        late = await advance(partition, "late_arriving_evidence", "hypothesis_update_only",
+                             prior_known_at=KNOWN, new_known_at=phase2.AFTER,
+                             probe_id=result["investigation"]["probes"][0]["probe_id"])
+        assert late["investigation"]["hypotheses"][0]["status"] == "conflicted"
+        assert late["investigation"]["probes"][0] == result["investigation"]["probes"][0]
+        with self.assertRaises(Refusal):
+            await advance(late, "late_arriving_evidence", "hypothesis_update_only",
+                          prior_known_at=KNOWN, new_known_at=phase2.AFTER)
+        current = await self.publish(phase2.proposal(rule=True), self.release)
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("restatement opened logs")):
+            cross = await advance(late, "cross_version_restatement", "full_restatement",
+                                  target_release_id=current.row.id, preserves_prior_comparison=False)
+            assert cross["investigation"]["hypotheses"] == late["investigation"]["hypotheses"]
+            assert len(cross["investigation"]["material_updates"]) == 3
+            assert (await self.post(f"{ROOT}/{first['id']}/verify"))["verified"]
+        assert prior.body == original
+
+    async def test_selective_pause_diff_submit_rechecks_head_and_leaves_originals_immutable(self):
+        a, b = [await self.post(ROOT, **self.request_v4()) for _ in range(2)]
+        first, second = a["id"], b["id"]
+        issue = reports.Issue(points=[first], key=new_id())
+        report = await reports.issue(self.s, self.actor, issue)
+        preserved = await reports.issue(self.s, self.actor, reports.Issue(points=[second], key=new_id()))
+        delivery = reports.Delivery(channel="export")
+        exported = await reports.deliver(self.s, self.actor, report, delivery)
+        self.masked(exported)
+        payload = exported["report"]["panels"][0]["claims"][0]["payload"]
+        assert payload["support"] == payload["contradict"] == 1 and payload["assessment"] == "supported"
+        assert payload["start"] == a["investigation"]["window_start"] and payload["limit"]
+        defect = await self.post(ROOT, **self.request_v4(
+            defect=True, affected_record_ids=[first], preserved_record_ids=[second],
+            proposed_patch={"name": "建议名称", "binding": {"basis": "private_unused"}}))
+        self.masked(defect)
+        plan = defect["investigation"]
+        assert plan["stopping_reason"] == "definition_amendment_required"
+        pause, = plan["claim_pauses"]
+        assert pause["affected_record_ids"] == [first] and pause["preserved_record_ids"] == [second]
+        proposal, = plan["amendment_proposals"]
+        pid = proposal["proposal_id"]
+        path = f"v2/amendments/{pid}"
+        listing = (await self.client.get("v2/amendments")).json()
+        self.masked(listing)
+        assert listing["amendments"][0]["proposal_id"] == pid
+        for item in [issue, issue.model_copy(update={"key": new_id()})]:
+            with self.assertRaises(Refusal) as denied:
+                await reports.issue(self.s, self.actor, item)
+            assert denied.exception.code == "claim_paused"
+        with self.assertRaises(Refusal):
+            await reports.deliver(self.s, self.actor, report, delivery)
+        before = KnowledgeDiffPreview.model_validate(await self.post(path + "/preview-diff"))
+        assert not before.has_conflicts
+        changed = phase2.proposal(rule=True)
+        changed["name"] = "本地名称"
+        current = await self.publish(changed, self.release, readers=[self.actor.username])
+        preview = KnowledgeDiffPreview.model_validate(await self.post(path + "/preview-diff"))
+        assert preview.has_conflicts and "rule_layers" in preview.local_exceptions_preserved
+        assert preview.invalidated_record_ids == [first] and preview.preserved_record_ids == [second]
+        for approved, checksum in [(False, preview.diff_digest), (True, before.diff_digest)]:
+            with self.assertRaises(Refusal):
+                await self.post(path + "/submit", approved=approved, diff_digest=checksum)
+        submitted = await self.post(path + "/submit", approved=True, diff_digest=preview.diff_digest)
+        assert submitted["status"] == "submitted_to_study"
+        study = await learning.study(self.s, self.actor, submitted["linked_study_id"])
+        assert study.state["amendment"]["proposal"]["proposal_id"] == pid and study.state["previous"] == current.row.id
+        assert (await self.s.get(TallyHead, current.row.family)).release_id == current.row.id
+        invalid = list(await self.s.scalars(select(TallyDependencyEdge).where(
+            TallyDependencyEdge.relation == "invalidates")))
+        assert {e.downstream_id for e in invalid} == {first}
+        assert {e.upstream_id for e in invalid} == {pause["pause_id"], pid}
+        for record in (a, b, defect):
+            assert (await self.s.get(TallyRecord, record["id"])).fingerprint == record["fingerprint"]
+            assert (await self.post(f"{ROOT}/{record['id']}/verify"))["verified"]
+        assert (await reports.verify(self.s, self.actor, preserved))["verified"]
+        assert (await self.s.get(TallyAmendmentProposal, pid)).status == "submitted_to_study"
+
+    async def test_preserved_points_can_issue_and_deliver_after_submission(self):
+        a, b = [await self.post(ROOT, **self.request_v4()) for _ in range(2)]
+        defect = await self.post(ROOT, **self.request_v4(
+            defect=True, affected_record_ids=[a["id"]], preserved_record_ids=[b["id"]]))
+        pid = defect["investigation"]["amendment_proposals"][0]["proposal_id"]
+        preview = await self.post(f"v2/amendments/{pid}/preview-diff")
+        await self.post(f"v2/amendments/{pid}/submit", approved=True, diff_digest=preview["diff_digest"])
+        report = await reports.issue(self.s, self.actor, reports.Issue(points=[b["id"]], key=new_id()))
+        assert (await reports.deliver(self.s, self.actor, report, reports.Delivery()))["delivery"]
+        assert (await self.client.get(f"records/{b['id']}")).json() == b
+        assert (await reports.verify(self.s, self.actor, report))["verified"]
+
+    async def test_replay_rejects_broken_seals_event_lists_receipts_and_pauses(self):
+        result = await self.post(ROOT, **self.request_v4())
+        uid = result["id"]
+        row = await self.s.get(TallyRecord, uid)
+        body = deepcopy(row.body)
+        for path in [("redirects", 0, "redirect_digest"), ("probes", 0, "coverage_proof", "proof_digest"),
+                     ("probes", 1, "support_count"), ("envelope_digest",)]:
+            modified = deepcopy(body)
+            target = modified["investigation"]
+            for k in path[:-1]:
+                target = target[k]
+            target[path[-1]] = 99 if path[-1] == "support_count" else "0" * 64
+            await self.s.execute(update(TallyRecord).where(TallyRecord.id == uid).values(
+                body=modified, fingerprint=digest(modified)))
+            with self.assertRaises(Refusal) as denied:
+                await self.post(f"{ROOT}/{uid}/verify")
+            assert denied.exception.status == 409
+        await self.s.execute(update(TallyRecord).where(TallyRecord.id == uid).values(body=body, fingerprint=digest(body)))
+        material = await self.s.get(TallyMaterial, uid)
+        raw = deepcopy(material.content)
+        altered = deepcopy(raw)
+        next(iter(altered["events"].values()))[0]["role"] = "refute"
+        material.content = altered
+        await self.s.commit()
+        with self.assertRaises(Refusal) as refused:
+            await self.post(f"{ROOT}/{uid}/verify")
+        assert refused.exception.status == 409
+        material.content = raw
+        await self.s.commit()
+        assert (await self.post(f"{ROOT}/{uid}/verify"))["verified"]
+        defect = await self.post(ROOT, **self.request_v4(defect=True, affected_record_ids=[uid]))
+        event = await self.s.scalar(select(TallyEvent).where(
+            TallyEvent.kind == "claim_paused", TallyEvent.subject_id == uid))
+        event.details = {"cause": "altered"}
+        await self.s.commit()
+        with self.assertRaises(Refusal) as refused:
+            await self.post(f"{ROOT}/{defect['id']}/verify")
+        assert refused.exception.status == 409
+
+    async def test_template_matching_and_reader_masking(self):
+        template = dict(template_id="paired", name="双向验证", applicable_metric_kinds=["ratio"],
+                        preconditions=["时间一致", "对象一致"], discriminating_predictions=["出现对应事件"],
+                        failure_conditions=["观察到相反事件"], approved_at=KNOWN, approved_by="not-the-actor")
+        path = "v2/mechanisms"
+        for field in ["never_default_conclusion", "sanitized_no_client_facts"]:
+            assert (await self.client.post(path, json=template | {field: False})).status_code == 422
+        for label in ["private_unused", "prefixPrivateAmountSuffix", "SELECT x FROM t"]:
+            with self.assertRaises(Refusal):
+                await self.post(path, **dict(template, name=label))
+        signed = await self.post(path, **template)
+        assert signed["approved_by"] == self.actor.user_id
+        params = dict(metric_kind="ratio", active_preconditions=["对象一致"])
+        assert not (await self.client.get(path, params=params)).json()["templates"]
+        params["active_preconditions"].append("时间一致")
+        items = (await self.client.get(path, params=params)).json()["templates"]
+        assert [t["template_id"] for t in items] == ["paired"]
+        assert items[0]["never_default_conclusion"] and items[0]["sanitized_no_client_facts"]
+        assert "approved_by" not in items[0]
+        q = self.request_v4(metric_kind="ratio", active_preconditions=["对象一致"])
+        q["hypotheses"][0].update(origin="mechanism_template", mechanism_template_id="paired",
+                                  required_prerequisites=template["preconditions"])
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("unmatched template")):
+            with self.assertRaises(Refusal):
+                await self.post(ROOT, **q)
+        q.update(key=new_id(), active_preconditions=template["preconditions"])
+        matched = await self.post(ROOT, **q)
+        assert matched["investigation"]["hypotheses"][0]["status"] == "refuted"
+        public = {k: v for k, v in template.items() if not k.startswith("approved_")}
+        with self.assertRaises(Refusal):
+            await self.post(path, **dict(public, template_id="copy", name="unit-1",
+                                        origin_investigation_id=matched["id"]))
+        assert (await self.post(path, **dict(public, template_id="fresh")))["approved_by"] == self.actor.user_id
+        result = await self.post(ROOT, **self.request_v4(defect=True, proposed_patch={"private_unused": "secret"}))
+        proposal = result["investigation"]["amendment_proposals"][0]["proposal_id"]
+        user = await self.s.get(User, self.actor.user_id)
+        user.role = "user"
+        await self.s.commit()
+        reader = await access.resolve_person(self.s, uid=user.id)
+        _, self.client = await self.api_client(reader)
+        self.masked((await self.client.get(f"{ROOT}/{result['id']}")).raise_for_status().json())
+        self.masked((await self.client.get("v2/amendments")).raise_for_status().json())
+        diff = await self.post(f"v2/amendments/{proposal}/preview-diff")
+        self.masked(diff)
+        assert KnowledgeDiffPreview.model_validate(diff).changes
+        with self.assertRaises(Refusal):
+            await self.post(path, **dict(template, template_id="other"))
+        with self.assertRaises(Refusal):
+            await self.post(ROOT, **self.request_v4())
+
+    async def test_transitive_label_and_source_admission(self):
+        self.release = await phase3.PhaseThree.parent(self, [self.release])
+        for name in ("private_amount", "testPrivateStaffLabel", "private_origin", self.source_id, "SELECT x FROM y"):
+            q = self.request_v4()
+            q["hypotheses"][0]["label"] = name
+            with patch.object(tally_readonly, "batch", side_effect=AssertionError("unauthorized probe")):
+                with self.assertRaises(Refusal) as denied:
+                    await self.post(ROOT, **q)
+                assert denied.exception.code == "private_label"
+        source = await self.s.get(DataSource, self.source_id)
+        source.readonly = False
+        await self.s.commit()
+        with self.assertRaises(Refusal):
+            await self.post(ROOT, **self.request_v4())

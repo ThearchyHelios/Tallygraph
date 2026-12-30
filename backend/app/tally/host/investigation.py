@@ -17,6 +17,7 @@ from ..tae.investigation import assess
 from ..tse.evidence import coverage, select_events
 from ..tse.reader import describe_sources, read
 from ..tsm.capabilities import restriction
+from ..v2_contracts import INVESTIGATION_EDITION_V4
 from . import actions, records
 from .access import authorize, current_sources, event, identity, manager
 from .governance import pin_metadata
@@ -98,7 +99,8 @@ async def plan(s: AsyncSession, p: Principal, q: Inquiry) -> Json:
     if q.previous:
         prior_graph = await records.load(s, p, q.previous)
         prior = prior_graph[q.previous]
-        require(prior.kind == "investigation" and prior.actor_id == identity(p) and prior.release_id == rel.row.id
+        require(prior.kind == "investigation" and prior.body.get("edition") != INVESTIGATION_EDITION_V4
+                and prior.actor_id == identity(p) and prior.release_id == rel.row.id
                 and not any(n["kind"] != "reviewed" for n in await records.notices(s, prior_graph)),
                 "different_case", "请选择同一发布下的有效调查。")
         old = Inquiry.model_validate(prior.body["request"])
@@ -160,6 +162,9 @@ async def investigate(s: AsyncSession, p: Principal, q: Inquiry, *, plan_id: str
 async def verify(s: AsyncSession, p: Principal, uid: str) -> Json:
     row = (await records.load(s, p, uid))[uid]
     require(row.kind == "investigation", "invalid_kind", "请选择调查记录。")
+    if row.body.get("edition") == INVESTIGATION_EDITION_V4:
+        from .investigation_v4 import verify_investigation_v4
+        return await verify_investigation_v4(s, p, uid)
     editions.check(row.body)
     rel = await authorize(s, p, row.release_id, historical=True)
     events = (await records.materials(s, row))["events"]
@@ -184,7 +189,9 @@ async def annotate(s: AsyncSession, p: Principal, uid: str, reason: str) -> Json
     manager(p)
     record = (await records.load(s, p, uid))[uid]
     require(record.kind == "investigation", "not_investigation", "请选择调查记录。")
-    review = event(p, uid, "reviewed", reason, rule=record.body["investigation"]["rule"])
+    rule = (INVESTIGATION_EDITION_V4 if record.body.get("edition") == INVESTIGATION_EDITION_V4
+            else record.body["investigation"]["rule"])
+    review = event(p, uid, "reviewed", reason, rule=rule)
     s.add(review)
     await s.commit()
     return {"id": review.id, "reviewed": uid}

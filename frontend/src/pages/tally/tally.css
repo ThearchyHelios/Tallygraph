@@ -147,3 +147,25 @@
 .tg-dependencies .tg-pick { background: var(--bg-elev); padding: 4px 8px; border-radius: 6px; }
 .tg-cancellation { background: var(--bg-elev); }
 .tg-cancellation .tg-pill { margin-inline-start: 8px; }
+
+/* Investigation evidence and the independent review of a change in definition. */
+.tg-v4 { overflow-wrap: anywhere; }
+.tg-v4-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.tg-v4-list, .tg-v4-entry, .tg-v4-timeline > li { display: grid; gap: 8px; min-width: 0; }
+.tg-v4-entry { border-top: 1px solid var(--border); padding-top: 14px; }
+.tg-v4-list .tg-link { font-family: ui-monospace, monospace; font-size: .75rem; }
+.tg-v4 .tg-pill.tg-v4-direction { border-color: currentColor; }
+.tg-v4 .tg-pill[data-direction=supported] { color: var(--ok); }
+.tg-v4 .tg-pill[data-direction=refuted] { color: var(--err); }
+.tg-v4 .tg-pill[data-direction=conflicted], .tg-v4-pause h3 { color: var(--warn); }
+.tg-v4-pause { border-inline-start: 3px solid var(--warn); }
+.tg-v4-coverage { display: grid; gap: 5px; }
+.tg-v4-timeline { list-style: none; margin: 0 0 0 6px; padding: 0; }
+.tg-v4-timeline > li { position: relative; padding: 0 0 22px 20px; border-inline-start: 1px solid var(--border-strong); }
+.tg-v4-timeline > li:last-child { padding-bottom: 0; }
+.tg-v4-timeline > li::before { content: ''; position: absolute; left: -5px; top: 5px; width: 9px; height: 9px;
+  border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px var(--bg-panel); }
+.tg-v4 .tg-table :is(th, td) { max-width: 25ch; white-space: normal; overflow-wrap: anywhere; }
+@container (max-width: 620px) {
+  .tg-v4-split { grid-template-columns: minmax(0, 1fr); }
+}
