@@ -1,0 +1,621 @@
+"""The Phase 4 three-engine fixture powers the Phase 5 application ledger tests."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta, timezone
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from app.api.deps import Principal
+from app.data import engine, tally_readonly
+from app.db.base import Base
+from app.db.models_identity import Group, GroupMember, User
+from app.db.models_tally_v5 import TallyAuditEvent, TallyPlatformJob, TallyTenantPolicy
+from app.tally.contracts import Refusal, digest
+from app.tally.host import platform_v5 as host
+from app.tally.host.platform_v5 import SqlTenantPlatformService, verify_platform_receipts_offline
+from app.tally.v2_contracts import (
+    AuditMetricEvent,
+    IdempotentJobReceipt,
+    TenantPlatformService,
+    seal_audit_event,
+    seal_job_receipt,
+    seal_tenant_policy,
+)
+from sqlalchemy import select, update
+from sqlalchemy.engine import Engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.schema import CreateSchema, DropSchema
+from test_tally_p2_tse_temporal_multifact import db as db  # noqa: PLC0414 - shared three-engine fixture
+
+NOW = datetime(2026, 5, 3, 23, 59, 59, 950000, tzinfo=UTC)
+NEXT = NOW + timedelta(milliseconds=50)
+SCOPE = {"tenant_id": "TenantA", "space_id": "Workspace"}
+QUOTA = {**SCOPE, "actor_id": "actor", "source_ids": ["source"], "now": NOW}
+RESERVE = {**QUOTA, "kind": "query", "idempotency_key": "Key", "request_digest": digest(["query"])}
+
+
+@pytest.fixture
+async def sessions(db):
+    """Reuse TALLY_P2_{POSTGRES,MYSQL}_URL. Never drop an existing application table."""
+    engine = db.engine
+    schema = None
+    if db.dialect != "sqlite":
+        schema = "tg_" + uuid4().hex[:16]
+        async with engine.begin() as conn:
+            await conn.execute(CreateSchema(schema))
+        engine = engine.execution_options(schema_translate_map={None: schema})
+    try:
+        tables = [TallyTenantPolicy, TallyPlatformJob, TallyAuditEvent, User, Group, GroupMember]
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all, tables=[model.__table__ for model in tables],
+                                checkfirst=False)
+        yield async_sessionmaker(engine, expire_on_commit=False)
+    finally:
+        if schema:
+            async with db.engine.begin() as conn:
+                await conn.execute(DropSchema(schema, cascade=db.dialect == "postgres"))
+
+
+@pytest.fixture
+async def service(sessions):
+    async with sessions() as session:
+        yield SqlTenantPlatformService(session)
+
+
+def _policy(**changes):
+    return seal_tenant_policy(**({
+        **SCOPE, "allowed_actor_ids": ["actor"], "allowed_source_ids": ["source"],
+        "max_concurrent_jobs": 2, "max_daily_queries": 3, "max_rows_per_query": 12,
+        "max_model_calls_per_day": 4,
+    } | changes))
+
+
+def _event(**metadata):
+    return seal_audit_event(**SCOPE, event_id="event_a", actor_id="actor", surface="gateway_mcp_a2a",
+                            category="quota", action="check_quota", outcome="allowed", recorded_at=NOW,
+                            metadata=metadata)
+
+
+@contextmanager
+def _refused(code, status=409):
+    with pytest.raises(Refusal) as caught:
+        yield
+    assert (caught.value.code, caught.value.status) == (code, status)
+
+
+async def test_policy_revisions_validation_and_audit(service):
+    assert isinstance(service, TenantPlatformService)
+    assert await service.get_policy(**SCOPE) is None
+    with _refused("unknown_tenant_policy", 404):
+        await service.check_quota(**QUOTA)
+    with _refused("policy_revision_conflict"):
+        await service.upsert_policy(_policy(revision=2))
+    policy = _policy()
+    for change in ({"allow_cross_tenant_read": True}, {"allow_cross_tenant_template_share": True},
+                   {"policy_digest": "0" * 64}):
+        with _refused("policy_corrupt"):
+            await service.upsert_policy(policy.model_copy(update=change))
+    assert await service.upsert_policy(policy) == policy
+    for revision in (1, 3):
+        with _refused("policy_revision_conflict"):
+            await service.upsert_policy(_policy(revision=revision))
+    revised = _policy(revision=2, max_concurrent_jobs=1)
+    assert await service.upsert_policy(revised) == revised
+    assert await service.get_policy(**SCOPE) == revised
+    assert await service.list_policies(**SCOPE) == [revised]
+    events = await service.list_audit_events(**SCOPE)
+    assert len(events) == 2
+    assert all((e.category, e.action, e.outcome) == ("quota", "upsert_policy", "succeeded") for e in events)
+    assert {e.metadata["revision"] for e in events} == {1, 2}
+
+
+async def test_case_exact_tenant_space_and_key_isolation(service, sessions):
+    scopes = [SCOPE, SCOPE | {"tenant_id": "tenanta"}, SCOPE | {"space_id": "workspace"}]
+    jobs = []
+    for index, scope in enumerate(scopes):
+        policy = _policy(**scope, max_concurrent_jobs=index + 1)
+        await service.upsert_policy(policy)
+        assert await service.get_policy(**scope) == policy
+        assert (await service.check_quota(**(QUOTA | scope))).usage.active_jobs == 0
+        jobs.append(await service.reserve_job(**(RESERVE | scope), requested_model_calls=index))
+    await service.session.commit()
+
+    async with sessions() as session:
+        ledger = SqlTenantPlatformService(session)
+        assert len(await ledger.list_policies()) == len({j.job_id for j in jobs}) == 3
+        assert len(await ledger.list_policies(tenant_id="TenantA")) == 2
+        assert len(await ledger.list_policies(space_id="Workspace")) == 2
+        for index, scope in enumerate(scopes):
+            assert await ledger.list_policies(**scope) == [_policy(**scope, max_concurrent_jobs=index + 1)]
+            assert await ledger.list_jobs(**scope) == [jobs[index]]
+            quota = await ledger.check_quota(**(QUOTA | scope))
+            usage = quota.usage
+            assert (usage.active_jobs, usage.daily_queries_used, usage.daily_model_calls_used) == (1, 1, index)
+            assert quota.allowed == (index != 0)
+            events = await ledger.list_audit_events(**scope)
+            assert len(events) == 5
+            assert all(e.tenant_id == scope["tenant_id"] and e.space_id == scope["space_id"] for e in events)
+            assert [e.metadata["job_id"] for e in events if e.category == "job"] == [jobs[index].job_id]
+            other = jobs[(index + 1) % 3].job_id
+            with _refused("unknown_job", 404):
+                await ledger.get_job(**scope, job_id=other)
+            with _refused("unknown_job", 404):
+                await ledger.cancel_job(**scope, job_id=other, reason="stop")
+        for change in ({"idempotency_key": "key"}, {"kind": "analysis"}):
+            distinct = await ledger.reserve_job(**(RESERVE | scopes[2] | change))
+            assert not distinct.deduplicated and distinct.job_id != jobs[2].job_id
+
+
+@pytest.mark.parametrize(("limits", "request_changes", "denied"), [
+    ({"allowed_actor_ids": []}, {}, "actor_not_allowed"),
+    ({}, {"actor_id": "Actor"}, "actor_not_allowed"),
+    ({"allowed_source_ids": []}, {}, "source_not_allowed"),
+    ({}, {"source_ids": ["source", "Source"]}, "source_not_allowed"),
+    ({}, {"requested_rows": 13}, "max_rows_per_query"),
+    ({"max_model_calls_per_day": 0}, {"requested_model_calls": 1}, "max_model_calls_per_day"),
+    ({"max_daily_queries": 1}, {}, "max_daily_queries"),
+    ({"max_concurrent_jobs": 1}, {}, "max_concurrent_jobs"),
+])
+async def test_each_limit_denies_admission_and_emits_only_refusal(service, limits, request_changes, denied):
+    await service.upsert_policy(_policy(**limits))
+    if denied in ("max_daily_queries", "max_concurrent_jobs"):
+        await service.reserve_job(**(RESERVE | {"idempotency_key": "first"}))
+    before = await service.list_jobs(**SCOPE)
+    decision = await service.check_quota(**(QUOTA | request_changes))
+    assert not decision.allowed and decision.violated_limits == [denied]
+    is_limit = denied.startswith("max_")
+    with _refused(denied, 429 if is_limit else 403):
+        await service.reserve_job(**(RESERVE | request_changes))
+    assert await service.list_jobs(**SCOPE) == before
+    events = [e for e in await service.list_audit_events(**SCOPE) if e.outcome == "refused"]
+    assert len(events) == 2
+    assert all(e.category == ("quota" if is_limit else "access_denied") and e.refusal_code == denied for e in events)
+
+
+async def test_all_violations_ordered_and_negative_requests_rejected(service):
+    policy = await service.upsert_policy(_policy(max_concurrent_jobs=1, max_daily_queries=1))
+    for field in ("requested_rows", "requested_model_calls"):
+        with _refused("invalid_quota_request", 422):
+            await service.check_quota(**QUOTA, **{field: -1})
+        with _refused("invalid_quota_request", 422):
+            await service.reserve_job(**RESERVE, **{field: -1})
+    cross = await service.check_quota(**QUOTA, caller_tenant_id="tenanta")
+    assert cross.violated_limits == ["cross_tenant_denied"]
+    assert (await service.check_quota(**QUOTA, caller_tenant_id="TenantA")).allowed
+    await service.reserve_job(**RESERVE, requested_rows=12, requested_model_calls=4)
+    decision = await service.check_quota(**(QUOTA | {
+        "caller_tenant_id": "tenanta", "actor_id": "other", "source_ids": ["blocked"],
+        "requested_rows": 13, "requested_model_calls": 1,
+    }))
+    assert not decision.allowed and decision.policy_digest == policy.policy_digest
+    assert decision.violated_limits == [
+        "cross_tenant_denied", "actor_not_allowed", "source_not_allowed", "max_concurrent_jobs",
+        "max_daily_queries", "max_rows_per_query", "max_model_calls_per_day",
+    ]
+    denied = [e for e in await service.list_audit_events(**SCOPE) if e.outcome == "refused"]
+    assert len(denied) == 2
+    assert all(e.category == "access_denied" and e.refusal_code == "cross_tenant_denied" for e in denied)
+
+
+async def test_noncanonical_lookup_keys_never_alias_a_valid_scope_or_job(service):
+    await service.upsert_policy(_policy())
+    job = await service.reserve_job(**RESERVE)
+    for change in ({"tenant_id": "TenantA "}, {"space_id": "Workspace "}):
+        invalid = SCOPE | change
+        with _refused("invalid_scope", 422):
+            await service.get_policy(**invalid)
+        with _refused("invalid_scope", 422):
+            await service.list_policies(**invalid)
+        with _refused("invalid_scope", 422):
+            await service.list_audit_events(**invalid)
+        with _refused("invalid_scope", 422):
+            await service.list_jobs(**invalid)
+    for change in ({"kind": "query "}, {"idempotency_key": "Key "}):
+        with _refused("invalid_job_request", 422):
+            await service.reserve_job(**(RESERVE | change))
+    with _refused("unknown_job", 404):
+        await service.get_job(**SCOPE, job_id=job.job_id + " ")
+
+
+async def test_single_charge_across_retries_commit_and_utc_rollover(service, sessions):
+    await service.upsert_policy(_policy(max_concurrent_jobs=1))
+    offset = timezone(timedelta(hours=8))
+    queued = await service.reserve_job(**(RESERVE | {"now": NOW.astimezone(offset)}), requested_model_calls=2)
+    assert queued.state == "queued" and not queued.deduplicated
+    key = {**SCOPE, "job_id": queued.job_id}
+    running = await service.start_job(**key, now=NOW)
+    assert running.state == "running"
+    with _refused("job_state_conflict"):
+        await service.start_job(**key, now=NOW)
+    await service.session.commit()
+
+    async with sessions() as session:
+        ledger = SqlTenantPlatformService(session)
+        retry = await ledger.reserve_job(**RESERVE, requested_model_calls=2)
+        assert retry == seal_job_receipt(**(running.wire() | {"deduplicated": True}))
+        assert await ledger.get_job(**key) == running
+        with _refused("idempotency_conflict"):
+            await ledger.reserve_job(**(RESERVE | {"request_digest": digest(["different"])}))
+        today = (await ledger.check_quota(**(QUOTA | {"now": NOW.astimezone(offset)}))).usage
+        assert (today.day_utc, today.daily_queries_used, today.daily_model_calls_used) == ("2026-05-03", 1, 2)
+        tomorrow = (await ledger.check_quota(**(QUOTA | {"now": NEXT}))).usage
+        assert (tomorrow.day_utc, tomorrow.active_jobs) == ("2026-05-04", 1)
+        assert tomorrow.daily_queries_used == tomorrow.daily_model_calls_used == 0
+        finished = await ledger.complete_job(**key, result_record_id="record", now=NEXT,
+                                             queries_charged=2, rows_charged=7, model_calls_charged=3)
+        assert (finished.state, finished.result_record_id) == ("succeeded", "record")
+        await session.commit()
+
+    async with sessions() as session:
+        ledger = SqlTenantPlatformService(session)
+        assert await ledger.list_jobs(**SCOPE) == [finished]
+        assert await ledger.reserve_job(**RESERVE) == seal_job_receipt(**(finished.wire() | {"deduplicated": True}))
+        usage = (await ledger.check_quota(**QUOTA)).usage
+        assert (usage.active_jobs, usage.daily_queries_used, usage.daily_model_calls_used) == (0, 2, 3)
+        assert (await ledger.check_quota(**(QUOTA | {"now": NEXT}))).usage.daily_queries_used == 0
+        events = [e for e in await ledger.list_audit_events(**SCOPE) if e.category == "job"]
+        assert sorted(e.action for e in events) == ["complete_job", "reserve_job", "start_job"]
+        assert (sum(e.queries_count for e in events), sum(e.rows_count for e in events),
+                sum(e.model_calls_count for e in events)) == (2, 7, 3)
+
+
+@pytest.mark.parametrize("running", [False, True])
+async def test_cancel_releases_slot_and_preserves_first_reason(service, sessions, running):
+    await service.upsert_policy(_policy(max_concurrent_jobs=1, max_daily_queries=1))
+    queued = await service.reserve_job(**RESERVE, requested_model_calls=4)
+    key = {**SCOPE, "job_id": queued.job_id}
+    if running:
+        await service.start_job(**key, now=NOW)
+    assert not (await service.check_quota(**QUOTA)).allowed
+    cancelled = await service.cancel_job(**key, reason="stop", now=NOW)
+    assert (cancelled.state, cancelled.cancelled_at, cancelled.cancel_reason) == ("cancelled", NOW, "stop")
+    assert (await service.check_quota(**QUOTA, requested_model_calls=4)).allowed
+    await service.session.commit()
+    async with sessions() as session:
+        ledger = SqlTenantPlatformService(session)
+        assert cancelled == await ledger.get_job(**key)
+        assert cancelled == await ledger.cancel_job(**key, reason="replacement", now=NEXT)
+        with _refused("job_state_conflict"):
+            await ledger.complete_job(**key, result_record_id="late", now=NEXT)
+        with _refused("job_state_conflict"):
+            await ledger.fail_job(**key, failure_code="late", now=NEXT)
+        assert (await ledger.reserve_job(**RESERVE)).deduplicated
+        assert (await ledger.reserve_job(**(RESERVE | {"idempotency_key": "new"}))).state == "queued"
+        events = [e for e in await ledger.list_audit_events(**SCOPE) if e.action == "cancel_job"]
+        assert len(events) == 1 and events[0].outcome == "cancelled"
+
+
+@pytest.mark.parametrize("final", ["failed", "succeeded"])
+async def test_terminal_result_and_failure_are_immutable(service, final):
+    await service.upsert_policy(_policy())
+    job = await service.reserve_job(**RESERVE)
+    key = dict(**SCOPE, job_id=job.job_id, now=NOW)
+    with _refused("invalid_job_request", 422):
+        await service.fail_job(**key, failure_code="")
+    with _refused("invalid_job_request", 422):
+        await service.complete_job(**key, result_record_id="")
+    with _refused("invalid_job_request", 422):
+        await service.complete_job(**key, result_record_id="record", rows_charged=-1)
+    with _refused("invalid_job_request", 422):
+        await service.cancel_job(**key, reason="")
+    for limit, charges in (("max_daily_queries", {"queries_charged": 4}),
+                           ("max_model_calls_per_day", {"model_calls_charged": 5}),
+                           ("max_rows_per_query", {"rows_charged": 13})):
+        with _refused(limit, 429):
+            await service.complete_job(**key, result_record_id="record", **charges)
+    assert await service.get_job(**SCOPE, job_id=job.job_id) == job
+    if final == "failed":
+        ended = await service.fail_job(**key, failure_code="timeout")
+        assert ended.failure_code == "timeout"
+    else:
+        ended = await service.complete_job(**key, result_record_id="record")
+        assert ended.result_record_id == "record"
+    assert ended.state == final
+    for call, params in ((service.start_job, {}), (service.cancel_job, {"reason": "late"}),
+                         (service.fail_job, {"failure_code": "late"}),
+                         (service.complete_job, {"result_record_id": "late"})):
+        with _refused("job_state_conflict"):
+            await call(**key, **params)
+    assert await service.get_job(**SCOPE, job_id=job.job_id) == ended
+
+
+@pytest.mark.parametrize(("limits", "different_key", "code"), [
+    (None, False, None),  # Unmanaged service ledger exercises the unique-key savepoint.
+    ({"max_concurrent_jobs": 1}, False, None),
+    ({"max_concurrent_jobs": 1}, True, "max_concurrent_jobs"),
+    ({"max_daily_queries": 1}, True, "max_daily_queries"),
+    ({"max_model_calls_per_day": 1}, True, "max_model_calls_per_day"),
+])
+async def test_racing_reservations_share_one_admission(sessions, monkeypatch, limits, different_key, code):
+    if limits:
+        async with sessions.begin() as session:
+            await SqlTenantPlatformService(session).upsert_policy(_policy(**limits))
+
+    # Both independent transactions must observe a miss before either can proceed.
+    first_lookup = SqlTenantPlatformService._job
+    barrier = asyncio.Barrier(2)
+
+    async def synchronize(*args, **kwargs):
+        found = await first_lookup(*args, **kwargs)
+        if not kwargs["lock"]:
+            assert found is None
+            await asyncio.wait_for(barrier.wait(), timeout=5)
+        return found
+
+    monkeypatch.setattr(SqlTenantPlatformService, "_job", synchronize)
+
+    async def reserve(key):
+        async with sessions.begin() as session:
+            try:
+                return await SqlTenantPlatformService(session).reserve_job(
+                    **(RESERVE | {"idempotency_key": key}), requested_model_calls=1,
+                )
+            except Refusal as exc:
+                assert exc.status == 429
+                return exc.code
+
+    results = await asyncio.gather(reserve("same"), reserve("different" if different_key else "same"))
+    receipts = [r for r in results if isinstance(r, IdempotentJobReceipt)]
+    if different_key:
+        assert len(receipts) == 1 and code in results
+    else:
+        assert len({r.job_id for r in receipts}) == 1
+        assert sorted(r.deduplicated for r in receipts) == [False, True]
+    async with sessions() as session:
+        ledger = SqlTenantPlatformService(session)
+        jobs = await ledger.list_jobs(**SCOPE)
+        assert len(jobs) == 1 and not jobs[0].deduplicated
+        assert jobs[0].queries_charged == jobs[0].model_calls_charged == 1
+        assert len([e for e in await ledger.list_audit_events(**SCOPE) if e.action == "reserve_job"]) == 1
+
+
+async def test_audit_rejects_private_text_and_tampering_before_insert(service):
+    for text in ("SK-" + "example", "bEaReR sample", "token = example", "client_secret: example",
+                 "postgresql://example", "sElEcT * FROM t", "ＳＥＬＥＣＴ\t1", "SELECT/**/1",
+                 "INSERT INTO t", "UPDATE t SET x=1", "DROP TABLE t", "DELETE FROM t"):
+        with _refused("unsafe_audit_metadata", 422):
+            await service.record_audit(_event(count=4, first="safe", note=text))
+    with _refused("unsafe_audit_metadata", 422):
+        await service.record_audit(_event(**{"api_key": "example"}))
+    with _refused("audit_corrupt"):
+        await service.record_audit(_event().model_copy(update={"event_digest": "0" * 64}))
+    assert await service.list_audit_events(**SCOPE) == []
+    original = _event(count=3, checked=True, missing=None, note="ok")
+    assert await service.record_audit(original) == original
+    second = seal_audit_event(**(original.wire() | {"event_id": "second", "recorded_at": NEXT}))
+    await service.record_audit(second)
+    assert await service.list_audit_events(**SCOPE, limit=1) == [second]
+    assert await service.list_audit_events(**SCOPE) == [second, original]
+    with _refused("invalid_limit", 422):
+        await service.list_audit_events(**SCOPE, limit=-1)
+
+
+@pytest.mark.parametrize("alter", ["digest", "body", "column"])
+async def test_altered_database_records_fail_closed_even_with_cached_rows(service, alter):
+    policy = await service.upsert_policy(_policy())
+    job = await service.reserve_job(**RESERVE)
+    event = await service.record_audit(_event(note="ok"))
+    session = service.session
+    # Keep ORM objects alive across a direct SQL change, including edits which Pydantic would trim.
+    cached = [await session.scalar(select(table)) for table in (TallyTenantPolicy, TallyPlatformJob)]
+    cached.append(await session.scalar(select(TallyAuditEvent).where(TallyAuditEvent.event_id == event.event_id)))
+    assert all(cached)
+    bad_job = {"digest": {"receipt_digest": "a" * 64}, "body": {"body": job.wire() | {"actor_id": "actor "}},
+               "column": {"queries_charged": 0}}[alter]
+    await session.execute(update(TallyPlatformJob).values(**bad_job, updated_at=TallyPlatformJob.updated_at)
+                          .execution_options(synchronize_session=False))
+    with _refused("job_corrupt"):
+        await service.get_job(**SCOPE, job_id=job.job_id)
+    with _refused("job_corrupt"):
+        await service.list_jobs(**SCOPE)
+    with _refused("job_corrupt"):
+        await service.reserve_job(**(RESERVE | {"request_digest": "f" * 64}))
+    with _refused("job_corrupt"):
+        await service.cancel_job(**SCOPE, job_id=job.job_id, reason="stop")
+    with _refused("job_corrupt"):
+        await service.check_quota(**QUOTA)
+
+    bad_policy = {"digest": {"policy_digest": "b" * 64},
+                  "body": {"body": policy.wire() | {"allow_cross_tenant_read": True}},
+                  "column": {"revision": 3}}[alter]
+    await session.execute(update(TallyTenantPolicy).values(**bad_policy).execution_options(synchronize_session=False))
+    with _refused("policy_corrupt"):
+        await service.get_policy(**SCOPE)
+    with _refused("policy_corrupt"):
+        await service.list_policies(**SCOPE)
+    with _refused("policy_corrupt"):
+        await service.upsert_policy(_policy(revision=2))
+    with _refused("policy_corrupt"):
+        await service.check_quota(**QUOTA)
+
+    bad_event = {"digest": {"event_digest": "c" * 64}, "body": {"body": event.wire() | {"metadata": {}}},
+                 "column": {"action": "other"}}[alter]
+    await session.execute(update(TallyAuditEvent).where(TallyAuditEvent.event_id == event.event_id)
+                          .values(**bad_event).execution_options(synchronize_session=False))
+    with _refused("audit_corrupt"):
+        await service.list_audit_events(**SCOPE)
+
+
+async def test_verify_typed_and_wire_receipts_offline_without_db_opens(service, monkeypatch):
+    policy = await service.upsert_policy(_policy())
+    job = await service.reserve_job(**RESERVE)
+    event = await service.record_audit(_event(count=1))
+    await service.session.commit()
+    no_io = Mock(side_effect=AssertionError("offline verification attempted database access"))
+    monkeypatch.setattr(Engine, "connect", no_io)
+    monkeypatch.setattr(tally_readonly, "connection", no_io)
+    monkeypatch.setattr(tally_readonly, "batch", no_io)
+    monkeypatch.setattr(engine, "stream_tally_query", no_io)
+    assert verify_platform_receipts_offline() == {"policies": 0, "jobs": 0, "events": 0}
+    assert verify_platform_receipts_offline(
+        policies=[policy, policy.wire()], jobs=(job, job.wire()), events=iter([event, event.wire()]),
+    ) == {"policies": 2, "jobs": 2, "events": 2}
+    for key, value, code, field in (
+        ("policies", policy, "policy_corrupt", "policy_digest"),
+        ("jobs", job, "job_corrupt", "receipt_digest"),
+        ("events", event, "audit_corrupt", "event_digest"),
+    ):
+        change = {field: "a" * 64}
+        for invalid in (value.wire() | change, value.model_copy(update=change)):
+            with _refused(code):
+                verify_platform_receipts_offline(**{key: [value, invalid]})
+    policy.allowed_actor_ids.append("mutated")
+    event.metadata["count"] = 5
+    with _refused("policy_corrupt"):
+        verify_platform_receipts_offline(policies=[policy])
+    with _refused("audit_corrupt"):
+        verify_platform_receipts_offline(events=[event])
+    missing_field = job.wire()
+    del missing_field["attempt"]
+    with _refused("job_corrupt"):
+        verify_platform_receipts_offline(jobs=[missing_field])
+    no_io.assert_not_called()
+
+
+async def test_host_checks_authenticated_actor_on_every_route(sessions, monkeypatch):
+    monkeypatch.setenv("AGENTLAB_AUTH_MODE", "local")
+
+    def principal(uid, role):
+        return Principal(username=uid, user_id=uid, role=role, verified=True, mode="local", via="session")
+
+    admin, builder, reader = principal("admin", "admin"), principal("builder", "builder"), principal("actor", "user")
+    async with sessions() as session:
+        for p in (admin, builder, reader):
+            session.add(User(id=p.user_id, username=p.username, role=p.role))
+        await session.commit()
+        policy = _policy(allowed_actor_ids=["actor", "builder"], max_concurrent_jobs=1)
+        other = _policy(tenant_id="tenanta", allowed_actor_ids=[])
+        with _refused("manage_required", 403):
+            await host.upsert_tenant_policy(session, reader, policy.wire())
+        with _refused("invalid_tenant_policy", 422):
+            await host.upsert_tenant_policy(session, admin, policy.wire() | {"max_daily_queries": 18})
+        assert await host.upsert_tenant_policy(session, builder, policy.wire()) == policy.wire()
+        unsigned = other.wire()
+        del unsigned["policy_digest"]
+        assert await host.upsert_tenant_policy(session, admin, unsigned) == other.wire()
+        with _refused("actor_not_allowed", 403):
+            await host.upsert_tenant_policy(session, builder, _policy(tenant_id="tenanta", revision=2).wire())
+        assert len(await host.list_tenant_policies(session, admin)) == 2
+        assert await host.list_tenant_policies(session, reader) == [policy.wire()]
+        assert len(await host.list_platform_audit(session, reader, **SCOPE, limit=1)) == 1
+        assert await host.list_tenant_policies(session, builder, tenant_id="tenanta") == []
+        forbidden = {**SCOPE, "tenant_id": "tenanta"}
+        with _refused("actor_not_allowed", 403):
+            await host.list_platform_audit(session, reader, **forbidden)
+        assert len(await host.list_platform_audit(session, admin, **forbidden)) == 1
+        with _refused("actor_not_allowed", 403):
+            await host.check_tenant_quota(session, reader, forbidden)
+        with _refused("cross_tenant_denied", 403):
+            await host.check_tenant_quota(session, reader, SCOPE | {"caller_tenant_id": "tenanta"})
+        assert (await host.check_tenant_quota(session, reader, SCOPE))["allowed"]
+
+        request = {k: v for k, v in RESERVE.items() if k not in ("now", "actor_id")}
+        with _refused("actor_not_allowed", 403):
+            await host.reserve_platform_job(session, reader, request | {"actor_id": "admin"})
+        with _refused("actor_not_allowed", 403):
+            await host.reserve_platform_job(session, reader, request | forbidden)
+        with _refused("unknown_tenant_policy", 404):
+            await host.reserve_platform_job(session, reader, request | {"tenant_id": "New"})
+        job = IdempotentJobReceipt.model_validate(await host.reserve_platform_job(session, reader, request))
+        assert job.actor_id == reader.user_id
+        assert (await host.reserve_platform_job(session, reader, request))["deduplicated"]
+        with _refused("max_concurrent_jobs", 429):
+            await host.reserve_platform_job(session, reader, request | {"idempotency_key": "other"})
+        cancel = SCOPE | {"reason": "stop"}
+        with _refused("unknown_job", 404):
+            await host.cancel_platform_job(session, builder, job.job_id, cancel)
+        with _refused("unknown_job", 404):
+            await host.cancel_platform_job(session, admin, job.job_id, cancel | forbidden)
+        assert (await host.cancel_platform_job(session, reader, job.job_id, cancel))["state"] == "cancelled"
+        await host.upsert_tenant_policy(session, admin, _policy(revision=2, allowed_actor_ids=[]).wire())
+        with _refused("actor_not_allowed", 403):
+            await host.reserve_platform_job(session, reader, request)
+
+    async with sessions() as session:
+        events = [AuditMetricEvent.model_validate(e) for e in await host.list_platform_audit(session, admin, **SCOPE)]
+        assert {e.actor_id for e in events if e.action == "upsert_policy"} == {"admin", "builder"}
+        assert {e.refusal_code for e in events if e.outcome == "refused"} == {
+            "cross_tenant_denied", "actor_not_allowed", "max_concurrent_jobs",
+        }
+        assert (await SqlTenantPlatformService(session).get_job(**SCOPE, job_id=job.job_id)).state == "cancelled"
+        await session.execute(update(User).where(User.id == reader.user_id).values(disabled=True))
+        await session.commit()
+        for method, args, kwargs in (
+            (host.upsert_tenant_policy, (policy.wire(),), {}),
+            (host.list_tenant_policies, (), {}),
+            (host.check_tenant_quota, (SCOPE,), {}),
+            (host.reserve_platform_job, (request,), {}),
+            (host.cancel_platform_job, (job.job_id, cancel), {}),
+            (host.list_platform_audit, (), SCOPE),
+        ):
+            with _refused("identity_changed", 403):
+                await method(session, reader, *args, **kwargs)
+
+
+async def test_concurrent_case_distinct_tenants_do_not_block_each_others_admission(sessions):
+    scopes = [SCOPE, SCOPE | {"tenant_id": "tenanta"}]
+    async with sessions.begin() as session:
+        for scope in scopes:
+            await SqlTenantPlatformService(session).upsert_policy(_policy(**scope, max_concurrent_jobs=1))
+
+    async def reserve(scope):
+        async with sessions.begin() as session:
+            return await SqlTenantPlatformService(session).reserve_job(**(RESERVE | scope))
+
+    receipts = await asyncio.gather(*(reserve(scope) for scope in scopes))
+    assert {job.tenant_id for job in receipts} == {"TenantA", "tenanta"}
+    assert len({job.job_id for job in receipts}) == 2
+
+
+async def test_racing_policy_revisions_and_terminal_transitions_have_one_winner(sessions):
+    async def revise(revision, limit):
+        async with sessions.begin() as session:
+            return await SqlTenantPlatformService(session).upsert_policy(
+                _policy(revision=revision, max_concurrent_jobs=limit)
+            )
+
+    async def one_winner(left, right, code):
+        results = await asyncio.gather(left, right, return_exceptions=True)
+        failures = [e for e in results if isinstance(e, Exception)]
+        assert len(failures) == 1 and isinstance(failures[0], Refusal)
+        assert (failures[0].code, failures[0].status) == (code, 409)
+        return next(r for r in results if not isinstance(r, Exception))
+
+    for revision in (1, 2):
+        policy = await one_winner(revise(revision, 1), revise(revision, 2), "policy_revision_conflict")
+    async with sessions.begin() as session:
+        service = SqlTenantPlatformService(session)
+        assert await service.get_policy(**SCOPE) == policy
+        job = await service.reserve_job(**RESERVE)
+
+    async def end(cancel):
+        async with sessions.begin() as session:
+            ledger = SqlTenantPlatformService(session)
+            if cancel:
+                return await ledger.cancel_job(**SCOPE, job_id=job.job_id, reason="stop", now=NEXT)
+            return await ledger.complete_job(**SCOPE, job_id=job.job_id, result_record_id="result", now=NEXT)
+
+    terminal = await one_winner(end(True), end(False), "job_state_conflict")
+    async with sessions() as session:
+        ledger = SqlTenantPlatformService(session)
+        assert await ledger.get_job(**SCOPE, job_id=job.job_id) == terminal
+        events = await ledger.list_audit_events(**SCOPE)
+        assert len([e for e in events if e.action == "upsert_policy"]) == 2
+        assert len([e for e in events if e.action in ("cancel_job", "complete_job")]) == 1
+
+
+async def test_caller_rollback_discards_reservation_policy_and_audit_together(sessions):
+    async with sessions() as session:
+        ledger = SqlTenantPlatformService(session)
+        await ledger.upsert_policy(_policy())
+        await ledger.reserve_job(**RESERVE)
+        await session.rollback()
+    async with sessions() as session:
+        ledger = SqlTenantPlatformService(session)
+        assert await ledger.get_policy(**SCOPE) is None
+        assert await ledger.list_jobs(**SCOPE) == []
+        assert await ledger.list_audit_events(**SCOPE) == []
