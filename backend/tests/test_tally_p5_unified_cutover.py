@@ -13,7 +13,9 @@ from sqlalchemy import LargeBinary, cast, delete, event, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from agentlab_harness import attribution
 from agentlab_harness.attribution.diagnostics import extract_scope_filters_for_metric, find_unmapped_explicit_filters
+from agentlab_harness.config import HarnessConfig
 from app.api import deps
 from app.chat import turn_attribution
 from app.db.base import Base, new_id, utcnow
@@ -111,11 +113,11 @@ async def test_revision_chain_scope_and_actor_isolation(session):
     assert legacy.allowed and legacy.registry_revision == 1 and legacy.resolved_authority == "legacy"
     session.info["tenant_id"] = "tenanta"
     assert await cutover.list_cutover_routes(session, ADMIN) == [second.wire()]
-    with refused("tenant_mismatch"):
+    with refused("tenant_mismatch", 403):
         await cutover.list_cutover_routes(session, ADMIN, tenant_id="TenantA")
-    with refused("tenant_mismatch"):
+    with refused("tenant_mismatch", 403):
         await router.get_entry(**SCOPE)
-    with refused("tenant_mismatch"):
+    with refused("tenant_mismatch", 403):
         await cutover.rollback_cutover_route(session, ADMIN, SCOPE)
     denied(await router.resolve_route(**SCOPE, surface="gateway_mcp_a2a"), "tenant_mismatch")
 
@@ -123,10 +125,13 @@ async def test_revision_chain_scope_and_actor_isolation(session):
 async def test_explicit_caller_transaction_controls_both_route_and_audit(session):
     async with session.begin() as transaction:
         await cutover.set_cutover_route(session, ADMIN, entry().wire())
-        verdict = await cutover.enforce_surface_cutover(session, **SCOPE, surface="gateway_mcp_a2a")
-        assert verdict.allowed and verdict.registry_revision == 1
+        # The fixture has a current head but lacks an approved release definition.
+        with refused("release_unavailable"):
+            await cutover.enforce_surface_cutover(session, **SCOPE, surface="gateway_mcp_a2a")
         await cutover.rollback_cutover_route(session, ADMIN, SCOPE)
-        assert len((await session.scalars(select(TallyAuditEvent))).all()) == 3
+        verdict = await cutover.enforce_surface_cutover(session, **SCOPE, surface="gateway_mcp_a2a")
+        assert verdict.allowed and verdict.resolved_authority == "legacy" and verdict.registry_revision == 2
+        assert len((await session.scalars(select(TallyAuditEvent))).all()) == 4
         await transaction.rollback()
     assert await session.scalar(select(TallyCutoverRoute)) is None
     assert await session.scalar(select(TallyAuditEvent)) is None
@@ -211,7 +216,7 @@ async def test_no_silent_fallback_on_any_surface(session, surface, purpose):
         await cutover.enforce_surface_cutover(session, **request, authorized=False)
     denied(await router.resolve_route(**request, authorized=False), "unauthorized_cutover_object")
     denied(await router.resolve_route(**dict(request, tenant_id="tenanta")), "tenant_mismatch")
-    filters = await router.resolve_route(**request, unmapped_filters=["field", "", "field", "axis"])
+    filters = await router.resolve_route(**request, unmapped_filters=["field", "field", "axis"])
     denied(filters, "unmapped_filter_dropped")
     assert filters.refusal.unmapped_filters == ["field", "axis"]
     await session.execute(update(TallyHead).values(paused=True))
@@ -225,7 +230,7 @@ async def test_no_silent_fallback_on_any_surface(session, surface, purpose):
 async def test_release_required_by_default_and_unavailable_routes_cannot_be_enabled(session):
     with refused("release_unavailable"):
         await cutover.set_cutover_route(session, ADMIN, entry(release_id="missing").wire())
-    with refused("tenant_mismatch"):
+    with refused("tenant_mismatch", 403):
         await cutover.set_cutover_route(session, ADMIN, entry(space_id="elsewhere").wire())
     with refused("unauthorized_cutover_object", 403):
         await cutover.set_cutover_route(session, ADMIN, entry(object_id="other").wire())
@@ -258,10 +263,46 @@ async def test_host_requires_manager_verifies_seals_and_honors_tenant_policy(ses
                                   actor_id="off", body=policy.wire(), policy_digest=policy.policy_digest))
     await session.commit()
     assert await cutover.list_cutover_routes(session, ADMIN) == []
-    raw = await cutover.resolve_cutover_route(session, ADMIN, dict(SCOPE, surface="gateway_mcp_a2a", authorized=True))
-    denied(CutoverRouteDecision.model_validate(raw), "unauthorized_cutover_object")
+    request = dict(SCOPE, surface="gateway_mcp_a2a", authorized=True)
+    with refused("unauthorized_cutover_object", 403):
+        await cutover.resolve_cutover_route(session, ADMIN, request)
+    for caller in ({}, {"p": ADMIN}, {"actor_id": "off"}, {"p": ADMIN, "actor_id": "someone_else"}):
+        with refused("unauthorized_cutover_object", 403):
+            await cutover.enforce_surface_cutover(session, **request, **caller)
     with refused("unauthorized_cutover_object", 403):
         await cutover.rollback_cutover_route(session, ADMIN, SCOPE)
+    assert await session.scalar(select(TallyAuditEvent).where(TallyAuditEvent.action == "resolve_cutover_route")) is None
+    allowed = await cutover.enforce_surface_cutover(session, **request, actor_id="someone_else")
+    assert allowed.allowed
+    audit = await session.scalar(select(TallyAuditEvent).where(TallyAuditEvent.action == "resolve_cutover_route"))
+    assert audit.actor_id == "someone_else"
+
+
+@pytest.mark.parametrize("filters", [[""], ["   "], ["axis", ""], ["not valid"], [" axis "], ["x" * 97], [None]])
+async def test_invalid_unmapped_key_is_422_before_routing(session, filters):
+    router = cutover.SqlCutoverRouter(session)
+    await router.set_entry(entry())
+    request = dict(SCOPE, surface="gateway_mcp_a2a", unmapped_filters=filters)
+    with patch.object(cutover.SqlCutoverRouter, "get_entry", side_effect=AssertionError("route lookup")):
+        with refused("invalid_request", 422):
+            await cutover.resolve_cutover_route(session, ADMIN, request)
+        with refused("invalid_request", 422):
+            await cutover.enforce_surface_cutover(session, **request)
+        with refused("invalid_request", 422):
+            await router.resolve_route(**request)
+    assert await session.scalar(select(TallyAuditEvent).where(TallyAuditEvent.action == "resolve_cutover_route")) is None
+
+
+@pytest.mark.parametrize("extra", [{}, {"authorized": False}, {"unmapped_filters": ["unknown"]}])
+async def test_tenant_mismatch_never_appends_foreign_actor_to_target_audit(session, extra):
+    session.info["tenant_id"] = "TenantA"
+    request = dict(SCOPE, tenant_id="tenanta", surface="gateway_mcp_a2a", **extra)
+    with refused("tenant_mismatch", 403):
+        await cutover.resolve_cutover_route(session, ADMIN, request)
+    with refused("tenant_mismatch", 403):
+        await cutover.enforce_surface_cutover(session, **request)
+    denied(await cutover.SqlCutoverRouter(session).resolve_route(**request), "tenant_mismatch")
+    assert await session.scalar(select(TallyAuditEvent).where(TallyAuditEvent.tenant_id == "tenanta")) is None
 
 
 async def test_invalid_definition_and_pending_record_edits_cannot_cross_host_boundary(session):
@@ -315,20 +356,76 @@ async def test_append_only_audit_and_strict_offline_verification(session):
             blocked.wire(), refusal=dict(blocked.refusal.wire(), unmapped_filters=["other"]))])
 
 
-def test_strict_harness_filter_mapping_keeps_legacy_default_and_recognizes_aliases():
+def test_strict_harness_filter_mapping_requires_opt_out_and_recognizes_aliases():
     metric = SimpleNamespace(dimensions=[dict(key="axis", column="a.column_id", label="Label", entity_key="entity")],
                              sql_template="SELECT a.column_id FROM a JOIN b ON a.column_id = b.other_id")
+    with pytest.raises(ValueError, match="unmapped_filter_dropped.*unknown"):
+        extract_scope_filters_for_metric(metric=metric, explicit_filters={"unknown": "x"})
     for alias in ("AXIS", " a.column_id ", "column_id", "Label", "entity", "b.other_id"):
         assert find_unmapped_explicit_filters(metric, {alias: "v"}) == []
         assert extract_scope_filters_for_metric(metric=metric, explicit_filters={alias: "v"},
                                                 strict_explicit_filters=True)[0] == {"axis": "v"}
     filters = {"Zulu": "hidden", "alpha": "private", "axis": "one"}
     assert find_unmapped_explicit_filters(metric, filters) == ["Zulu", "alpha"]
-    assert extract_scope_filters_for_metric(metric=metric, explicit_filters=filters)[0] == {"axis": "one"}
+    assert extract_scope_filters_for_metric(metric=metric, explicit_filters=filters,
+                                            strict_explicit_filters=False)[0] == {"axis": "one"}
     for candidate in (metric, SimpleNamespace(dimensions=[])):
         with pytest.raises(ValueError, match="unmapped_filter_dropped") as exc:
-            extract_scope_filters_for_metric(metric=candidate, explicit_filters=filters, strict_explicit_filters=True)
+            extract_scope_filters_for_metric(metric=candidate, explicit_filters=filters)
         assert "Zulu" in str(exc.value) and "alpha" in str(exc.value) and "hidden" not in str(exc.value)
+
+
+async def test_direct_harness_attribution_rejects_unmapped_filters_before_q1():
+    metric = SimpleNamespace(key="measure", source_id="source", default_time_grain="day", dimensions=[])
+    source = SimpleNamespace(name="source", kind="sqlite")
+    ontology = SimpleNamespace(metrics_by_key={metric.key: metric}, sources_by_id={"source": source}, entities_by_key={})
+    ctx = SimpleNamespace(mode="governed", config=HarnessConfig())
+    with patch.object(attribution, "build_attribution_ontology", return_value=ontology), patch.object(
+        attribution, "_build_analysis_callers", return_value={}
+    ), patch("app.data.semantic_metrics.compile_metric_sql", return_value=("SELECT 1", None)) as compile_sql, patch.object(
+        attribution, "execute_and_record_query", side_effect=AssertionError("Q1 reached")
+    ) as query:
+        with pytest.raises(ValueError, match="unmapped_filter_dropped.*unknown"):
+            await attribution.run_autonomous_attribution(ctx, metric_key=metric.key, filters={"unknown": "x"})
+        compile_sql.assert_not_called()
+        query.assert_not_awaited()
+
+
+@pytest.mark.parametrize("paused,code", [(False, "cutover_active"), (True, "release_unavailable")])
+async def test_unscoped_chat_finds_nondefault_attribution_writer_before_q1(session, paused, code):
+    metric = SimpleNamespace(key=SCOPE["object_id"], dimensions=[])
+    await cutover.set_cutover_route(session, ADMIN, entry(
+        tenant_id="default", space_id="default", purpose="attribution", enabled_surfaces=["chat_attribution"],
+        writer_authority="legacy", release_id=None).wire())
+    await cutover.set_cutover_route(session, ADMIN, entry(
+        purpose="attribution", enabled_surfaces=["chat_attribution"]).wire())
+    if paused:
+        await session.execute(update(TallyHead).values(paused=True))
+        await session.commit()
+    with patch.object(turn_attribution, "_resolve_candidate_metric_for_turn", return_value=metric), patch.object(
+        turn_attribution, "_collect_turn_query_evidence", side_effect=AssertionError("legacy scope lookup")
+    ), patch.object(attribution, "run_autonomous_attribution", side_effect=AssertionError("Q1 reached")) as funnel:
+        with refused(code):
+            await turn_attribution.execute_turn_attribution(session, turn=SimpleNamespace(meta={}))
+        funnel.assert_not_awaited()
+    audit = await session.scalar(select(TallyAuditEvent).where(TallyAuditEvent.outcome == "refused"))
+    assert (audit.tenant_id, audit.space_id, audit.body["refusal_code"]) == ("TenantA", "workspace", code)
+
+
+async def test_unscoped_chat_never_picks_an_arbitrary_owner_to_audit(session):
+    scope = dict(surface="chat_attribution", object_id=SCOPE["object_id"], purpose="attribution")
+    assert await cutover.enforce_object_cutover_any_scope(session, **scope, p=ADMIN) is None
+    for tenant in ("TenantA", "tenanta"):
+        await cutover.set_cutover_route(session, ADMIN, entry(
+            tenant_id=tenant, purpose="attribution", enabled_surfaces=["chat_attribution"]).wire())
+    with refused("cutover_active"):
+        await cutover.enforce_object_cutover_any_scope(session, **scope, p=ADMIN)
+    assert await session.scalar(select(TallyAuditEvent).where(TallyAuditEvent.action == "resolve_cutover_route")) is None
+    with refused("cutover_active"):
+        await cutover.enforce_object_cutover_any_scope(session, **scope, p=ADMIN,
+                                                       tenant_id="TenantA", space_id="workspace")
+    audit = await session.scalar(select(TallyAuditEvent).where(TallyAuditEvent.action == "resolve_cutover_route"))
+    assert audit.tenant_id == "TenantA" and audit.space_id == "workspace"
 
 
 async def test_chat_and_harness_refuse_the_legacy_funnel_before_any_business_read(session):
@@ -476,6 +573,30 @@ class SurfaceHost(unittest.IsolatedAsyncioTestCase):
         assert first["id"] != second["id"]
         assert await self.s.scalar(select(TallyAuditEvent)) is None
 
+    async def test_workspace_policy_revocation_blocks_host_surfaces_without_foreign_audit(self):
+        for surface, purpose in SURFACES:
+            if surface != "harness_diagnostics":
+                await self.enable(purpose, surface)
+        policy = seal_tenant_policy(tenant_id=self.scope["tenant_id"], space_id=self.scope["space_id"],
+                                    allowed_actor_ids=["other"])
+        self.s.add(TallyTenantPolicy(tenant_id=policy.tenant_id, space_id=policy.space_id, revision=1,
+                                     actor_id="other", body=policy.wire(), policy_digest=policy.policy_digest))
+        await self.s.commit()
+        node = SimpleNamespace(id="query", type="tally", config={"task": Task(request=self.query).wire()})
+        metric = SimpleNamespace(key=self.scope["object_id"], dimensions=[])
+        with refused("unauthorized_cutover_object", 403):
+            await cutover.enforce_surface_cutover(self.s, **self.scope, surface="gateway_mcp_a2a", actor_id="other")
+        with refused("unauthorized_cutover_object", 403):
+            await gateway.plan(self.s, self.actor, self.query)
+        with refused("unauthorized_cutover_object", 403):
+            await canvas.bind_run(self.s, SimpleNamespace(nodes=[node]), self.actor.username, {}, {})
+        with refused("unauthorized_cutover_object", 403):
+            await monitor.preview(self.s, self.actor, monitor.Rule(name="watch", request=self.query, threshold="1"))
+        with patch.object(turn_attribution, "_resolve_candidate_metric_for_turn", return_value=metric):
+            with refused("unauthorized_cutover_object", 403):
+                await turn_attribution.execute_turn_attribution(self.s, turn=SimpleNamespace(meta={}))
+        assert await self.s.scalar(select(TallyAuditEvent).where(TallyAuditEvent.action == "resolve_cutover_route")) is None
+
     async def test_canvas_bind_execution_weekly_report_and_sealed_workflow_across_rollback(self):
         query = Task(request=self.query)
         report = Task(action="report", sources=["query"])
@@ -523,6 +644,9 @@ class SurfaceHost(unittest.IsolatedAsyncioTestCase):
         approval = await monitor.preview(self.s, self.actor, rule)
         req = monitor.Registration(rule=rule, approval_id=approval["approval_id"], key=new_id())
         disabled = await self.enable("monitor", "weekly_report")
+        with patch.object(service, "prepare", side_effect=AssertionError("preview planned a disabled watch")):
+            with refused("cutover_active"):
+                await monitor.preview(self.s, self.actor, rule)
         with refused("cutover_active"):
             await monitor.register(self.s, self.actor, req)
         active = await self.enable("monitor", "monitoring_watch", disabled)

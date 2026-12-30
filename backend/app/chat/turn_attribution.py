@@ -431,8 +431,7 @@ async def execute_turn_attribution(
     from app.auth.chat_policy import restricted_actor
     from app.data.semantic_metrics import authorized_metric_source_ids
     from app.db.models import DataSource
-    from app.tally.contracts import Refusal
-    from app.tally.host.cutover import SqlCutoverRouter, enforce_surface_cutover
+    from app.tally.host.cutover import enforce_object_cutover_any_scope
 
     target_metric = await _resolve_candidate_metric_for_turn(
         session,
@@ -449,16 +448,12 @@ async def execute_turn_attribution(
         if target_metric.source_id not in permitted:
             raise PermissionError(f"没有权限对语义指标「{target_metric.name}」执行跨源异动归因")
 
-    unmapped = find_unmapped_explicit_filters(target_metric, filters)
-    if "" in unmapped:  # An empty key cannot be represented in the routing receipt.
-        raise Refusal("unmapped_filter_dropped", "存在未映射的显式筛选条件，已阻止归因。",
-                      status=409, fallback_blocked=True, unmapped_filters=unmapped)
-    tenant_id = getattr(target_metric, "tenant_id", None) or "default"
-    space_id = getattr(target_metric, "space_id", None) or "default"
-    if unmapped or await SqlCutoverRouter(session).has_scope(space_id, target_metric.key, "attribution"):
-        await enforce_surface_cutover(session, surface="chat_attribution", tenant_id=tenant_id, space_id=space_id,
-                                      object_id=target_metric.key, purpose="attribution", unmapped_filters=unmapped,
-                                      expected_authority="legacy")
+    await enforce_object_cutover_any_scope(
+        session, p=deps.current_principal(), surface="chat_attribution", object_id=target_metric.key,
+        purpose="attribution", tenant_id=getattr(target_metric, "tenant_id", None) or None,
+        space_id=getattr(target_metric, "space_id", None) or None,
+        unmapped_filters=find_unmapped_explicit_filters(target_metric, filters),
+    )
 
     eff_mode = "explore" if allow_proposed else "governed"
     turn_meta_cur = dict(turn_meta(turn) or {})

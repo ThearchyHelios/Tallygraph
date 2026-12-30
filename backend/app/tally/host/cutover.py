@@ -7,13 +7,13 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from pydantic import StrictBool, StrictInt, StringConstraints, ValidationError
+from pydantic import Field, StrictBool, StrictInt, StringConstraints, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import SessionTransactionOrigin
 
-from app.api.deps import Principal
+from app.api.deps import Principal, current_principal
 from app.db.base import new_id, utcnow
 from app.db.models_tally import TallyHead, TallyRecord, TallyRelease
 from app.db.models_tally_v5 import TallyAuditEvent, TallyCutoverRoute, TallyTenantPolicy
@@ -47,7 +47,16 @@ class _Scope(Contract):
 class _Request(_Scope):
     surface: CutoverSurface
     authorized: StrictBool = True
-    unmapped_filters: list[Annotated[str, StringConstraints(strip_whitespace=False)]] | None = None
+    unmapped_filters: list[Annotated[Key, StringConstraints(strict=True, strip_whitespace=False)]] | None = Field(
+        default=None, max_length=32
+    )
+
+    @classmethod
+    def parse(cls, data: Json) -> _Request:
+        try:
+            return cls.model_validate(data)
+        except ValidationError:
+            raise Refusal("invalid_request", "请核对路由请求范围、入口和未映射的筛选键。", status=422) from None
 
 
 class _Rollback(_Scope):
@@ -66,8 +75,8 @@ _REASONS: dict[FallbackRefusalCode, str] = {
 
 
 def _denied(code: FallbackRefusalCode, **details) -> Refusal:
-    return Refusal(code, _REASONS[code], status=403 if code == "unauthorized_cutover_object" else 409,
-                   fallback_blocked=True, **details)
+    status = 403 if code in ("unauthorized_cutover_object", "tenant_mismatch") else 409
+    return Refusal(code, _REASONS[code], status=status, fallback_blocked=True, **details)
 
 
 def _conflict() -> Refusal:
@@ -111,7 +120,11 @@ def _object_scope(space_id: str, object_id: str, purpose: CutoverPurpose):
             TallyCutoverRoute.purpose == purpose)
 
 
-async def _actor_allowed(s: AsyncSession, p: Principal, tenant_id: str, space_id: str) -> bool:
+def _in_scope(s: AsyncSession, tenant_id: str, space_id: str) -> bool:
+    return (s.info.get("tenant_id", tenant_id) == tenant_id and s.info.get("space_id", space_id) == space_id)
+
+
+async def _actor_allowed(s: AsyncSession, actor_id: str, tenant_id: str, space_id: str) -> bool:
     """Honor a configured workspace allowlist independently of a client's authorization flag."""
     row = await s.scalar(select(TallyTenantPolicy).where(
         TallyTenantPolicy.tenant_id == tenant_id, TallyTenantPolicy.space_id == space_id
@@ -124,7 +137,7 @@ async def _actor_allowed(s: AsyncSession, p: Principal, tenant_id: str, space_id
         return False
     return (policy.tenant_id == tenant_id and policy.space_id == space_id
             and policy.policy_digest == row.policy_digest and policy.revision == row.revision
-            and access.identity(p) in policy.allowed_actor_ids)
+            and actor_id in policy.allowed_actor_ids)
 
 
 async def _release_refusal(s: AsyncSession, entry: CutoverRegistryEntry) -> FallbackRefusalCode | None:
@@ -185,16 +198,10 @@ class SqlCutoverRouter:
         self.verify_release = verify_release
         self.principal = principal
 
-    async def has_scope(self, space_id: str, object_id: str, purpose: CutoverPurpose) -> bool:
-        """A pre-cutover caller may skip routing only when no tenant has bound this object."""
-        return await self.session.scalar(select(TallyCutoverRoute.id).where(
-            *_object_scope(space_id, object_id, purpose)
-        ).limit(1)) is not None
-
     async def get_entry(
         self, tenant_id: str, space_id: str, object_id: str, purpose: CutoverPurpose
     ) -> CutoverRegistryEntry | None:
-        if self.session.info.get("tenant_id", tenant_id) != tenant_id:
+        if not _in_scope(self.session, tenant_id, space_id):
             raise _denied("tenant_mismatch")
         row = await self.session.scalar(select(TallyCutoverRoute).where(
             TallyCutoverRoute.tenant_id == tenant_id, *_object_scope(space_id, object_id, purpose)
@@ -205,9 +212,9 @@ class SqlCutoverRouter:
         _guard_originals(self.session)
         entry = CutoverRegistryEntry.model_validate(entry)
         s = self.session
-        if s.info.get("tenant_id", entry.tenant_id) != entry.tenant_id:
+        if not _in_scope(s, entry.tenant_id, entry.space_id):
             raise _denied("tenant_mismatch")
-        if self.principal and not await _actor_allowed(s, self.principal, entry.tenant_id, entry.space_id):
+        if self.principal and not await _actor_allowed(s, access.identity(self.principal), entry.tenant_id, entry.space_id):
             raise _denied("unauthorized_cutover_object")
         existing = await self.get_entry(entry.tenant_id, entry.space_id, entry.object_id, entry.purpose)
         if (entry.revision != (existing.revision + 1 if existing else 1)
@@ -244,24 +251,30 @@ class SqlCutoverRouter:
         self, *, surface: CutoverSurface, tenant_id: str, space_id: str, object_id: str, purpose: CutoverPurpose,
         authorized: bool = True, unmapped_filters: list[str] | None = None,
     ) -> CutoverRouteDecision:
-        return await self._resolve(_Request(surface=surface, tenant_id=tenant_id, space_id=space_id,
-                                            object_id=object_id, purpose=purpose, authorized=authorized,
-                                            unmapped_filters=unmapped_filters))
+        request = _Request.parse(dict(surface=surface, tenant_id=tenant_id, space_id=space_id, object_id=object_id,
+                                      purpose=purpose, authorized=authorized, unmapped_filters=unmapped_filters))
+        return await self._resolve(request)
 
     async def _resolve(self, q: _Request, *, expected_authority: WriterAuthority | None = None,
-                       expected_release_id: str | None = None) -> CutoverRouteDecision:
+                       expected_release_id: str | None = None, actor_id: str | None = None) -> CutoverRouteDecision:
         s, p = self.session, self.principal
         _guard_originals(s)
-        filters = list(dict.fromkeys(key for key in q.unmapped_filters or [] if key))
+        if p:
+            identity = access.identity(p)
+            if actor_id is not None and actor_id != identity:
+                raise _denied("unauthorized_cutover_object")
+            actor_id = identity
+        filters = list(dict.fromkeys(q.unmapped_filters or []))
         code: FallbackRefusalCode | None = None
         entry = None
-        if filters:
+        # Check the audit destination before any user-controlled refusal or route lookup.
+        if not _in_scope(s, q.tenant_id, q.space_id):
+            code = "tenant_mismatch"
+        elif actor_id is not None and not await _actor_allowed(s, actor_id, q.tenant_id, q.space_id):
+            raise _denied("unauthorized_cutover_object")
+        elif filters:
             code = "unmapped_filter_dropped"
         elif not q.authorized:
-            code = "unauthorized_cutover_object"
-        elif s.info.get("tenant_id", q.tenant_id) != q.tenant_id:
-            code = "tenant_mismatch"
-        elif p and not await _actor_allowed(s, p, q.tenant_id, q.space_id):
             code = "unauthorized_cutover_object"
         else:
             entry = await self.get_entry(q.tenant_id, q.space_id, q.object_id, q.purpose)
@@ -277,29 +290,28 @@ class SqlCutoverRouter:
                     code = "cutover_active"
                 elif self.verify_release:
                     code = await _release_refusal(s, entry)
-                if not code and p:
-                    code = await _access_refusal(s, p, entry)
         authority = entry.writer_authority if entry else "legacy"
         release_id = entry.release_id if authority == "tsm2" else None
         if not code and ((expected_authority and authority != expected_authority)
                          or (expected_release_id and release_id != expected_release_id)):
             code = "cutover_active"
+        if not code and p and entry and authority == "tsm2":
+            code = await _access_refusal(s, p, entry)
+        if code == "tenant_mismatch" and actor_id is not None:
+            raise _denied(code)
 
         scope = dict(surface=q.surface, space_id=q.space_id, object_id=q.object_id, purpose=q.purpose)
         refusal = None
         if code:
-            try:
-                refusal = LegacyFallbackRefusal(**scope, code=code, reason=_REASONS[code], unmapped_filters=filters)
-            except ValidationError:
-                # Arbitrary legacy labels may exceed the frozen Key or list bounds. Never truncate them.
-                raise _denied(code, unmapped_filters=filters) from None
+            refusal = LegacyFallbackRefusal(**scope, code=code, reason=_REASONS[code], unmapped_filters=filters)
         decision = seal_cutover_decision(
             **scope, decision_id="dec_" + new_id(), tenant_id=q.tenant_id, resolved_authority=authority,
             release_id=release_id if not code else None, registry_revision=entry.revision if entry else 0,
             allowed=not code, refusal=refusal, decided_at=utcnow(),
         )
-        _audit(s, access.identity(p) if p else "system", decision)
-        await s.flush()
+        if code != "tenant_mismatch":
+            _audit(s, actor_id or "system", decision)
+            await s.flush()
         return decision
 
 
@@ -330,6 +342,10 @@ async def list_cutover_routes(
         if tenant_id is not None and tenant_id != s.info["tenant_id"]:
             raise _denied("tenant_mismatch")
         tenant_id = s.info["tenant_id"]
+    if "space_id" in s.info:
+        if space_id is not None and space_id != s.info["space_id"]:
+            raise _denied("tenant_mismatch")
+        space_id = s.info["space_id"]
     query = select(TallyCutoverRoute).execution_options(populate_existing=True)
     if tenant_id is not None:
         query = query.where(TallyCutoverRoute.tenant_id == tenant_id)
@@ -343,7 +359,7 @@ async def list_cutover_routes(
         entry = _verified(row)
         workspace = (entry.tenant_id, entry.space_id)
         if workspace not in permissions:
-            permissions[workspace] = await _actor_allowed(s, p, *workspace)
+            permissions[workspace] = await _actor_allowed(s, access.identity(p), *workspace)
         if not permissions[workspace]:
             continue
         if not p.at_least("builder") and (entry.writer_authority == "legacy" or await _access_refusal(s, p, entry)):
@@ -355,11 +371,7 @@ async def list_cutover_routes(
 async def resolve_cutover_route(s: AsyncSession, p: Principal, data: Json) -> Json:
     _guard_originals(s)
     await access.validate_actor(s, p)
-    try:
-        request = _Request.model_validate(data)
-    except ValidationError:
-        raise Refusal("invalid_cutover_request", "请核对路由请求范围和入口。") from None
-    decision = await SqlCutoverRouter(s, principal=p).resolve_route(**request.wire())
+    decision = await SqlCutoverRouter(s, principal=p)._resolve(_Request.parse(data))
     await _commit_command(s)
     return decision.wire()
 
@@ -386,26 +398,61 @@ async def rollback_cutover_route(s: AsyncSession, p: Principal, data: Json) -> J
     return result.wire()
 
 
-async def _enforce(router: SqlCutoverRouter, request: _Request, expected_authority: WriterAuthority | None,
-                   expected_release_id: str | None = None) -> CutoverRouteDecision:
-    decision = await router._resolve(request, expected_authority=expected_authority,
-                                     expected_release_id=expected_release_id)
-    # Persist refusals too, before callers unwind the execution or roll back a watch window.
-    await _commit_command(router.session)
-    if not decision.allowed:
-        refusal = decision.refusal
-        raise _denied(refusal.code, unmapped_filters=refusal.unmapped_filters)
-    return decision
-
-
 async def enforce_surface_cutover(
     s: AsyncSession, *, surface: CutoverSurface, tenant_id: str, space_id: str, object_id: str,
     purpose: CutoverPurpose, authorized: bool = True, unmapped_filters: list[str] | None = None,
-    expected_authority: WriterAuthority | None = None,
+    expected_authority: WriterAuthority | None = None, expected_release_id: str | None = None,
+    p: Principal | None = None, actor_id: str | None = None,
 ) -> CutoverRouteDecision:
-    request = _Request(surface=surface, tenant_id=tenant_id, space_id=space_id, object_id=object_id,
-                       purpose=purpose, authorized=authorized, unmapped_filters=unmapped_filters)
-    return await _enforce(SqlCutoverRouter(s), request, expected_authority)
+    """Enforce a verified principal or an actor ID supplied by a trusted host adapter."""
+    _guard_originals(s)
+    request = _Request.parse(dict(surface=surface, tenant_id=tenant_id, space_id=space_id, object_id=object_id,
+                                  purpose=purpose, authorized=authorized, unmapped_filters=unmapped_filters))
+    if p is None:
+        caller = current_principal()
+        # A host-supplied identifier cannot override an authenticated request.
+        if actor_id is None or caller.mode != "off":
+            p = caller
+    if p is not None:
+        await access.validate_actor(s, p)
+    elif not actor_id or not actor_id.strip():
+        raise _denied("unauthorized_cutover_object")
+    decision = await SqlCutoverRouter(s, principal=p)._resolve(
+        request, expected_authority=expected_authority, expected_release_id=expected_release_id, actor_id=actor_id,
+    )
+    # Persist local refusals before callers unwind the execution or roll back a watch window.
+    await _commit_command(s)
+    if not decision.allowed:
+        raise _denied(decision.refusal.code, unmapped_filters=decision.refusal.unmapped_filters)
+    return decision
+
+
+async def enforce_object_cutover_any_scope(
+    s: AsyncSession, *, surface: CutoverSurface, object_id: str, purpose: CutoverPurpose,
+    tenant_id: str | None = None, space_id: str | None = None, unmapped_filters: list[str] | None = None,
+    p: Principal | None = None,
+) -> CutoverRouteDecision | None:
+    """Legacy metrics may lack both scope columns. Never infer permission from a missing default route."""
+    if tenant_id is None or space_id is None:
+        active = (await s.execute(select(TallyCutoverRoute.tenant_id, TallyCutoverRoute.space_id).where(
+            TallyCutoverRoute.object_id == object_id, TallyCutoverRoute.purpose == purpose,
+            TallyCutoverRoute.writer_authority == "tsm2",
+        ).limit(2))).all()
+        if len(active) > 1:
+            # No unambiguous owner for an audit event. None of these writers permits a legacy query.
+            raise _denied("cutover_active")
+        if active:
+            owner = active[0]
+            if tenant_id not in (None, owner.tenant_id) or space_id not in (None, owner.space_id):
+                raise _denied("tenant_mismatch")
+            tenant_id, space_id = owner.tenant_id, owner.space_id
+        elif not unmapped_filters:
+            return None
+    return await enforce_surface_cutover(
+        s, surface=surface, tenant_id=tenant_id or s.info.get("tenant_id", "default"),
+        space_id=space_id or s.info.get("space_id", "default"), object_id=object_id, purpose=purpose,
+        unmapped_filters=unmapped_filters, expected_authority="legacy", p=p,
+    )
 
 
 async def enforce_release_cutover(
@@ -421,7 +468,6 @@ async def enforce_release_cutover(
                                    TallyCutoverRoute.object_id).where(*match).limit(2))).all()
     if not rows:
         return None
-    await access.validate_actor(s, p)
     # Older releases have no tenant column. An unscoped request can only resolve an unambiguous binding.
     tenant_id = s.info.get("tenant_id")
     if tenant_id is None and release and isinstance(release.manifest, dict):
@@ -430,9 +476,10 @@ async def enforce_release_cutover(
         if len(rows) != 1:
             raise _denied("tenant_mismatch")
         tenant_id = rows[0].tenant_id
-    request = _Request(tenant_id=tenant_id, space_id=rows[0].space_id, object_id=rows[0].object_id,
-                       surface=surface, purpose=purpose)
-    return await _enforce(SqlCutoverRouter(s, principal=p), request, "tsm2", release_id)
+    return await enforce_surface_cutover(
+        s, p=p, tenant_id=tenant_id, space_id=rows[0].space_id, object_id=rows[0].object_id,
+        surface=surface, purpose=purpose, expected_authority="tsm2", expected_release_id=release_id,
+    )
 
 
 def verify_cutover_receipts_offline(entries: list[Json], decisions: list[Json]) -> bool:

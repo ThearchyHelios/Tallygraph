@@ -199,7 +199,7 @@ def extract_scope_filters_for_metric(
     explicit_filters: Mapping[str, Any] | None = None,
     use_turn_scope: bool = True,
     dialect: str | None = None,
-    strict_explicit_filters: bool = False,
+    strict_explicit_filters: bool = True,
 ) -> tuple[dict[str, Any], str]:
     """提取并校验可安全传给 `compile_metric_sql(..., filters=...)` 的实体/维度作用域过滤器。
 

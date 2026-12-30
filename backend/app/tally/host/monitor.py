@@ -87,6 +87,11 @@ def permission(plan: service.Planned) -> str:
 
 
 async def preview(s: AsyncSession, p: Principal, rule: Rule) -> Json:
+    await enforce_release_cutover(s, p, rule.request.release_id, surface="monitoring_watch", purpose="monitor")
+    return await _preview(s, p, rule)
+
+
+async def _preview(s: AsyncSession, p: Principal, rule: Rule) -> Json:
     require(p.via != "key", "session_required", "监控须由工作区用户本人确认。", status=403)
     number(rule.threshold)
     q = rule.request
@@ -149,7 +154,7 @@ async def register(s: AsyncSession, p: Principal, q: Registration) -> Json:
             for watch in watches:
                 if watch.id != q.replaces and {k: v for k, v in watch.spec["rule"].items() if k != "name"} == target:
                     raise Refusal("duplicate_watch", "同一监控规则已登记。", status=409, fallback_blocked=True)
-        approved = await preview(s, p, q.rule)
+        approved = await _preview(s, p, q.rule)
         require(approved["approval_id"] == q.approval_id, "stale_plan", "监控范围或数据已变化，请重新确认。", status=409)
         if q.replaces:
             prior = await owned(s, p, q.replaces)
