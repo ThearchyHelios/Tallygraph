@@ -13,6 +13,7 @@ from ..tse.request import Request
 from ..workflow import Task, draft
 from . import records, reports, service
 from .access import authorize, identity, manager, resolve_person
+from .cutover import enforce_release_cutover
 
 
 async def from_result(s: AsyncSession, p: Principal, uid: str, report: bool) -> Json:
@@ -53,6 +54,7 @@ async def bind_run(s: AsyncSession, spec: Any, starter: str | None, payload: Jso
         binding: Json = {"task": digest(task.wire())}
         if task.action == "query":
             q = task.bind(values)
+            await enforce_release_cutover(s, p, q.release_id, surface="canvas_workflow", purpose="workflow")
             plan = await service.prepare(s, p, q, purpose="workflow")
             require(not plan.choice["missing"], "required_material", "语义节点无法覆盖必需项。")
             if task.anchor:
@@ -72,7 +74,9 @@ async def bind_run(s: AsyncSession, spec: Any, starter: str | None, payload: Jso
         if node.type == "tally" and (points := Task.model_validate(node.config["task"]).sources):
             releases = {tasks[k]["release"] for k in points}
             require(len(releases) == 1, "mixed_reports", "报告需使用同一发布下的结果。")
-            await authorize(s, p, next(iter(releases)), purpose="report")
+            release_id = next(iter(releases))
+            await enforce_release_cutover(s, p, release_id, surface="weekly_report", purpose="report")
+            await authorize(s, p, release_id, purpose="report")
     return {"actor": identity(p), "mode": p.mode, "nodes": tasks}
 
 
@@ -89,10 +93,12 @@ async def run(s: AsyncSession, task: Task, *, context: Json, state: Json, run_id
     if task.action == "query":
         q = task.bind(state.get("input") or {})
         require(binding["request"] == digest(q.wire()), "changed_input", "日期与发起时输入不一致。")
+        await enforce_release_cutover(s, p, q.release_id, surface="canvas_workflow", purpose="workflow")
         uid = await service.execute(s, p, q, purpose="workflow", plan_id=binding["plan"], key=key,
                                     pins=binding["pins"], run_id=run_id, origin={"kind": "workflow", "node": node, "anchor": task.anchor})
     else:
         ids = []
+        releases = set()
         for name in task.sources:
             upstream = (state.get("nodes") or {}).get(name)
             require(isinstance(upstream, dict) and upstream.get("record_id"), "source_missing", "上游未提交原件。")
@@ -101,6 +107,10 @@ async def run(s: AsyncSession, task: Task, *, context: Json, state: Json, run_id
                     and original.body.get("origin", {}).get("node") == name and original.actor_id == identity(p),
                     "wrong_source", "所选语义结果不属于本次运行的指定节点。")
             ids.append(original.id)
+            releases.add(original.release_id)
+        for release_id in releases:
+            await enforce_release_cutover(s, p, release_id, surface="canvas_workflow", purpose="workflow")
+            await enforce_release_cutover(s, p, release_id, surface="weekly_report", purpose="report")
         uid = await reports.issue(s, p, reports.Issue(points=ids, key=key), active_run=run_id)
     graph = await records.load(s, p, uid, active_run=run_id)
     root = graph[uid]

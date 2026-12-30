@@ -87,6 +87,17 @@ def _metric_dim_maps(metric: Any) -> tuple[dict[str, Mapping[str, Any]], dict[st
     return token_to_dim, col_to_dim_key
 
 
+def find_unmapped_explicit_filters(metric: Any, explicit_filters: Mapping[str, Any] | None) -> list[str]:
+    """Return the caller's exact keys that cannot be applied to a metric dimension."""
+    if not explicit_filters:
+        return []
+    tokens, _ = _metric_dim_maps(metric)
+    return sorted({
+        key for key in explicit_filters
+        if not str(tokens.get(key.strip().lower(), {}).get("key") or "").strip()
+    })
+
+
 def _builtin_filter_pairs(metric: Any) -> set[tuple[str, str]]:
     """收集指标自身 filter_sql / sql_template 中已写死的等值过滤，避免重复提取为动态作用域条件。"""
     raw = f"{getattr(metric, 'filter_sql', '') or ''}\n{getattr(metric, 'sql_template', '') or ''}"
@@ -188,11 +199,14 @@ def extract_scope_filters_for_metric(
     explicit_filters: Mapping[str, Any] | None = None,
     use_turn_scope: bool = True,
     dialect: str | None = None,
+    strict_explicit_filters: bool = False,
 ) -> tuple[dict[str, Any], str]:
     """提取并校验可安全传给 `compile_metric_sql(..., filters=...)` 的实体/维度作用域过滤器。
 
     返回 `(filters_dict, human_scope_label)`。所有键均经过 `metric.dimensions` 白名单校验。
     """
+    if strict_explicit_filters and (unknown := find_unmapped_explicit_filters(metric, explicit_filters)):
+        raise ValueError(f"unmapped_filter_dropped 未映射的显式筛选键 {unknown!r}")
     token_to_dim, col_to_dim_key = _metric_dim_maps(metric)
     if not token_to_dim:
         return {}, ""

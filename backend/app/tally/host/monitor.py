@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import operator
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -24,6 +25,7 @@ from ..tsm.binding import Calendar
 from ..tsm.evaluation import delta_unit
 from . import actions, records, service
 from .access import authorize, event, identity, resolve_person
+from .cutover import enforce_release_cutover
 
 log = logging.getLogger(__name__)
 
@@ -128,12 +130,25 @@ def progress(row: TallyWatch) -> Json:
 
 async def register(s: AsyncSession, p: Principal, q: Registration) -> Json:
     uid = actions.dedupe(p, "watch", q.key)[:32]
-    async with lock("tally-watch:" + (q.replaces or uid)):
+    release_id = q.rule.request.release_id
+    route = await enforce_release_cutover(s, p, release_id, surface="monitoring_watch", purpose="monitor")
+    async with lock("tally-watch:" + (q.replaces or uid)), (
+        lock("tally-watch-route:" + release_id) if route else nullcontext()
+    ):
         existing = await s.get(TallyWatch, uid)
         if existing:
             require(existing.owner == identity(p) and existing.spec["intent"] == digest(q.wire()),
                     "key_conflict", "登记标识已用于其他监控。", status=409)
             return progress(existing)
+        if route:
+            # Keep exact-key retries idempotent, but prevent another key from dispatching the same windows.
+            watches = await s.scalars(select(TallyWatch).where(
+                TallyWatch.release_id == release_id, TallyWatch.owner == identity(p),
+                TallyWatch.status.in_(("active", "paused", "blocked"))))
+            target = q.rule.model_dump(mode="json", exclude={"name"})
+            for watch in watches:
+                if watch.id != q.replaces and {k: v for k, v in watch.spec["rule"].items() if k != "name"} == target:
+                    raise Refusal("duplicate_watch", "同一监控规则已登记。", status=409, fallback_blocked=True)
         approved = await preview(s, p, q.rule)
         require(approved["approval_id"] == q.approval_id, "stale_plan", "监控范围或数据已变化，请重新确认。", status=409)
         if q.replaces:
@@ -238,6 +253,14 @@ async def run_one(uid: str, revision: int, *, now: datetime | None = None) -> Js
             ctx = set_principal(p)
             q = Request.model_validate(item.request)
             approved = spec["approved"]
+            route = await enforce_release_cutover(s, p, row.release_id, surface="monitoring_watch", purpose="monitor")
+            if not route and q.release_id != row.release_id:
+                route = await enforce_release_cutover(s, p, q.release_id, surface="monitoring_watch", purpose="monitor")
+            if route:
+                info = {key: value for key, value in approved.items() if key != "approval_id"}
+                require(q.release_id == row.release_id and q == request_at(rule, item.position)
+                        and approved["approval_id"] == digest([rule.wire(), info, identity(p)]),
+                        "scope_changed", "监控窗口与批准范围不一致。", status=409, fallback_blocked=True)
             if not item.plan_id:
                 planned = await service.prepare(s, p, q, purpose="monitor")
                 require(permission(planned) == approved["permission"] and not planned.choice["missing"],
@@ -257,7 +280,7 @@ async def run_one(uid: str, revision: int, *, now: datetime | None = None) -> Js
             require(approved["generation"] == rel.head.generation, "approval_changed", "监控启用配置已改变。")
             value = decision(rule, graph, result, approved["unit"], rel.d.model.format == "percent")
         except Refusal as exc:
-            problem = {k: v for k, v in exc.wire().items() if k in ("code", "message", "action_id")}
+            problem = {k: v for k, v in exc.wire().items() if k in ("code", "message", "action_id", "fallback_blocked")}
         except Exception:
             log.exception("monitor window %s blocked", item_id)
             problem = {"code": "dispatch_unknown", "message": "待核对执行记录，已暂停后续窗口。"}
