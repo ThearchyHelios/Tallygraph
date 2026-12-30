@@ -697,3 +697,122 @@ async def test_mask_change_and_source_revocation_block_stale_selection(lab):
     assert not row["can_launch"] and row["blocked_reason"] and row["recommended_sources"] == []
     results = await bm.launch_wave(lab.s, lab.actor, batch["id"], dict(consent=lab.consent))
     assert results["results"] == []
+
+
+async def test_retroactive_mask_hides_batch_name_keys_dependencies_and_inbox(lab):
+    batch = await bm.create_batch(lab.s, lab.actor, dict(name="net_amount 季度口径", items=[
+        _leaf("net_amount", name="净额", materials="统计 net_amount 总额", selected_sources=[_ref()]),
+        dict(metric_key="finance_net", name="财务净额", kind="composite", unit="元",
+             materials="直接引用 net_amount", depends_on=["net_amount"]),
+    ]))
+    db = await lab.s.get(DataSource, "erp")
+    db.options = dict(db.options, mask_columns=["bank_token", "net_amount"])
+    await lab.s.commit()
+
+    listed = await bm.list_batches(lab.s, lab.actor)
+    assert "net_amount" not in json.dumps(listed, ensure_ascii=False)
+    detail = await bm.get_batch(lab.s, lab.actor, batch["id"])
+    assert "net_amount" not in json.dumps(detail, ensure_ascii=False)
+    leaf, comp = detail["items"]
+    assert leaf["metric_key"].startswith("m_")
+    assert comp["depends_on"] == [leaf["metric_key"]]
+    assert comp["diagnostics"]["missing_upstream"] == [leaf["metric_key"]]
+
+
+async def test_cancelled_wave_keeps_unstarted_item_unlocked_and_reconciles_interrupted(lab, monkeypatch):
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+    from app.db.models_tally import TallyLearningAction
+    from app.tally.contracts import digest
+
+    batch = await bm.create_batch(lab.s, lab.actor, dict(name="中断恢复", items=[
+        _leaf("first", name="第一项", selected_sources=[_ref("salesOrders", "erp")]),
+        _leaf("second", name="第二项", selected_sources=[_ref("production_log", "mes")]),
+    ]))
+    entered = asyncio.Event()
+    recorded = {}
+
+    async def slow_begin(s, p, request):
+        recorded["req_id"] = request.request_id
+        # Simulate durable TallyLearningAction created as unknown when model call is cancelled mid-flight.
+        s.add(TallyLearningAction(
+            id=new_id(), actor_id=p.user_id, study_id=new_id(), revision=1,
+            request_key=digest([p.user_id, None, request.request_id]), intent=digest(["i", request.request_id]),
+            slot=digest(["s", request.request_id]), kind="begin", status="unknown",
+            expires_at=datetime.now(UTC) + timedelta(seconds=260),
+            usage={"kind": "begin", "models": [], "reads": []}, evidence={},
+        ))
+        await s.commit()
+        entered.set()
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(learning, "begin", slow_begin)
+    task = asyncio.create_task(bm.launch_wave(lab.s, lab.actor, batch["id"], dict(consent=lab.consent)))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    live = await bm.get_batch(lab.s, lab.actor, batch["id"])
+    rows = _by_key(live)
+    # First item has an unknown durable action -> failed, visible in inbox, blocked from duplicate launch.
+    assert rows["first"]["status"] == "failed" and not rows["first"]["can_launch"]
+    assert _inbox(live, "failed") == ["first"]
+    # Second item was NEVER marked launching -> stays ready, editable, linkable, launchable.
+    assert rows["second"]["status"] == "ready" and rows["second"]["can_launch"]
+    edited = await bm.update_item(lab.s, lab.actor, batch["id"], rows["second"]["id"],
+                                  dict(selected_sources=[_ref("production_log", "mes")]))
+    assert _by_key(edited)["second"]["status"] == "ready"
+    # Once operator marks the unknown action abandoned, first item unlocks for edit/retry cleanly.
+    action = await lab.s.scalar(select(TallyLearningAction).where(
+        TallyLearningAction.request_key == digest([lab.actor.user_id, None, recorded["req_id"]])))
+    action.status, action.slot = "abandoned", None
+    await lab.s.commit()
+    reconciled = await bm.get_batch(lab.s, lab.actor, batch["id"])
+    assert _by_key(reconciled)["first"]["can_launch"]
+
+
+class PausedPublicationRegression(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = fixtures.Offline.asyncSetUp
+    transport = fixtures.Offline.transport
+    request = fixtures.Offline.request
+    _approve = PublishedWave._approve
+
+    async def test_pausing_published_study_does_not_reenter_draft_review_inbox(self):
+        consent = self.request().consent.wire()
+        sources = [choice.wire() for choice in self.choices]
+        client = await self.enterAsyncContext(_app(lambda: self.actor, lambda: self.s))
+        payload = dict(name="暂停复核", zone="UTC", items=[
+            dict(metric_key="income", name="收入", unit="元", materials="αβ γδ", selected_sources=sources),
+            dict(metric_key="margin", name="衍生率", kind="composite", unit="%",
+                 materials=composite.TEXT, depends_on=["income"]),
+        ])
+        batch = await _ok(client.post("batches", json=payload))
+        path = "batches/" + batch["id"]
+        with self.transport(dict(fixtures.proposed(), name="收入", unit="元")):
+            launched = await _ok(client.post(path + "/launch", json=dict(consent=consent, layer=0)))
+        study_id = launched["results"][0]["study_id"]
+        published = await self._approve(study_id)
+
+        live = await _ok(client.get(path))
+        assert _by_key(live)["income"]["status"] == "published"
+        assert _by_key(live)["margin"]["can_launch"]
+
+        # Pause the published release head: item must NOT revert to draft_pending_review!
+        paused_rel = await governance.activate(self.s, self.actor, published.row.id,
+                                               generation=published.head.generation, paused=True, disabled=[], reason="临时暂停核对")
+        paused = await _ok(client.get(path))
+        inc = _by_key(paused)["income"]
+        assert inc["status"] != "draft_pending_review"
+        assert inc["draft_id"] is None and inc["release_id"] is None
+        assert "暂停" in (inc["blocked_reason"] or "")
+        assert _inbox(paused, "draft_pending_review") == []
+        assert not _by_key(paused)["margin"]["can_launch"]
+
+        # Reactivating restores published status and unlocks downstream composite.
+        reloaded = await governance.activate(self.s, self.actor, published.row.id,
+                                             generation=paused_rel.head.generation, paused=False, disabled=[], reason="恢复启用")
+        assert reloaded.head.paused is False
+        restored = await _ok(client.get(path))
+        assert _by_key(restored)["income"]["status"] == "published"
+        assert _by_key(restored)["margin"]["can_launch"]
