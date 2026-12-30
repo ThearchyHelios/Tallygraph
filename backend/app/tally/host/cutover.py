@@ -34,6 +34,7 @@ from ..v2_contracts.phase5_platform import (
     seal_cutover_decision,
     seal_cutover_entry,
 )
+from ..v2_contracts.tsm_ir import DefinitionGraph
 from . import access
 
 
@@ -140,6 +141,23 @@ async def _actor_allowed(s: AsyncSession, actor_id: str, tenant_id: str, space_i
             and actor_id in policy.allowed_actor_ids)
 
 
+def _verify_release_coordinates(release: TallyRelease) -> None:
+    if not isinstance(release.manifest, dict) or "definition" not in release.manifest:
+        return
+    try:
+        d = access.definition(release)
+        if isinstance(d, DefinitionGraph):
+            signed = (d.space_id, d.object_id)
+        else:
+            signed = (d.binding.space_id, d.model.object_id)
+    except (Refusal, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
+        raise Refusal("cutover_corrupt", "发布清单或坐标不一致，已阻止执行。",
+                      status=409, fallback_blocked=True) from None
+    require((release.space_id, release.object_id) == signed,
+            "cutover_corrupt", "发布清单空间或对象标识与索引不一致，已阻止执行。",
+            status=409, fallback_blocked=True)
+
+
 async def _release_refusal(s: AsyncSession, entry: CutoverRegistryEntry) -> FallbackRefusalCode | None:
     pair = (await s.execute(select(TallyRelease, TallyHead).join(
         TallyHead, TallyHead.family == TallyRelease.family
@@ -147,6 +165,7 @@ async def _release_refusal(s: AsyncSession, entry: CutoverRegistryEntry) -> Fall
     if pair is None:
         return "release_unavailable"
     release, head = pair
+    _verify_release_coordinates(release)
     if (not isinstance(release.manifest, dict) or release.id != entry.release_id or head.family != release.family
             or head.release_id != release.id or head.paused):
         return "release_unavailable"
@@ -429,18 +448,27 @@ async def enforce_surface_cutover(
     return decision
 
 
+async def verified_object_routes(
+    s: AsyncSession, *, object_id: str, purpose: CutoverPurpose,
+) -> list[CutoverRegistryEntry]:
+    """An altered index must not hide a sealed writer from a legacy caller."""
+    target = (object_id, purpose)
+    rows = await s.scalars(select(TallyCutoverRoute).execution_options(populate_existing=True))
+    return [
+        _verified(row) for row in rows
+        if (row.object_id, row.purpose) == target
+        or (isinstance(row.body, dict) and (row.body.get("object_id"), row.body.get("purpose")) == target)
+    ]
+
+
 async def enforce_object_cutover_any_scope(
     s: AsyncSession, *, surface: CutoverSurface, object_id: str, purpose: CutoverPurpose,
     tenant_id: str | None = None, space_id: str | None = None, unmapped_filters: list[str] | None = None,
     p: Principal | None = None,
 ) -> CutoverRouteDecision | None:
     """Legacy metrics may lack both scope columns. Never infer permission from a missing default route."""
+    entries = await verified_object_routes(s, object_id=object_id, purpose=purpose)
     if tenant_id is None or space_id is None:
-        rows = await s.scalars(select(TallyCutoverRoute).where(
-            TallyCutoverRoute.object_id == object_id, TallyCutoverRoute.purpose == purpose,
-        ).execution_options(populate_existing=True))
-        # A changed authority column must never hide a sealed writer from the legacy guard.
-        entries = [_verified(row) for row in rows]
         active = [entry for entry in entries if entry.writer_authority == "tsm2"]
         if len(active) > 1:
             # No unambiguous owner for an audit event. None of these writers permits a legacy query.
@@ -464,24 +492,33 @@ async def enforce_release_cutover(
 ) -> CutoverRouteDecision | None:
     """Guard a Tally writer using the release's actual scope, never caller-supplied object coordinates."""
     release = await s.get(TallyRelease, release_id, populate_existing=True)
-    if release:
-        match = _object_scope(release.space_id, release.object_id, purpose)
-    else:
-        match = (TallyCutoverRoute.release_id == release_id, TallyCutoverRoute.purpose == purpose)
-    rows = (await s.execute(select(TallyCutoverRoute.tenant_id, TallyCutoverRoute.space_id,
-                                   TallyCutoverRoute.object_id).where(*match).limit(2))).all()
-    if not rows:
+    if release is not None:
+        _verify_release_coordinates(release)
+    release_scope = (release.space_id, release.object_id, purpose) if release is not None else None
+    rows = await s.scalars(select(TallyCutoverRoute).execution_options(populate_existing=True))
+    scopes = set()
+    for row in rows:
+        body = row.body if isinstance(row.body, dict) else {}
+        # Verify release links before filtering by purpose, since purpose itself may have changed.
+        if (row.release_id == release_id or body.get("release_id") == release_id
+                or (row.space_id, row.object_id, row.purpose) == release_scope
+                or (body.get("space_id"), body.get("object_id"), body.get("purpose")) == release_scope):
+            entry = _verified(row)
+            if entry.purpose == purpose:
+                scopes.add((entry.tenant_id, entry.space_id, entry.object_id))
+    if not scopes:
         return None
     # Older releases have no tenant column. An unscoped request can only resolve an unambiguous binding.
     tenant_id = s.info.get("tenant_id")
     if tenant_id is None and release and isinstance(release.manifest, dict):
         tenant_id = release.manifest.get("tenant_id")
-    if tenant_id is None:
-        if len(rows) != 1:
-            raise _denied("tenant_mismatch")
-        tenant_id = rows[0].tenant_id
+    if tenant_id is not None:
+        scopes = {scope for scope in scopes if scope[0] == tenant_id}
+    if len(scopes) != 1:
+        raise _denied("tenant_mismatch")
+    tenant_id, space_id, object_id = scopes.pop()
     return await enforce_surface_cutover(
-        s, p=p, tenant_id=tenant_id, space_id=rows[0].space_id, object_id=rows[0].object_id,
+        s, p=p, tenant_id=tenant_id, space_id=space_id, object_id=object_id,
         surface=surface, purpose=purpose, expected_authority="tsm2", expected_release_id=release_id,
     )
 

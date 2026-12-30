@@ -48,7 +48,7 @@ from app.db.models_tally_v5 import (
 from app.tally.contracts import Refusal, digest
 from app.tally.host import access, agent, learn_reextract, learn_signing, learning, learning_turn, service, trials
 from app.tally.host.blind_acceptance import FrozenCoreBlindRunner
-from app.tally.host.cutover import verify_cutover_receipts_offline
+from app.tally.host.cutover import enforce_release_cutover, verify_cutover_receipts_offline
 from app.tally.host.platform_v5 import verify_platform_receipts_offline
 from app.tally.tae.investigation_v4 import InvestigationPlannerV4
 from app.tally.tsm import graph
@@ -769,15 +769,168 @@ async def test_cutover_audit_does_not_round_up(enterprise):
         assert verify_platform_receipts_offline(events=[audit])["events"] == 1
 
 
+async def register_legacy_metric(t, key):
+    t.s.add(SemanticMetric(key=key, name="Delays", source_id=t.source_ids[0], table_name=t.names["parcel_sla"],
+                           date_column="tender_day", sql_expression="SUM(overdue_units)",
+                           dimensions=[dict(key="warehouse", label="Warehouse", column="depot_code")]))
+    await t.s.commit()
+
+
+@pytest.fixture
+async def signed_release(enterprise, monkeypatch):
+    await seed_ledger(enterprise)
+    await configure(enterprise, MODELS[0], monkeypatch)
+    return await publish(enterprise, await learn(enterprise))
+
+
+async def register_route(t, release, purpose, surface, *, scope=SCOPE):
+    entry = await post(t.client, CUTOVER, **scope, object_id=release.object_id, purpose=purpose,
+                       writer_authority="tsm2", release_id=release.id, enabled_surfaces=[surface])
+    return await t.s.scalar(select(TallyCutoverRoute).where(TallyCutoverRoute.entry_id == entry["entry_id"]))
+
+
+async def alter_index(t, row, column):
+    """Change exactly one coordinate, preserving the seal, body and timestamp."""
+    model = type(row)
+
+    def columns():
+        return {c.key: getattr(row, c.key) for c in model.__table__.columns}
+
+    await t.s.refresh(row)
+    before = columns()
+    value = "monitor" if column == "purpose" else "other"
+    assert before[column] != value
+    stmt = update(model).where(model.id == row.id).values({column: value})
+    if model is TallyCutoverRoute:
+        stmt = stmt.values(updated_at=model.updated_at)
+    await t.s.execute(stmt)
+    await t.s.commit()
+    await t.s.refresh(row)
+    assert columns() == before | {column: value}
+
+
+@pytest.mark.parametrize("column", ["object_id", "purpose"])
+async def test_attribution_scope_corruption_blocks_q1(enterprise, signed_release, column):
+    t, key = enterprise, signed_release.row.object_id
+    await register_legacy_metric(t, key)
+    await legacy_query(t, key)
+    route = await register_route(t, signed_release.row, "attribution", "harness_diagnostics")
+    await alter_index(t, route, column)
+    await blocked_queries(t, key, "cutover_corrupt")
+
+
+@pytest.mark.parametrize("purpose", ["gateway", "report"])
+@pytest.mark.parametrize("table,column", [
+    ("route", "object_id"), ("route", "space_id"), ("route", "purpose"),
+    ("release", "object_id"), ("release", "space_id"),
+])
+async def test_release_scope_corruption_blocks_excluded_surface(enterprise, signed_release, purpose, table, column):
+    t, rel = enterprise, signed_release
+    point = await execute_point(t, rel)
+    query = dict(release_id=rel.row.id, period=TARGET, operations=["C01"])
+    issue = dict(points=[point.id], key=new_id())
+    report = await post(t.client, "reports", **issue)
+    deliver = f"reports/{report['id']}/deliver"
+    channels = [dict(channel="export"), dict(channel="inbox", username=t.reader.username)]
+
+    # The intact entry excludes its own surface but cannot govern another purpose.
+    enabled = "weekly_report" if purpose == "gateway" else "gateway_mcp_a2a"
+    route = await register_route(t, rel.row, purpose, enabled)
+    if purpose == "gateway":
+        assert (await post(t.client, "reports", points=[point.id], key=new_id()))["id"]
+        assert await post(t.client, "reports", **issue) == report
+        for delivery in channels:
+            assert (await post(t.client, deliver, **delivery))["delivery"]["record_id"] == report["id"]
+    else:
+        assert (await post(t.client, "plan", **query))["plan_id"]
+
+    async def check_denied(code):
+        if purpose == "gateway":
+            calls = [("plan", query)]
+        else:
+            calls = [("reports", dict(issue, key=new_id())), ("reports", issue)]
+            calls.extend((deliver, body) for body in channels)
+        with offline(t):
+            actions = set(await t.s.scalars(select(TallyAction.id)))
+            for path, body in calls:
+                denial = await refused(t.client, path, code, **body)
+                assert denial["fallback_blocked"] is True
+            assert set(await t.s.scalars(select(TallyAction.id))) == actions
+
+    await check_denied("cutover_active")
+    await alter_index(t, route if table == "route" else rel.row, column)
+    await check_denied("cutover_corrupt")
+    if table == "release":
+        # Resolve the enabled surface to exercise the router's own release validation.
+        denial = await refused(t.client, CUTOVER + "/resolve", "cutover_corrupt", **SCOPE,
+                               object_id=route.object_id, purpose=purpose, surface=enabled)
+        assert denial["fallback_blocked"] is True
+
+
+async def test_disjoint_corrupt_routes_leave_unregistered_surfaces_usable(enterprise, signed_release):
+    t, rel = enterprise, signed_release
+    other = await publish(t, await learn(t, native=True))
+    assert other.row.id != rel.row.id and other.row.object_id != rel.row.object_id
+    for purpose, surface in (("gateway", "gateway_mcp_a2a"), ("report", "weekly_report"),
+                             ("attribution", "harness_diagnostics")):
+        await alter_index(t, await register_route(t, other.row, purpose, surface), "space_id")
+    await refused(t.client, "plan", "cutover_corrupt", release_id=other.row.id, period=TARGET, operations=["C01"])
+    point = await execute_point(t, rel)
+    report = await post(t.client, "reports", points=[point.id], key=new_id())
+    assert (await post(t.client, f"reports/{report['id']}/deliver", channel="export"))["delivery"]
+    await register_legacy_metric(t, rel.row.object_id)
+    await legacy_query(t, rel.row.object_id)
+    with offline(t), pytest.raises(ValueError, match="unmapped_filter_dropped.*unknown"):
+        await run_autonomous_attribution(harness_context(), metric_key=rel.row.object_id, filters={"unknown": "x"})
+
+
+async def test_release_routes_require_an_unambiguous_tenant(enterprise, signed_release):
+    t, release = enterprise, signed_release.row
+    first = await register_route(t, release, "gateway", "weekly_report")
+    await register_route(t, release, "gateway", "gateway_mcp_a2a", scope=LOWER)
+    query = dict(release_id=release.id, period=TARGET, operations=["C01"])
+    await refused(t.client, "plan", "tenant_mismatch", status=403, **query)
+    t.s.info["tenant_id"] = LOWER["tenant_id"]
+    request = dict(release_id=release.id, surface="gateway_mcp_a2a", purpose="gateway")
+    decision = await enforce_release_cutover(t.s, t.actor, **request)
+    assert decision.allowed and decision.tenant_id == LOWER["tenant_id"]
+    # Every linked candidate must verify, even when the bound tenant has an intact route.
+    await alter_index(t, first, "purpose")
+    with pytest.raises(Refusal) as failure:
+        await enforce_release_cutover(t.s, t.actor, **request)
+    assert (failure.value.status, failure.value.code) == (409, "cutover_corrupt")
+
+
+async def test_rollback_without_release_link_still_checks_sealed_scope(enterprise, signed_release):
+    t, release = enterprise, signed_release.row
+    route = await register_route(t, release, "gateway", "gateway_mcp_a2a")
+    rolled = await post(t.client, CUTOVER + "/rollback", **SCOPE, purpose="gateway",
+                        object_id=release.object_id, expected_revision=route.revision)
+    assert rolled["release_id"] is None
+    await alter_index(t, route, "object_id")
+    await refused(t.client, "plan", "cutover_corrupt", release_id=release.id, period=TARGET, operations=["C01"])
+
+
+@pytest.mark.parametrize("column", ["object_id", "space_id"])
+async def test_release_link_survives_missing_definition_and_changed_index(enterprise, column):
+    t = enterprise
+    release = TallyRelease(id=new_id(), family=new_id(), version=1, actor=t.user.username, actor_id=t.actor.user_id,
+                           space_id=SCOPE["space_id"], object_id="dispatches", binding_key="dispatch",
+                           draft_id=new_id(), manifest={}, fingerprint=digest({}))
+    t.s.add_all([release, TallyHead(family=release.family, release_id=release.id)])
+    await t.s.commit()
+    await register_route(t, release, "gateway", "weekly_report")
+    await alter_index(t, release, column)
+    denial = await refused(t.client, "plan", "cutover_active", release_id=release.id, period=TARGET, operations=["C01"])
+    assert denial["fallback_blocked"] is True
+
+
 async def surface_cutover(t, rel, previous):
     from app.tally.host import gateway
 
     key, rid = rel.row.object_id, rel.row.id
     assert previous.row.object_id == key and rel.row.space_id == SCOPE["space_id"]
-    t.s.add(SemanticMetric(key=key, name="Delays", source_id=t.source_ids[0], table_name=t.names["parcel_sla"],
-                           date_column="tender_day", sql_expression="SUM(overdue_units)",
-                           dimensions=[dict(key="warehouse", label="Warehouse", column="depot_code")]))
-    await t.s.commit()
+    await register_legacy_metric(t, key)
     baseline = await legacy_query(t, key)
     query = dict(release_id=rid, period=TARGET, operations=["C01"])
     initial_plan = await post(t.client, "plan", **query)

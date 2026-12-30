@@ -417,7 +417,7 @@ async def run_autonomous_attribution(
     )
     from app.db.base import SessionLocal
     from app.tally.contracts import Refusal
-    from app.tally.host.cutover import enforce_object_cutover_any_scope
+    from app.tally.host.cutover import enforce_object_cutover_any_scope, verified_object_routes
 
     allow_proposed = ctx.mode == "explore"
     attr_cfg = ctx.config.attribution
@@ -456,13 +456,7 @@ async def run_autonomous_attribution(
             if exc.code != "unmapped_filter_dropped":
                 raise
             # Preserve the diagnostics ValueError only for an entirely unregistered legacy metric.
-            from sqlalchemy import select
-            from app.db.models_tally_v5 import TallyCutoverRoute
-
-            registered = await db.scalar(select(TallyCutoverRoute.id).where(
-                TallyCutoverRoute.object_id == root_metric.key, TallyCutoverRoute.purpose == "attribution",
-            ).limit(1))
-            if registered is not None:
+            if await verified_object_routes(db, object_id=root_metric.key, purpose="attribution"):
                 raise
             raise ValueError(f"unmapped_filter_dropped 未映射的显式筛选键 {unmapped!r}") from exc
 
