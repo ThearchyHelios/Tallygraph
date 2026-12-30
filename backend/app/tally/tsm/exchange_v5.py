@@ -7,6 +7,7 @@ Neither a manifest nor an exchange digest grants publication or source access.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Callable
@@ -21,9 +22,11 @@ from ..v2_contracts.phase5_platform import (
     compute_exchange_digest,
     seal_exchange_envelope,
 )
-from ..v2_contracts.tsm_ir import DefinitionGraph, PredicateExpr
+from ..v2_contracts.tsm_ir import AnalysisPolicyV2, DefinitionGraph, PredicateExpr
 from .binding import Calendar
 
+_ALL_OPS = tuple(AnalysisPolicyV2().allowed)
+_MAX_JSON_DEPTH = 16  # Frozen SemanticExchangeEnvelope.payload, root at zero.
 _AGGS = {"sum", "count", "min", "max", "distinct", "avg"}
 _MF_AGG = {"distinct": "count_distinct", "avg": "average"}
 _MF_TYPES = {"string": "text", "decimal": "number", "integer": "number", "boolean": "boolean", "date": "date"}
@@ -53,22 +56,38 @@ class _Blocked(Exception):
         self.loss = _loss(path, feature, reason, *operations)
 
 
-def _check_json(value: Any, depth: int = 0) -> None:
+def _check_json(value: Any, depth: int = 0) -> int:
+    """Return maximum depth using the frozen envelope's root-zero convention."""
     # Check before model_dump(mode="json") or hashing can coerce keys or non-finite values.
-    if depth <= 16:
-        if isinstance(value, dict):
-            for key, child in value.items():
-                if not isinstance(key, str):
-                    raise Refusal("invalid_exchange_json", "交换对象的键必须为字符串。")
-                _check_json(child, depth + 1)
-            return
-        if isinstance(value, list):
-            for item in value:
-                _check_json(item, depth + 1)
-            return
+    if depth <= _MAX_JSON_DEPTH:
+        if isinstance(value, (dict, list)):
+            if isinstance(value, dict) and not all(isinstance(k, str) for k in value):
+                raise Refusal("invalid_exchange_json", "交换对象的键必须为字符串。")
+            children = value.values() if isinstance(value, dict) else value
+            return max((_check_json(child, depth + 1) for child in children), default=depth)
         if value is None or isinstance(value, (str, bool, int)) or isinstance(value, float) and math.isfinite(value):
-            return
+            return depth
     raise Refusal("invalid_exchange_json", "交换内容必须是有界、有限的 JSON。")
+
+
+def _source_trace(payload: Json, depth: int, source_digest: str) -> Json:
+    if depth < _MAX_JSON_DEPTH:
+        return {"source_payload": payload}
+    # The import adds a wrapper level. Retain the exact canonical bytes used
+    # by digest() when a nested source object would exceed the wire limit.
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return {"source_payload_json": encoded, "source_payload_digest": source_digest}
+
+
+def _draft_wire(graph: DefinitionGraph) -> Json:
+    draft = graph.wire()
+    try:
+        _check_json(draft, depth=1)
+    except Refusal:
+        # A short expression in a standalone manifest can expand into an
+        # over-depth predicate tree. Retain the source, never trim its filters.
+        raise _Blocked("tsm_draft", "draft_depth", "候选定义超过信封嵌套上限，仅保留原文。") from None
+    return draft
 
 
 def _check_keys(value: Any) -> None:
@@ -308,6 +327,28 @@ def _losses(graph: DefinitionGraph, *, wren: bool) -> list[LossDisclosure]:
     def scoped(path, feature, reason, *ops):
         losses.append(_loss(path, feature, reason, *ops, scoped=True))
 
+    # These restrictions must survive without a companion. A default SQL
+    # aggregation cannot enforce a TSM refusal, comparison or disclosure gate.
+    policy = graph.policy
+    if policy.compare != "difference":
+        losses.append(_loss("policy.compare", "comparison_mode_policy",
+                            "独立核心不能保留指定比较口径，禁止改用绝对差。", "C04"))
+    if policy.min_group_size > 1:
+        losses.append(_loss("policy.min_group_size", "min_group_size_policy",
+                            "独立核心不能保证总体及分组的最小样本量。", *_ALL_OPS))
+    excluded = [op for op in _ALL_OPS if op not in policy.allowed]
+    if excluded:
+        losses.append(_loss("policy.allowed", "allowed_operations_policy",
+                            "独立核心会重新开放受限操作，禁止扩大授权。", *excluded))
+    for collection, bindings in (("facts", graph.binding.facts), ("relations", graph.binding.relations)):
+        for key, binding in sorted(bindings.items()):
+            if binding.snapshot_id is not None:
+                scoped(f"binding.{collection}.{key}.snapshot_id", "snapshot_pin_externalized",
+                       "独立核心不绑定快照，须由 TSE 固定并核验来源版本。", "C01", "C04", "C10")
+    for oid, operand in sorted(graph.operands.items()):
+        if operand.missing != "skip":
+            losses.append(_loss(f"operands.{oid}.missing", "missing_value_policy",
+                                "独立聚合只跳过空值，无法保留遇空拒绝或聚合前补零。", "C01", "C03"))
     if graph.scalar_only or graph.binding.workflow:
         losses.append(_loss("binding.workflow", "workflow", "工作流输出没有可移植的事实聚合。"))
     if graph.rule_layers:
@@ -364,8 +405,6 @@ def _losses(graph: DefinitionGraph, *, wren: bool) -> list[LossDisclosure]:
         elif (operand.measure_term and graph.glossary.terms[operand.measure_term].value_kind != "number"
               and operand.op not in ("count", "distinct")):
             losses.append(_loss(path, "measure_type", "此聚合要求数值列。"))
-        if operand.missing == "zero":
-            losses.append(_loss(path, "null_imputation", "不以默认空值规则替代聚合前补零。"))
         if operand.domain != "signed" or operand.merge_axes != "all":
             scoped(path, "operand_constraints", "适用域和可合并轴由 TSE 检查。", "C01", "C03")
 
@@ -418,6 +457,9 @@ def _node_relation(table: str) -> Json:
 
 def _check_core(source: DefinitionGraph, core: DefinitionGraph) -> None:
     """Check ordered nodes and input scopes independently of all TSM metadata."""
+    if (source.policy.compare != core.policy.compare or source.policy.min_group_size != core.policy.min_group_size
+            or set(source.policy.allowed) != set(core.policy.allowed)):
+        raise _Blocked("policy", "core_mismatch", "外部核心更改了比较口径、样本量门槛或操作范围。")
     if (source.output != core.output or source.operands.keys() != core.operands.keys()
             or source.formulas.keys() != core.formulas.keys()):
         raise _Blocked("metrics", "core_mismatch", "外部核心无法独立还原原计算图。")
@@ -433,8 +475,9 @@ def _check_core(source: DefinitionGraph, core: DefinitionGraph) -> None:
         other = core.operands[key]
         gate = _filter(source, key)
         if ((op.op, op.fact_id, op.measure_term) != (other.op, other.fact_id, other.measure_term)
+                or op.missing != other.missing
                 or digest(gate.wire() if gate else None) != digest(other.where.wire() if other.where else None)):
-            raise _Blocked(f"operands.{key}", "core_mismatch", "外部核心更改了聚合、来源或筛选。")
+            raise _Blocked(f"operands.{key}", "core_mismatch", "外部核心更改了聚合、来源、空值策略或筛选。")
     recovered = core.inferred_units()
     for key, unit in source.inferred_units().items():
         if recovered[key] != (unit or (source.unit if key == source.output else "")):
@@ -811,7 +854,7 @@ class _Draft:
             "lifecycle": "draft_explore", "space_id": space_id, "object_id": output,
             "name": data["label"], "unit": data["unit"], "owner": "exchange", "output": output,
             "glossary": {"terms": self.terms}, "facts": self.facts,
-            "binding": {"facts": self.bindings, "relations": self.relations},
+            "binding": {"facts": self.bindings, "relations": self.relations, "uses": ["explore"]},
             "operands": self.operands, "formulas": self.formulas, "provenance": self.provenance,
         })
         if data["op"] == "divide":
@@ -1117,10 +1160,11 @@ class _Adapter:
         self, payload: Json, *, exchange_id: str, tenant_id: str, space_id: str,
     ) -> SemanticExchangeEnvelope:
         ids = dict(exchange_id=exchange_id, tenant_id=tenant_id, space_id=space_id)
-        _check_json(payload)
+        depth = _check_json(payload)
         if not isinstance(payload, dict) or payload.get("format_version") != self.format_version:
             raise Refusal("unsupported_format_version", "缺少或不支持此交换格式版本。")
-        result = {"source_payload": payload, "tsm_draft": None}
+        source_digest = digest(payload)
+        result = {**_source_trace(payload, depth, source_digest), "tsm_draft": None}
         wren = self.format == "wren_mdl_v1"
         try:
             _unsafe(payload)
@@ -1128,23 +1172,29 @@ class _Adapter:
                 companion = _obj(payload["tsm"], "tsm", "definition definition_digest")
                 original = _obj(companion.get("definition"), "tsm.definition")
                 replay = self.export_definition(original, **ids)
-                if digest(payload) != digest(replay.payload):
+                if source_digest != digest(replay.payload):
                     raise _Blocked("tsm", "projection_mismatch", "外部核心与 TSM 声明的独立投影不一致。")
                 losses = replay.losses
                 if replay.executable_in_tse:
                     candidate = {**original, "space_id": space_id, "lifecycle": "draft_explore"}
                     graph = DefinitionGraph.model_validate(candidate)
-                    result["tsm_draft"] = graph.wire()
+                    result["tsm_draft"] = _draft_wire(graph)
             else:
                 graph = self._read(payload, space_id)
                 losses = _losses(graph, wren=wren)
                 if not any(loss.severity == "blocking" for loss in losses):
-                    result["tsm_draft"] = graph.wire()
+                    # No portable approval or policy proof. The only accepted
+                    # export profile uses the frozen baseline policy. Retain
+                    # those semantics in a draft restricted to exploration.
+                    losses.append(_loss("policy", "standalone_policy_defaults",
+                                        "独立清单无 TSM 策略，草稿仅供探索。默认绝对差、最小样本量 1、C01–C10，须经治理复核。",
+                                        *_ALL_OPS, scoped=True))
+                    result["tsm_draft"] = _draft_wire(graph)
         except _Blocked as exc:
             losses = [exc.loss]
         except (ValueError, KeyError, TypeError, Refusal):
             losses = [_loss("$", "invalid_candidate", "外部声明未通过类型、引用或作用域校验。")]
-        return _envelope(self, "import", ids, digest(payload), result, losses)
+        return _envelope(self, "import", ids, source_digest, result, losses)
 
     def verify_exchange_offline(self, envelope: SemanticExchangeEnvelope | Json) -> SemanticExchangeEnvelope:
         verified = verify_exchange_offline(envelope)
@@ -1210,7 +1260,15 @@ def verify_exchange_offline(envelope: SemanticExchangeEnvelope | Json) -> Semant
             raise ValueError
         ids = dict(exchange_id=env.exchange_id, tenant_id=env.tenant_id, space_id=env.space_id)
         if env.direction == "import":
-            replay = adapter.import_definition(env.payload["source_payload"], **ids)
+            if "source_payload_json" in env.payload:
+                if env.payload["source_payload_digest"] != env.source_definition_digest:
+                    raise ValueError
+                source = json.loads(env.payload["source_payload_json"])
+            else:
+                source = env.payload["source_payload"]
+            # Re-import binds both the source digest and the exact trace
+            # encoding. Duplicate keys and noncanonical strings cannot replay.
+            replay = adapter.import_definition(source, **ids)
         elif isinstance(adapter, _Adapter) and "refused_digest" in env.payload["tsm"]:
             replay = adapter._opaque(ids, env.source_definition_digest)
         else:

@@ -7,6 +7,9 @@ from copy import deepcopy
 import pytest
 
 from app.tally.contracts import Refusal, digest
+from app.tally.tae.analysis import compare
+from app.tally.tse.aggregate import finish_operand
+from app.tally.tse.planning import v2_source_requirements
 from app.tally.tsm.exchange_v5 import (
     DbtMetricFlowV1Adapter,
     WrenMdlV1Adapter,
@@ -20,7 +23,7 @@ from app.tally.v2_contracts.phase5_platform import (
     SemanticExchangeEnvelope,
     compute_exchange_digest,
 )
-from app.tally.v2_contracts.tsm_ir import DefinitionGraph, PredicateExpr
+from app.tally.v2_contracts.tsm_ir import AnalysisPolicyV2, DefinitionGraph, PredicateExpr
 
 MF = "dbt_metricflow_v1"
 WREN = "wren_mdl_v1"
@@ -40,7 +43,8 @@ def _graph(op="sum", *, formula=None, branch=False):
              for k, (role, kind) in kinds.items()}
     terms["p"]["codebook"] = {"A": "first", " A ": "second"}
     terms["x"]["unit"] = terms["y"]["unit"] = "u"
-    operands = {"a": {"operand_id": "a", "label": "A", "fact_id": "f", "op": op,
+    # The lossless fixtures explicitly opt into SQL aggregate NULL semantics.
+    operands = {"a": {"operand_id": "a", "label": "A", "fact_id": "f", "op": op, "missing": "skip",
                       "measure_term": None if op == "count" else "x", "unit": "n" if op == "count" else "u"}}
     formulas, policy = {}, {}
     unit = operands["a"]["unit"]
@@ -122,13 +126,16 @@ def test_full_lossless_roundtrip_and_independent_core(fmt, op, formula):
     assert imported.direction == "import"
     assert verify_exchange_offline(imported.wire()) == imported
     plain = _import(fmt, _core(fmt, graph))
-    for envelope in (exported, imported, plain):
+    for envelope in (exported, imported):
         assert isinstance(envelope, SemanticExchangeEnvelope)
         assert envelope.equivalence == "full_equivalent", envelope.losses
         assert envelope.executable_in_tse and envelope.no_silent_numeric_drift and not envelope.auto_published
         assert not envelope.losses
     # Ignoring the companion must still produce the correct arithmetic and predicates.
     core = _draft(plain)
+    assert plain.equivalence == "scoped_equivalent"
+    assert all(op.missing == "skip" for op in core.operands.values())
+    assert core.policy == graph.policy
     assert core.operands["a"].op == op
     assert core.operands["a"].measure_term == graph.operands["a"].measure_term
     assert core.unit == graph.unit
@@ -665,3 +672,189 @@ def test_effective_slot_cannot_hide_an_opaque_table_reference(fmt):
     raw = _graph().wire()
     raw["binding"]["facts"]["f"].update(table="(SELECT * FROM source)", known_at_column="seen")
     _blocked(_export(fmt, raw), "table_reference")
+
+
+@both
+@pytest.mark.parametrize("missing", ["reject", "zero", None])
+def test_missing_value_policy_blocks_even_one_nonportable_operand(fmt, missing):
+    raw = _graph(formula="divide").wire()
+    if missing is None:
+        del raw["operands"]["b"]["missing"]  # The frozen IR defaults to reject.
+    else:
+        raw["operands"]["b"]["missing"] = missing
+    graph = DefinitionGraph.model_validate(raw)
+    exported = _export(fmt, raw)
+    assert exported.equivalence == "roundtrip_only"
+    _blocked(exported, "missing_value_policy")
+    assert any(loss.element_path == "operands.b.missing" for loss in exported.losses)
+    assert exported.payload["tsm"]["definition"] == graph.wire()
+    _blocked(_import(fmt, exported.payload), "missing_value_policy")
+    # Removing the companion must never expose a runnable, NULL-skipping ratio.
+    _blocked(_import(fmt, _core(fmt, graph)))
+    if graph.operands["b"].missing == "reject":
+        with pytest.raises(Refusal) as exc:
+            finish_operand(graph.operands["b"], 7, 2, 1, 0)
+        assert exc.value.code == "null_value"
+        assert finish_operand(graph.operands["a"], 7, 2, 1, 0) == 7
+
+
+@pytest.mark.parametrize("fmt,kind,key", [
+    (MF, "facts", "f"), (WREN, "facts", "f"), (WREN, "relations", "link"),
+])
+def test_snapshot_pins_are_tse_duties_and_preserved_on_roundtrip(fmt, kind, key):
+    raw = (_related() if kind == "relations" else _graph()).wire()
+    raw["binding"][kind][key]["snapshot_id"] = "v45"
+    graph = DefinitionGraph.model_validate(raw)
+    exported = _export(fmt, graph)
+    imported = _import(fmt, exported.payload)
+    for envelope in (exported, imported):
+        assert envelope.equivalence == "scoped_equivalent" and envelope.executable_in_tse
+        assert any(loss.feature == "snapshot_pin_externalized" and loss.severity == "scoped"
+                   and loss.element_path == f"binding.{kind}.{key}.snapshot_id"
+                   and "C10" in loss.affected_operations for loss in envelope.losses)
+        assert verify_exchange_offline(envelope.wire()) == envelope
+    assert _draft(imported) == graph
+    assert v2_source_requirements(_draft(imported)) == v2_source_requirements(graph) == {"src": "v45"}
+    assert _import(fmt, _core(fmt, graph)).equivalence != "full_equivalent"
+
+
+@both
+@pytest.mark.parametrize("change,feature", [
+    ({"compare": "relative"}, "comparison_mode_policy"),
+    ({"compare": "percentage_points"}, "comparison_mode_policy"),
+    ({"min_group_size": 8}, "min_group_size_policy"),
+    ({"allowed": ["C01", "C04"]}, "allowed_operations_policy"),
+])
+def test_nonportable_policy_cannot_be_reset_by_removing_companion(fmt, change, feature):
+    raw = _graph().wire()
+    raw["policy"].update(change)
+    if change.get("compare") == "percentage_points":
+        raw["display_format"] = "percent"
+    graph = DefinitionGraph.model_validate(raw)
+    exported = _export(fmt, graph)
+    assert exported.equivalence == "roundtrip_only"
+    _blocked(exported, feature)
+    _blocked(_import(fmt, exported.payload), feature)
+    _blocked(_import(fmt, _core(fmt, graph)))
+    assert exported.payload["tsm"]["definition"]["policy"] == graph.policy.wire()
+    loss = next(item for item in exported.losses if item.feature == feature)
+    if "allowed" in change:
+        assert set(loss.affected_operations) == set(AnalysisPolicyV2().allowed) - set(change["allowed"])
+    elif "compare" in change:
+        assert "C04" in loss.affected_operations
+
+
+@both
+def test_relative_change_cannot_be_released_as_absolute_difference(fmt):
+    def point(value, start):
+        return {"id": start, "kind": "actual", "scope": "same", "release": "r", "coverage": {},
+                "parent": {"value": value}, "window": {"start": start, "days": 1}}
+
+    current, initial = point(60, "2026-01-02"), point(50, "2026-01-01")
+    graph = _graph()
+    baseline = _draft(_import(fmt, _core(fmt, graph)))
+    assert compare(baseline, current, initial)["value"] == "10"
+    graph.policy.compare = "relative"
+    assert compare(graph, current, initial)["value"] == "20"
+    _blocked(_export(fmt, graph), "comparison_mode_policy")
+
+
+@both
+def test_independent_policy_restrictions_are_all_disclosed(fmt):
+    raw = _graph().wire()
+    raw["policy"].update(compare="relative", min_group_size=8, allowed=["C01", "C04"])
+    raw["operands"]["a"]["missing"] = "reject"
+    raw["binding"]["facts"]["f"]["snapshot_id"] = "v45"
+    exported = _export(fmt, raw)
+    _blocked(exported)
+    assert {loss.feature: loss.severity for loss in exported.losses} == {
+        "comparison_mode_policy": "blocking", "min_group_size_policy": "blocking",
+        "allowed_operations_policy": "blocking", "missing_value_policy": "blocking",
+        "snapshot_pin_externalized": "scoped",
+    }
+    assert not exported.payload["metrics"]
+
+
+@both
+def test_standard_policy_operations_compared_as_sets_and_standalone_scope_disclosed(fmt):
+    raw = _graph().wire()
+    raw["policy"]["allowed"].reverse()
+    exported = _export(fmt, raw)
+    assert exported.equivalence == "full_equivalent"
+    assert _draft(_import(fmt, exported.payload)).policy.allowed == raw["policy"]["allowed"]
+    plain = _import(fmt, _core(fmt, raw))
+    assert any(loss.feature == "standalone_policy_defaults" and loss.severity == "scoped" for loss in plain.losses)
+    candidate = _draft(plain)
+    assert candidate.binding.uses == ["explore"]
+    assert candidate.policy.compare == "difference" and candidate.policy.min_group_size == 1
+    assert set(candidate.policy.allowed) == set(raw["policy"]["allowed"])
+
+
+def _depth(value):
+    children = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return max((1 + _depth(child) for child in children), default=0)
+
+
+@both
+def test_depth_16_export_reimports_with_canonical_replayable_trace(fmt):
+    raw = _graph().wire()
+    expr = raw["evaluation_scope"].pop("population")
+    for _ in range(4):
+        expr = {"op": "not", "children": [expr]}
+    raw["operands"]["a"]["where"] = expr
+    raw["name"] = "数值"
+    graph = DefinitionGraph.model_validate(raw)
+    exported = _export(fmt, graph)
+    assert _depth(exported.payload) == 16
+    assert exported.equivalence == "full_equivalent"
+    assert verify_exchange_offline(exported) == exported
+    imported = _import(fmt, exported.payload)
+    trace = imported.payload
+    assert imported.equivalence == "full_equivalent"
+    assert _draft(imported) == graph
+    assert _depth(trace) <= 16 and _depth(trace["tsm_draft"]) <= 15
+    assert "source_payload" not in trace
+    assert trace["source_payload_json"] == json.dumps(
+        exported.payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+    )
+    assert json.loads(trace["source_payload_json"]) == exported.payload
+    assert trace["source_payload_digest"] == digest(exported.payload) == imported.source_definition_digest
+    assert verify_exchange_offline(imported.wire()) == imported
+    assert get_exchange_adapter(fmt).verify_exchange_offline(imported) == imported
+    for change in ({"source_payload_digest": "0" * 64}, {"source_payload_json": "{"},
+                   {"source_payload_json": " " + trace["source_payload_json"]}, {"source_payload": exported.payload}):
+        forged = imported.wire()
+        forged["payload"].update(change)
+        forged["envelope_digest"] = compute_exchange_digest(forged)
+        _mismatch(forged)
+
+
+@both
+@pytest.mark.parametrize("depth", [15, 16, 17])
+def test_source_trace_at_depth_boundary_preserves_literal_keys(fmt, depth):
+    payload = _core(fmt, _graph())
+    value = {"x": 1, " x ": " literal "}
+    for _ in range(depth - 2):
+        value = [value]
+    payload["meta"] = value
+    assert _depth(payload) == depth
+    if depth == 17:
+        with pytest.raises(Refusal) as exc:
+            _import(fmt, payload)
+        assert exc.value.code == "invalid_exchange_json"
+        return
+    imported = _import(fmt, payload)
+    trace = imported.payload
+    assert verify_exchange_offline(imported) == imported
+    if depth == 15:
+        assert trace["source_payload"] == payload and "source_payload_json" not in trace
+    else:
+        assert json.loads(trace["source_payload_json"]) == payload and "source_payload" not in trace
+
+
+def test_deep_candidate_is_blocked_without_losing_standalone_source():
+    source = _manifest()
+    source["metrics"][0]["type_params"]["numerator"]["filter"] = "NOT " * 6 + "p = 'A'"
+    imported = _import(MF, source)
+    _blocked(imported, "draft_depth")
+    assert imported.payload["source_payload"] == source
