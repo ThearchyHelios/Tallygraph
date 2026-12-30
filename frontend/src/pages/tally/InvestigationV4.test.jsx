@@ -65,6 +65,18 @@ test('pauses only named records, keeps exceptions and prevents advance or submis
     expect(diff).toContain(message)
 })
 
+test('a no-op amendment shows the continuing hold separately from usable records', () => {
+  const html = renderToStaticMarkup(<KnowledgeDiff paused={['held']} preview={{
+    has_conflicts: false, changes: [], local_exceptions_preserved: [],
+    invalidated_record_ids: [], preserved_record_ids: ['usable'],
+  }} />)
+  expect(html).toContain('仍暂停的原件 · 1')
+  expect(html).toContain('失效原件 · 0')
+  expect(html).toContain('保留原件 · 1')
+  expect(html).toContain('held')
+  expect(html).toContain('usable')
+})
+
 test('only a builder with an authorized active release sees physical setup controls', () => {
   const desk = builder => renderToStaticMarkup(<MemoryRouter><InvestigationDeskV4 catalog={{ builder, releases: [
     { active: true, name: '可调查', release_id: 'a', uses: ['investigation'], operations: ['C09'] },

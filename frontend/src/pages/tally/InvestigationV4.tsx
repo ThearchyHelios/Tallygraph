@@ -49,7 +49,8 @@ function RecordSet({ label, ids }: { label: string; ids: string[] }) {
 
 const changes = { added: '新增', removed: '移除', modified: '修改', conflict: '冲突' }
 
-export function KnowledgeDiff({ preview }: { preview: TallyKnowledgeDiffPreview }) {
+export function KnowledgeDiff({ preview, paused = [] }: { preview: TallyKnowledgeDiffPreview; paused?: string[] }) {
+  const held = paused.filter(id => !preview.invalidated_record_ids.includes(id))
   return <section className="tg-stack" aria-label="三方差异">
     <div className="tg-line"><h3>三方差异</h3>
       <strong className={preview.has_conflicts ? 'tg-warn' : 'tg-positive'}>
@@ -65,6 +66,7 @@ export function KnowledgeDiff({ preview }: { preview: TallyKnowledgeDiffPreview 
       </tr>)}
     </Table> : <p>当前提案没有修改定义。</p>}
     <p>保留本地例外　{preview.local_exceptions_preserved.join('、') || '无'}</p>
+    {held.length > 0 && <div className="tg-warn"><RecordSet label="仍暂停的原件" ids={held} /></div>}
     <div className="tg-v4-split">
       <RecordSet label="失效原件" ids={preview.invalidated_record_ids} />
       <RecordSet label="保留原件" ids={preview.preserved_record_ids} />
@@ -72,7 +74,7 @@ export function KnowledgeDiff({ preview }: { preview: TallyKnowledgeDiffPreview 
   </section>
 }
 
-function AmendmentReview({ draft, builder }: { draft: TallyAmendmentProposal; builder: boolean }) {
+function AmendmentReview({ draft, builder, paused }: { draft: TallyAmendmentProposal; builder: boolean; paused: string[] }) {
   const job = useJob()
   const [preview, show] = useState<TallyKnowledgeDiffPreview>()
   const [submitted, setSubmitted] = useState<TallyAmendment>()
@@ -92,7 +94,7 @@ function AmendmentReview({ draft, builder }: { draft: TallyAmendmentProposal; bu
     <div className="tg-line"><strong>修订建议</strong><span>{draft.estimated_impact_summary}</span>
       <button type="button" className="btn btn-ghost" onClick={check} disabled={job.busy}>预览三方差异</button></div>
     <ErrorLine message={job.error || current.error} />
-    {preview && <KnowledgeDiff preview={preview} />}
+    {preview && <KnowledgeDiff preview={preview} paused={paused} />}
     {status?.linked_study_id ? <p role="status">已提交建模任务　{status.linked_study_id}</p>
       : preview && builder && status?.status === 'draft_proposal' && <div className="tg-line">
         <label className="tg-pick"><input type="checkbox" checked={approved} onChange={e => approve(e.target.checked)} />
@@ -116,7 +118,7 @@ export function InvestigationEvidence({ plan, builder = false }: { plan: TallyIn
       <div className="tg-v4-split"><RecordSet label="暂停原件" ids={pause.affected_record_ids} />
         <RecordSet label="保留原件" ids={pause.preserved_record_ids} /></div>
       {plan.amendment_proposals.filter(d => d.pause_id === pause.pause_id).map(d =>
-        <AmendmentReview draft={d} builder={builder} key={d.proposal_id} />)}
+        <AmendmentReview draft={d} builder={builder} paused={pause.affected_record_ids} key={d.proposal_id} />)}
     </section>)}
     <section className="tg-panel tg-stack">
       <h3>竞争假设 · {plan.hypotheses.length}</h3>
@@ -284,8 +286,9 @@ function NewInvestigation({ releases, onDone }: { releases: Release[]; onDone: D
     } else {
       onDone(await investigations.investigateV4({ ...common, rounds: 1, hypotheses: candidates.map((id, i) => ({
         hypothesis_id: id, metric_release_id: release.release_id, subject: scope.subject, label: value('label' + id),
-        proposition: value('proposition' + id), is_definition_defect: form.has('defect' + id),
-        origin: form.has('defect' + id) ? 'definition_defect' : 'driver_edge',
+        proposition: value('proposition' + id),
+        ...(form.has('defect' + id) ? { origin: 'definition_defect' as const, is_definition_defect: true as const }
+          : { origin: 'driver_edge' as const }),
         predictions: [{ ...scope, prediction_id: 'p_' + id, hypothesis_id: id, target_role: 'signal',
           expected_outcome: 'present', log_binding_id: 'log_' + id, discriminates_against: [candidates[1 - i]] }],
       })) }))

@@ -21,6 +21,7 @@ from app.db.models_tally import TallyAction, TallyEvent, TallyMaterial, TallyRec
 from ..contracts import Contract, Json, Key, Member, Refusal, digest, require
 from ..tae.investigation_v4 import InvestigationPlannerV4, build_model_step
 from ..tae.mechanisms import draft_hypothesis_from_template
+from ..tsm.capabilities import dependencies
 from ..tse import reader
 from ..tse.executor_v2 import PlanExecutor
 from ..tse.log_connector import ReadOnlyLogConnector
@@ -73,6 +74,17 @@ def _labels(hypotheses):
             yield from (prediction["prediction_id"], prediction["target_role"])
 
 
+def _check_text(private, plan, material):
+    """Use the same vocabulary gate at seal time and on every later projection."""
+    private.update(access.investigation_identifiers(plan, material))
+    labels = [plan["subject"], *_labels(plan["hypotheses"]), plan["stopping_explanation"],
+              plan["unknown_alternatives_notice"], plan["causal_boundary"]["disclosure"]]
+    labels.extend(r["reason"] for r in plan["redirects"] + plan["claim_pauses"])
+    labels.extend(d["estimated_impact_summary"] for d in plan["amendment_proposals"])
+    labels.extend(u["summary"] for u in plan["material_updates"])
+    access.check_investigation_labels(private, labels)
+
+
 async def _private_names(s, bindings, vector):
     private = await access.catalog_identifiers(s, [
         dict(source_id=b.source_id, table=b.table, snapshot_id=vector[b.source_id]["snapshot"])
@@ -91,7 +103,9 @@ async def check_disclosure(s, p, rel, row):
     bindings = {k: LogSourceBinding.model_validate(v) for k, v in stored["bindings"].items()}
     private.update(await _private_names(s, bindings, row.body["vector"]))
     data = row.body["investigation"]
-    access.check_investigation_labels(private, [data["subject"], *_labels(data["hypotheses"])])
+    require(all(h["is_definition_defect"] or h["origin"] != "definition_defect" for h in data["hypotheses"]),
+            "contradictory_defect", "定义缺陷与声明暂停标记不符。", status=409)
+    _check_text(private, data, stored)
     for update in data["material_updates"]:
         if update["kind"] == "cross_version_restatement":
             await access.authorize(s, p, update["target_release_id"], historical=True)
@@ -199,7 +213,9 @@ async def _scope(s, p, rel, request, uid):
     ids = set(affected + preserved)
     if request.anchor_record_id:
         ids.add(request.anchor_record_id)
-    claim_ids = set()
+    selected = set(request.affected_claim_ids)
+    require(len(selected) == len(request.affected_claim_ids), "wrong_claim", "受影响声明不能重复。")
+    claim_ids, operations = set(), {}
     for key in ids - {uid}:
         graph = await records.load(s, p, key)
         record = graph[key]
@@ -209,13 +225,18 @@ async def _scope(s, p, rel, request, uid):
             require(record.kind in {"analysis", "observation", "analysis_v2"}
                     and not any(n["kind"] != "reviewed" for n in await records.notices(s, graph, p=p)),
                     "invalid_anchor", "请使用有效的观测或分析原件。")
-        if key in affected:
+        if selected and key in affected:
             claims = record.body.get("claims") or record.body.get("analysis", {}).get("claims", [])
-            claim_ids.update(c["id"] for c in claims)
-    require(set(request.affected_claim_ids) <= claim_ids, "wrong_claim", "请选择受影响原件内的声明。")
-    return dict(pause_affected_records=affected, pause_preserved_records=preserved,
-                pause_affected_claims=request.affected_claim_ids or None, amendment_target_object_id=rel.row.object_id,
-                amendment_proposed_patch=request.proposed_patch, amendment_defect_kind=request.defect_kind)
+            direct = {c["kind"] for c in claims if c["id"] in selected}
+            require(direct, "wrong_claim", "请为每份受影响的原件指定对应声明。")
+            claim_ids.update(c["id"] for c in claims if c["id"] in selected)
+            model = getattr(rel.d, "model", rel.d)
+            operations[key] = sorted({c["kind"] for c in claims if dependencies(model, c["kind"]) & direct})
+    require(selected == claim_ids, "wrong_claim", "请选择受影响原件内的声明。")
+    scope = dict(pause_affected_records=affected, pause_preserved_records=preserved,
+                 pause_affected_claims=request.affected_claim_ids or None, amendment_target_object_id=rel.row.object_id,
+                 amendment_proposed_patch=request.proposed_patch, amendment_defect_kind=request.defect_kind)
+    return scope, operations
 
 
 class _Planner(InvestigationPlannerV4):
@@ -238,7 +259,8 @@ async def _admit(s, p, q, hypotheses, private):
         templates = {t.template_id: t for t in await amendments.match_mechanism_templates(
             s, p, q.metric_kind, q.active_preconditions)}
     for h in hypotheses:
-        require(h.status == "active" and h.preconditions_met and h.metric_release_id == q.release_id
+        require((h.origin != "definition_defect" or h.is_definition_defect)
+                and h.status == "active" and h.preconditions_met and h.metric_release_id == q.release_id
                 and h.subject == q.subject and all(
                     pred.direction == "unobserved" and not pred.support_refs and not pred.refute_refs
                     and pred.coverage_proof is None and pred.log_binding_id in q.bindings
@@ -359,6 +381,27 @@ async def _verify_commit(s, row, plan, prior):
                 "receipt_mismatch", "读取回执与日志探测不符。", status=409)
 
 
+async def _check_material(s, plan, update, *, actor_id, principal=None):
+    """Check partition references both on intake and in metadata-only replay."""
+    require(update.base_release_id == plan.release_id, "wrong_material", "材料不属于本次调查。")
+    if update.prior_known_at is not None and update.new_known_at is not None:
+        require(update.prior_known_at < update.new_known_at, "wrong_material", "新截止时点必须晚于原时点。")
+    if update.kind != "same_version_partition_completion":
+        return
+    base = update.base_record_id or plan.anchor_record_id
+    require(not update.new_record_id or update.new_record_id != base,
+            "wrong_material", "分区补证必须引用不同的原件。")
+    require(not plan.anchor_record_id or base == plan.anchor_record_id,
+            "wrong_material", "补证依据与调查锚点不一致。")
+    for ref in (base, update.new_record_id):
+        if ref:
+            item = ((await records.load(s, principal, ref))[ref] if principal is not None
+                    else await records.original(s, ref))
+            require(item.kind in ("analysis", "analysis_v2", "observation")
+                    and item.release_id == plan.release_id and item.actor_id == actor_id,
+                    "wrong_material", "分区补证须引用同版观测或分析原件。")
+
+
 async def _replay(s, row, graph):
     require(row.kind == "investigation" and row.body.get("edition") == INVESTIGATION_EDITION_V4,
             "wrong_edition", "请选择第四版调查原件。", status=409)
@@ -371,6 +414,8 @@ async def _replay(s, row, graph):
         probe = ReadOnlyLogConnector.verify_probe_offline(receipt)
         _check_probe(probe, LogSourceBinding.model_validate(stored["bindings"][probe.binding_id]))
     plan = InvestigationPlannerV4.verify_envelope_offline(wire)
+    for update in plan.material_updates:
+        await _check_material(s, plan, update, actor_id=row.actor_id)
     require(plan.release_id == row.release_id and plan.investigation_id in graph
             and row.body["method_manifest"] == actions.method_manifest("investigation", row.body)
             and plan.consumed.queries_used == len(plan.probes)
@@ -397,7 +442,7 @@ async def _replay(s, row, graph):
                                                   if anchor else None),
             "comparison_mismatch", "原件或数学比较与调查依据不符。", status=409)
     await _verify_commit(s, row, plan, prior)
-    await amendments.verify_pauses(s, row, plan)
+    await amendments.verify_pauses(s, row, plan, stored)
     return plan, stored
 
 
@@ -458,7 +503,7 @@ async def _start(s, p, q, planner, connector, uid, private):
     return await _rounds(planner, connector, plan, q.bindings, q.rounds), []
 
 
-async def _dispatch(s, p, rel, q, intent, uid, parent, bindings, scope, previous=None, stored=None):
+async def _dispatch(s, p, rel, q, intent, uid, parent, bindings, scope, claim_operations, previous=None, stored=None):
     update = q.material_update if previous else None
     reading = not update or update.kind == "late_arriving_evidence"
     budget = previous.budget if previous else q.budget
@@ -469,10 +514,13 @@ async def _dispatch(s, p, rel, q, intent, uid, parent, bindings, scope, previous
                 and used.queries_used < budget.max_queries and used.wall_ms < budget.max_wall_ms,
                 "budget_exhausted", "调查已达到预算上限。", status=409)
         sources, vector, marks = await _sources(s, p, bindings, facts)
-        private.update(await _private_names(s, bindings, vector))
-        access.check_investigation_labels(private, [previous.subject if previous else q.subject])
     else:
         vector = parent.body["vector"]
+    private.update(await _private_names(s, bindings, vector))
+    if previous:
+        private.update(access.investigation_identifiers(parent.body["investigation"], stored))
+    access.check_investigation_labels(private, [previous.subject if previous else q.subject,
+                                                update.summary if update else None])
     timeout = max(1, math.ceil((budget.max_wall_ms - used.wall_ms) / 1000))
     # The connector inspects a single extra row to prove truncation. Its charge
     # stays in the physical ledger, outside the admitted evidence row count.
@@ -505,10 +553,10 @@ async def _dispatch(s, p, rel, q, intent, uid, parent, bindings, scope, previous
             _check_probe(ReadOnlyLogConnector.verify_probe_offline(probe), bindings[probe.binding_id])
         await access.current_sources(s, p, vector)
         await access.authorize(s, p, rel.row.id, purpose="investigation", historical=not reading)
-        access.check_investigation_labels(private, [plan.subject, *_labels(wire["hypotheses"])])
         events = {probe["probe_id"]: probe.pop("events") for probe in wire["probes"]}
         material = dict(events=events, bindings={k: v.wire() for k, v in bindings.items()},
-                        model_call_receipts=receipts, scope=scope)
+                        model_call_receipts=receipts, scope=scope, claim_operations=claim_operations)
+        _check_text(private, wire, material)
         comparison = None
         if parent:
             comparison = (parent.body["comparison_digest"] if previous
@@ -517,7 +565,7 @@ async def _dispatch(s, p, rel, q, intent, uid, parent, bindings, scope, previous
                     comparison_digest=comparison, parent_fingerprint=parent.fingerprint if parent else None)
         row = actions.seal(s, p, rel, action, kind="investigation", uid=uid, body=body, material=material,
                            parents=[parent.id] if parent else [])
-        amendments.persist(s, p, row, plan)
+        amendments.persist(s, p, row, plan, claim_operations)
         if previous:
             s.add(access.event(p, parent.id, "investigation_advanced", record_id=uid))
         work.finish(row, queries=len(delta), rows=sum(
@@ -532,6 +580,16 @@ async def investigate_v4(s: AsyncSession, p: Principal, q: InvestigationRequestV
     # Constructing a physical binding and attesting its coverage are builder
     # operations. Reader projections and replay never take physical input.
     access.manager(p)
+    # Resolve omitted flags before deduplication. An explicit contradiction
+    # must never reserve an action or read a log.
+    seeds = []
+    for h in q.hypotheses:
+        if h.origin == "definition_defect" and not h.is_definition_defect:
+            require("is_definition_defect" not in h.model_fields_set, "contradictory_defect",
+                    "定义缺陷假设不能关闭声明暂停。")
+            h = h.model_copy(update={"is_definition_defect": True})
+        seeds.append(h)
+    q = q.model_copy(update={"hypotheses": seeds})
     intent = digest(q.wire())
     if done := await actions.existing(s, p, "investigation_v4", q.key, intent):
         return await get_investigation_v4(s, p, done)
@@ -542,9 +600,9 @@ async def investigate_v4(s: AsyncSession, p: Principal, q: InvestigationRequestV
     require(bool(q.hypotheses) != bool(q.anomaly) and (q.hypotheses or q.consent),
             "invalid_seed", "请提供候选假设，或明确授权模型根据异常摘要提出假设。")
     uid = new_id()
-    scope = await _scope(s, p, rel, q, uid)
+    scope, operations = await _scope(s, p, rel, q, uid)
     parent = await s.get(TallyRecord, q.anchor_record_id) if q.anchor_record_id else None
-    return await _dispatch(s, p, rel, q, intent, uid, parent, q.bindings, scope)
+    return await _dispatch(s, p, rel, q, intent, uid, parent, q.bindings, scope, operations)
 
 
 async def advance_investigation_v4(s: AsyncSession, p: Principal, uid: str, q: AdvanceInvestigationV4) -> Json:
@@ -569,12 +627,13 @@ async def advance_investigation_v4(s: AsyncSession, p: Principal, uid: str, q: A
         require(not (q.binding_id or q.probe_id) or (update and update.kind == "late_arriving_evidence"),
                 "wrong_material", "仅迟到证据可指定重查预测。")
         if update:
-            require(update.base_release_id == plan.release_id
-                    and update.base_record_id in (None, uid, plan.anchor_record_id),
-                    "wrong_material", "材料不属于本次调查。")
-            if update.new_record_id:
-                new = (await records.load(s, p, update.new_record_id))[update.new_record_id]
-                require(new.release_id == update.target_release_id, "wrong_material", "材料来源发布不匹配。")
+            await _check_material(s, plan, update, actor_id=access.identity(p), principal=p)
+            if update.kind != "same_version_partition_completion":
+                require(update.base_record_id in (None, uid, plan.anchor_record_id),
+                        "wrong_material", "材料不属于本次调查。")
+                if update.new_record_id:
+                    new = (await records.load(s, p, update.new_record_id))[update.new_record_id]
+                    require(new.release_id == update.target_release_id, "wrong_material", "材料来源发布不匹配。")
             if cross:
                 target = await access.authorize(s, p, update.target_release_id, purpose="restate")
                 require(target.row.family == rel.row.family and target.head.release_id == target.row.id,
@@ -590,4 +649,5 @@ async def advance_investigation_v4(s: AsyncSession, p: Principal, uid: str, q: A
         else:
             require(not plan.stopping_reason, "investigation_stopped", "请提交新的有效材料后再核验。", status=409)
         bindings = {k: LogSourceBinding.model_validate(v) for k, v in stored["bindings"].items()}
-        return await _dispatch(s, p, rel, q, intent, new_id(), parent, bindings, stored["scope"], plan, stored)
+        return await _dispatch(s, p, rel, q, intent, new_id(), parent, bindings, stored["scope"],
+                               stored.get("claim_operations", {}), plan, stored)

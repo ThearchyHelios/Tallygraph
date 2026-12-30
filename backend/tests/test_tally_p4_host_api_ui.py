@@ -15,7 +15,7 @@ from app.db.models_tally import (
     TallyMaterial, TallyRecord,
 )
 from app.tally.contracts import Refusal, digest
-from app.tally.host import access, agent, learn_completeness, learning, reports, service
+from app.tally.host import access, agent, learn_completeness, learning, records, reports, service
 from app.tally.host.investigate_agent import DualModelInvestigationClient
 from app.tally.v2_contracts import INVESTIGATION_EDITION_V4, ExecutionRequestV2, KnowledgeDiffPreview
 from tests import test_tally_p2_host_bitemporal_ui as phase2
@@ -120,7 +120,7 @@ class InvestigationHost(phase2.PhaseTwoFixture):
                 await self.post(ROOT, **dict(request, subject="other"))
             assert conflict.exception.status == 409
 
-    async def test_scoped_release_uses_standard_grants_and_revision_sources(self):
+    async def scoped_release(self):
         pipeline = phase2.unified.UnifiedPipeline
         with patch.object(learn_completeness, "graph_for", compile_graph):
             await pipeline.source(self, "L2")
@@ -131,6 +131,10 @@ class InvestigationHost(phase2.PhaseTwoFixture):
             study = await learning.begin_manual(self.s, self.actor, learning.ManualStudy(
                 sources=self.choices, materials=text, proposal=raw, zone="UTC"))
             self.release = await pipeline.publish(self, study, "L2")
+        return raw
+
+    async def test_scoped_release_uses_standard_grants_and_revision_sources(self):
+        raw = await self.scoped_release()
         result = await self.post(ROOT, **self.request_v4(defect=True))
         assert (await self.post(f"{ROOT}/{result['id']}/verify"))["verified"]
         pid = result["investigation"]["amendment_proposals"][0]["proposal_id"]
@@ -139,6 +143,7 @@ class InvestigationHost(phase2.PhaseTwoFixture):
         study = await learning.study(self.s, self.actor, submitted["linked_study_id"])
         assert set(study.state["tables"]) == {"T1", "T2"}
         assert study.state["base"]["name"] == raw["name"]
+        assert study.state["amendment"]["preview"] == diff
 
     async def test_autonomous_via_consented_provider_and_offline_model_steps(self):
         consent = dict(provider=self.provider.id, approved=True, destination=agent.destination(self.provider))
@@ -181,7 +186,8 @@ class InvestigationHost(phase2.PhaseTwoFixture):
             await self.post(next_step, key=new_id())
 
         async def advance(record, kind, mode, probe_id=None, **extra):
-            material = dict(update_id=new_id(), base_release_id=rid, base_record_id=record["id"],
+            base = anchor["id"] if kind == "same_version_partition_completion" else record["id"]
+            material = dict(update_id=new_id(), base_release_id=rid, base_record_id=base,
                             target_release_id=rid, preserves_prior_comparison=True, triggers_recomputation=mode,
                             kind=kind, summary="复核新增材料") | extra
             data = await self.post(f"{ROOT}/{record['id']}/advance", key=new_id(), material_update=material,
@@ -207,6 +213,9 @@ class InvestigationHost(phase2.PhaseTwoFixture):
                           prior_known_at=KNOWN, new_known_at=phase2.AFTER)
         current = await self.publish(phase2.proposal(rule=True), self.release)
         with patch.object(tally_readonly, "batch", side_effect=AssertionError("restatement opened logs")):
+            with self.assertRaises(Refusal):
+                await advance(late, "cross_version_restatement", "full_restatement", prior_known_at=KNOWN,
+                              new_known_at=START, target_release_id=current.row.id, preserves_prior_comparison=False)
             cross = await advance(late, "cross_version_restatement", "full_restatement",
                                   target_release_id=current.row.id, preserves_prior_comparison=False)
             assert cross["investigation"]["hypotheses"] == late["investigation"]["hypotheses"]
@@ -387,3 +396,169 @@ class InvestigationHost(phase2.PhaseTwoFixture):
         await self.s.commit()
         with self.assertRaises(Refusal):
             await self.post(ROOT, **self.request_v4())
+
+    async def test_private_event_binding_and_compact_sql_are_never_public_text(self):
+        self.release = await phase3.PhaseThree.parent(self, [self.release])
+        origin = await self.post(ROOT, **self.request_v4())
+        material = (await self.s.get(TallyMaterial, origin["id"])).content
+        event = next(iter(material["events"].values()))[0]
+        template = dict(applicable_metric_kinds=["ratio"], preconditions=["时间一致"],
+                        discriminating_predictions=["出现对应事件"], failure_conditions=["观察到相反事件"],
+                        origin_investigation_id=origin["id"])
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("business DB opened")):
+            for i, token in enumerate([event["event_id"], event["source_origin_id"], event["coordinate"][0],
+                                       event["source_id"], TABLE, "private_event", "SELECT(1)"]):
+                with self.subTest(token=token), self.assertRaises(Refusal) as denied:
+                    await self.post("v2/mechanisms", **template, template_id=f"unsafe{i}", name=token)
+                assert denied.exception.code == "private_label"
+            await self.post("v2/mechanisms", **template, template_id="clean", name="配对检查")
+            self.masked((await self.client.get("v2/mechanisms")).raise_for_status().json())
+            assert (await self.post(f"{ROOT}/{origin['id']}/verify"))["verified"]
+        seed = self.request_v4()
+        for field, value in [("label", "SELECT(1)"), ("proposition", "The hidden-event was recorded."),
+                             ("proposition", "Check " + event["coordinate"][0])]:
+            q = dict(deepcopy(seed), key=new_id())
+            q["hypotheses"][0][field] = value
+            with self.subTest(field=field), self.assertRaises(Refusal) as denied:
+                await self.post(ROOT, **q)
+            assert denied.exception.code == "private_label"
+
+        # Recreate the old catalog-only screen to exercise already sealed data.
+        with patch.object(access, "investigation_identifiers", return_value=set()):
+            seed["hypotheses"][0]["proposition"] = "The hidden-event was recorded."
+            historical = await self.post(ROOT, **seed)
+            await self.post("v2/mechanisms", **template, template_id="prior", name=event["event_id"])
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("reader opened a business DB")):
+            for path in (f"{ROOT}/{historical['id']}", f"records/{historical['id']}", "v2/mechanisms"):
+                with self.assertRaises(Refusal) as denied:
+                    await self.client.get(path)
+                assert denied.exception.code == "private_label"
+
+    async def test_definition_defect_origin_requires_hold_before_formal_reporting(self):
+        original = await self.post(ROOT, **self.request_v4())
+        report = await reports.issue(self.s, self.actor, reports.Issue(points=[original["id"]], key=new_id()))
+        request = self.request_v4(affected_record_ids=[original["id"]])
+        seed = request["hypotheses"][1]
+        seed.update(origin="definition_defect")
+        seed.pop("is_definition_defect", None)
+        result = await self.post(ROOT, **request)
+        plan = result["investigation"]
+        assert plan["stopping_reason"] == "definition_amendment_required"
+        assert plan["hypotheses"][1]["is_definition_defect"] and plan["amendment_proposals"]
+        assert plan["claim_pauses"][0]["affected_record_ids"] == [original["id"]]
+        with self.assertRaises(Refusal) as paused:
+            await reports.deliver(self.s, self.actor, report, reports.Delivery(channel="export"))
+        assert paused.exception.code == "claim_paused"
+        uid = await reports.issue(self.s, self.actor, reports.Issue(points=[result["id"]], key=new_id()))
+        summary = (await self.s.get(TallyRecord, uid)).body["report"]
+        assert summary["tier"] != "formal"
+        assert summary["panels"][0]["claims"][0]["payload"]["assessment"] != "supported"
+        seed["is_definition_defect"] = False
+        with patch("app.tally.host.actions.reserve", side_effect=AssertionError("premature dispatch")):
+            with self.assertRaises(Refusal) as refused:
+                await self.post(ROOT, **dict(request, key=new_id()))
+            assert refused.exception.status == 422
+
+    async def test_pause_and_invalidation_preserve_per_record_operations(self):
+        await self.scoped_release()
+        q = service.Request(release_id=self.release.row.id, period=phase2.unified.BASE,
+                            operations=["C01", "C02"], groups=list(self.release.d.program.roles))
+        planned = await service.prepare(self.s, self.actor, q)
+        rid = await service.execute(self.s, self.actor, q, plan_id=planned.plan["plan_id"], key=new_id())
+        claims = (await self.s.get(TallyRecord, rid)).body["analysis"]["claims"]
+        selected = next(c["id"] for c in claims if c["kind"] == "C02")
+        other = await service.execute(self.s, self.actor, q, plan_id=planned.plan["plan_id"], key=new_id())
+        second = (await self.s.get(TallyRecord, other)).body["analysis"]["claims"]
+        total = next(c["id"] for c in second if c["kind"] == "C01")
+        defect = await self.post(ROOT, **self.request_v4(
+            defect=True, affected_record_ids=[rid, other], affected_claim_ids=[selected, total]))
+        pid = defect["investigation"]["amendment_proposals"][0]["proposal_id"]
+        path = f"v2/amendments/{pid}"
+        for kind in ("claim_paused", "claim_invalidated"):
+            if kind == "claim_invalidated":
+                preview = await self.post(path + "/preview-diff")
+                await self.post(path + "/submit", approved=True, diff_digest=preview["diff_digest"])
+            item = (await self.client.get(f"records/{rid}")).raise_for_status().json()
+            assert item["validity"]["remaining"] == ["C01"] and item["validity"]["invalidated"] == ["C02"]
+            graph = await records.load(self.s, self.actor, rid)
+            await records.ensure_usable(self.s, graph, {"C01"})
+            with self.assertRaises(Refusal):
+                await records.ensure_usable(self.s, graph, {"C02"})
+            event = await self.s.scalar(select(TallyEvent).where(
+                TallyEvent.subject_id == rid, TallyEvent.kind == kind))
+            assert event.details["operations"] == ["C02"]
+            dependent = await self.s.scalar(select(TallyEvent).where(
+                TallyEvent.subject_id == other, TallyEvent.kind == kind))
+            assert dependent.details["operations"] == ["C01", "C02"]
+            assert (await self.post(f"{ROOT}/{defect['id']}/verify"))["verified"]
+        event.details = {**event.details, "operations": []}
+        await self.s.commit()
+        with self.assertRaises(Refusal) as mismatch:
+            await self.post(f"{ROOT}/{defect['id']}/verify")
+        assert mismatch.exception.status == 409
+
+    async def test_existing_study_handoff_is_atomic_signed_and_cited(self):
+        study = await self.post(f"releases/{self.release.row.id}/revise")
+        uid = study["id"]
+        before = (await self.client.get(f"learning/{uid}")).raise_for_status().json()
+        result = await self.post(ROOT, **self.request_v4(defect=True, proposed_patch={"name": "建议名称"}))
+        pid = result["investigation"]["amendment_proposals"][0]["proposal_id"]
+        path = f"v2/amendments/{pid}"
+        preview = await self.post(path + "/preview-diff")
+        command = dict(approved=True, diff_digest=preview["diff_digest"], study_id=uid)
+        with self.assertRaises(Refusal):
+            await self.post(path + "/submit", **dict(command, study_id=new_id()))
+        with patch.object(learning.learn_signing, "seal", side_effect=Refusal("simulated", "写入中断。")):
+            with self.assertRaises(Refusal) as failure:
+                await self.post(path + "/submit", **command)
+            assert failure.exception.code == "simulated"
+        assert (await self.s.get(TallyAmendmentProposal, pid)).status == "draft_proposal"
+        assert not await self.s.scalar(select(TallyDependencyEdge.id).where(TallyDependencyEdge.upstream_id == pid))
+        assert not await self.s.scalar(select(TallyEvent.id).where(
+            TallyEvent.kind == "submitted_to_study", TallyEvent.subject_id == pid))
+        current = (await self.client.get(f"learning/{uid}")).raise_for_status().json()
+        assert current["revision"] == before["revision"] and "amendment" not in current
+        submitted = await self.post(path + "/submit", **command)
+        assert submitted["linked_study_id"] == uid
+        after = (await self.client.get(f"learning/{uid}")).raise_for_status().json()
+        assert after["revision"] == before["revision"] + 1 and after["materials"] == before["materials"]
+        attached = after["amendment"]
+        assert attached["proposal"]["proposal_id"] == pid and attached["record_id"] == result["id"]
+        assert attached["proposal"]["counterexample_refs"] and attached["preview"] == preview
+        assert attached["diff_digest"] == command["diff_digest"]
+        assert (await learning.study(self.s, self.actor, uid)).learning_head
+        assert (await self.post(f"{ROOT}/{result['id']}/verify"))["verified"]
+
+    async def test_partition_rejects_self_references_and_inverted_cutoffs(self):
+        original = await self.post(ROOT, **self.request_v4(rounds=1))
+        uid, rid = original["id"], self.release.row.id
+        update = dict(update_id=new_id(), base_release_id=rid, target_release_id=rid,
+                      kind="same_version_partition_completion", preserves_prior_comparison=True,
+                      triggers_recomputation="partition_only", summary="复核新增分区")
+        with patch.object(tally_readonly, "batch", side_effect=AssertionError("unexpected probe")):
+            for fields in [dict(base_record_id=uid, new_record_id=uid), dict(base_record_id=uid),
+                           dict(new_record_id=uid), dict(prior_known_at=KNOWN, new_known_at=START),
+                           dict(prior_known_at=KNOWN, new_known_at=KNOWN), dict(summary="含有 hidden-event 的补充")]:
+                with self.subTest(fields=fields), self.assertRaises(Refusal):
+                    await self.post(f"{ROOT}/{uid}/advance", key=new_id(), material_update=update | fields)
+            valid = await self.post(f"{ROOT}/{uid}/advance", key=new_id(), material_update=update)
+            assert (await self.post(f"{ROOT}/{valid['id']}/verify"))["verified"]
+
+    async def test_no_op_preview_keeps_active_holds_out_of_preserved_records(self):
+        a, b = [await self.post(ROOT, **self.request_v4()) for _ in range(2)]
+        result = await self.post(ROOT, **self.request_v4(
+            defect=True, proposed_patch={"name": self.release.d.name},
+            affected_record_ids=[a["id"]], preserved_record_ids=[b["id"]]))
+        pid = result["investigation"]["amendment_proposals"][0]["proposal_id"]
+        path = f"v2/amendments/{pid}"
+        preview = KnowledgeDiffPreview.model_validate(await self.post(path + "/preview-diff"))
+        assert not preview.changes and not preview.invalidated_record_ids
+        assert preview.preserved_record_ids == [b["id"]]
+        await self.post(path + "/submit", approved=True, diff_digest=preview.diff_digest)
+        assert not await self.s.scalar(select(TallyDependencyEdge.id).where(TallyDependencyEdge.upstream_id == pid))
+        with self.assertRaises(Refusal) as paused:
+            await reports.issue(self.s, self.actor, reports.Issue(points=[a["id"]], key=new_id()))
+        assert paused.exception.code == "claim_paused"
+        report = await reports.issue(self.s, self.actor, reports.Issue(points=[b["id"]], key=new_id()))
+        assert (await reports.deliver(self.s, self.actor, report, reports.Delivery()))["delivery"]
+        assert (await self.post(f"{ROOT}/{result['id']}/verify"))["verified"]

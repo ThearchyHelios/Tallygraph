@@ -728,6 +728,22 @@ async def investigation_catalog(s, p, rel, *, historical=True):
     return private, {t["source_id"] for t in tables}, {r.row.family: r.head.generation for r in children.values()}
 
 
+def investigation_identifiers(plan, material):
+    """Recover the private vocabulary of a sealed probe without consulting a business source."""
+    names = set()
+    for binding in material["bindings"].values():
+        names.update(value for key, value in binding.items()
+                     if key.endswith("_column") or key in ("binding_id", "source_id", "source_origin_id",
+                                                         "table", "snapshot_id"))
+    for probe in plan["probes"]:
+        proof = probe["coverage_proof"]
+        names.update((proof["statement_digest"], proof["source_id"], proof["source_origin_id"]))
+        for event in material["events"][probe["probe_id"]]:
+            names.update((event["event_id"], event["source_id"], event["source_origin_id"],
+                          event["coordinate"][0], event["stream_digest"]))
+    return names
+
+
 def check_investigation_labels(identifiers, labels):
     """Apply the vocabulary gate to free prose, including embedded identifiers."""
     check_labels(identifiers, labels)
@@ -740,7 +756,10 @@ def check_investigation_labels(identifiers, labels):
     for label in labels:
         if label:
             text = compact(label)
-            require(not any(name in text for name in names),
+            normalized = unicodedata.normalize("NFKC", label).casefold()
+            require(not re.search(r"(?<![a-z0-9_$])(?:select|update|insert|delete|alter|create|drop|truncate)(?=[^\w\s$])",
+                                  normalized)
+                    and not any(name in text for name in names),
                     "private_label", "调查说明或模板中不能包含来源、表或字段标识。")
 
 

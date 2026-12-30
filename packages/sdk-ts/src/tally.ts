@@ -556,7 +556,11 @@ interface TallyHypothesis {
   alternative_hypothesis_ids?: string[]
   mechanism_template_id?: string | null
 }
-export interface TallyHypothesisSeed extends TallyHypothesis {
+export type TallyHypothesisSeed = Omit<TallyHypothesis, 'origin' | 'is_definition_defect'> & (
+  | { origin: 'definition_defect'; is_definition_defect?: true }
+  | { origin: 'llm_proposed' | 'data_quality'; is_definition_defect?: boolean }
+  | { origin: 'driver_edge' | 'mechanism_template'; is_definition_defect?: false }
+) & {
   subject: string
   metric_release_id: string
   required_prerequisites?: string[]

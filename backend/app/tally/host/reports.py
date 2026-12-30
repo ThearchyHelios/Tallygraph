@@ -76,10 +76,13 @@ def panel(row: TallyRecord, graph: dict[str, TallyRecord]) -> Json:
             # predictions on each side, including a refutation by closed absence.
             predictions = [p for h in result["hypotheses"] for p in h["predictions"]]
             assessment = {"confirmed": "supported", "refuted": "contradicted", "conflict_requires_review": "conflict"}
+            defect = any(h["status"] == "supported" and (h["is_definition_defect"] or h["origin"] == "definition_defect")
+                         for h in result["hypotheses"])
+            outcome = "definition_amendment_required" if defect else result["stopping_reason"]
             gaps = dict.fromkeys(gap for probe in result["probes"] for gap in probe["coverage_proof"]["gaps"])
             payload.update(
-                subject=result["subject"], start=result["window_start"], end=result["window_end"],
-                proposition="竞争假设的预测核验", assessment=assessment.get(result["stopping_reason"], "unresolved"),
+                subject=result["subject"], start=result["window_start"], end=result["window_end"], stopping_reason=outcome,
+                proposition="竞争假设的预测核验", assessment=assessment.get(outcome, "unresolved"),
                 support=sum(p["direction"] in ("supported", "conflicted") for p in predictions),
                 contradict=sum(p["direction"] in ("refuted", "conflicted") for p in predictions),
                 gaps=list(gaps), alternative=result["unknown_alternatives_notice"],
@@ -87,7 +90,7 @@ def panel(row: TallyRecord, graph: dict[str, TallyRecord]) -> Json:
             )
             c = claim("C09", row.id, [row.id], payload, limit=result["causal_boundary"]["disclosure"])
             return {**fixed, "method": INVESTIGATION_EDITION_V4, "claims": [{**c, "required": True}],
-                    "tier": "formal" if result["stopping_reason"] in ("confirmed", "refuted") else "degraded"}
+                    "tier": "formal" if outcome in ("confirmed", "refuted") else "degraded"}
         q = body["request"]
         payload = {k: result[k] for k in ("method", "proposition", "alternative", "assessment", "gaps",
                                            "coverage_confirmed", "response_minutes", "window_basis",

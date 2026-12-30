@@ -126,17 +126,21 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
 PAUSE_EVENTS = ("claim_paused", "claim_invalidated")
 
 
-async def ensure_unpaused(s, ids):
-    """Fail closed even if only one side of a pause receipt survives."""
+async def paused_ids(s, ids):
+    """The event and dependency ledgers each suffice to hold a record."""
     if not ids:
-        return
-    blocked = await s.scalar(select(TallyEvent.id).where(
-        TallyEvent.kind.in_(PAUSE_EVENTS), TallyEvent.subject_id.in_(ids)).limit(1))
-    edge = await s.scalar(select(TallyDependencyEdge.id).where(
+        return set()
+    blocked = set(await s.scalars(select(TallyEvent.subject_id).where(
+        TallyEvent.kind.in_(PAUSE_EVENTS), TallyEvent.subject_id.in_(ids))))
+    blocked.update(await s.scalars(select(TallyDependencyEdge.downstream_id).where(
         TallyDependencyEdge.upstream_kind == "claim",
         TallyDependencyEdge.relation == "invalidates", TallyDependencyEdge.downstream_kind == "record",
-        TallyDependencyEdge.downstream_id.in_(ids)).limit(1))
-    require(not (blocked or edge), "claim_paused", "所选声明已暂停，暂不能签发或交付。", status=409)
+        TallyDependencyEdge.downstream_id.in_(ids))))
+    return blocked
+
+
+async def ensure_unpaused(s, ids):
+    require(not await paused_ids(s, ids), "claim_paused", "所选声明已暂停，暂不能签发或交付。", status=409)
 
 
 async def notices(s: AsyncSession, graph: dict[str, TallyRecord], *, p: Principal | None = None,
@@ -216,7 +220,7 @@ def claim_sides(row: TallyRecord, claim: Json) -> set[str]:
 def validity(row: TallyRecord, changes: list[Json], graph: dict[str, TallyRecord]) -> Json:
     """Current use is a projection. Never mutate the checks that were sealed."""
     updates = [e for e in changes if e["kind"] != "reviewed"]
-    if row.kind != "analysis":
+    if row.kind != "analysis" and not (row.kind == "analysis_v2" and any(n["kind"] in PAUSE_EVENTS for n in updates)):
         return {"state": "changed" if updates else "original", "invalidated": [], "remaining": []}
     claims = row.body["analysis"]["claims"]
     kinds = {c["kind"] for c in claims}
@@ -226,7 +230,7 @@ def validity(row: TallyRecord, changes: list[Json], graph: dict[str, TallyRecord
     for change in updates:
         subject = change["record_id"]
         ops = change["details"].get("operations") or kinds
-        if subject != row.id:
+        if subject != row.id and row.kind == "analysis":
             sides = {side for side, uid in row.body["endpoints"].items() if _depends_on(graph, uid, subject)}
             ops = {c["kind"] for c in claims if sides & claim_sides(row, c)}
         for op in ops:
@@ -247,7 +251,8 @@ async def ensure_usable(s: AsyncSession, graph: dict[str, TallyRecord], operatio
     state = validity(row, await notices(s, graph), graph)
     if state["state"] == "original":
         return
-    model = definition(await s.get(TallyRelease, row.release_id)).model
+    d = definition(await s.get(TallyRelease, row.release_id))
+    model = getattr(d, "model", d)
     require(state["state"] == "partial" and all(
         not dependencies(model, op).intersection(state["invalidated"]) for op in operations),
         "withdrawn", "所选操作的依据已更正或撤回，请选用有效原件。", status=409)
@@ -328,6 +333,8 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
         else:
             await check_release_labels(s, rel.d, DefinitionGraph.model_validate(rel.row.manifest["definition"]),
                                        labels=units)
+        if any(n["kind"] in PAUSE_EVENTS for n in changes):
+            public["validity"] = validity(row, changes, graph)
         return dict(**public_observation(public), record_id=uid, release_id=row.release_id, action_id=row.action_id,
                     fingerprint=row.fingerprint, notices=changes)
     if row.kind == "version" and data.get("bitemporal"):
