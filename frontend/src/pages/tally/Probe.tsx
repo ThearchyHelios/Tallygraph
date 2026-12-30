@@ -1,8 +1,10 @@
 import { useState } from 'react'
+import { FileSearch, ShieldCheck } from 'lucide-react'
 import { assessments, read, send, useJob, useRemote, type Data } from './api'
 import { ErrorLine, Field, Raw } from './common'
 import { ModelChoice, scopeText } from './Learn'
 import type { Sources } from './Sources'
+import { SectionCard, StatusPill, type PillTone } from './ui/primitives'
 
 const implications: Record<string, string> = {
   lead: '模型线索，未确认', association: '相关现象', necessary: '假设成立必须如此',
@@ -14,6 +16,7 @@ const sections = { observation: '原证据与观察', decision: '原调查方法
 const statusText: Record<string, string> = {
   verified: '已核对', limited: '复核受限', unavailable: '不可复核', not_applicable: '不适用',
 }
+const verdictTones: Record<string, PillTone> = { supported: 'good', contradicted: 'danger', conflict: 'caution' }
 const stops: Record<string, string> = {
   step_limit: '已达本轮检查上限', no_eligible: '余项对当前解释没有可用预测',
   completed: '已查完全部候选', empty_plan: '本轮没有候选检查',
@@ -22,12 +25,19 @@ const roundId = (state?: Data) => state?.id || state?.archive_id
 
 function Verification({ result }: { result: Data }) {
   const complete = result.verified && Object.keys(sections).every(key => result.levels?.[key]?.status === 'verified')
-  return <div className={complete ? 'tg-note' : 'tg-warn'} role="status">
+  return <div className="tg-ops-notice" data-tone={complete ? 'good' : 'caution'} role="status">
     <strong>{complete ? '三层复核一致' : '复核范围有限'} · 累计记录 {result.count} 项观察</strong>
-    {Object.entries(sections).map(([key, title]) => {
-      const level = result.levels?.[key]
-      return <p key={key}>{title} · {statusText[level?.status] || '状态未知'}　{level?.reason || '未返回该层复核依据。'}</p>
-    })}
+    <div className="tg-ops-fields">
+      {Object.entries(sections).map(([key, title]) => {
+        const level = result.levels?.[key]
+        return <div className="tg-ops-item" key={key}>
+          <div className="tg-line"><b>{title}</b>
+            <StatusPill tone={level?.status === 'verified' ? 'good' : 'caution'}>
+              {statusText[level?.status] || '状态未知'}</StatusPill></div>
+          <p>{level?.reason || '未返回该层复核依据。'}</p>
+        </div>
+      })}
+    </div>
     <p>复核不会重新调用模型。模型建议的业务含义仍需人工判断。</p>
   </div>
 }
@@ -43,8 +53,10 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
   const [consent, choose] = useState<Data>({})
   const [selected, select] = useState('')
   const [checked, mark] = useState<Data>()
-  const models = useRemote<Data>('/models')
-  const sources = useRemote<Sources>('/sources')
+  const atLimit = state?.sources?.at(-1)?.trace?.stop?.round_limit
+  const canProbe = enabled && !state?.read_only && !atLimit && !!state?.focus.subject
+  const models = useRemote<Data>(canProbe ? '/models' : null)
+  const sources = useRemote<Sources>(canProbe ? '/sources' : null)
   const tables = sources.data?.sources.filter(s => s.snapshot).flatMap(s => Object.keys(s.tables).map(table =>
     ({ name: s.name, table, source_id: s.id, id: s.id + '/' + table }))) || []
   const table = tables.find(t => t.id === selected)
@@ -53,7 +65,6 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
   const [basis, explain] = useState('')
   const [continuity, identify] = useState<string[]>([])
   const latestId = roundId(state)
-  const atLimit = state?.sources?.at(-1)?.trace?.stop?.round_limit
   const verify = () => job.run(async () => {
     mark(undefined)
     const result = await read<Data>(path + '/verify')
@@ -83,11 +94,15 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
     preview(undefined)
     notes(''); origin(''); setExhaustive(false); choose({}); select('')
   })
-  return <section className="tg-panel tg-stack">
-    <h2>用独立材料核查竞争解释</h2>
+  return <SectionCard className="tg-ops" title="用独立材料核查竞争解释" icon={<FileSearch size={18} aria-hidden />}
+    badge={state?.read_only && <StatusPill>只读原件</StatusPill>}
+    actions={latestId && <button type="button" className="btn" disabled={job.busy} onClick={verify}>
+      <ShieldCheck size={15} aria-hidden />复核取证</button>}>
+    {!state && !current.error && <p role="status">正在读取取证材料…</p>}
+    {checked && checked.id === latestId && <Verification result={checked} />}
     <ErrorLine message={current.error || job.error || models.error || sources.error} />
     {state && <>
-      <div className="tg-note">
+      <div className="tg-ops-notice">
         {state.focus.axis && <strong>{state.focus.axis} · {state.focus.member || state.focus.members?.join('、')}
           {state.focus.subject && <>　{state.focus.keys.join('、')} = {state.focus.subject.join('、')}</>}</strong>}
         {state.focus.components && <p>分区净贡献 {state.focus.net} {state.focus.unit}　
@@ -105,17 +120,31 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
         if (!trace?.order || !trace.unexecuted || !trace.stop || !trace.budget) return null
         const questions = (indices: number[]) => indices.map(j =>
           `第 ${j+1} 项「${source.plan?.tests?.[j]?.question || '候选缺失'}」`).join(' → ') || '无'
-        return <div className="tg-note" key={i}>
-          <b>第 {i+1} 轮 · 已查 {trace.order.length} 项，上限 {trace.budget.steps} 项</b>　{stops[trace.stop.reason]}
+        return <div className="tg-ops-item" key={i}>
+          <div className="tg-line">
+            <StatusPill tone="accent">第 {i+1} 轮</StatusPill>
+            <b>已查 {trace.order.length} 项，上限 {trace.budget.steps} 项</b>
+            <span>{stops[trace.stop.reason]}</span>
+          </div>
           <p>执行顺序　{questions(trace.order)}</p>
           <p>未执行　{questions(trace.unexecuted)}</p>
         </div>
       })}
-      {atLimit && <p className="tg-warn">已达本次调查轮数上限，保留尚未解决的解释。</p>}
+      {atLimit && <p className="tg-ops-notice" data-tone="caution">已达本次调查轮数上限，保留尚未解决的解释。</p>}
       {state.verdict?.length > 0 && <p>{state.read_only ? '原件中的历史裁决' : '以下判断'}只针对模型提出的预测。请展开核对原话、实际检查条件及预期。即使记录吻合，也无法证明预测本身成立。</p>}
-      {state.verdict?.map((v: Data) => <p key={v.text}><b>{assessments[v.status]}</b>　{v.text} · 已核必要条件 {v.checked_necessary} · 待核 {v.pending} · 命题冲突 {v.conflicts?.length || 0} · 线索 {v.leads.filter((l: Data) => l.expected !== 'unknown').length}</p>)}
-      {state.history?.map((h: Data, i: number) => <details key={i} className="tg-details">
-        <summary>{i+1}　模型提议「{h.probe.question}」 · 实际原子条件{h.finding === 'yes' ? '匹配' : h.finding === 'no' ? '确认缺席' : '证据不足'}</summary>
+      {state.verdict?.length > 0 && <div className="tg-ops-fields">
+        {state.verdict.map((v: Data) => <article className="tg-ops-item" key={v.text}>
+          <div className="tg-line">
+            <StatusPill tone={verdictTones[v.status]}>{assessments[v.status]}</StatusPill><strong>{v.text}</strong>
+          </div>
+          <p>已核必要条件 {v.checked_necessary} · 待核 {v.pending} · 命题冲突 {v.conflicts?.length || 0} · 线索 {v.leads.filter((l: Data) => l.expected !== 'unknown').length}</p>
+        </article>)}
+      </div>}
+      {state.history?.map((h: Data, i: number) => <details key={i} className="tg-details tg-ops-disclosure tg-probe-history">
+        <summary>{i+1}　模型提议「{h.probe.question}」 · 实际原子条件
+          <StatusPill tone={h.finding === 'unknown' ? 'caution' : 'neutral'}>
+            {h.finding === 'yes' ? '匹配' : h.finding === 'no' ? '确认缺席' : '证据不足'}</StatusPill>
+        </summary>
         {h.approval && h.links.some((role: string) => ['necessary', 'sufficient', 'equivalent'].includes(role)) && <p>命题 {h.test_id.slice(0, 6)} · {state.propositions[h.test_id]}　观察 {h.observation.slice(0, 6)}</p>}
         <p>选择时纳入的解释　{h.live_before.join('、')} · 对立预测 {h.contrasts} 对</p>
         {h.selection?.reset && <p>上一轮所有解释均有反证，本轮首项重新比较全部解释。</p>}
@@ -132,50 +161,56 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
       {state.next && <p>待核实的补查建议　{state.next}</p>}
       {state.limit && <p className="tg-warn">{state.limit}</p>}
       {state.id && <Raw title="按轮次查看方法、预测、裁决和来源回执" data={state} />}
-      {latestId && <>
-        <div><button className="btn" disabled={job.busy} onClick={verify}>复核取证</button></div>
-        {checked && checked.id === latestId && <Verification result={checked} />}
+      {canProbe && <>
+        <fieldset className="tg-stack tg-ops-group" disabled={!!plan || job.busy}>
+          <legend>独立取证材料</legend>
+          <div className="tg-dates">
+            <Field label="新增已授权的独立取证表"><select className="field" value={selected} onChange={e => select(e.target.value)}>
+              <option value="">选择版本化来源</option>
+              {tables.map(t => <option key={t.id} value={t.id}>{t.name} · {t.table}</option>)}
+            </select></Field>
+            <Field label="原始出处（同源副本填写同一出处）"><input className="field" maxLength={180} value={lineage}
+              onChange={e => origin(e.target.value)} /></Field>
+          </div>
+          <Field label="说明资料记录的含义、对应对象和日期，以及掌握的业务经验">
+            <textarea className="field" rows={4} maxLength={6000} value={materials} onChange={e => notes(e.target.value)} /></Field>
+          <label className="tg-pick"><input type="checkbox" checked={exhaustive} onChange={e => setExhaustive(e.target.checked)} />
+            已独立确认该来源完整覆盖本期该对象，可用未出现的记录判断缺席</label>
+          <ModelChoice providers={models.data?.providers || []} value={consent} change={choose} />
+        </fieldset>
+        {plan && <>
+          <p className="tg-ops-notice" data-tone="caution">尚未读取取证记录。默认按线索核查，引用不等于推论成立。仅在有业务依据时确认预测和假设的关系。</p>
+          {plan.tests.map((t: Data, i: number) => <div className="tg-ops-item" key={i}>
+            <p>模型提议「{t.question}」　引用「{t.quote}」</p>
+            <p>仅核实本期是否存在以下记录。按 {t.relation.keys.join('、')} 对应对象，{t.relation.day} 归期，检查 {scopeText([[t.condition]])}</p>
+            {reviewed && <Field label="确认观察的业务命题。仅在对象、期间、含义和肯定方向均相同时沿用">
+              <select className="field" value={continuity[i]} disabled={job.busy}
+                onChange={e => identify(continuity.map((k, j) => i === j ? e.target.value : k))}>
+                <option value="">请选择</option><option value="new">不同命题，单独核验</option>
+                {Object.entries(plan.propositions).map(([id, q]) =>
+                  <option key={id} value={id}>沿用 {id.slice(0, 6)} · {String(q)}</option>)}
+                {plan.tests.slice(0, i).map((v: Data, j: number) =>
+                  <option key={j} value={'@' + j}>同本轮第 {j+1} 项 · {v.question}</option>)}
+              </select>
+            </Field>}
+            {plan.hypotheses.map((h: string, j: number) => <Field key={j} label={h + ' · ' + expectation(t.expect[j])}>
+              <select className="field" value={links[i][j]} disabled={job.busy || t.expect[j] === 'unknown'}
+                onChange={e => link(links.map((row, a) => row.map((v,b) => a === i && b === j ? e.target.value : v)))}>
+                {Object.entries(implications).map(([k,v]) => <option key={k} value={k}>{v}</option>)}
+              </select>
+            </Field>)}
+          </div>)}
+          <p>模型拟议的取证方向，未经核实　{plan.need}</p>
+          {reviewed && <Field label="我确认上述关系及对应范围，业务依据为"><textarea className="field" value={basis}
+            onChange={e => explain(e.target.value)} maxLength={600} /></Field>}
+        </>}
+        <div className="tg-action-bar">
+          {plan && <button type="button" className="btn" disabled={job.busy} onClick={() => preview(undefined)}>返回修改材料</button>}
+          <button type="button" className="btn btn-primary" disabled={!table || job.busy || !consent.approved || !lineage
+            || materials.length < 5 || (plan && reviewed && (!basis.trim() || continuity.some(k => !k)))}
+            onClick={submit}>{job.busy ? '处理中…' : !plan ? '推导预测' : reviewed ? '按已确认的推论核查' : '仅核查探索性线索'}</button>
+        </div>
       </>}
-      {enabled && !state.read_only && !atLimit && state.focus.subject && <><fieldset className="tg-stack" disabled={!!plan || job.busy}><Field label="新增已授权的独立取证表"><select className="field" value={selected} onChange={e => select(e.target.value)}>
-        <option value="">选择版本化来源</option>
-        {tables.map(t => <option key={t.id} value={t.id}>{t.name} · {t.table}</option>)}
-      </select></Field>
-      <Field label="原始出处（同源副本填写同一出处）"><input className="field" maxLength={180} value={lineage} onChange={e => origin(e.target.value)} /></Field>
-      <Field label="说明资料记录的含义、对应对象和日期，以及掌握的业务经验">
-        <textarea className="field" rows={4} maxLength={6000} value={materials} onChange={e => notes(e.target.value)} /></Field>
-      <label><input type="checkbox" checked={exhaustive} onChange={e => setExhaustive(e.target.checked)} />
-        已独立确认该来源完整覆盖本期该对象，可用未出现的记录判断缺席</label>
-      <ModelChoice providers={models.data?.providers || []} value={consent} change={choose} />
-      </fieldset>
-      {plan && <>
-        <p>尚未读取取证记录。默认按线索核查，引用不等于推论成立。仅在有业务依据时确认预测和假设的关系。</p>
-        {plan.tests.map((t: Data, i: number) => <div className="tg-note" key={i}>
-          <p>模型提议「{t.question}」　引用「{t.quote}」</p>
-          <p>仅核实本期是否存在以下记录。按 {t.relation.keys.join('、')} 对应对象，{t.relation.day} 归期，检查 {scopeText([[t.condition]])}</p>
-          {reviewed && <Field label="确认观察的业务命题。仅在对象、期间、含义和肯定方向均相同时沿用">
-            <select className="field" value={continuity[i]} disabled={job.busy}
-              onChange={e => identify(continuity.map((k, j) => i === j ? e.target.value : k))}>
-              <option value="">请选择</option><option value="new">不同命题，单独核验</option>
-              {Object.entries(plan.propositions).map(([id, q]) =>
-                <option key={id} value={id}>沿用 {id.slice(0, 6)} · {String(q)}</option>)}
-              {plan.tests.slice(0, i).map((v: Data, j: number) =>
-                <option key={j} value={'@' + j}>同本轮第 {j+1} 项 · {v.question}</option>)}
-            </select>
-          </Field>}
-          {plan.hypotheses.map((h: string, j: number) => <Field key={j} label={h + ' · ' + expectation(t.expect[j])}>
-            <select className="field" value={links[i][j]} disabled={job.busy || t.expect[j] === 'unknown'}
-              onChange={e => link(links.map((row, a) => row.map((v,b) => a === i && b === j ? e.target.value : v)))}>
-              {Object.entries(implications).map(([k,v]) => <option key={k} value={k}>{v}</option>)}
-            </select>
-          </Field>)}
-        </div>)}
-        <p>模型拟议的取证方向，未经核实　{plan.need}</p>
-        {reviewed && <Field label="我确认上述关系及对应范围，业务依据为"><textarea className="field" value={basis}
-          onChange={e => explain(e.target.value)} maxLength={600} /></Field>}
-        <button className="btn" disabled={job.busy} onClick={() => preview(undefined)}>返回修改材料</button>
-      </>}
-      <div><button className="btn btn-primary" disabled={!table || job.busy || !consent.approved || !lineage || materials.length < 5 || (plan && reviewed && (!basis.trim() || continuity.some(k => !k)))}
-        onClick={submit}>{job.busy ? '处理中…' : !plan ? '推导预测' : reviewed ? '按已确认的推论核查' : '仅核查探索性线索'}</button></div></>}
     </>}
-  </section>
+  </SectionCard>
 }
