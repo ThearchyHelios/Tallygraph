@@ -25,7 +25,7 @@ import httpx
 import httpx2
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import event, select, update
+from sqlalchemy import Text, cast, event, literal, select, update
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
@@ -807,6 +807,82 @@ async def alter_index(t, row, column):
     await t.s.commit()
     await t.s.refresh(row)
     assert columns() == before | {column: value}
+
+
+@pytest.mark.parametrize("column", ["tenant_id", "space_id", "object_id", "purpose"])
+async def test_registry_drift_blocks_resolution_and_duplicate_writer(enterprise, signed_release, column):
+    t, release = enterprise, signed_release.row
+    route = await register_route(t, release, "gateway", "gateway_mcp_a2a")
+    await alter_index(t, route, column)
+    scope = dict(**SCOPE, object_id=release.object_id, purpose="gateway")
+    resolve = dict(scope, surface="gateway_mcp_a2a")
+    create = dict(scope, revision=1, release_id=release.id, writer_authority="tsm2",
+                  enabled_surfaces=["gateway_mcp_a2a"])
+    with offline(t):
+        audit = set(await t.s.scalars(select(TallyAuditEvent.event_id)))
+        responses = [
+            await t.client.post(CUTOVER + "/resolve", json=resolve),
+            await t.client.post(CUTOVER + "/resolve", json=resolve | LOWER),
+            await t.client.get(CUTOVER, params=SCOPE),
+            await t.client.post(CUTOVER + "/rollback", json=dict(scope, expected_revision=1)),
+            await t.client.post(CUTOVER, json=create),
+        ]
+        assert [(r.status_code, r.json().get("code"), r.json().get("fallback_blocked")) for r in responses] == [
+            (409, "cutover_corrupt", True)
+        ] * len(responses)
+        assert set(await t.s.scalars(select(TallyAuditEvent.event_id))) == audit
+        assert list(await t.s.scalars(select(TallyCutoverRoute.entry_id))) == [route.entry_id]
+
+
+async def test_unreadable_route_body_is_isolated(enterprise, signed_release):
+    t, rel = enterprise, signed_release
+    other = await publish(t, await learn(t, native=True))
+    assert other.row.object_id != rel.row.object_id
+    broken = await register_route(t, other.row, "attribution", "harness_diagnostics", scope=LOWER)
+    # SQLite accepts truncated JSON text. The other engines require a valid JSON value,
+    # so store the same text as a scalar instead of a registry object.
+    truncated = '{"broken'
+    condition = TallyCutoverRoute.entry_id == broken.entry_id
+    value = literal(truncated) if t.dialect == "sqlite" else truncated
+    await t.s.execute(update(TallyCutoverRoute).where(condition).values(
+        body=value, updated_at=TallyCutoverRoute.updated_at,
+    ).execution_options(synchronize_session=False))
+    await t.s.commit()
+    raw = await t.s.scalar(select(cast(TallyCutoverRoute.body, Text)).where(condition))
+    assert (raw if t.dialect == "sqlite" else json.loads(raw)) == truncated
+
+    # Exercise unrelated application paths, including a real Q1 on the legacy metric.
+    point = await execute_point(t, rel)
+    issue = dict(points=[point.id], key=new_id())
+    report = await post(t.client, "reports", **issue)
+    assert await post(t.client, "reports", **issue) == report
+    for delivery in (dict(channel="export"), dict(channel="inbox", username=t.reader.username)):
+        sent = await post(t.client, f"reports/{report['id']}/deliver", **delivery)
+        assert sent["delivery"]["record_id"] == report["id"]
+    await register_legacy_metric(t, rel.row.object_id)
+    await legacy_query(t, rel.row.object_id)
+    await register_legacy_metric(t, other.row.object_id)
+    await blocked_queries(t, other.row.object_id, "cutover_corrupt")
+
+    with offline(t):
+        request = dict(**SCOPE, object_id=rel.row.object_id, purpose="gateway", surface="gateway_mcp_a2a")
+        initial = await post(t.client, CUTOVER + "/resolve", **request)
+        assert initial["allowed"] and initial["resolved_authority"] == "legacy"
+        clean = await register_route(t, rel.row, "gateway", "gateway_mcp_a2a")
+        active = await post(t.client, CUTOVER + "/resolve", **request)
+        assert active["allowed"] and active["release_id"] == rel.row.id
+        assert (await get(t.client, CUTOVER, tenant_id=SCOPE["tenant_id"]))["routes"] == [clean.body]
+
+        scope = dict(**LOWER, object_id=other.row.object_id, purpose="attribution")
+        denial = await refused(t.client, CUTOVER + "/resolve", "cutover_corrupt", **scope,
+                               surface="harness_diagnostics")
+        assert denial["fallback_blocked"] is True
+        await refused(t.client, CUTOVER, "cutover_corrupt", **scope, release_id=other.row.id,
+                      enabled_surfaces=["harness_diagnostics"], writer_authority="tsm2")
+        await refused(t.client, "plan", "cutover_corrupt", release_id=other.row.id, period=TARGET, operations=["C01"])
+        for params in (LOWER, {}):
+            response = await t.client.get(CUTOVER, params=params)
+            assert response.status_code == 409 and response.json()["code"] == "cutover_corrupt"
 
 
 @pytest.mark.parametrize("column", ["object_id", "purpose"])
