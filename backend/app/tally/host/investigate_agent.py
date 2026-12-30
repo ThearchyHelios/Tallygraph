@@ -12,7 +12,7 @@ import httpx
 
 from app.providers.factory import learning_key, learning_options
 
-from ..contracts import Json, Key, digest, require
+from ..contracts import Json, Key, Refusal, digest, require
 from ..tae.investigation_v4 import InvestigationPlannerV4, build_model_step
 from ..v2_contracts.llm_protocol import ModelCallSpec
 from ..v2_contracts.phase4_investigation import (
@@ -31,7 +31,7 @@ from ..v2_contracts.phase4_investigation import (
     seal_investigation_plan,
 )
 from . import investigate_prompts as prompts
-from . import learn_output
+from . import access, learn_output, learn_tasks
 
 T = TypeVar("T")
 
@@ -106,21 +106,28 @@ class DualModelInvestigationClient:
         self, prompt: prompts.ToolPrompt, *, bindings: dict[Key, LogSourceBinding],
         meter: _Meter, validate: Callable[[Json], T],
     ) -> T | None:
-        """At most one fresh, deterministic repair. Never replay raw assistant text or retry uncertain I/O."""
+        """Allow one repair, plus a schema repair after a framing error. Never retry uncertain I/O."""
         if self._sensitive(json.dumps(prompt.context, ensure_ascii=False)):
             return None
         options = learning_options("openai_compatible", self.model, "off", 0.0, native_tools=True,
                                    reasoning_hint=self.reasoning_hint)
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
-        for repair in (False, True):
+        mode = "native_tools_tolerant"
+        native_hint = learn_tasks.native_hint(self.model, mode, prompt.name)
+        repair_hint = None
+        framing_error = False
+        for attempt in range(3):
             if meter.calls_left <= 0 or not meter.remaining:
                 break
+            repair = attempt > 0
+            messages = prompt.messages(repair=repair, repair_hint=repair_hint)
+            messages[0]["content"] += native_hint
             # Request native tools. Allow the decoder to accept a sole JSON body
             # under the very same schema when a gateway omits the tool channel.
             spec = ModelCallSpec(
                 stage="propose" if prompt.name == "propose_hypotheses" else "select_evidence",
-                destination_model=self.model, mode="native_tools_tolerant", keyless=not headers,
-                messages=prompt.messages(repair=repair), tools=[prompt.tool()], tool_choice="auto",
+                destination_model=self.model, mode=mode, keyless=not headers,
+                messages=messages, tools=[prompt.tool()], tool_choice="auto",
                 output_schema=prompt.parameters,
             )
             payload = dict(model=self.model, messages=spec.messages, tools=spec.tools, tool_choice="required",
@@ -135,6 +142,7 @@ class DualModelInvestigationClient:
                         break
                     meter.receipts.append(receipt)
                     response = await client.post(self.base_url + "/chat/completions", json=payload, headers=headers)
+                    receipt["http_status"] = response.status_code
             except (TimeoutError, httpx.TimeoutException):
                 receipt["status"] = "timeout"
                 break
@@ -157,17 +165,26 @@ class DualModelInvestigationClient:
                 receipt.update(status=reply.diagnostic.category, has_reasoning=bool(reply.reasoning_payload),
                                input_tokens=reply.diagnostic.input_tokens, output_tokens=reply.diagnostic.output_tokens)
                 if not reply.ok:
-                    if reply.diagnostic.recoverable:
-                        continue
-                    break
-                receipt["channel"] = "tool_calls" if reply.tool_name else "content"
-                args = reply.arguments
-                if args is None or self._sensitive(json.dumps(args, ensure_ascii=False)):
-                    raise ValueError("Unsafe arguments")
-                prompts.check_public(args, bindings)
-                return validate(args)
+                    if not reply.diagnostic.recoverable:
+                        break
+                    repair_hint = reply.diagnostic
+                else:
+                    receipt["channel"] = "tool_calls" if reply.tool_name else "content"
+                    args = reply.arguments
+                    if args is None or self._sensitive(json.dumps(args, ensure_ascii=False)):
+                        raise ValueError("Unsafe arguments")
+                    prompts.check_public(args, bindings)
+                    return validate(args)
             except (TypeError, ValueError, RecursionError):
                 receipt["status"] = "schema_validation"
+                repair_hint = None
+            if attempt == 0:
+                framing_error = receipt["status"] in {
+                    "json_syntax", "non_empty_content", "multiple_tool_calls", "finish_reason_mismatch",
+                    "envelope_extra_keys", "tool_not_found",
+                }
+            elif not (framing_error and receipt["status"] == "schema_validation"):
+                break
         return None
 
 
@@ -176,6 +193,13 @@ def _hypotheses(
 ) -> list[HypothesisInstance]:
     """The host supplies scope, alternatives and initial state. Models cannot author observations."""
     items = args["hypotheses"]
+    try:
+        access.check_investigation_labels(
+            access.investigation_menu_tokens(b.wire() for b in bindings.values()),
+            [text for item in items for text in (item["label"], item["proposition"])],
+        )
+    except Refusal:
+        raise ValueError("Invalid public hypothesis text") from None
     ids = [item["hypothesis_id"] for item in items]
     if len(set(ids)) != len(ids):
         raise ValueError("Duplicate hypothesis")

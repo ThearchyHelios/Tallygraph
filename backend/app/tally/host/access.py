@@ -728,18 +728,26 @@ async def investigation_catalog(s, p, rel, *, historical=True):
     return private, {t["source_id"] for t in tables}, {r.row.family: r.head.generation for r in children.values()}
 
 
+def investigation_menu_tokens(bindings):
+    """Selectors for consented model calls must not become reader-facing prose."""
+    return {value for binding in bindings for value in (
+        binding["binding_id"], *binding["support_statuses"], *binding["refute_statuses"],
+        *binding["window_statuses"], *binding["response_statuses"],
+    )}
+
+
 def investigation_identifiers(plan, material):
     """Recover the private vocabulary of a sealed probe without consulting a business source."""
-    names = set()
+    names = investigation_menu_tokens(material["bindings"].values())
     for binding in material["bindings"].values():
         names.update(value for key, value in binding.items()
-                     if key.endswith("_column") or key in ("binding_id", "source_id", "source_origin_id",
-                                                         "table", "snapshot_id"))
+                     if key.endswith("_column") or key in ("source_id", "source_origin_id", "table", "snapshot_id"))
     for probe in plan["probes"]:
         proof = probe["coverage_proof"]
         names.update((proof["statement_digest"], proof["source_id"], proof["source_origin_id"]))
-        for event in material["events"][probe["probe_id"]]:
-            names.update((event["event_id"], event["source_id"], event["source_origin_id"],
+    for events in material["events"].values():
+        for event in events:
+            names.update((event["event_id"], event["status"], event["source_id"], event["source_origin_id"],
                           event["coordinate"][0], event["stream_digest"]))
     return names
 

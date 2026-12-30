@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from copy import deepcopy
 from datetime import timedelta
 from unittest.mock import patch
@@ -424,6 +426,47 @@ class InvestigationHost(phase2.PhaseTwoFixture):
                 assert [item["template_id"] for item in items] == ["independent"]
                 assert all(token not in json.dumps(items) for token in tokens)
 
+    async def test_unlinked_templates_hide_observed_and_binding_only_statuses(self):
+        from app.main import tally_refusal
+
+        source = await self.s.get(DataSource, self.source_id)
+        neutral = "CobaltLineQuarantine846"
+        with closing(sqlite3.connect(source.database)) as db, db:
+            db.execute(f"INSERT INTO {TABLE} VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       ("neutral-event", "unit-1", neutral, START, END, END, "other"))
+        request = self.request_v4()
+        binding = request["bindings"]["log_B"]
+        binding.update(refute_statuses=["RestrictedReversal928"], window_statuses=["ReservedWindow"],
+                       response_statuses=["ReservedResponse"])
+        tokens = ["hidden-event", "hit_B", neutral, "hit_A", "RestrictedReversal928", "ReservedWindow",
+                  "ReservedResponse"]
+        path = "v2/mechanisms"
+        template = dict(applicable_metric_kinds=["amount"], preconditions=["同一对象"],
+                        discriminating_predictions=["对应事件"], failure_conditions=["条件不满足"])
+        # Previously approved templates can collide with a newly sealed investigation.
+        for i, name in enumerate(tokens):
+            await self.post(path, **template, template_id=f"prior{i}", name=name)
+        origin = await self.post(ROOT, **request)
+        material = (await self.s.get(TallyMaterial, origin["id"])).content
+        observed = {e["status"] for group in material["events"].values() for e in group}
+        assert observed == {"hit_B", neutral}
+        user = User(username="unrelated-reader", role="user", kind="person")
+        self.s.add(user)
+        await self.s.commit()
+        app, writer = await self.api_client(self.actor)
+        app.add_exception_handler(Refusal, tally_refusal)
+        reader_app, reader = await self.api_client(await access.resolve_person(self.s, uid=user.id))
+        reader_app.add_exception_handler(Refusal, tally_refusal)
+        assert (await reader.get(f"{ROOT}/{origin['id']}")).status_code == 404
+        for i, name in enumerate(tokens):
+            with self.subTest(name=name):
+                response = await writer.post(path, json=dict(template, template_id=f"new{i}", name=name))
+                assert response.status_code == 422 and response.json()["code"] == "private_label"
+        await self.post(path, **template, template_id="independent", name="独立检查")
+        for params in ({}, dict(metric_kind="amount", active_preconditions=template["preconditions"])):
+            items = (await reader.get(path, params=params)).raise_for_status().json()["templates"]
+            assert [item["template_id"] for item in items] == ["independent"]
+
     async def test_expired_template_origin_leaves_independent_matches_usable_after_maintenance(self):
         path = "v2/mechanisms"
         origin = await self.post(ROOT, **self.request_v4())
@@ -493,6 +536,7 @@ class InvestigationHost(phase2.PhaseTwoFixture):
             assert (await self.post(f"{ROOT}/{origin['id']}/verify"))["verified"]
         seed = self.request_v4()
         for field, value in [("label", "SELECT(1)"), ("proposition", "The hidden-event was recorded."),
+                             ("label", "Check log_A"), ("proposition", "Check hit_B in the period."),
                              ("proposition", "Check " + event["coordinate"][0])]:
             q = dict(deepcopy(seed), key=new_id())
             q["hypotheses"][0][field] = value
