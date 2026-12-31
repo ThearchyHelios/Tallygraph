@@ -11,12 +11,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.crypto import decrypt
 from app.db.models import Provider
 from app.providers import catalog
 from app.providers.mock_model import MockChatModel
 
 logger = logging.getLogger(__name__)
+
+# The SDK requires a constructor value even for a connection configured without authentication.
+SDK_KEY_PLACEHOLDER = "not-needed"
 
 
 class ModelSpec(BaseModel):
@@ -203,6 +205,9 @@ async def resolve_provider(
 
 def _resolve_key(provider: Provider) -> str | None:
     """明文 key。没配就退回环境变量 —— 本地实验时最省事。"""
+    # Importing a provider contract must not initialize the credential store.
+    from app.core.crypto import decrypt
+
     key = decrypt(provider.api_key)
     if key:
         return key
@@ -214,6 +219,51 @@ def _resolve_key(provider: Provider) -> str | None:
         if os.environ.get(name):
             return os.environ[name]
     return None
+
+
+def learning_key(provider: Provider) -> str | None:
+    """Only an explicitly keyless compatible endpoint may omit credentials."""
+    key = _resolve_key(provider)
+    if not key and provider.api_key:
+        raise ProviderNotConfigured("未能读取已配置的模型凭据，不能改用无密钥接入。",
+                                    "请检查接入设置", code="unavailable_api_key")
+    if not key and provider.kind != "openai_compatible":
+        raise ProviderNotConfigured("模型接入缺少 API Key", "请在设置中填写", code="missing_key")
+    return key or None
+
+
+def _valid_reasoning_hint(value: Any) -> bool:
+    return value is None or type(value) is bool or value in ("auto", "none", "enable_thinking")
+
+
+def learning_options(
+    kind: str,
+    model: str,
+    thinking: str,
+    temperature: float,
+    *,
+    native_tools: bool = False,
+    reasoning_hint: Any = None,
+) -> dict:
+    """Return only model-specific wire options, without SDK retry or fallback behavior."""
+    if not _valid_reasoning_hint(reasoning_hint):
+        raise ValueError(f"Unsupported reasoning_hint: {reasoning_hint!r}")
+    options = {"temperature": temperature} if catalog.supports_sampling(model) else {}
+    if reasoning_hint in (False, "none"):
+        return options
+    if kind == "anthropic":
+        if thinking == "off" and catalog.supports_adaptive_thinking(model):
+            if catalog.requires_thinking(model):
+                return {"thinking": {"type": "adaptive", "display": "omitted"}, "output_config": {"effort": "low"}}
+            options["thinking"] = {"type": "disabled"}
+        return options
+    if reasoning_hint == "enable_thinking":
+        return {**options, "enable_thinking": False} if thinking == "off" else options
+    # Qwen's MLX template emits XML in content for tool calls at effort=none.
+    # Keep the native function channel intact while bounding its reasoning.
+    effort = ("low" if native_tools else "none") if thinking == "off" and catalog._norm(model).startswith("qwen") else None
+    hint = _openai_reasoning_hint(kind, model, ModelSpec(thinking=thinking, effort=effort))
+    return {**options, **hint.pop("extra_body", {}), **hint}
 
 
 def build_chat_model(provider: Provider, spec: ModelSpec) -> BaseChatModel:
@@ -327,34 +377,25 @@ def build_chat_model(provider: Provider, spec: ModelSpec) -> BaseChatModel:
         if model_kwargs:
             kwargs["model_kwargs"] = model_kwargs
 
-        chat = ChatAnthropic(**kwargs)
         if bearer:
-            # 网关只认 Authorization: Bearer，且多带一个 x-api-key 就会 401。
-            # ChatAnthropic 的 default_headers 是 dict[str,str]，塞不进 SDK 的 Omit 哨兵，
-            # 所以直接换掉底层 client —— anthropic SDK 原生支持 auth_token，
-            # 且 api_key=None 时不会发出 x-api-key。
             import anthropic
 
-            client_args: dict[str, Any] = {
-                "base_url": base_url,
-                "api_key": None,
-                "auth_token": api_key,
-                "max_retries": chat.max_retries,
-            }
-            if kwargs.get("timeout") is not None:
-                client_args["timeout"] = kwargs["timeout"]
-            if kwargs.get("default_headers"):
-                client_args["default_headers"] = dict(kwargs["default_headers"])
-            chat._client = anthropic.Anthropic(**client_args)
-            chat._async_client = anthropic.AsyncAnthropic(**client_args)
-        return chat
+            # Use public default_headers for both sync and async calls. The SDK's
+            # omission sentinel suppresses the placeholder key on bearer gateways.
+            class BearerChat(ChatAnthropic):
+                default_headers: dict[str, Any] = Field(repr=False, exclude=True)
+
+            kwargs["default_headers"] = {**kwargs.get("default_headers", {}),
+                                         "X-Api-Key": anthropic.omit, "Authorization": "Bearer " + api_key}
+            return BearerChat(**kwargs)
+        return ChatAnthropic(**kwargs)
 
     # openai 与 openai 兼容走同一个类，区别只在 base_url
     if provider.kind == "openai_compatible" and not base_url:
         raise ProviderNotConfigured(f"模型接入「{provider.name}」需要填写 Base URL",
                                     "请在「设置 → 模型接入」中填写", code="missing_base_url")
     # 很多本地服务（Ollama、vLLM）不校验 key，但 SDK 要求非空
-    kwargs["api_key"] = api_key or "not-needed"
+    kwargs["api_key"] = api_key or SDK_KEY_PLACEHOLDER
     if base_url:
         kwargs["base_url"] = base_url
     if extra.get("headers"):
@@ -380,6 +421,7 @@ def _openai_reasoning_hint(provider_kind: str, model: str, spec: ModelSpec) -> d
     if spec.thinking == "off":
         if norm.startswith("qwen"):
             return {
+                "reasoning_effort": spec.effort or "low",
                 "extra_body": {
                     "enable_thinking": False,
                     "chat_template_kwargs": {"enable_thinking": False},
@@ -740,6 +782,49 @@ def _rejects_reasoning_hint(exc: Exception) -> bool:
         if not any(bad in text for bad in _NON_REASONING_400_INDICATORS):
             return True
     return False
+
+
+_REASONING_HINT_KEYS = frozenset({
+    "thinking",
+    "enable_thinking",
+    "chat_template_kwargs",
+    "reasoning_effort",
+    "output_config",
+})
+_NON_HINT_400_TERMS = (
+    *_NON_REASONING_400_INDICATORS,
+    "response_format",
+    "response format",
+    "context length",
+    "messages[",
+    "tools",
+    "parallel_tool_calls",
+)
+
+
+def rejects_reasoning_hint_response(status_code: int, data: Any, sent_keys: set[str] | frozenset[str]) -> bool:
+    """Return True only when an HTTP 400/422 payload explicitly rejects a sent reasoning-hint key."""
+    import re
+
+    if status_code not in (400, 422) or not isinstance(data, dict):
+        return False
+    sent_hints = set(sent_keys) & _REASONING_HINT_KEYS
+    if not sent_hints:
+        return False
+    error = data.get("error")
+    param = error.get("param") if isinstance(error, dict) else None
+    if isinstance(error, dict):
+        raw_text = " ".join(str(error.get(k) or "") for k in ("message", "code", "type", "param"))
+    else:
+        raw_text = str(error or data.get("message") or data.get("detail") or "")
+    text = raw_text.lower()
+    if param in ("tools", "tool_choice", "parallel_tool_calls", "response_format"):
+        return False
+    if any(bad in text for bad in _NON_HINT_400_TERMS):
+        return False
+    if isinstance(param, str) and param in sent_hints:
+        return True
+    return any(re.search(rf"(?<![a-z0-9_]){re.escape(hint)}(?![a-z0-9_])", text) for hint in sent_hints)
 
 
 _DEFINITE_NON_STREAM_OPT_400 = (

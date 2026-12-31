@@ -142,6 +142,8 @@ class SharedView:
     mode: str
     key: str
     runs: dict[str, str | None] | None = None
+    capture: dict[str, Any] | None = None
+    selection: dict[str, Any] | None = None
 
 
 class ViewRefused(Exception):
@@ -742,8 +744,9 @@ async def resolve_page(session: AsyncSession, app: Any, *, page_id: str, princip
                  for a, p in sorted(ctx.pins.items())),
            role, principal.username, principal.role, await _mask_fingerprint(session),
            await _backfilled(session, app.id), ("share", share.key) if share is not None else None)
-    # 分享链接里流程组件都换成了说明，页面上没有随人、随时变的东西：照样进缓存
+    # 固定分享每次核对当时的有序点集与当前遮罩，建分享时也不能用缓存替代选点。
     cacheable = (not draft and instance is None and all(s.state in ("ok", "empty") for s in ctx.sources.values())
+                 and not (share is not None and share.mode == "fixed")
                  and (share is not None or not _dynamic(page)))
     if cacheable and key in _PAGE_CACHE:
         _PAGE_CACHE.move_to_end(key)
@@ -1234,6 +1237,9 @@ async def _series(session: AsyncSession, ctx: _Page, source: Source, cid: str, r
         # 钉住项还没有版本号（蓝图试运行派生的草稿按草稿预览）：没有一期一期的封存运行可画，照实说，不算解析出错
         return {"state": "empty", "mode": "single", "unit": "", "series": [], "breaks": [],
                 "message": UNPUBLISHED_SERIES}
+    share = ctx.share if ctx.share is not None and ctx.share.mode == "fixed" else None
+    if share is not None and share.capture is None:
+        return await _fixed_series(session, source, (share.selection or {}).get(cid), ref)
     origin = source.origin
     segments: list[tuple[int, str, list[Run]]] = []
     mode = "single"
@@ -1250,15 +1256,17 @@ async def _series(session: AsyncSession, ctx: _Page, source: Source, cid: str, r
     runs = await trend_runs(session, app_id, pin.pin.get("workflow_id"), pin.pin.get("version"),
                             pin.pin.get("graph_hash"), origin, n)
     segments.append((int(pin.pin.get("version")), str(pin.pin.get("graph_hash")), runs))
-    if ctx.share is not None and ctx.share.mode == "fixed" and source.run is not None:
+    if share is not None and source.run is not None:
         # 固定在建分享那一刻的分享链接：趋势也停在那一期，之后封存的不画进来
         cutoff = period_of(source.run)
         segments = [(v, h, [r for r in rows if cutoff is None or (period_of(r) or cutoff) <= cutoff])
                     for v, h, rows in segments]
     series: list[dict[str, Any]] = []
+    frozen: list[dict[str, Any]] = []
     unit = ""
     for version, _, rows in segments:
         points = []
+        selected = []
         for run in rows:
             sealed = source.sealed if run.id == source.run.id else await _sealed(run.id)
             point_source = Source(id=source.id, kind=source.kind, state="ok", run=run, pin=pin, sealed=sealed)
@@ -1266,12 +1274,23 @@ async def _series(session: AsyncSession, ctx: _Page, source: Source, cid: str, r
             if metric is not None:
                 unit = unit or str(metric.get("unit") or "")
             period = period_of(run)
+            if share is not None:
+                if not sealed.trusted:
+                    return _unavailable_series("原运行未通过封存核对，无法固定趋势。")
+                from app.apps.tree import spec_hash
+
+                selected.append({"run": run.id, "manifest": sealed.manifest_hash, "eid": eid,
+                                 "as_of": period.isoformat() if period else None,
+                                 "backfill": run.origin_kind == BACKFILL_ORIGIN,
+                                 "visible": metric is not None and held is None,
+                                 "metric": spec_hash(metric or {})})
             points.append({"run_id": run.id, "as_of": period.isoformat() if period else None,
                            "value": None if held or metric is None else metric.get("value"), "text": text,
                            **({"backfill": True} if run.origin_kind == BACKFILL_ORIGIN else {}),
                            "evidence": _evidence(point_source, "metric", node=node_id, metric=metric_id, eid=eid)
                            if metric is not None else None})
         series.append({"version": version, "label": f"v{version}", "points": points})
+        frozen.append({"version": version, "points": selected})
     breaks = []
     if mode == "incomparable" and len(series) == 2 and series[0]["points"]:
         breaks.append({"after_run": series[0]["points"][-1]["run_id"], "from": series[0]["version"],
@@ -1281,7 +1300,49 @@ async def _series(session: AsyncSession, ctx: _Page, source: Source, cid: str, r
         breaks.append({"from": None, "to": series[-1]["version"],
                        "text": f"升版到 v{series[-1]['version']} 时选择了按新口径重算：只画新版本的数"})
     # 一个点都没有是空态（界面写「还没有数据点」），不是解析出错，不进 problems
+    if share is not None and share.capture is not None:
+        share.capture[cid] = {"source": source.id, "ref": ref, "mode": mode, "unit": unit,
+                              "breaks": breaks, "series": frozen}
     return {"state": "ok", "mode": mode, "unit": unit, "series": series, "breaks": breaks}
+
+
+def _unavailable_series(message: str) -> dict[str, Any]:
+    return {"state": "empty", "mode": "single", "unit": "", "series": [], "breaks": [], "message": message}
+
+
+async def _fixed_series(session: AsyncSession, source: Source, snapshot: dict[str, Any] | None,
+                        ref: str) -> dict[str, Any]:
+    """只读建分享时选定的点。读不到原件时不补选，原遮罩与当前遮罩取交集。"""
+    from app.api.evidence import MASKED, _sealed
+    from app.apps.tree import spec_hash
+
+    if not snapshot or snapshot["source"] != source.id or snapshot["ref"] != ref:
+        return _unavailable_series("这份分享没有保存原趋势点集，无法还原当时的趋势。")
+    node_id, _, metric_id = ref.partition(".")
+    series = []
+    for part in snapshot["series"]:
+        points = []
+        for point in part["points"]:
+            run = await session.get(Run, point["run"])
+            if run is None or run.status != "succeeded" or run.run_class != "formal":
+                return _unavailable_series("原趋势点已不可用，未用其他运行替换。")
+            sealed = source.sealed if source.run and source.run.id == run.id else await _sealed(run.id)
+            if not sealed.trusted or sealed.manifest_hash != point["manifest"]:
+                return _unavailable_series("原趋势点的封存核对未通过。")
+            item = Source(id=source.id, kind=source.kind, state="ok", run=run, pin=source.pin, sealed=sealed)
+            metric, text, eid, held = await _metric_value(item, node_id, metric_id, None)
+            if eid != point["eid"] or spec_hash(metric or {}) != point["metric"]:
+                return _unavailable_series("指标与原趋势点不一致，无法还原。")
+            visible = point["visible"] and metric is not None and held is None
+            points.append({"run_id": run.id, "as_of": point["as_of"],
+                           "value": metric["value"] if visible and "value" in metric else None,
+                           "text": text if visible or metric is None else MASKED,
+                           **({"backfill": True} if point["backfill"] else {}),
+                           "evidence": _evidence(item, "metric", node=node_id, metric=metric_id, eid=eid)
+                           if visible else None})
+        series.append({"version": part["version"], "label": f"v{part['version']}", "points": points})
+    return {"state": "ok", "mode": snapshot["mode"], "unit": snapshot["unit"],
+            "series": series, "breaks": snapshot["breaks"]}
 
 
 async def _exploratory_series(session: AsyncSession, ctx: _Page, source: Source, node_id: str, metric_id: str,

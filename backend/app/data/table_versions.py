@@ -2223,6 +2223,47 @@ def _snapshots_in(versions: Any) -> set[str]:
     return found
 
 
+def tally_v2_snapshots(definition: dict[str, Any]) -> set[str]:
+    """Protect a live graph's facts, dimension lookups and rosters before its first run."""
+    if definition.get("format") != "tallygraph/2":
+        return set()
+    binding = definition["binding"]
+    assurance = definition.get("assurance", {})
+    links = [*binding.get("facts", {}).values(), *assurance.get("rosters", [])]
+    # A role can pin a different source from its fact. Snapshot IDs already
+    # include the source, so several roles can safely retain the same version.
+    links.extend(edge for edge in binding.get("relations", {}).values() if edge.get("to_source_id"))
+    if assurance.get("roster"):
+        links.append(assurance["roster"])
+    pins = {link["snapshot_id"] for link in links if link.get("snapshot_id")}
+    control = definition.get("provenance", {}).get("evidence", {}).get("control", {})
+    for item in [control, *control.get("by_fact", {}).values()]:
+        pins.update(item[key] for key in ("snapshot_id", "batch_snapshot") if item.get(key))
+    return pins
+
+
+async def _tally_live_manifests(session):
+    """Retain historical versions reachable from a head, including shared diamond dependencies."""
+    from app.db.models_tally import TallyHead, TallyRelease
+
+    pending = set(await session.scalars(select(TallyHead.release_id)))
+    seen = set()
+    while pending:
+        batch = sorted(pending)[:400]
+        pending.difference_update(batch)
+        seen.update(batch)
+        for manifest in await session.scalars(select(TallyRelease.manifest).where(TallyRelease.id.in_(batch))):
+            definition = manifest["definition"]
+            if definition.get("format") != "tallygraph/2":
+                yield manifest
+                continue
+            for node in definition.get("formulas", {}).values():
+                if ref := node.get("metric_ref"):
+                    if ref["release_id"] not in seen:
+                        pending.add(ref["release_id"])
+            yield manifest
+
+
 def _delete_store_file(path: str) -> None:
     """删一个版本库文件。只删上传目录里的：记录被改坏了也不能删到别处去。"""
     if not path or not _under(path, settings.uploads_dir):
@@ -2263,6 +2304,24 @@ async def gc(session: AsyncSession) -> None:
         referenced: set[str] = set()
         for (versions,) in (await session.execute(select(Run.data_versions))).all():
             referenced |= _snapshots_in(versions)
+        # TSE actions pin their exact input vector before dispatch, including
+        # independent evidence reads which have no synthetic workflow Run.
+        from app.db.models_tally import TallyPin
+
+        referenced.update((await session.scalars(
+            select(TallyPin.snapshot_id).where(TallyPin.expires_at > utcnow())
+        )).all())
+        # A live binding can name an older snapshot before the first read.
+        async for manifest in _tally_live_manifests(session):
+            definition = manifest["definition"]
+            referenced.update(tally_v2_snapshots(definition))
+            program = definition.get("program", {})
+            referenced.update(t["snapshot_id"] for t in program.get("sources", {}).values() if t.get("snapshot_id"))
+            binding = manifest["definition"]["binding"]
+            for path in binding.get("implementations", []):
+                referenced.update(f["snapshot_id"] for f in path.get("facts", {}).values() if f.get("snapshot_id"))
+            for links in binding.get("evidence", {}).values():
+                referenced.update(f["snapshot_id"] for f in links if f.get("snapshot_id"))
         referenced |= {
             sid for (sid,) in (await session.execute(
                 select(DataSource.current_snapshot_id).where(DataSource.current_snapshot_id.is_not(None))

@@ -1,0 +1,912 @@
+{
+  "notice": "本地合成开发材料与实际调用摘录，非验收盲题。业务审批和必要关系由开发者在免登录隔离库中代行。仅列最终选用的请求及其内部修正。",
+  "baseline": "69224747",
+  "reviewed": "826e9494",
+  "provider": "local LM Studio qwen/qwen4-35b-a3b",
+  "material": {
+    "materials": "建立接转量，单位件。turnlog 每个 mark 每个业务日 when_day 有且仅有一条记录。dispatchlist 是独立派单清单，rid 对应 mark，deadline 对应 when_day，每项都须回报。统计总体仅包括 scope 编码为 I 的记录。总体内只有 status 为 V 才计入，接转量为计入记录的 weight 之和。可按仓位 bay、阶段 phase 两个角色分析。",
+    "facts": "mark,when_day,bay,phase,status,weight,scope\na,2026-06-01,A,X,V,3,I\nb,2026-06-01,A,Y,V,5,I\nc,2026-06-01,B,X,V,4,I\nd,2026-06-01,Z,X,N,80,I\ne,2026-06-01,B,Y,V,40,O\nf,2026-06-01,B,X,V,0,I\na,2026-06-02,A,X,V,2,I\nb,2026-06-02,A,Y,V,9,I\nc,2026-06-02,B,X,V,5,I\nd,2026-06-02,Z,X,N,600,I\ne,2026-06-02,B,Y,V,90,O\nf,2026-06-02,B,X,V,0,I\n",
+    "control": "rid,deadline\na,2026-06-01\nb,2026-06-01\nc,2026-06-01\nd,2026-06-01\ne,2026-06-01\nf,2026-06-01\na,2026-06-02\nb,2026-06-02\nc,2026-06-02\nd,2026-06-02\ne,2026-06-02\nf,2026-06-02\n"
+  },
+  "learning": {
+    "id": "c52113f6711f482d8112191d724e4de0",
+    "audit": {
+      "model": "tg-stage1-qwen4",
+      "steps": [
+        {
+          "action": "submit",
+          "input_tokens": 1172,
+          "output_tokens": 1042
+        }
+      ]
+    },
+    "proposal": {
+      "name": "接转量",
+      "unit": "件",
+      "fact": {
+        "table": "T1",
+        "keys": [
+          "mark"
+        ],
+        "day": "when_day"
+      },
+      "roster": {
+        "table": "T2",
+        "keys": [
+          "rid"
+        ],
+        "day": "deadline"
+      },
+      "axes": {
+        "bay": "仓位",
+        "phase": "阶段"
+      },
+      "types": {
+        "weight": "number"
+      },
+      "variants": [
+        {
+          "meaning": "接转量：统计总体（scope 编码为 I）内 status 为 V 的记录的 weight 之和，单位件",
+          "quote": "总体内只有 status 为 V 才计入，接转量为计入记录的 weight 之和",
+          "population": [
+            [
+              {
+                "field": "scope",
+                "op": "eq",
+                "values": [
+                  "I"
+                ]
+              }
+            ]
+          ],
+          "left": {
+            "op": "sum",
+            "field": "weight",
+            "where": [
+              [
+                {
+                  "field": "status",
+                  "op": "eq",
+                  "values": [
+                    "V"
+                  ]
+                }
+              ]
+            ]
+          },
+          "right": null
+        }
+      ],
+      "question": "",
+      "unresolved": []
+    },
+    "trial": {
+      "value": "28",
+      "inputs": {
+        "left": {
+          "operation": "sum",
+          "support": 8,
+          "skipped": 0,
+          "precision": "exact",
+          "value": "28",
+          "members": "03d31fd96c7d7a669993f3750dd0573bcf6f3e571f516e214300da4f8a23bbb0",
+          "empty": false,
+          "observed_zeros": 2
+        }
+      },
+      "proof": {
+        "expected": 12,
+        "observed": 12,
+        "differences": {
+          "uncovered_days": 0,
+          "missing": 0,
+          "extra": 0,
+          "duplicates": 0,
+          "duplicate_obligations": 0
+        },
+        "keys": "6337077cdac2fd02e714c38aed906cf2dda013b24bbef28f271172319444d52f",
+        "complete": true,
+        "population": 10,
+        "in_scope": 10,
+        "participants": 8,
+        "ineligible": 2,
+        "qualified": {
+          "left": 8
+        },
+        "zeros": {
+          "left": 2
+        },
+        "membership": "6e1f56df94669530fda89515873c5674aff3f3ec286592a40e4acccea3e0a8ad",
+        "contexts": {
+          "left": "d416cc109b6df96ab0955a4a0ea9a4742825542815e334356f060a0d0598fd2d"
+        }
+      },
+      "types": {
+        "bay": {
+          "kind": "text",
+          "physical": "TEXT"
+        },
+        "mark": {
+          "kind": "identity",
+          "physical": "TEXT"
+        },
+        "phase": {
+          "kind": "text",
+          "physical": "TEXT"
+        },
+        "scope": {
+          "kind": "text",
+          "physical": "TEXT"
+        },
+        "status": {
+          "kind": "text",
+          "physical": "TEXT"
+        },
+        "weight": {
+          "kind": "number",
+          "physical": "INTEGER"
+        },
+        "when_day": {
+          "kind": "date",
+          "physical": "TEXT"
+        }
+      },
+      "display": "28件"
+    },
+    "release": "f653e4ad80ce41d8adcf1ffd58e1ba26"
+  },
+  "questions": [
+    {
+      "id": "9faf441d4aa74fd89d7c639faf94a3ce",
+      "fingerprint": "7f5e2bc41748f11a666cadbeca816d78e863215293f189a351f4d91ff1ee7ff3",
+      "text": "仓位是A或者阶段是X的接转量，2026年6月2日相比2026年6月1日变化来自哪里？",
+      "logic": {
+        "any": [
+          0,
+          1
+        ]
+      },
+      "leaves": [
+        {
+          "dimension": "d_99b966bcbd0a2106",
+          "op": "in",
+          "members": [
+            "A"
+          ],
+          "wording": "仓位是A"
+        },
+        {
+          "dimension": "d_a28370790538acea",
+          "op": "in",
+          "members": [
+            "X"
+          ],
+          "wording": "阶段是X"
+        }
+      ],
+      "clauses": [
+        {
+          "quote": "仓位是A",
+          "use": "filter",
+          "role": "仓位",
+          "op": "in",
+          "members": [
+            "A"
+          ]
+        },
+        {
+          "quote": "或者",
+          "use": "or"
+        },
+        {
+          "quote": "阶段是X",
+          "use": "filter",
+          "role": "阶段",
+          "op": "in",
+          "members": [
+            "X"
+          ]
+        },
+        {
+          "quote": "的接转量，",
+          "use": "metric"
+        },
+        {
+          "quote": "2026年6月2日",
+          "use": "period",
+          "period": {
+            "start": "2026-06-02",
+            "end": "2026-06-03"
+          }
+        },
+        {
+          "quote": "相比",
+          "use": "connective"
+        },
+        {
+          "quote": "2026年6月1日",
+          "use": "reference",
+          "period": {
+            "start": "2026-06-01",
+            "end": "2026-06-02"
+          }
+        },
+        {
+          "quote": "变化来自哪里？",
+          "use": "goal",
+          "goal": "explain"
+        }
+      ],
+      "readback": [
+        "接转量",
+        "接转量：统计总体（scope 编码为 I）内 status 为 V 的记录的 weight 之和，单位件",
+        "本期 2026-06-02 至 2026-06-03（不含）",
+        "对照 2026-06-01 至 2026-06-02（不含）",
+        "各期、各输入共同限定　（仓位 属于 「A」 或 阶段 属于 「X」）",
+        "分析变化贡献，在可证明的分区中自动选轴"
+      ],
+      "audit": [
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "action": "repair",
+              "input_tokens": 789,
+              "output_tokens": 1600
+            },
+            {
+              "action": "submit",
+              "input_tokens": 863,
+              "output_tokens": 1241
+            }
+          ]
+        },
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "action": "repair",
+              "input_tokens": 775,
+              "output_tokens": 1700
+            },
+            {
+              "action": "submit",
+              "input_tokens": 849,
+              "output_tokens": 600
+            }
+          ]
+        }
+      ],
+      "endpoints": {
+        "target": {
+          "id": "9970b337cc3f4dd3bcc8dad60dd274de",
+          "day": "2026-06-02",
+          "amount": 16,
+          "independent_keys": [
+            "a",
+            "b",
+            "c",
+            "f"
+          ]
+        },
+        "reference": {
+          "id": "f4f5dbd1211e44a3af0cb4e9938ce263",
+          "day": "2026-06-01",
+          "amount": 12,
+          "independent_keys": [
+            "a",
+            "b",
+            "c",
+            "f"
+          ]
+        }
+      },
+      "delta": "4",
+      "status": "complete",
+      "verified": true,
+      "alteredLogic": "unbound_question"
+    },
+    {
+      "id": "3d0692b63a9140f98cbfdd7dc0e9b7d6",
+      "fingerprint": "a8b2d5eebe68ae08262d59a87de722689be149e157d62e84e7c553c312124ece",
+      "text": "仓位是A并且阶段是X的接转量，2026年6月2日相比2026年6月1日变化来自哪里？",
+      "logic": {
+        "all": [
+          0,
+          1
+        ]
+      },
+      "leaves": [
+        {
+          "dimension": "d_99b966bcbd0a2106",
+          "op": "in",
+          "members": [
+            "A"
+          ],
+          "wording": "仓位是A"
+        },
+        {
+          "dimension": "d_a28370790538acea",
+          "op": "in",
+          "members": [
+            "X"
+          ],
+          "wording": "阶段是X"
+        }
+      ],
+      "clauses": [
+        {
+          "quote": "仓位是A",
+          "use": "filter",
+          "role": "仓位",
+          "op": "in",
+          "members": [
+            "A"
+          ]
+        },
+        {
+          "quote": "并且",
+          "use": "and"
+        },
+        {
+          "quote": "阶段是X",
+          "use": "filter",
+          "role": "阶段",
+          "op": "in",
+          "members": [
+            "X"
+          ]
+        },
+        {
+          "quote": "的接转量，",
+          "use": "metric"
+        },
+        {
+          "quote": "2026年6月2日",
+          "use": "period",
+          "period": {
+            "start": "2026-06-02",
+            "end": "2026-06-03"
+          }
+        },
+        {
+          "quote": "相比2026年6月1日",
+          "use": "reference",
+          "period": {
+            "start": "2026-06-01",
+            "end": "2026-06-02"
+          }
+        },
+        {
+          "quote": "变化来自哪里？",
+          "use": "goal",
+          "goal": "explain"
+        }
+      ],
+      "readback": [
+        "接转量",
+        "接转量：统计总体（scope 编码为 I）内 status 为 V 的记录的 weight 之和，单位件",
+        "本期 2026-06-02 至 2026-06-03（不含）",
+        "对照 2026-06-01 至 2026-06-02（不含）",
+        "各期、各输入共同限定　（仓位 属于 「A」 且 阶段 属于 「X」）",
+        "分析变化贡献，在可证明的分区中自动选轴"
+      ],
+      "audit": [
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "action": "submit",
+              "input_tokens": 789,
+              "output_tokens": 1199
+            }
+          ]
+        },
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "action": "repair",
+              "input_tokens": 744,
+              "output_tokens": 1700
+            },
+            {
+              "action": "submit",
+              "input_tokens": 818,
+              "output_tokens": 813
+            }
+          ]
+        }
+      ],
+      "endpoints": {
+        "target": {
+          "id": "dc67a95836cf4ea99295bfbd94fb865d",
+          "day": "2026-06-02",
+          "amount": 2,
+          "independent_keys": [
+            "a"
+          ]
+        },
+        "reference": {
+          "id": "e2e67659289b44c7b17516be2257806e",
+          "day": "2026-06-01",
+          "amount": 3,
+          "independent_keys": [
+            "a"
+          ]
+        }
+      },
+      "delta": "-1",
+      "status": "partial",
+      "verified": true,
+      "alteredLogic": "unbound_question"
+    },
+    {
+      "id": "85bd4abe8dff4b51aea068585639d041",
+      "fingerprint": "ac9585520707f16030fae9c8f5f87acce5d23b92fc5caa1f9b1a7069c209a7a1",
+      "text": "2026年6月2日的接转量是多少？只看仓位为A且阶段不是X的记录。",
+      "logic": {
+        "all": [
+          0,
+          1
+        ]
+      },
+      "leaves": [
+        {
+          "dimension": "d_99b966bcbd0a2106",
+          "op": "in",
+          "members": [
+            "A"
+          ],
+          "wording": "只看仓位为A"
+        },
+        {
+          "dimension": "d_a28370790538acea",
+          "op": "exclude",
+          "members": [
+            "X"
+          ],
+          "wording": "阶段不是X的记录。"
+        }
+      ],
+      "clauses": [
+        {
+          "quote": "2026年6月2日的",
+          "use": "period",
+          "period": {
+            "start": "2026-06-02",
+            "end": "2026-06-03"
+          }
+        },
+        {
+          "quote": "接转量是多少？",
+          "use": "metric"
+        },
+        {
+          "quote": "只看仓位为A",
+          "use": "filter",
+          "role": "仓位",
+          "op": "in",
+          "members": [
+            "A"
+          ]
+        },
+        {
+          "quote": "且",
+          "use": "and"
+        },
+        {
+          "quote": "阶段不是X的记录。",
+          "use": "filter",
+          "role": "阶段",
+          "op": "exclude",
+          "members": [
+            "X"
+          ]
+        }
+      ],
+      "readback": [
+        "接转量",
+        "接转量：统计总体（scope 编码为 I）内 status 为 V 的记录的 weight 之和，单位件",
+        "本期 2026-06-02 至 2026-06-03（不含）",
+        "各期、各输入共同限定　（仓位 属于 「A」 且 阶段 排除 「X」）"
+      ],
+      "audit": [
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "action": "repair",
+              "input_tokens": 778,
+              "output_tokens": 629
+            },
+            {
+              "action": "submit",
+              "input_tokens": 984,
+              "output_tokens": 1306
+            }
+          ]
+        },
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "action": "submit",
+              "input_tokens": 594,
+              "output_tokens": 434
+            }
+          ]
+        }
+      ],
+      "endpoints": {
+        "target": {
+          "id": "8279c83e5dca4a7db841f9c1968f2468",
+          "day": "2026-06-02",
+          "amount": 9,
+          "independent_keys": [
+            "b"
+          ]
+        }
+      },
+      "delta": null,
+      "status": "complete",
+      "verified": true,
+      "alteredLogic": "unbound_question"
+    }
+  ],
+  "investigation": {
+    "id": "9402632dd6054817b0c4a34aeb37b412",
+    "focus": {
+      "axis": "阶段",
+      "keys": [
+        "mark"
+      ],
+      "subject": [
+        "b"
+      ],
+      "member": "Y",
+      "window": {
+        "start": "2026-06-02",
+        "end": "2026-06-03",
+        "from": "2026-06-02T00:00:00+08:00",
+        "until": "2026-06-03T00:00:00+08:00",
+        "zone": "Asia/Shanghai",
+        "seconds": 86400,
+        "closed": null,
+        "days": 1
+      },
+      "unit": "件",
+      "level": "object",
+      "net": "4",
+      "components": {
+        "stable": "4",
+        "normalization": "0"
+      },
+      "counts": {
+        "stable": 1
+      },
+      "local": "4",
+      "bridge": "4",
+      "included": {
+        "target": {
+          "left": "9"
+        },
+        "reference": {
+          "left": "5"
+        }
+      },
+      "limit": "该对象各日可对齐，资格和归属稳定，且实际输入变化与分区贡献同向。仅核查其本期变化线索，不能据此认定原因。"
+    },
+    "materials": "独立交接单 shift_receipts 用相同 mark 和 when_day 对应接转对象、业务日期，stamp 每行记录一项签注。若发生补发，则必须出现签注 N，且必须另有签注 R；若发生追回，则必须出现签注 Q。签注可能来自其他操作，不能仅凭签注出现就认定原因。",
+    "snapshot": "a7daaf1b983ac4804957a858a80628ae0a49cbbc2d58a5cb9fc5d43f4b842e10",
+    "exhaustive": true,
+    "basis": "在本期该对象的独立交接单中，补发必须同时见到 N 和 R，追回必须见到 Q。签注不构成充分条件。未规定其他操作签注的取值。",
+    "approval": "5533b841b8064106a8a223a156f505f0",
+    "audit": {
+      "model": "tg-stage1-qwen4",
+      "steps": [
+        {
+          "action": "repair",
+          "input_tokens": 803,
+          "output_tokens": 3200
+        },
+        {
+          "action": "repair",
+          "input_tokens": 877,
+          "output_tokens": 3200
+        },
+        {
+          "action": "submit",
+          "input_tokens": 1428,
+          "output_tokens": 907
+        }
+      ]
+    },
+    "hypotheses": [
+      "补发签注（N 与 R 并存）推高本期接转量",
+      "追回签注（Q）冲减本期接转量",
+      "其他操作产生的签注导致变化",
+      "归属稳定而分区贡献变化，实际输入变化"
+    ],
+    "checks": [
+      {
+        "probe": {
+          "question": "本期窗口内 mark=b 是否存在 stamp 为 N 的签注行？",
+          "quote": "若发生补发，则必须出现签注 N，且必须另有签注 R",
+          "relation": {
+            "table": "T1",
+            "keys": [
+              "mark"
+            ],
+            "day": "when_day"
+          },
+          "condition": {
+            "field": "stamp",
+            "op": "eq",
+            "values": [
+              "N"
+            ]
+          },
+          "expect": [
+            "yes",
+            "unknown",
+            "unknown",
+            "unknown"
+          ]
+        },
+        "links": [
+          "necessary",
+          "lead",
+          "lead",
+          "lead"
+        ],
+        "finding": "yes",
+        "matched": 1,
+        "checked": 2,
+        "after": [
+          "unresolved",
+          "unresolved",
+          "unresolved",
+          "unresolved"
+        ]
+      },
+      {
+        "probe": {
+          "question": "本期窗口内 mark=b 是否存在 stamp 为 Q 的签注行？",
+          "quote": "若发生追回，则必须出现签注 Q",
+          "relation": {
+            "table": "T1",
+            "keys": [
+              "mark"
+            ],
+            "day": "when_day"
+          },
+          "condition": {
+            "field": "stamp",
+            "op": "eq",
+            "values": [
+              "Q"
+            ]
+          },
+          "expect": [
+            "unknown",
+            "yes",
+            "unknown",
+            "unknown"
+          ]
+        },
+        "links": [
+          "lead",
+          "necessary",
+          "lead",
+          "lead"
+        ],
+        "finding": "no",
+        "matched": 0,
+        "checked": 2,
+        "after": [
+          "unresolved",
+          "contradicted",
+          "unresolved",
+          "unresolved"
+        ]
+      },
+      {
+        "probe": {
+          "question": "本期窗口内 mark=b 是否存在 stamp 为 R 的签注行？",
+          "quote": "若发生补发，则必须出现签注 N，且必须另有签注 R",
+          "relation": {
+            "table": "T1",
+            "keys": [
+              "mark"
+            ],
+            "day": "when_day"
+          },
+          "condition": {
+            "field": "stamp",
+            "op": "eq",
+            "values": [
+              "R"
+            ]
+          },
+          "expect": [
+            "yes",
+            "unknown",
+            "unknown",
+            "unknown"
+          ]
+        },
+        "links": [
+          "necessary",
+          "lead",
+          "lead",
+          "lead"
+        ],
+        "finding": "yes",
+        "matched": 1,
+        "checked": 2,
+        "after": [
+          "unresolved",
+          "contradicted",
+          "unresolved",
+          "unresolved"
+        ]
+      },
+      {
+        "probe": {
+          "question": "本期窗口内 mark=b 是否存在 stamp 不属于 N/R/Q 的签注行？",
+          "quote": "签注可能来自其他操作，不能仅凭签注出现就认定原因",
+          "relation": {
+            "table": "T1",
+            "keys": [
+              "mark"
+            ],
+            "day": "when_day"
+          },
+          "condition": {
+            "field": "stamp",
+            "op": "not_in",
+            "values": [
+              "N",
+              "R",
+              "Q"
+            ]
+          },
+          "expect": [
+            "unknown",
+            "unknown",
+            "yes",
+            "unknown"
+          ]
+        },
+        "links": [
+          "lead",
+          "lead",
+          "lead",
+          "lead"
+        ],
+        "finding": "no",
+        "matched": 0,
+        "checked": 2,
+        "after": [
+          "unresolved",
+          "contradicted",
+          "unresolved",
+          "unresolved"
+        ]
+      }
+    ],
+    "verdict": [
+      {
+        "text": "补发签注（N 与 R 并存）推高本期接转量",
+        "status": "unresolved",
+        "checked_necessary": 2,
+        "pending": 0
+      },
+      {
+        "text": "追回签注（Q）冲减本期接转量",
+        "status": "contradicted",
+        "checked_necessary": 1,
+        "pending": 0
+      },
+      {
+        "text": "其他操作产生的签注导致变化",
+        "status": "unresolved",
+        "checked_necessary": 0,
+        "pending": 0
+      },
+      {
+        "text": "归属稳定而分区贡献变化，实际输入变化",
+        "status": "unresolved",
+        "checked_necessary": 0,
+        "pending": 0
+      }
+    ],
+    "next": "本期窗口内 mark=b 中 stamp=N 的签注行，其关联的原签注编号/单据号是否能在同窗口的 stamp=R 行中逐条找到对应记录（N 与 R 是否成对出现，而非各自独立发生）？",
+    "verification": {
+      "verified": true,
+      "count": 4,
+      "id": "9402632dd6054817b0c4a34aeb37b412"
+    }
+  },
+  "historical": {
+    "read": true,
+    "unchanged": true,
+    "replay": false
+  },
+  "droppedConnector": "两个筛选条件之间缺少逻辑运算。请把连接原话独立分段，use 为 and 或 or，不能标作 connective。",
+  "kernelOnly": {
+    "normal": {
+      "level": "object",
+      "subject": [
+        "b"
+      ],
+      "components": {
+        "stable": "3",
+        "normalization": "0"
+      },
+      "included": {
+        "target": {
+          "left": "9"
+        },
+        "reference": {
+          "left": "5"
+        }
+      }
+    },
+    "eligibility": {
+      "level": "partition",
+      "subject": null,
+      "components": {
+        "stable": "0",
+        "normalization": "0",
+        "eligibility": "-5"
+      }
+    },
+    "population": {
+      "level": "partition",
+      "subject": null,
+      "components": {
+        "stable": "0",
+        "normalization": "0",
+        "population": "-5"
+      }
+    },
+    "roster": {
+      "level": "partition",
+      "subject": null,
+      "components": {
+        "stable": "0",
+        "normalization": "0",
+        "roster": "-5"
+      }
+    },
+    "membership": {
+      "level": "partition",
+      "subject": null,
+      "components": {
+        "stable": "0",
+        "normalization": "0",
+        "membership": "-5"
+      }
+    },
+    "denominator": {
+      "level": "object",
+      "subject": [
+        "b"
+      ],
+      "components": {
+        "stable": "-301056/24025",
+        "normalization": "54624/24025"
+      },
+      "included": {
+        "target": {
+          "right": "11"
+        },
+        "reference": {
+          "right": "5"
+        }
+      }
+    }
+  }
+}

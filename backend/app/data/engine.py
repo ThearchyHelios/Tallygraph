@@ -16,14 +16,16 @@ import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy import event, text
 
-from app.core.crypto import decrypt
 from app.data import guard
 from app.data.guard import QueryLimits, SqlRejected, check, is_write
+
+if TYPE_CHECKING:
+    from app.tally.tse.database import BoundRead
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +182,12 @@ def build_url(source: Any, *, reveal: bool = False) -> str:
             raise ValueError("Parquet 数据源需要填写文件路径")
         return f"parquet:///{source.database}"
 
-    password = decrypt(source.password) or "" if reveal else "***"
+    password = "***"
+    if reveal:
+        # A masked URL or a local table needs no credential store.
+        from app.core.crypto import decrypt
+
+        password = decrypt(source.password) or ""
     from urllib.parse import quote, quote_plus, urlencode
 
     user = quote_plus(source.username or "")
@@ -1723,8 +1730,54 @@ class RowCollector:
         return True
 
 
+@asynccontextmanager
+async def stream_tally_query(batch, statement):
+    """Internal dispatch for recompiled TSE plans. No free-form SQL or implicit row cap.
+
+    The planner validates identifiers, projection privileges and policy before this
+    boundary. Keep driver decimals intact and use the exact checked transaction.
+    """
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    from app.data.tally_readonly import ReadBatch
+    from app.tally.contracts import digest, number
+    from app.tally.v2_contracts.tse_plan import CompiledStatement
+
+    if type(batch) is not ReadBatch or type(statement) is not CompiledStatement:
+        raise SqlRejected("无法核验参数化读取。")
+    conn = batch.checked_connection(statement.source_id, statement.dialect)
+    sql = check(statement.sql, readonly=True, dialect=statement.dialect)
+    if (guard.first_verb(sql, dialect=statement.dialect) != "select"
+            or digest([statement.source_id, statement.dialect, statement.node_ids, sql,
+                       [p.wire() for p in statement.params]]) != statement.statement_digest):
+        raise SqlRejected("只接受已核对的只读查询。")
+    values = {}
+    for param in statement.params:
+        value = param.value
+        if statement.dialect == "sqlite" and param.kind == "decimal":
+            exact_value = number(value)
+            if exact_value.denominator == 1 and -(2**63) <= exact_value < 2**63:
+                value = exact_value.numerator
+        elif statement.dialect != "sqlite":
+            if param.kind == "date":
+                value = date.fromisoformat(value)
+            elif param.kind == "timestamp":
+                value = datetime.fromisoformat(value)
+            elif param.kind == "decimal":
+                value = Decimal(value)
+            elif param.kind == "boolean" and statement.dialect == "oracle":
+                value = int(value)
+        values[param.name] = value
+    clause = text(sql)
+    if len(values) != len(statement.params) or values.keys() != clause.compile().params.keys():
+        raise SqlRejected("绑定参数与语句不一致。")
+    async with conn.stream(clause.bindparams(**values)) as cursor:
+        yield cursor
+
+
 async def run_query(
-    source: Any, sql: str, *, limits: QueryLimits | None = None, principal: Any | None = None
+    source: Any, sql: str | BoundRead, *, limits: QueryLimits | None = None, principal: Any | None = None
 ) -> QueryResult:
     """执行一条查询。守卫先过，再谈执行。
 
@@ -1733,6 +1786,15 @@ async def run_query(
 
     时限没指定时按数据源自己的配置（query_timeout），由数据库执行（_server_deadline）。
     """
+    # Bound projections share this dispatch and result boundary with existing
+    # readers. They must stay on their verified transaction, including on failure.
+    if not isinstance(sql, str):
+        from app.tally.tse.database import BoundRead
+
+        if type(sql) is not BoundRead or not isinstance(limits, QueryLimits) or source.readonly is not True:
+            raise SqlRejected("无法核验只读投影。")
+        return await sql.collect(source, principal, limits)
+
     limits = limits or QueryLimits(timeout_seconds=query_timeout(source))
     kind = (source.kind or "").lower()
     if (getattr(source, "origin", None) or "manual") == "records" and not getattr(source, "prelude", None):

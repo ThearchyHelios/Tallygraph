@@ -87,6 +87,9 @@ function summarize(type: NodeType, config: Record<string, any>): string {
       }
       return `${config.caliber || '口径'} ${config.caliber_version || 'v1'} · ${(config.metrics ?? []).length} 个指标`
     }
+    case 'tally':
+      return config.task?.action === 'report' ? '固定报告' :
+        config.task?.request?.release_id ? '语义发布 · ' + String(config.task.request.release_id).slice(0, 10) : '选择已批准的语义发布'
     case 'analysis':
       // 做哪几种分析：「波动基线、变化拆解（可加）」，叫法照契约（lib/termsAnalysis）
       return analysisCardSummary(config)

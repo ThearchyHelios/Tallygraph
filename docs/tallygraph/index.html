@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TallyGraph 1.0 统一开发基线</title><style>*{box-sizing:border-box}
+:root{--ink:#192f39;--green:#07675f;--dim:#536970;--line:#dce6e4;--wash:#f1f6f4;--paper:#fff;--soft:#edf2ef;--serif:"Songti SC","Noto Serif CJK SC","STSong",Georgia,serif;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+html{scroll-padding-top:28px}
+body{background:var(--paper);margin:0;color:var(--ink);font:16px/1.85 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;-webkit-font-smoothing:antialiased}
+::selection{background:#c6e9de;color:#123e39}
+.wrap{display:grid;grid-template-columns:256px minmax(0,1fr);column-gap:clamp(38px,5.8vw,100px);max-width:1450px;margin:auto;padding:0 clamp(30px,5vw,88px)}
+aside{position:sticky;top:0;height:100vh;overflow:auto;padding:38px 18px 22px 0;border-right:1px solid var(--line);font-size:14px;scrollbar-width:thin}
+a{color:var(--green);text-decoration:none}
+.brand{display:flex;align-items:center;gap:10px;letter-spacing:-.5px;font-weight:700;font-size:21px;color:var(--ink);line-height:1.2}
+.brand svg{width:29px;height:29px}
+.meta{font-size:12px;color:var(--dim);margin:10px 0 25px}
+nav .group{font-size:11px;letter-spacing:1.4px;color:var(--green);font-weight:650;margin:17px 0 5px;padding-left:1px}
+nav a{display:grid;grid-template-columns:23px 1fr;gap:4px;padding:6px 2px;align-items:baseline;line-height:1.45;color:var(--dim)}
+nav a small{font-size:11px;color:var(--green);font-family:var(--mono)}
+nav a:hover,nav a:focus-visible{color:var(--green);background:var(--wash)}
+main{min-width:0;padding:58px 0 80px;max-width:1000px}
+.level1>p{color:var(--dim);font-size:14px}
+.level1>p:first-of-type{line-height:2.1}
+.kicker{font:600 12px/1.5 var(--mono);color:var(--green);letter-spacing:2.5px}
+h1,h2,h3{line-height:1.35;text-wrap:balance}
+h1{font:700 clamp(31px,3.48vw,54px)/1.3 var(--serif);margin:14px 0 15px;letter-spacing:-.5px}
+h2{font:700 clamp(24px,2.35vw,34px)/1.42 var(--serif);margin:0 0 27px;display:flex;align-items:baseline;gap:17px}
+h2 b{font:500 20px/1 var(--mono);color:var(--green)}
+h2 a{margin-left:auto;color:var(--dim);font:400 17px/1.5 sans-serif;padding-left:10px}
+h3{font-size:20px;margin:30px 0 12px;letter-spacing:.3px}
+.level2{margin-top:68px;border-top:2px solid var(--ink);padding-top:26px}
+.level2:target{border-top-color:var(--green)}
+blockquote{margin:25px 0 19px;padding:5px 0 5px 20px;color:var(--green);font-size:18px;font-weight:550;line-height:1.8;border-left:3px solid var(--green)}
+blockquote p{margin:0}
+p{margin:12px 0 16px;overflow-wrap:anywhere}
+strong{color:var(--ink);font-weight:650}
+ul,ol{padding-left:1.45em;margin:12px 0 20px}
+li{padding-left:.35em;margin:9px 0}
+li::marker{color:var(--green);font-weight:650}
+li p{margin:0}
+code{font:normal .88em/1.5 var(--mono);color:#215557;background:#eff5f3;overflow-wrap:anywhere;padding:2px 4px;border-radius:3px;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.sheet{margin:18px 0 25px;border-top:1px solid #b8cecb;overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:14.5px;line-height:1.72}
+th,td{vertical-align:top;text-align:left;border-bottom:1px solid var(--line);overflow-wrap:anywhere;padding:12px 14px}
+th{font-size:13px;letter-spacing:.35px;color:#254c4d;font-weight:650;background:#e8f1ee;white-space:normal}
+th:first-child,td:first-child{width:22%}
+td:first-child{color:#1c4848;font-weight:550}
+tr:nth-child(even){background:#f8faf9}
+tr:hover td{background:#edf6f3}
+td code{background:transparent;color:#32585e;padding:0;font-size:.9em}
+
+
+
+
+
+figure{margin:24px 0 22px;padding:22px 26px 18px;background:#f3f7f5;border-block:1px solid #c6dad4;font-size:14px}
+figcaption{font-size:12px;margin-top:16px;line-height:1.65;color:var(--dim)}
+.flow-row{display:grid;grid-template-columns:122px minmax(0,1fr);align-items:baseline;padding:12px 0;gap:12px;border-bottom:1px solid #d8e5e1}
+.flow-row b{font-weight:650;color:var(--green)}
+.flow-row span{display:flex;align-items:baseline;flex-wrap:wrap;gap:5px 20px}
+.flow-row i,.route i{font-style:normal}
+.flow-row.core{color:#fff;background:#154d4a;padding:16px 26px;margin:0 -26px;border:0}
+.flow-row.core b{color:#b2e4d0}
+.route{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin:8px 0 16px}
+.route i{background:#fff;border:1px solid #c5d9d6;padding:7px 11px;color:#164f4c;font-weight:600}
+.route span{color:var(--green)}
+.route i:last-child{background:#164f4c;color:#fff}
+.label{color:#45605e;font-size:13px}
+.tail{border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:20px;margin-top:56px;padding:20px 0;color:var(--dim);font-size:13px}
+@media(max-height:760px) and (min-width:981px){aside{padding-top:18px}nav .group{margin-top:10px}nav a{font-size:13px;padding:4px 0}.meta{margin:8px 0 12px}}
+@media(max-width:1100px){.wrap{grid-template-columns:220px minmax(0,1fr);padding:0 32px;gap:42px}aside{font-size:13px;padding-right:10px}th,td{padding:10px}}
+@media(max-width:980px){.wrap{display:block;margin:auto;max-width:850px}aside{position:static;height:auto;padding:22px 0 17px;border:0;border-bottom:1px solid var(--line)}.meta{margin:10px 0}.group{display:none}nav{display:flex;gap:18px;overflow:auto}nav a{display:flex;white-space:nowrap;gap:6px}main{padding:32px 0 50px}.level2{margin-top:52px}}
+@media(max-width:640px){body{font-size:15px}.wrap{padding:0 20px}h2{gap:11px}h2 b{font-size:17px}h3{font-size:18px}.level2{margin-top:43px;padding-top:20px}blockquote{font-size:16px;margin-top:19px}.sheet table{min-width:540px;font-size:14px}.sheet table.two{min-width:0}.two td:first-child{width:28%}figure{padding:15px}.flow-row{display:block}.flow-row b{display:block;margin-bottom:5px}.flow-row.core{padding:13px 15px;margin:0 -15px}.route{gap:6px}.route i{padding:4px 8px}}
+@media print{@page{size:A4;margin:17mm 15mm}body{font-size:10.5pt;line-height:1.6}.wrap{display:block;padding:0}aside,h2 a,.tail{display:none}main{max-width:none;padding:0}.level2{margin-top:2em;padding-top:1em;break-before:page}h1{font-size:24pt}h2{font-size:18pt}h3{font-size:13pt}h2,h3,thead{break-after:avoid}li,tr,figure,blockquote{break-inside:avoid}.sheet{overflow:visible}table{font-size:9.2pt}th,td{padding:6px 8px}thead{display:table-header-group}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+
+:root{--green:#08695c;--ink:#152d3b;--dim:#526977}
+aside{padding-top:30px}
+nav .group{margin-top:14px;font-size:11.5px}nav a{padding:4px 2px}
+main{padding-top:43px}
+.brand{letter-spacing:-.8px}.brand svg{width:34px;height:32px}
+.meta{font:12px/1.8 var(--mono);margin-bottom:21px}
+.kicker{letter-spacing:1.8px;font-size:11px}
+#s10 .sheet td:first-child{width:23%}#s14 .sheet td:first-child{width:21%}#s11 .sheet td:first-child{width:22%}
+.fork{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:8px 0}
+.fork div{padding:12px 10px;background:white;border:1px solid #ccdcda;text-align:center}
+.fork strong,.fork span{display:block}.fork strong{color:#164c4d;font-size:15px}.fork span{font-size:13px}
+.node{background:#184451;color:#fff;text-align:center;padding:13px 8px;font-weight:550;line-height:1.75}
+.node.mid{background:#dbece5;color:#173d3d}
+.arrow{text-align:center;font-size:15px;line-height:1.5;color:#42786f;font-weight:500}
+@media(max-width:640px){.fork{grid-template-columns:1fr}.fork div{padding:7px}.node{font-size:13px}}
+h1{font-family:Georgia,"Songti SC",serif;font-size:clamp(30px,3.25vw,49px);line-height:1.2;letter-spacing:-1.25px;margin-top:14px}
+h1 em{font:500 .67em var(--mono);letter-spacing:-1px;color:var(--green)}
+h2 b{font-size:17px}
+main a:not(h2 a){text-decoration:underline;text-underline-offset:4px;text-decoration-color:#9bc7bd;text-decoration-thickness:1px}
+main a:hover{color:#9a4226}
+main .switch a{text-decoration:none;background:#f0f5f3;border-radius:3px;padding:4px 9px}
+.switch{display:flex;gap:8px;flex-wrap:wrap;margin-top:20px;font-size:13px}
+.level1>.level2:first-of-type{margin-top:40px}
+td,th{padding:11px 12px;line-height:1.68}
+td code{font-size:12.5px;hyphens:none}.sheet table{font-size:14px}
+#s06 .sheet table:not(.two),#s03 .sheet table:not(.two){min-width:640px}
+#s14 table{text-align:left;min-width:595px;font-variant-numeric:tabular-nums}
+#s14 td,#s14 td{font-variant-numeric:tabular-nums}
+#s11 .sheet td:first-child{width:24%}#s15 .sheet td:first-child{width:30%}
+#s15 .sheet td:nth-child(2){width:24%}#s15 code{font-size:12px}
+#s02 td:first-child,#s12 td:first-child,#s01 td:first-child{width:24%}
+#s03 td:first-child{width:15%}#s06 td:first-child{width:21%}
+#s03 td:nth-child(2){width:34%}
+.overview{background:#122f3d;color:white;padding:22px 25px 17px;border-radius:3px;border:0}
+.overview a{color:#fff;text-decoration:none!important}
+.overview .views{display:grid;grid-template-columns:repeat(5,1fr);border-block:1px solid #45626a;gap:10px;margin:8px 0}
+.views span{padding:15px 2px 17px}
+.views b{display:block;color:#a0e5d1;font-size:15px;margin-bottom:3px}
+.views small{display:block;font-size:12.5px;opacity:.85;line-height:1.45}
+.overview strong{font-size:16px;color:white}
+.overview .engines{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:12px 0 8px}
+.engines a{display:block;line-height:1.8;padding-left:13px;border-left:2px solid #8dd5bf}
+.engines span{display:block;font-size:12px;opacity:.9}
+.engines a:hover,.overview a:hover{color:#b4f6e1}
+.overview figcaption{color:#bfd7db;margin-top:11px}
+.route i{font-size:13px}
+.mini{display:grid;grid-template-columns:1fr 50% 1fr;gap:10px;align-items:center;border-bottom:1px solid #d5e3df;padding:12px 0}
+.mini>b{font-size:14px}.mini>em{font-style:normal;font-variant-numeric:tabular-nums;text-align:right;font-weight:bold}
+.mini .scale{position:relative;height:19px}.scale:before{content:"";position:absolute;left:80%;top:-7px;bottom:-7px;width:1px;background:#617d7f}
+.mini .scale i{display:block;position:absolute;height:15px;top:2px}.pos{background:#0a7768}.neg{background:#b5623b}.net{background:#253f49}
+@media (max-height:820px) and (min-width:981px){nav .group{font-size:10px;margin-top:9px}nav a{padding:3px 0}.meta{margin:7px 0}}
+@media(max-width:640px){.mini{grid-template-columns:1.2fr 42% .6fr;gap:5px}.mini b,.mini em{font-size:12px}.sheet table{min-width:530px}.overview{padding:16px}.overview .views{display:block;padding-block:6px}.views span{display:grid;grid-template-columns:93px auto;align-items:baseline;padding:4px 0}.overview .engines{grid-template-columns:1fr}.switch{font-size:12px}h2{font-size:22px}}
+@media print{.switch{display:none}#s01{break-before:auto}#s03 .sheet table,#s06 .sheet table,#s14 table,.sheet table{min-width:0!important;font-size:9pt}.sheet td,.sheet th{padding:6px 7px}td code,#s15 code{font-size:8.2pt}}
+
+.reader{margin-top:20px;background:#112f3d;border:0;padding:22px 24px}
+.reader a{color:#efffff;text-decoration:none!important}
+.reader a:hover{color:#b4f6e1}
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.cards a{padding:8px 8px 9px 13px;border-left:2px solid #569b91;line-height:1.6}
+.cards strong,.cards b,.cards span{display:block}
+.cards strong{color:inherit;font-size:18px;font-weight:550;margin:8px 0 5px}
+.cards b{font:600 14px var(--mono);color:#a0e5d1}.cards span{color:#c2dadd;font-size:12px}
+.routeIndex{padding-top:15px;margin-top:20px;display:flex;border-top:1px solid #41616a;gap:25px;flex-wrap:wrap;font-size:13px}
+#s03 td:nth-child(1){width:18%}#s03 td:nth-child(2){width:44%}#s03 td:nth-child(3){width:21%;white-space:nowrap}#s03 td:nth-child(4){width:17%}
+#s02 td:first-child{width:13%}#s02 td:nth-child(3){width:27%}#s02 td:nth-child(4){width:17%}
+#s03 a{font-weight:600;font-size:13px}#s04 td:first-child{width:29%}
+@media(max-width:680px){.cards{grid-template-columns:1fr;gap:10px}.reader{padding:16px}.routeIndex{gap:11px}.cards a{display:grid;grid-template-columns:102px 1fr;padding:4px 10px;align-items:center}.cards strong{font-size:16px;margin:0}.cards span{grid-column:2}.sheet table{min-width:610px}}
+@media print{#s03 table{min-width:0!important}#s03 a{font-size:9pt}}
+</style></head>
+<body id="top"><div class="wrap"><aside>
+<a class="brand" href="#top"><svg aria-hidden="true" viewBox="0 0 35 32"><path d="M6 6H29 M17.5 6V26 M6 6L17.5 26L29 6" stroke="#0a7568" stroke-width="2.3" fill="none"/><g fill="#0a7568"><circle cx="6" cy="6" r="4.2"/><circle cx="29" cy="6" r="4.2"/><circle cx="17.5" cy="26" r="4.2"/></g><circle cx="17.5" cy="6" r="3.6" fill="#182f3e"/></svg>TallyGraph</a>
+<div class="meta">1.0 开发基线 / 总览</div><nav aria-label="章节"><div class="group">01 — 04　开发基线</div><a href="#s01" title="开发依据"><small>01</small>开发依据</a><a href="#s02" title="三套规范"><small>02</small>三套规范与手册</a><a href="#s03" title="R01–R19 跨模块对照"><small>03</small>19 项裁决对照</a><a href="#s04" title="S0–S7 开发与交付"><small>04</small>S0–S7 开发与交付</a><div class="group">05 — 07　示例与资料</div><a href="#s05" title="从同一个问题读通三个模块"><small>05</small>1050 工厂算例</a><a href="#s06" title="后续修订"><small>06</small>后续修订</a><a href="#s07" title="前期架构与研究资料"><small>07</small>前期架构与研究</a></nav></aside><main><section class="level1"><div class="kicker">DEVELOPMENT BASELINE &nbsp; / &nbsp; DEC 2026</div>
+<h1>TallyGraph <em>1.0</em> 统一开发基线</h1>
+<p><strong>已确立 · 2026 年 12 月 24 日 · feat/TSM1.0</strong>　业务定义、执行与归因共用 19 项裁决、10 类操作和 8 个交付阶段。基线固定开发契约及交付条件。具体能力在相应阶段完成并满足条件后开放。</p>
+<p>工程起点为 <code>main@e388d9c2</code>。能力取舍参考 <code>feat/business-operations@b025838e</code>。评审引用的原稿为 <code>6ba1b4b9</code>，仅用于追溯裁决前的差异和原始行号。</p>
+<figure class="reader"><div class="cards"><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html"><b>TSM 1.0 ↗</b><strong>业务语义模型</strong><span>事实、计算与能力条件</span></a><a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html"><b>TSE 1.0 ↗</b><strong>语义执行引擎</strong><span>规划、读取与观测</span></a><a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html"><b>TAE 1.0 ↗</b><strong>归因分析引擎</strong><span>贡献、调查与声明</span></a></div><div class="routeIndex"><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html">联合裁决与实施路线 ↗</a><a href="#s03">按 R 编号查契约 ↓</a><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#s15">首批 8 项任务 ↗</a></div></figure><section id="s01" class="level2">
+<h2><b>01</b>开发依据<a aria-label="返回目录" href="#top">↑</a></h2>
+<ul>
+<li><strong>业务契约</strong>以本文索引的三套 Markdown 规范及手册为准。涉及多个模块的共同要求按 R01–R19 解读。各卷的第 15 章使用同一份联合阶段表，并列出本模块的责任、依赖与回退办法。</li>
+<li><strong>联合裁决</strong>见<a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.md">评审记录与裁决正文</a>。第 2 章记录原稿差异与已生效规则，第 4 章按 C01–C10 分工，第 5–9 章约定调用顺序、交接材料、数学处理、授权及出具。</li>
+<li><strong>实施安排</strong>见<a href="joint-review-1.0/TallyGraph-Implementation-Roadmap-1.0.md">能力取舍与实施路线</a>。第 11–12 章定位 main 和原业务分支，第 13–14 章规定联合分期及迁移，第 15 章给出首批八项工程变更和各项准入责任。旧阶段编号只用于历史对照。</li>
+</ul>
+<p><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html">打开联合裁决与实施路线 HTML</a> · <a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#s15">首批工程任务</a> · <a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.zip">联合资料包 ZIP</a></p>
+</section>
+<section id="s02" class="level2">
+<h2><b>02</b>三套规范<a aria-label="返回目录" href="#top">↑</a></h2>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>顺序</th>
+<th>要解决的问题</th>
+<th>主规范与配套手册</th>
+<th>离线阅读</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1 · TSM</td>
+<td>一个业务量是什么，允许怎样比较，哪些证据能支持进一步分析</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.md">语义模型</a> · <a href="../../outputs/tallygraph-semantic-model-1.0/TSM-1.0-Design-Workbook.md">建模手册</a></td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html">合订 HTML</a> · <a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.zip">ZIP</a></td>
+</tr>
+<tr>
+<td>2 · TSE</td>
+<td>如何把业务请求编译为获准的执行，保存原始观测及可用构成</td>
+<td><a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.md">语义执行引擎</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TSE-1.0-Adapters-and-Execution.md">编译适配与执行</a></td>
+<td><a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html">合订 HTML</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.zip">ZIP</a></td>
+</tr>
+<tr>
+<td>3 · TAE</td>
+<td>如何从同一笔差额生成计划、核算贡献、调查竞争解释和复核结论</td>
+<td><a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.md">归因分析引擎</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TAE-1.0-Adapters-and-Investigation.md">适配与调查手册</a></td>
+<td><a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html">合订 HTML</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.zip">ZIP</a></td>
+</tr>
+</tbody>
+</table></div>
+<p>Markdown 是可审阅的正文。HTML 把各自的两本合订，包含图解和章节导航，可下载后在浏览器中打开。每个 ZIP 都含对应的两份 Markdown 和一份 HTML。后续改动正文时同步更新配套阅读件。</p>
+</section>
+<section id="s03" class="level2">
+<h2><b>03</b>R01–R19 跨模块对照<a aria-label="返回目录" href="#top">↑</a></h2>
+<p>点击编号查看原稿分歧和统一裁决。点击模块名直接打开该卷的对应条款。跳转使用仓库内的 HTML，可从本地总览进入。最后一列标出首次需要落实或继续扩展的阶段，全部裁决自本基线起生效。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>裁决</th>
+<th>统一约定</th>
+<th>对应条款</th>
+<th>工程节点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R01">R01</a> 标量比较</td>
+<td>两端原值、业务身份、范围、期间、单位与可比依据齐全即可比较。分解另核构成。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R01">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R01">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R01">TAE</a></td>
+<td>S2</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R02">R02</a> 参照类型</td>
+<td>实际观测、批准目标、统计基线、预测与情景各有依据。不能给目标伪造查询格。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R02">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R02">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R02">TAE</a></td>
+<td>S2</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R03">R03</a> 调查起点</td>
+<td>差额分析必须绑定比较。单点调查可始于观测或受权对象及时窗，无需贡献行。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R03">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R03">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R03">TAE</a></td>
+<td>S5b</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R04">R04</a> 成员进退</td>
+<td>合法进退默认按中点法全入结构，标签不重复计数。进退单列需独立方法版本。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R04">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R04">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R04">TAE</a></td>
+<td>S3</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R05">R05</a> 首问顺序</td>
+<td>宿主在 TSE 逻辑绑定后、物理规划前，向 TAE 请求只读的 <code>requirements</code>。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R05">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R05">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R05">TAE</a></td>
+<td>S1</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R06">R06</a> 能力判定</td>
+<td>TSM 定条件，TSE 记实证，TAE 判方法和声明，宿主决定交付。逐项保留未知与依据。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R06">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R06">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R06">TAE</a></td>
+<td>S1 起</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R07">R07</a> 取证类型</td>
+<td>同版构成补充、调查取证、重述使用不同的时间与版本约束，分别记录动作。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R07">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R07">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R07">TAE</a></td>
+<td>S2 起</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R08">R08</a> 动作归属</td>
+<td>宿主统一控制审批、额度、派发、租约、重试与清算。TAE 与 TSE 提供需求及实际消耗。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R08">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R08">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R08">TAE</a></td>
+<td>S2 起</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R09">R09</a> 父量证明</td>
+<td>保留原报、同源重构和独立对照的区别。单看合计不能证明计入身份与完整覆盖。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R09">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R09">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R09">TAE</a></td>
+<td>S3</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R10">R10</a> 更正与投影</td>
+<td>在不可变修订上追加更正，按依赖定位受影响的声明，固定实际交付的点集与投影。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R10">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R10">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R10">TAE</a></td>
+<td>S2 起</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R11">R11</a> 原生发布</td>
+<td>按具体批准事件、工作流版、清单和输出定位。同版重发不改变历史依据。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R11">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R11">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R11">TAE</a></td>
+<td>S1–S2</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R12">R12</a> 精确读权</td>
+<td>锁定各来源运行、执行尝试、工件及坐标。逐来源、逐用途复权，不按相同内容回退。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R12">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R12">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R12">TAE</a></td>
+<td>S2</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R13">R13</a> 两层封存</td>
+<td>观测提交后限图内受控使用。运行成功、终态封存且复权后才可正式跨运行引用或交付。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R13">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R13">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R13">TAE</a></td>
+<td>S2、S6</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R14">R14</a> 报告分级</td>
+<td>先约束每条声明，再按宿主必需项、期望项与验证结果完整出具、降档或暂缓。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R14">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R14">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R14">TAE</a></td>
+<td>S2 起</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R15">R15</a> 日历与计算</td>
+<td>用业务日历对齐期间，以规范状态求值。旧行偏移和汇总路径须先证明等价。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R15">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R15">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R15">TAE</a></td>
+<td>S1–S2</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R16">R16</a> 跨版方法</td>
+<td>两格同规则重述、历史三格顺序法和四格对称分摊各自命名，保留身份及适用域。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R16">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R16">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R16">TAE</a></td>
+<td>S2 识别断点，S7 完整交付</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R17">R17</a> 原版复算</td>
+<td>冻结方法制品、依赖、原输入、参数、精度与必要轨迹，连同证据和限制逐项复核。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R17">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R17">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R17">TAE</a></td>
+<td>S3 起</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R18">R18</a> 修订链权限</td>
+<td>使用获准的有效事实视图，或证明本次授权域覆盖必要修订，否则停止该路径。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R18">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R18">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R18">TAE</a></td>
+<td>S1–S2</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#R19">R19</a> 材料留存</td>
+<td>宿主管理依赖保留和到期。分别判定是否可以回看原值、用已存状态复算、按原版重取数据。</td>
+<td><a href="../../outputs/tallygraph-semantic-model-1.0/TallyGraph-Semantic-Model-1.0.html#R19">TSM</a> · <a href="../../outputs/tallygraph-semantic-engine-1.0/TallyGraph-Semantic-Engine-1.0.html#R19">TSE</a> · <a href="../../outputs/tallygraph-attribution-engine-1.0/TallyGraph-Attribution-Engine-1.0.html#R19">TAE</a></td>
+<td>S2</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="s04" class="level2">
+<h2><b>04</b>S0–S7 开发与交付<a aria-label="返回目录" href="#top">↑</a></h2>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table class="two">
+<thead>
+<tr>
+<th>交付阶段</th>
+<th>可验证的业务结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#stage-S0">S0 联合契约</a></td>
+<td>各方对同一输出给出相同的身份、必要材料、可用操作和拒绝依据</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#stage-S1">S1 定义与只读计划</a></td>
+<td>不读业务行即可解释角色、时间、条件去向、所需构成和候选实现</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#stage-S2">S2 原报与单笔比较</a></td>
+<td>从原格可核对读数。实际变化与目标缺口各自成立，口径断点不混比</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#stage-S3">S3 单源确定性分解</a></td>
+<td>C05、C06 可逐行复算。缺报不能按进退处理，分区不全时保留合法总差</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#stage-S4">S4 多事实与公式</a></td>
+<td>同版补证可追溯。工厂场景按线用 C06、按公式用 C07 独立核算，原生日报只保留获准能力</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#stage-S5">S5 多维与调查</a></td>
+<td>重叠可复核，调查可保留冲突或未知。单点核查无需先有完整分解</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#stage-S6">S6 产品与运行迁移</a></td>
+<td>问数、应用、画布、监控和报告共用同一组引用。受权旧稿可查，回退不重复外发</td>
+</tr>
+<tr>
+<td><a href="joint-review-1.0/TallyGraph-Joint-Architecture-Review-1.0.html#stage-S7">S7 跨版与扩展</a></td>
+<td>C10 区分两格重述和四格分摊。第二客户重新绑定，外部适配可独立关闭</td>
+</tr>
+</tbody>
+</table></div>
+<p>首批从一项可加量、一项比率和一项固定工作流标量开始。S0–S4 是工厂场景的主路径。S5a 多维排查和 S5b 调查遵循各自前提。S6 的读取、动作和更正基础提前建设，监控按业务窗口移交。S7 按实际需要并行，S2 就要识别跨版断点。</p>
+</section>
+<section id="s05" class="level2">
+<h2><b>05</b>从同一个问题读通三个模块<a aria-label="返回目录" href="#top">↑</a></h2>
+<p>1050 工厂的 TEEP 比上周同日下降 10 个百分点，本期比目标低 4 个百分点。两条线各自的效率都上升，现场应该先查什么？</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>业务问题</th>
+<th>到哪里看</th>
+<th>基线规定</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>哪两个数能比</td>
+<td>TSM 手册的 K1、K2，TSE 第 14 章，TAE 第 2 章</td>
+<td>实际变化与目标缺口分别固定。没有分项目标时，缺口只能核对总数</td>
+</tr>
+<tr>
+<td>每个数从哪来</td>
+<td>TSM 的 F1–F3、G1、B1、B2，TSE 第 10、14 章</td>
+<td>原生标量仍可使用，分解需要同一端点的构成依据。不得借同名查询补造</td>
+</tr>
+<tr>
+<td>如何解释变化</td>
+<td>TAE 第 4–7、13 章</td>
+<td>全厂按线分解为组内 +2 和结构 −12 个百分点。换视角单独核算，组合重叠须去重</td>
+</tr>
+<tr>
+<td>为什么可以继续查</td>
+<td>TSM 的 H1/V1、H2/V2，TSE 的 C09，TAE 第 8、14 章</td>
+<td>核查配置、设备映射、有效排产和反证。记录重合时长不能直接推断损失</td>
+</tr>
+<tr>
+<td>哪句话可以交付</td>
+<td>TAE 第 9、10、14 章</td>
+<td>按声明注明方法、适用范围、原件与限制。证据更正时只更新受影响的结果</td>
+</tr>
+<tr>
+<td>从哪开始实施</td>
+<td>TSM 设计手册末章、TSE 和 TAE 第 15 章</td>
+<td>先贯通发布、观测、比较和确定性分解。按客户需求开放联合维度、调查和外部算法</td>
+</tr>
+</tbody>
+</table></div>
+<p>TSM 与 TSE 的原例使用 <code>release-31</code>。TAE 第 13 章增加的班次联合状态用独立的合成发布 <code>release-32</code> 演示，保留原例实际交付的粒度。算例全部为设计示意。</p>
+</section>
+<section id="s06" class="level2">
+<h2><b>06</b>后续修订<a aria-label="返回目录" href="#top">↑</a></h2>
+<p>对会改变业务结果、读取范围、证据要求或出具决定的变更，记录受影响的裁决、操作、方法版本、旧资产兼容性与回退方式。先更新相应主规范和手册，再同步联合裁决、阶段表、总索引及阅读件。历史批准、观测、声明和已交付内容按原修订保留。示例中的发布和数据均为合成设定。</p>
+</section>
+<section id="s07" class="level2">
+<h2><b>07</b>前期架构与研究资料<a aria-label="返回目录" href="#top">↑</a></h2>
+<p>以下文件保留了产品定位、方法研究、早期方案和分支取舍的来由。以下材料供历史追溯。开发契约与实施顺序使用本页上方列出的基线文件。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table class="two">
+<thead>
+<tr>
+<th>主题</th>
+<th>文档</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>平台定位与总体架构</td>
+<td><a href="../../outputs/agentlab-main-architecture/AgentLab-Architecture.md">正文</a> · <a href="../../outputs/agentlab-main-architecture/AgentLab-Architecture.html">HTML</a></td>
+</tr>
+<tr>
+<td>语义与归因方法研究</td>
+<td><a href="../../outputs/agentlab-main-architecture/AgentLab-Semantics-Attribution-Research.md">正文</a> · <a href="../../outputs/agentlab-main-architecture/AgentLab-Semantics-Attribution-Research.html">HTML</a></td>
+</tr>
+<tr>
+<td>语义与归因架构初稿</td>
+<td><a href="../../outputs/agentlab-main-architecture/AgentLab-Semantics-Attribution-Design.md">正文</a> · <a href="../../outputs/agentlab-main-architecture/AgentLab-Semantics-Attribution-Design.html">HTML</a></td>
+</tr>
+<tr>
+<td>三模块协同与工程取舍</td>
+<td><a href="../../outputs/agentlab-main-architecture/AgentLab-Three-Core-Architecture.md">架构</a> · <a href="../../outputs/agentlab-main-architecture/AgentLab-Three-Core-Implementation.md">实施</a> · <a href="../../outputs/agentlab-main-architecture/AgentLab-Three-Core-Architecture.html">HTML</a> · <a href="../../outputs/agentlab-main-architecture/AgentLab-Three-Core-Design.zip">ZIP</a></td>
+</tr>
+</tbody>
+</table></div>
+</section>
+</section>
+
+<footer class="tail"><span>TallyGraph　·　1.0 统一开发基线</span><a href="#top">返回目录 ↑</a></footer></main></div></body></html>

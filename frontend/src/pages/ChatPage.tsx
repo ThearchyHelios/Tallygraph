@@ -267,6 +267,10 @@ export function ChatPage() {
     <div className="flex min-w-0 flex-wrap items-center gap-1">
       <DepthPicker depth={depth} onChange={setDepth} />
       {scopePicker}
+      {draft.trim() && !busy && <Link className="btn btn-xs btn-ghost" to="/tally/ask"
+        state={{ question: draft, scope: scope.map(({ id, name }) => ({ id, name })) }}>
+        <ListTree size={13} aria-hidden /> 按批准口径分析
+      </Link>}
     </div>
   )
 
@@ -417,7 +421,8 @@ export function ChatPage() {
       <ConversationList />
       <div className="flex min-w-0 flex-1 flex-col">
         <PageHeader icon={<MessageSquare size={14} />} title="问数据"
-                    subtitle="描述需求，助手会自动连接数据源、搭建工作流并给出结论" />
+                    subtitle="描述需求，助手会自动连接数据源、搭建工作流并给出结论"
+                    actions={<Link className="btn btn-xs btn-ghost" to="/tally"><ListTree size={14} aria-hidden /> 指标归因</Link>} />
         {trashed && (
           // 输入框那里也写着为什么发不出去；这里给出路，免得人再回左栏的回收站里找它
           <div data-trash-banner="" role="status"

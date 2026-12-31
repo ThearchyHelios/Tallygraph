@@ -180,3 +180,12 @@ class ViewShare(Base):
     revoked_by: Mapped[str | None] = mapped_column(String(100), default=None)
     open_count: Mapped[int] = mapped_column(Integer, default=0)
     last_opened_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
+
+
+class ViewShareSeries(Base):
+    """创建固定分享时按页面组件选定的有序点。缺失代表历史分享没有保留选点依据。"""
+    __tablename__ = "view_share_series"
+
+    share_id: Mapped[str] = mapped_column(ForeignKey("view_shares.id", ondelete="CASCADE"), primary_key=True)
+    selection: Mapped[dict[str, Any]]
+    fingerprint: Mapped[str] = mapped_column(String(64))

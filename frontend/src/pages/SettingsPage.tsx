@@ -281,6 +281,7 @@ interface ProviderForm {
   models: { id: string; label?: string; context?: number; pricing?: any }[]
   enabled: boolean
   extra: Record<string, any>
+  tally_learning_format?: 'native_tools_strict' | 'native_tools_tolerant' | 'json_schema' | 'json_object' | 'prompt_validated'
 }
 
 /**
@@ -289,6 +290,7 @@ interface ProviderForm {
  */
 const providerConnection = (f: ProviderForm) => JSON.stringify([
   f.kind, f.base_url.trim(), !!f.api_key, f.extra?.auth_style ?? null, f.extra?.headers ?? null, f.default_model,
+  f.tally_learning_format ?? null,
 ])
 
 function ProviderEditor({ provider, catalog, onClose, onSaved }: {
@@ -313,7 +315,10 @@ function ProviderEditor({ provider, catalog, onClose, onSaved }: {
   const [test, setTest] = useState<{ since?: number; result?: HealthRecord; sig?: string }>({})
   const [fetched, setFetched] = useState<{ busy?: boolean; models?: string[]; error?: unknown } | null>(null)
   const resultRef = useRef<HTMLDivElement>(null)
-  const set = (patch: Partial<ProviderForm>) => setForm((f) => ({ ...f, ...patch }))
+  const set = (patch: Partial<ProviderForm>) => setForm((f) => ({
+    ...f, ...patch,
+    ...('base_url' in patch || 'default_model' in patch ? { tally_learning_format: undefined } : {}),
+  }))
 
   // 新建时 catalog 晚到一步：到了再把默认类型的模型和名字填上。这是预填不是
   // 用户的改动，基线跟着一起挪，否则什么都没碰就关窗也会被问「放弃修改？」
@@ -342,6 +347,7 @@ function ProviderEditor({ provider, catalog, onClose, onSaved }: {
   if (!form.name.trim()) missing.push('名称')
   if (urlRequired && !form.base_url.trim()) missing.push('Base URL')
   if (keyRequired && !form.api_key) missing.push('API Key')
+  if (form.tally_learning_format && !form.default_model.trim()) missing.push('默认模型')
   const blocked = missing.length > 0
 
   const draft: ProviderDraft = {
@@ -362,7 +368,7 @@ function ProviderEditor({ provider, catalog, onClose, onSaved }: {
     const def = catalog?.kinds?.find((k: any) => k.kind === kind)
     setFetched(null)
     setForm((f) => ({
-      ...f, kind,
+      ...f, kind, tally_learning_format: undefined,
       models: def?.models ?? [],
       default_model: def?.default_model ?? '',
       name: nameTouched ? f.name : shortLabel(def?.label) || f.name,
@@ -375,6 +381,7 @@ function ProviderEditor({ provider, catalog, onClose, onSaved }: {
     setForm((f) => ({
       ...f,
       name: nameTouched ? f.name : shortLabel(preset.label),
+      tally_learning_format: undefined,
       base_url: preset.base_url,
       models: preset.models ?? [],
       default_model: preset.models?.[0]?.id ?? '',
@@ -418,7 +425,8 @@ function ProviderEditor({ provider, catalog, onClose, onSaved }: {
   const toggleModel = (id: string) => setForm((f) => {
     const on = f.models.some((m) => m.id === id)
     const models = on ? f.models.filter((m) => m.id !== id) : [...f.models, { id, label: id }]
-    return { ...f, models, default_model: f.default_model || (on ? '' : id) }
+    return { ...f, models, default_model: f.default_model || (on ? '' : id),
+      tally_learning_format: f.default_model ? f.tally_learning_format : undefined }
   })
 
   const submit = async () => {
@@ -567,6 +575,22 @@ function ProviderEditor({ provider, catalog, onClose, onSaved }: {
             </>
           )}
         </Field>
+
+        {['openai', 'openai_compatible', 'anthropic'].includes(form.kind) &&
+          <Field label="业务学习输出协议" hint="仅绑定当前地址和默认模型，更换后请重新声明。兼容模式允许省略可选字段。连接测试不验证工具能力。">
+            {p => <select {...p} className="field" value={form.tally_learning_format ?? ''}
+              onChange={e => set({ tally_learning_format: (e.target.value || undefined) as ProviderForm['tally_learning_format'] })}>
+              <option value="">{form.extra?.tally_learning_output
+                ? '保持原有声明（不自动转移至其他模型）' : '暂不声明原生能力'}</option>
+              {form.kind !== 'anthropic' && <>
+                <option value="native_tools_tolerant">原生工具调用 · 兼容模式</option>
+                <option value="native_tools_strict">原生工具调用 · 严格模式</option>
+                <option value="json_schema">原生 JSON Schema · 严格模式</option>
+                <option value="json_object">JSON 对象 · 本地校验结构</option>
+              </>}
+              <option value="prompt_validated">提示词约束 · 本地校验输出</option>
+            </select>}
+          </Field>}
 
         <div>
           <div className="mb-1 flex items-center gap-2">

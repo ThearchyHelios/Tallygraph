@@ -3,7 +3,7 @@ import type { ComponentType } from 'react'
 import type { NavigateFunction } from 'react-router-dom'
 import { create } from 'zustand'
 import {
-  BookOpen, CalendarClock, Database, FlaskConical, Gauge, History, Layers,
+  BookOpen, CalendarClock, ChartNoAxesCombined, Database, FlaskConical, Gauge, History, Layers,
   LayoutGrid, MessageSquare, Scale, Settings, Wrench,
 } from 'lucide-react'
 import { ApiError, api } from '../api/client'
@@ -48,6 +48,7 @@ export const PAGES: PageDef[] = [
   { to: '/evals', label: EVAL_TEXT.nav, hint: EVAL_TEXT.hint, icon: Gauge, shortcut: 'Alt+0', keywords: 'evals eval evaluation 评测 回归 题集 准确率 A/B 口径命中 重复度' },
   // 口径目录：已发布口径的入口、依赖和试跑。后加的页，快捷键用没占用的 Alt+L
   { to: '/ledger/calibers', label: '口径', hint: '查看已发布口径的入口、依赖，并按参数试运行', icon: Layers, shortcut: 'Alt+L', keywords: 'caliber ledger 口径 指标 试运行 入口' },
+  { to: '/tally', label: '归因', hint: '按已发布口径比较、分解变化并核实业务证据', icon: ChartNoAxesCombined, shortcut: 'Alt+G', keywords: 'TallyGraph 语义 归因 解释 分解 监控 调查 贡献' },
   // 企业决策智能：统一入口分流、假设推演工作表与受管决策模型评估
   { to: '/decisions', label: '决策', hint: '假设推演工作表、受管决策评估与待办审批闭环', icon: Scale, shortcut: 'Alt+D', keywords: 'decision decisions harness 决策 企业决策 假设推演 工作表 受管模型 审批 敏感性' },
   { to: '/settings', label: '设置', hint: '模型接入、访问密钥、Harness 运行时与偏好', icon: Settings, shortcut: 'Alt+7', keywords: 'settings provider harness webhook permissions 权限 外部接入 开放协议 访问密钥 模型 署名 主题 偏好' },
@@ -59,7 +60,7 @@ export const PAGES: PageDef[] = [
  */
 export function visiblePages(me: Principal | null | undefined): PageDef[] {
   if (!loginOn(me) || atLeast(me, 'builder')) return PAGES
-  const keep = new Set(['/apps', '/settings', ...(me?.user_can_chat ? ['/chat'] : [])])
+  const keep = new Set(['/apps', '/settings', '/tally', ...(me?.user_can_chat ? ['/chat'] : [])])
   return PAGES.filter((p) => keep.has(p.to))
 }
 

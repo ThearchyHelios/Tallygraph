@@ -306,13 +306,26 @@ export function SeriesBlock({ node }: NodeProps) {
   const { categories, series, breaks, notes } = useMemo(() => {
     const raw: Record<string, any>[] = Array.isArray(data.series) ? data.series : []
     const points = raw.map((l) => (Array.isArray(l.points) ? l.points : []) as Record<string, any>[])
-    // 横轴是封存运行的结束时间，几条线的点合在一起按时间排
-    const keys = [...new Set(points.flat().map((p) => str(p.as_of) || str(p.run_id)))]
-      .sort((a, b) => (Date.parse(a) || 0) - (Date.parse(b) || 0))
-    const days = new Set(keys.map((k) => k.slice(0, 10)))
+    // 同一业务时刻可能有多次出具。同一条线内逐个保留原顺序，跨线按时刻和出现次序对齐。
+    const stamps = new Map<string, string>()
+    const byRun = new Map<string, string>()
+    const lookups = points.map(line => {
+      const seen = new Map<string, number>()
+      return new Map(line.map(p => {
+        const stamp = str(p.as_of) || str(p.run_id)
+        const index = seen.get(stamp) ?? 0
+        seen.set(stamp, index + 1)
+        const key = JSON.stringify([stamp, index])
+        stamps.set(key, stamp)
+        byRun.set(str(p.run_id), key)
+        return [key, p] as const
+      }))
+    })
+    const keys = Array.from(stamps.keys()).sort((a, b) => (Date.parse(stamps.get(a)!) || 0) - (Date.parse(stamps.get(b)!) || 0))
+    const days = new Set(Array.from(stamps.values()).map(k => k.slice(0, 10)))
     const sameDay = days.size === 1 && keys.length > 1
     const lines: PlotSeries[] = raw.map((l, li) => {
-      const at = new Map(points[li].map((p) => [str(p.as_of) || str(p.run_id), p]))
+      const at = lookups[li]
       return {
         name: str(l.label) || label,
         values: keys.map((k) => (typeof at.get(k)?.value === 'number' ? at.get(k)!.value : null)),
@@ -323,14 +336,14 @@ export function SeriesBlock({ node }: NodeProps) {
     const brk: { index: number; label: string }[] = []
     const extra: string[] = []
     for (const b of Array.isArray(data.breaks) ? data.breaks : []) {
-      const after = points.flat().find((p) => str(p.run_id) === str(b?.after_run))
-      const index = after ? keys.indexOf(str(after.as_of) || str(after.run_id)) + 1 : -1
+      const after = byRun.get(str(b?.after_run))
+      const index = after ? keys.indexOf(after) + 1 : -1
       if (index > 0 && index < keys.length) brk.push({ index, label: VIEW_TEXT.incomparable })
       if (str(b?.text)) extra.push(str(b.text))
     }
     // 服务端照实写的说明：试运行预览里只有这一次试运行一个点，写明没有趋势
     if (str(data.note)) extra.push(str(data.note))
-    return { categories: keys.map((k) => pointLabel(k, sameDay)), series: lines, breaks: brk, notes: extra }
+    return { categories: keys.map(k => pointLabel(stamps.get(k)!, sameDay)), series: lines, breaks: brk, notes: extra }
   }, [data, label])
   const unit = str(data.unit)
   return (

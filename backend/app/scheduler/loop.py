@@ -323,6 +323,7 @@ class _Runner:
         self.task: asyncio.Task[None] | None = None
         #: 通知推送另起任务：Webhook 超时加重试最长要几十秒，不能拖着下一拍的发起。同一时刻只跑一份
         self.notify: asyncio.Task[None] | None = None
+        self.tally: asyncio.Task[None] | None = None
         self._stopping: asyncio.Event | None = None
         self._poked: asyncio.Event | None = None
 
@@ -345,6 +346,7 @@ class _Runner:
         from app.cluster import leading
         from app.cluster.fence import Fenced
         from app.scheduler import webhook
+        from app.tally.host import monitor
 
         self._poked = asyncio.Event()
         while not stopping.is_set():
@@ -359,6 +361,8 @@ class _Runner:
                 # stop 撞在这一拍的发起当中时，收尾不再新起通知扫描：stop 只等它动手时手上的那一份
                 if not stopping.is_set() and (self.notify is None or self.notify.done()):
                     self.notify = asyncio.create_task(_notify(webhook), name="agentlab-scheduler-notify")
+                if not stopping.is_set() and (self.tally is None or self.tally.done()):
+                    self.tally = asyncio.create_task(monitor.run_due(), name="agentlab-scheduler-tally")
             except asyncio.CancelledError:
                 raise
             except (Exception, Fenced):  # noqa: BLE001 - 这一拍出错不该让循环停下（Fenced 是 BaseException：复核 R-b9）
@@ -386,11 +390,12 @@ class _Runner:
         if self._stopping is not None:
             self._stopping.set()
         tick, notify = self.task, self.notify
-        await asyncio.gather(_settle(tick, STOP_GRACE_S), _settle(notify, NOTIFY_GRACE_S))
+        await asyncio.gather(_settle(tick, STOP_GRACE_S), _settle(notify, NOTIFY_GRACE_S),
+                             _settle(self.tally, STOP_GRACE_S))
         if self.notify is not None and self.notify is not notify:
             # 兜底：万一还是落下了一份（以后改循环时漏掉上面的条件），不让它在关停期间接着推
             await _settle(self.notify, 0)
-        self.task = self.notify = None
+        self.task = self.notify = self.tally = None
         # 关停前把还攒在进程里的访问密钥请求记录写进库（没起调度循环时也写：请求记录不该因为关停丢掉最后一拍）
         from app.auth import keys
 

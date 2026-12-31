@@ -1,0 +1,240 @@
+/* Shared chart surfaces inherit both color schemes from the Tally workbench. */
+.tg-chart-box,
+.tg-budget-meters,
+.tg-accounting,
+.tg-result-header {
+  font-variant-numeric: tabular-nums;
+}
+.tg-chart-box {
+  container: tg-chart / inline-size;
+  margin: 0;
+}
+.tg-chart-scroll {
+  min-inline-size: 0;
+  overflow: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
+}
+.tg-root .tg-chart-box svg,
+.tg-root .tg-budget-meter svg {
+  display: block;
+  margin-inline: auto;
+}
+
+/* The button for each column spans the bar, its label and its exact readout.
+   Keep the SVG a single image and keyboard controls in the HTML focus order. */
+.tg-waterfall-plot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.tg-waterfall-plot > svg,
+.tg-waterfall-targets {
+  grid-area: 1 / 1;
+}
+.tg-waterfall-plot [data-direction="level"] { --bar: var(--viz-1); --ink: var(--text); }
+.tg-waterfall-plot [data-direction="up"] { --bar: var(--viz-3); --ink: var(--ok); }
+.tg-waterfall-plot [data-direction="down"] { --bar: var(--viz-2); --ink: var(--err); }
+.tg-waterfall-plot [data-direction="flat"] { --bar: var(--text-faint); --ink: var(--text-dim); }
+.tg-waterfall-plot text {
+  fill: var(--ink);
+  font-size: 14px;
+  font-weight: 650;
+}
+.tg-bridge-step { fill: var(--bar); }
+.tg-waterfall-plot [data-active="true"] .tg-bridge-step {
+  stroke: var(--text);
+  stroke-width: 1.5;
+}
+.tg-waterfall-targets {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+}
+.tg-waterfall-targets button {
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 192px 4px 8px;
+  border-radius: var(--tg-radius-sm);
+  color: var(--text-dim);
+  font-size: .78rem;
+  transition: background-color var(--tg-transition);
+}
+.tg-waterfall-targets button:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--bar) 9%, transparent);
+}
+.tg-root .tg-waterfall-targets button:focus-visible { outline-offset: -2px; }
+.tg-waterfall-targets button span {
+  max-inline-size: 100%;
+  overflow: clip;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tg-root .tg-waterfall-targets button b {
+  color: var(--ink);
+  font-size: .84rem;
+  overflow-wrap: anywhere;
+}
+.tg-chart-readout {
+  padding-block-start: 9px;
+  border-block-start: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: .78rem;
+  overflow-wrap: anywhere;
+}
+.tg-bridge-summary {
+  justify-content: space-between;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.tg-evidence-gap {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 14px;
+  border: 1px solid var(--tg-border-warn);
+  border-radius: var(--tg-radius-sm);
+  background: var(--tg-surface-warn);
+  color: var(--tg-ink-warn);
+}
+.tg-evidence-gap ul {
+  margin-block-start: 4px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+/* Dependency graph and signed cancellation spans. */
+.tg-dag .tg-chart-scroll { max-block-size: min(60dvh, 34rem); }
+.tg-dag svg { font-size: 12px; }
+.tg-tornado p { font-size: .76rem; }
+.tg-tornado ol {
+  display: grid;
+  gap: 4px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.tg-tornado li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding-block: 8px;
+  border-block-start: 1px solid var(--border);
+  font-size: .8rem;
+  overflow-wrap: anywhere;
+}
+.tg-tornado-label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tg-tornado-values {
+  display: grid;
+  text-align: end;
+  color: var(--text-dim);
+  font-size: .74rem;
+}
+.tg-tornado-values b { font-size: .83rem; }
+@container tg-chart (inline-size < 30rem) {
+  .tg-tornado li { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .tg-tornado li svg { grid-row: 2; grid-column: 1 / -1; }
+}
+
+.tg-budget-meters.tg-kpi-grid,
+.tg-result-header .tg-kpi-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+}
+.tg-budget-meter {
+  --meter: var(--viz-1);
+  gap: 10px;
+}
+.tg-budget-meter[data-state="warn"] {
+  --meter: var(--warn);
+  border-color: var(--tg-border-warn);
+  background: var(--tg-surface-warn);
+}
+.tg-budget-meter[data-state="danger"] {
+  --meter: var(--err);
+  border-color: var(--tg-border-err);
+  background: var(--tg-surface-err);
+}
+.tg-budget-meter [role="progressbar"] { color: var(--meter); }
+.tg-budget-meter .tg-kpi-label span:last-child { font-weight: 600; }
+.tg-budget-value {
+  color: var(--text);
+  font-size: 1.05rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* Analysis overview, audit and secondary actions. */
+.tg-result-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+}
+.tg-result-heading > div { min-inline-size: 0; }
+.tg-root .tg-result-heading h2 {
+  font-size: clamp(1.28rem, 2.5cqi, 1.75rem);
+  overflow-wrap: anywhere;
+}
+.tg-result-header .tg-kpi-card[data-tone="positive"] svg { color: var(--ok); }
+.tg-result-header .tg-kpi-card[data-tone="negative"] svg { color: var(--err); }
+.tg-verification {
+  gap: 8px;
+  border: 1px solid var(--tg-border-ok);
+  border-radius: var(--tg-radius-sm);
+  background: var(--tg-surface-ok);
+  padding: 12px 14px;
+}
+.tg-next-steps .tg-action-bar > strong { margin-inline-end: 6px; }
+.tg-next-steps .tg-chip[aria-expanded="true"] {
+  color: var(--accent);
+  background: var(--tg-surface-accent);
+  border-color: var(--accent);
+}
+.tg-action-tool:not([hidden]) { margin-block-start: 10px; }
+.tg-action-tool > details > summary { display: none; }
+.tg-record-review .btn-primary { margin-inline-start: auto; }
+.tg-breakdown .tg-segmented { margin-inline-start: auto; }
+.tg-accounting {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(7rem, 100%), 1fr));
+  border-radius: var(--tg-radius-sm);
+  background: var(--bg-elev);
+  padding: 12px 16px;
+  overflow-wrap: anywhere;
+}
+.tg-accounting dt { color: var(--text-dim); font-size: .76rem; }
+.tg-accounting dd { margin-block-start: 3px; font-weight: 600; }
+.tg-temporal-form { container: tg-time / inline-size; }
+.tg-temporal-form .tg-segmented { flex-wrap: wrap; }
+.tg-temporal-form .tg-segmented button { flex: 1 1 auto; justify-content: center; }
+.tg-temporal-period {
+  display: grid;
+  gap: 10px;
+  padding-block: 14px;
+  border-block: 1px solid var(--border);
+}
+@container tg-time (inline-size < 19rem) {
+  .tg-temporal-form .tg-dates { grid-template-columns: minmax(0, 1fr); }
+}
+@container (inline-size < 34rem) {
+  .tg-breakdown .tg-segmented { margin-inline-start: 0; }
+  .tg-root .tg-result-heading .tg-actions { margin-inline-start: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tg-waterfall-targets button { transition: none; }
+}
+@media (forced-colors: active) {
+  .tg-bridge-step,
+  .tg-budget-meter rect,
+  .tg-tornado svg > rect { stroke: CanvasText; }
+}

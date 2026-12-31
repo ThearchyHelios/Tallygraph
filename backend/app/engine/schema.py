@@ -46,6 +46,7 @@ class NodeType(StrEnum):
     METRICS = "metrics"  # 口径卡：受控指标集，叙述层唯一合法的数字来源
     # 分析卡：对上游查询快照做固定的几项确定性分析（拆解、基线、趋势、差异、可比性），和口径卡平级（engine/nodes/analysis.py）
     ANALYSIS = "analysis"
+    TALLY = "tally"
     REPORT = "report"  # 报告撰写：模型只写引用标记，数字由系统从口径卡取出来渲染
     # 下面两种目前只是占位（执行器原样放行），各自的工作包补上真正的逻辑
     DUAL_CHECK = "dual_check"  # 双盲复算：另起一路独立算一遍，和原结果比对
@@ -1391,10 +1392,34 @@ def validate_graph(spec: GraphSpec) -> ValidationResult:
             _check_merge(node, spec, result)
         elif node.type == NodeType.ANALYSIS:
             _check_analysis(node, spec, result)
+        elif node.type == NodeType.TALLY:
+            from app.tally.workflow import Task
+            try:
+                task = Task.model_validate(cfg.get("task"))
+                upstream = _ancestors(spec, node.id)
+                nodes = spec.node_map()
+                if any(key not in upstream or key not in nodes or nodes[key].type != NodeType.TALLY
+                       or (nodes[key].config.get("task") or {}).get("action", "query") != "query"
+                       for key in task.sources):
+                    raise ValueError("请选择上游语义查询。")
+                if task.start_field and not any(
+                    field.get("name") == task.start_field for n in spec.nodes
+                    if n.id in upstream and n.type == NodeType.INPUT
+                    for field in n.config.get("fields") or [] if isinstance(field, dict)
+                ):
+                    raise ValueError("入口缺少业务日期参数。")
+            except (ValueError, TypeError, AttributeError):
+                result.add("需要完整的语义请求及已声明的日期输入，或明确指定上游语义查询生成报告。",
+                           node_id=node.id, field="task", code="tally.invalid_task")
         elif node.type == NodeType.CHALLENGE:
             _check_challenge(node, spec, result)
         elif node.type == NodeType.OUTPUT:
             contract = cfg.get("contract")
+            if (source := cfg.get("tally_from")) and (contract or not isinstance(source, str)
+                    or source not in _ancestors(spec, node.id) or source not in spec.node_map()
+                    or spec.node_map()[source].type != NodeType.TALLY):
+                result.add("请引用上游语义节点，使用独立的原件交付出口。", node_id=node.id,
+                           field="tally_from", code="tally.output")
             if contract and not isinstance(contract, dict):
                 # 字符串、列表、数字：后面的 .get 会崩，发布、发布检查、发起运行一起 500。
                 # 报成 error，两档发布和运行前都挡住
